@@ -23,6 +23,10 @@ Windowing + rendering only: `bevy_winit`, `bevy_window`, `bevy_render`,
 `mesh_picking`, `tonemapping_luts`, `ktx2`, `zstd_rust`, `multi_threaded`, `x11`,
 `wayland`.
 
+Input/logging are opt-in in Bevy 0.20, so `mouse`, `keyboard` and `bevy_log` are enabled
+explicitly: without `mouse`/`keyboard` the `bevy_input::mouse`/`keyboard` modules (and
+`MouseButton`, `KeyCode`, `AccumulatedMouseMotion`) do not exist at all.
+
 Deliberately OFF: audio (no `vorbis`/`wav`/`mp3`), physics, gamepad (`gilrs`) and other
 game-oriented plugins. Do not re-enable unless explicitly requested.
 
@@ -59,6 +63,14 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - Bevy 0.20 / egui 0.36 signatures differ from older training data: when unsure, read the
   crate source in `~/.cargo/registry/src/` instead of guessing.
 - `bevy/dynamic_linking` needs the matching DLLs; keep it out of release builds.
-- `src/` is empty: `cargo check` fails with "no targets specified in the manifest" until
-  `src/main.rs` (or `src/lib.rs`) exists.
-- Workspace is not a git repository yet (no `.git`).
+- `WindowResolution` is **not** in `bevy_window::prelude`; import it from `bevy::window`.
+  Only `new(u32, u32)` / `From<(u32, u32)>` exist (no f32 tuples).
+- `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.
+- Legacy event APIs are gone: use `MessageWriter<RequestRedraw>` (`write`), `MessageReader`.
+  `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`.
+- `Msaa`/`Cascades` are auto-inserted required components - do not spawn them by hand.
+- Primitives convert into meshes directly (`impl From<Cuboid> for Mesh`) or via
+  `.mesh()` builders; both `Cuboid` and `Sphere` live in `bevy_shape`.
+- `bevy_egui` is a declared-but-unused dependency until the `ui/` subsystem lands;
+  `[lints.cargo] unused_dependencies = "allow"` in `Cargo.toml` keeps builds warning-free.
+

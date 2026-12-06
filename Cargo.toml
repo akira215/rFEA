@@ -17,6 +17,12 @@ bevy = { version = "0.20", default-features = false, features = [
     "bevy_light",
     "bevy_color",
     "bevy_input_focus",
+    # Mouse/keyboard *device* input is opt-in since Bevy 0.20:
+    # without these two flags `bevy_input::mouse`/`bevy_input::keyboard`
+    # do not exist at all (no `MouseButton`, `KeyCode`, accumulated motion).
+    "mouse",
+    "keyboard",
+    "bevy_log",
     "bevy_picking",
     "mesh_picking",
     "tonemapping_luts",
@@ -27,6 +33,11 @@ bevy = { version = "0.20", default-features = false, features = [
     "wayland",
 ] }
 bevy_egui = "0.43.1"
+
+# `bevy_egui` is wired in by the upcoming `ui/` subsystem; mark it as intentionally
+# unused until then instead of dropping the dependency from the lock file.
+[lints.cargo]
+unused_dependencies = "allow"
 
 # Fast dev builds with smooth 3D viewport frame rates
 [profile.dev]
