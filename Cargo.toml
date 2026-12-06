@@ -1,0 +1,42 @@
+[package]
+name = "rFEA"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "bevy_winit",
+    "bevy_window",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_mesh",
+    "bevy_image",
+    "bevy_asset",
+    "bevy_camera",
+    "bevy_light",
+    "bevy_color",
+    "bevy_input_focus",
+    "bevy_picking",
+    "mesh_picking",
+    "tonemapping_luts",
+    "ktx2",
+    "zstd_rust",
+    "multi_threaded",
+    "x11",
+    "wayland",
+] }
+bevy_egui = "0.43.1"
+
+# Fast dev builds with smooth 3D viewport frame rates
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# Optimized release builds
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

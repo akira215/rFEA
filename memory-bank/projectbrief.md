@@ -1,0 +1,53 @@
+# rFEA
+
+## Project rules (STRICT)
+
+- Open source project that should use only open source resources and library
+- Base language should be RUST
+- Project aims to be multi platform: windows, linux, macOS
+- UI should be minimalist. 
+- a command line interface (separated windows that could be moved and hidden) should display the user inputs
+- Every action in the application shall have a command that can be run directly in the command line interface
+- Project architecture should be divided by subsystem with separated folder to be able to isolate the subsystem during the development to get focus on the current items
+- Plugin interface to run scripts (python), and develop at a later stage modules. Interface shall be documented with example and boilerplate so that the community could developp their own modules
+
+## Project description
+
+rFEA is an application to do quick structure design and simple finite element analysis. it should behave easy to manipulate for quick design and should then propose tools to go deeper in the analysis if required.
+
+As a very base, it should behave like RDM7 software but with a more user friendly GUI and workflows.
+
+It should also propose a plugin interface, and as all the actions shall be done by commands, with a command line interface, script should be proposed to help the user
+
+
+
+## Scope
+
+**In scope (v0.x)**
+
+- Quick structural design: 2D/3D frames, members, supports, loads.
+- Simple linear FEA with results visualization (deflections, reactions, diagrams).
+- Scriptable command line interface: every GUI action has an equivalent CLI command.
+- Plugin interface for Python scripts, later native modules, with docs + boilerplate.
+
+**Out of scope (for now)**
+
+- Certification-grade nonlinear / contact / dynamic analysis.
+- Cloud services, licensing servers, closed-source dependencies.
+- Audio, and physics/game logic inside the desktop shell.
+
+## Tech baseline
+
+Rust (edition 2024) + Bevy 0.20 (rendering and windowing only) + bevy_egui 0.43
+(egui 0.36), GPL-3.0. Exact versions, feature list and commands live in `techContext.md`.
+
+## Architecture in one line
+
+One folder per subsystem under `src/`; `main.rs` only composes Bevy plugins; every user
+action flows through a shared command bus used by both the GUI and the CLI.
+
+## Memory Bank
+
+`progress.md` - what works, what is left, known issues. `systemPatterns.md` - architecture, technical decisions, component map, critical
+paths. `techContext.md` - stack, setup, commands, constraints. `productContext.md` - why the
+product exists. `activeContext.md` - current focus, decisions, next steps.

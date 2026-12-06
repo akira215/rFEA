@@ -1,0 +1,40 @@
+# Rust / Cargo build artifacts (essential for Bevy due to large dynamic_linking DLLs)
+/target/
+**/*.rs.bk
+*.pdb
+
+# IDEs & Editors
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS-generated files (Windows, macOS, Linux)
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Temporary logs, crash dumps, and profiling traces (e.g. Tracy / Bevy trace)
+*.log
+*.profraw
+*.tracy
+
+# Cline
+memory-bank/activeContext.md
+memory-bank/progress.md
+
+
+core/build/
+build/
+dist/
+releases/*/*/*.zip
+releases/*/*/*.tar.gz
+*.egg-info/
