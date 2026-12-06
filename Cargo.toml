@@ -2,8 +2,10 @@
 name = "rFEA"
 version = "0.1.0"
 edition = "2024"
+default-run = "rFEA"
 
 [dependencies]
+anyhow = "1.0.105"
 bevy = { version = "0.20", default-features = false, features = [
     "bevy_winit",
     "bevy_window",
@@ -27,12 +29,14 @@ bevy = { version = "0.20", default-features = false, features = [
     "mesh_picking",
     "tonemapping_luts",
     "ktx2",
+    "png",
     "zstd_rust",
     "multi_threaded",
     "x11",
     "wayland",
 ] }
 bevy_egui = "0.43.1"
+winit = { version = "0.30", default-features = false }
 
 # `bevy_egui` is wired in by the upcoming `ui/` subsystem; mark it as intentionally
 # unused until then instead of dropping the dependency from the lock file.
@@ -51,3 +55,6 @@ opt-level = 3
 codegen-units = 1
 lto = "thin"
 strip = true
+
+[target."cfg(windows)".build-dependencies]
+winresource = "0.1.34"

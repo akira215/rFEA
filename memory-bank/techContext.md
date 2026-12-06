@@ -12,7 +12,9 @@
 | Math | glam 0.33.12 |
 | License | GPL-3.0 |
 
-Direct dependencies today: `bevy`, `bevy_egui` only. Everything else in the lock file is
+Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used only
+for the `Icon` type), `anyhow` (app boundary). Build dependency: `winresource` 0.1, Windows
+targets only, embeds the exe icon + version metadata. Everything else in the lock file is
 transitive.
 
 ## Bevy features enabled (and why)
@@ -20,8 +22,8 @@ transitive.
 Windowing + rendering only: `bevy_winit`, `bevy_window`, `bevy_render`,
 `bevy_core_pipeline`, `bevy_pbr`, `bevy_mesh`, `bevy_image`, `bevy_asset`,
 `bevy_camera`, `bevy_light`, `bevy_color`, `bevy_input_focus`, `bevy_picking`,
-`mesh_picking`, `tonemapping_luts`, `ktx2`, `zstd_rust`, `multi_threaded`, `x11`,
-`wayland`.
+`mesh_picking`, `tonemapping_luts`, `ktx2`, `png` (runtime PNG decode for the window
+icon), `zstd_rust`, `multi_threaded`, `x11`, `wayland`.
 
 Input/logging are opt-in in Bevy 0.20, so `mouse`, `keyboard` and `bevy_log` are enabled
 explicitly: without `mouse`/`keyboard` the `bevy_input::mouse`/`keyboard` modules (and
@@ -36,6 +38,7 @@ game-oriented plugins. Do not re-enable unless explicitly requested.
 cargo check --all-targets                          # fast borrow/type feedback (primary loop)
 cargo check --features bevy/dynamic_linking        # fastest incremental check
 cargo run  --features bevy/dynamic_linking         # playable dev binary
+cargo run  --bin gen_app_icons                     # regenerate res/icons/app/rfea.{ico,icns}
 cargo fmt --check                                  # formatting gate (must pass)
 cargo clippy --all-targets -- -D warnings          # lint gate (must be clean)
 cargo test                                         # unit + integration tests
@@ -53,6 +56,8 @@ cargo add <crate>                                  # add deps; never hand-edit v
   without a `cfg` gate.
 - Open source only, GPL-3.0 compatible; no proprietary SDKs or fonts.
 - Asset paths resolved relative to executable/workspace root - never hardcoded absolute.
+- One resource root: `res/` (`ASSET_ROOT` + `AssetPlugin.file_path` in `src/app/mod.rs`); runtime
+  asset paths are relative to it and packaged builds ship `res/` next to the executable.
 - Error handling: `thiserror` in subsystems, `anyhow` at the app boundary (add with
   `cargo add` when the first error types land).
 - `memory-bank/roadmap.md` is off limits (`.clinerules/00-ignore-folder.md`).
@@ -71,6 +76,16 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - `Msaa`/`Cascades` are auto-inserted required components - do not spawn them by hand.
 - Primitives convert into meshes directly (`impl From<Cuboid> for Mesh`) or via
   `.mesh()` builders; both `Cuboid` and `Sphere` live in `bevy_shape`.
+- Bevy 0.20 has **no** `Window::icon` and **no** `WinitWindows` non-send resource: winit
+  windows live in the `bevy::winit::WINIT_WINDOWS` thread-local. To touch them, take a
+  `bevy::ecs::system::NonSendMarker` param (pins the system to the main thread) and call
+  `WINIT_WINDOWS.with_borrow(|w| w.get_window(entity))`. `NonSend<WinitWindows>` panics.
+- Runtime icon path: `Icon::from_rgba` needs RGBA8, so decode the embedded PNG with
+  `Image::from_buffer(.., CompressedImageFormats::NONE, ..)` then
+  `Image::convert(TextureFormat::Rgba8UnormSrgb)`. It only sets `ICON_SMALL` (title bar /
+  taskbar); Explorer and Alt+Tab read the `.ico` embedded in the exe by `build.rs`.
+- `build.rs` skips icon embedding with a `cargo:warning` when `res/icons/app/rfea.ico` is
+  missing, so a fresh checkout can bootstrap (generate, then rebuild).
 - `bevy_egui` is a declared-but-unused dependency until the `ui/` subsystem lands;
   `[lints.cargo] unused_dependencies = "allow"` in `Cargo.toml` keeps builds warning-free.
 

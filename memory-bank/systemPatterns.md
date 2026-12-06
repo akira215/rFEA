@@ -57,6 +57,22 @@ src/
 3. Startup: App builder -> minimal plugin set -> window + camera + grid -> egui context
    -> settle into idle sleep.
 
+## Resource layout (`res/`)
+
+- **One root only**: `AssetPlugin { file_path: "res" }` (`ASSET_ROOT` in `src/app/mod.rs`).
+  Runtime paths are relative to it (`icons/gui/mesh.png`). Never introduce a second `assets/`
+  folder; packaged builds ship `res/` next to the executable.
+- `res/icons/app/png/rfea_<size>.png` is the master PNG set; `rfea.ico` and `rfea.icns` are
+  **generated** by `src/bin/gen_app_icons.rs` (`cargo run --bin gen_app_icons`) - never hand-edit.
+- Windows: `build.rs` (`winresource`) embeds `rfea.ico` + version info into the exe (Explorer,
+  taskbar, Alt+Tab). The title-bar/taskbar `ICON_SMALL` is applied at runtime by
+  `src/app/icon.rs` with a `NonSendMarker` system over `WINIT_WINDOWS`, using a PNG embedded
+  through `include_bytes!` so it works from any CWD.
+- Linux: X11 uses the runtime `_NET_WM_ICON`; Wayland resolves the icon through
+  `res/packaging/linux/rfea.desktop` and the app id `rfea` (`WINDOW_APP_ID` = `Window::name`).
+- macOS: `.app` bundle only (`res/packaging/macos/Info.plist` + `rfea.icns`).
+- Install/regeneration details live in `res/README.md` and `res/packaging/README.md`.
+
 ## Conventions
 
 - Visibility: `pub(crate)` by default; `pub` only for documented public/plugin API.

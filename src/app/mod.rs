@@ -3,17 +3,36 @@
 //! Only windowing + rendering plugins are composed here (no audio, physics or
 //! other game-oriented plugins), and the scheduler is put into the event-driven
 //! low-power mode so the process idles at ~0% CPU/GPU.
+//!
+//! The shell also owns the OS-level identity of the app: the window title and
+//! class/app id (used by desktop shells to match the icon) and the window icon
+//! itself, which lives in the [`icon`] submodule.
 
 use std::time::Duration;
 
+use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
 use bevy::winit::{UpdateMode, WinitSettings};
 
 use crate::viewport::ViewportPlugin;
 
+mod icon;
+
+use icon::AppIconPlugin;
+
 /// Background color used to clear the viewport.
 const BACKGROUND: Color = Color::srgb(0.06, 0.07, 0.09);
+
+/// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
+/// later). Setting it explicitly keeps a single `res/` tree instead of a second
+/// `assets/` folder; packaged builds ship `res/` next to the executable.
+const ASSET_ROOT: &str = "res";
+
+/// Window `name`, reused as the Wayland app id, the X11 `WM_CLASS` and the
+/// Windows window class so the desktop shell can match the window to
+/// `res/packaging/linux/rfea.desktop` and its icon.
+const WINDOW_APP_ID: &str = "rfea";
 
 /// How long an idle application may sleep before being woken for bookkeeping.
 ///
@@ -37,14 +56,23 @@ impl Plugin for AppShellPlugin {
                 focused_mode: UpdateMode::reactive_low_power(IDLE_SLEEP),
                 unfocused_mode: UpdateMode::reactive_low_power(IDLE_SLEEP),
             })
-            .add_plugins(DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "rFEA".to_string(),
-                    resolution: WindowResolution::new(WINDOW_SIZE.0, WINDOW_SIZE.1),
-                    ..default()
-                }),
-                ..default()
-            }))
-            .add_plugins(ViewportPlugin);
+            .add_plugins(
+                DefaultPlugins
+                    // Single `res/` tree for every runtime resource.
+                    .set(AssetPlugin {
+                        file_path: ASSET_ROOT.to_string(),
+                        ..default()
+                    })
+                    .set(WindowPlugin {
+                        primary_window: Some(Window {
+                            title: "rFEA".to_string(),
+                            name: Some(WINDOW_APP_ID.to_string()),
+                            resolution: WindowResolution::new(WINDOW_SIZE.0, WINDOW_SIZE.1),
+                            ..default()
+                        }),
+                        ..default()
+                    }),
+            )
+            .add_plugins((ViewportPlugin, AppIconPlugin));
     }
 }

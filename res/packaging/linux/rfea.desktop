@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=rFEA
+GenericName=Structural Analysis
+Comment=Quick structural design and simple finite element analysis
+Exec=rFEA
+Icon=rfea
+Terminal=false
+Categories=Engineering;Science;
+Keywords=FEA;structural;frame;analysis;engineering;
+StartupNotify=true
+StartupWMClass=rfea
