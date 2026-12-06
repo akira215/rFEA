@@ -1,0 +1,7 @@
+# Pinned toolchain: a floating `stable` bump changes rustc's fingerprint and
+# invalidates the whole Cargo graph, recompiling all of Bevy for no reason.
+# Bump this file deliberately, then rebuild once.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

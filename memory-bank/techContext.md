@@ -5,7 +5,7 @@
 | Item | Value |
 |---|---|
 | Language | Rust, edition 2024 |
-| Toolchain | rustc/cargo 1.100.1, stable-x86_64-pc-windows-msvc |
+| Toolchain | rustc/cargo 1.100.1, pinned by `rust-toolchain.toml` (float-free) |
 | Engine | bevy 0.20.1, `default-features = false` |
 | GUI | bevy_egui 0.43.1 (features `render`, `default_fonts` only) -> egui 0.36.2 |
 | Renderer | wgpu 30.0.2 |
@@ -36,19 +36,22 @@ game-oriented plugins. Do not re-enable unless explicitly requested.
 
 ```powershell
 cargo check --all-targets                          # fast borrow/type feedback (primary loop)
-cargo check --features bevy/dynamic_linking        # fastest incremental check
-cargo run  --features bevy/dynamic_linking         # playable dev binary
+cargo run                                          # playable dev binary (dynamic linking is default)
 cargo run  --bin gen_app_icons                     # regenerate res/icons/app/rfea.{ico,icns}
 cargo fmt --check                                  # formatting gate (must pass)
 cargo clippy --all-targets -- -D warnings          # lint gate (must be clean)
 cargo test                                         # unit + integration tests
+cargo build --release --no-default-features        # release: opt out of dev-dynamic-linking
 cargo add <crate>                                  # add deps; never hand-edit versions
 ```
 
 ## Build profiles
 
-- `dev`: `opt-level = 1`, dependencies `opt-level = 3` -> smooth viewport while debugging.
-- `release`: `lto = "thin"`, `codegen-units = 1`, `strip = true`.
+- `dev`: `opt-level = 1`, dependencies `opt-level = 3` + `debug = "line-tables-only"`
+  -> smooth viewport while debugging, and Bevy's PDBs stay small so relinking
+  `bevy_dylib.dll` is cheap. Only `rFEA` keeps full debug info (locals).
+- `release`: `lto = "thin"`, `codegen-units = 1`, `strip = true`; build with
+  `--no-default-features` (see the `dev-dynamic-linking` gotcha below).
 
 ## Platforms & constraints
 
@@ -67,7 +70,12 @@ cargo add <crate>                                  # add deps; never hand-edit v
 
 - Bevy 0.20 / egui 0.36 signatures differ from older training data: when unsure, read the
   crate source in `~/.cargo/registry/src/` instead of guessing.
-- `bevy/dynamic_linking` needs the matching DLLs; keep it out of release builds.
+- `dev-dynamic-linking` (`Cargo.toml`, **default**) turns on `bevy/dynamic_linking`, so the dev
+  binary needs `bevy_dylib.dll` next to it (`cargo run` handles that). Never pass
+  `--features bevy/dynamic_linking` by hand and never mix flagged/unflagged builds: the feature
+  changes `bevy`/`bevy_internal`/`bevy_diagnostic` unit hashes, so each switch recompiles those
+  crates and relinks the 83 MB dylib (+ its PDB). Release: `cargo build --release
+  --no-default-features`; `src/main.rs` has a `compile_error!` guard if this is forgotten.
 - `WindowResolution` is **not** in `bevy_window::prelude`; import it from `bevy::window`.
   Only `new(u32, u32)` / `From<(u32, u32)>` exist (no f32 tuples).
 - `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.

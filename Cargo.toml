@@ -4,6 +4,20 @@ version = "0.1.0"
 edition = "2024"
 default-run = "rFEA"
 
+[features]
+# Development-only: link Bevy as a single dylib so that editing the crate only
+# relinks the binary instead of re-linking ~200 static Bevy rlibs.
+#
+# It is a *default* feature on purpose: enabling it on the command line
+# (`cargo run --features bevy/dynamic_linking`) makes every unflagged command
+# (`cargo check --all-targets`, `cargo test`, `cargo clippy`, `cargo run --bin
+# gen_app_icons`, rust-analyzer) resolve a different feature set, which rebuilds
+# `bevy`, `bevy_internal` and `bevy_diagnostic` and relinks the 83 MB
+# `bevy_dylib.dll` (+ ~850 MB PDB) on every switch. Release builds must opt out:
+# `cargo build --release --no-default-features` (`src/main.rs` guards this).
+default = ["dev-dynamic-linking"]
+dev-dynamic-linking = ["bevy/dynamic_linking"]
+
 [dependencies]
 anyhow = "1.0.105"
 bevy = { version = "0.20", default-features = false, features = [
@@ -49,6 +63,10 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+# Dependencies (all of Bevy) keep `<file>:<line>` backtraces, but stamping full
+# debug info into them produced an ~850 MB `bevy_dylib.pdb` that had to be
+# rewritten on every relink. Local variables are only available in `rFEA` itself.
+debug = "line-tables-only"
 
 # Optimized release builds
 [profile.release]
