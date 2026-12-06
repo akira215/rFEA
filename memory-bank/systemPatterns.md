@@ -5,15 +5,15 @@
 Rule: each subsystem lives in its own folder under `src/` so it can be developed
 and reasoned about in isolation.
 
-Planned layout (nothing implemented yet):
+Planned layout (folders marked `*` exist, the rest is planned):
 
 ```
 src/
   main.rs      thin entrypoint: build App, register plugins, run
-  app/         app shell: window, states, schedules, settings, hotkeys
-  ui/          egui layer: panels, widgets, command palette / console
+  app/    *    app shell: window, states, schedules, settings, hotkeys
+  ui/     *    egui layer: app bar, dialogs, command palette / console
   command/     Command registry + parser + dispatcher (single source of truth)
-  viewport/    3D camera controller, grid, picking, gizmos, redraw signalling
+  viewport/ *  3D background material, camera controller, grid, picking, redraw signalling
   model/       domain: nodes, members, materials, sections, loads, supports
   solver/      assembly, linear solve, post-processing
   plugin/      script/module host + documented public plugin API
@@ -37,6 +37,19 @@ src/
   `RequestRedraw`. Never redraw continuously while idle.
 - **Thin egui systems**: UI closures only compute layout and emit commands/state flags.
   No solver steps, mesh generation or disk I/O inside a UI closure.
+- **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
+  owner of user-editable colors. Everything visual (`ClearColor`, the background material
+  uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
+  has exactly one write site. The dialog keeps a `draft` (previewed live) plus an `applied`
+  snapshot it restores on cancel.
+- **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is
+  created inside a root `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background())
+  .max_rect(..))`) and the root `Ui` is kept to the panel's strip so egui never claims pointer
+  input over the 3D viewport. Menus use `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use
+  `egui::Modal`. Each UI system returns early when its panel is closed.
+- **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z)
+  with `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`. Four linear corner colors
+  cover solid and gradient modes with a single shader/draw call.
 - **Error strategy**: subsystem/lib code returns `Result<T, E>` with `thiserror` enums and
   `?`; only the binary/application boundary uses `anyhow`. No `.unwrap()`/`.expect()`
   outside tests.

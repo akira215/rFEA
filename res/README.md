@@ -17,6 +17,8 @@ res/
   packaging/
     linux/rfea.desktop   desktop entry (Icon= and StartupWMClass=rfea)
     macos/Info.plist     .app bundle manifest
+  shaders/               WGSL sources loaded through the asset server
+    viewport_background.wgsl
 ```
 
 ## App icon

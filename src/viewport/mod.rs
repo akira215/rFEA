@@ -1,17 +1,21 @@
-//! 3D viewport: placeholder scene, lighting rig and orbit camera controls.
+//! 3D viewport: background, placeholder scene, lighting rig and orbit camera controls.
 
+mod background;
 mod orbit;
 
 use bevy::prelude::*;
 
+use background::BackgroundPlugin;
 use orbit::{OrbitCamera, orbit_controls, sync_orbit_transform};
 
-/// Registers the placeholder scene, its lighting and the camera controls.
+/// Registers the viewport background, the placeholder scene, its lighting and
+/// the camera controls.
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, spawn_scene)
+        app.add_plugins(BackgroundPlugin)
+            .add_systems(Startup, spawn_scene)
             .add_systems(Update, (orbit_controls, sync_orbit_transform).chain());
     }
 }

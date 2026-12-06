@@ -35,13 +35,13 @@ bevy = { version = "0.20", default-features = false, features = [
     "x11",
     "wayland",
 ] }
-bevy_egui = "0.43.1"
+# Only what the in-window UI needs: the renderer and the bundled fonts. Clipboard
+# handling, hyperlinks and bevy_ui/picking integration stay out of the build.
+bevy_egui = { version = "0.43.1", default-features = false, features = [
+    "render",
+    "default_fonts",
+] }
 winit = { version = "0.30", default-features = false }
-
-# `bevy_egui` is wired in by the upcoming `ui/` subsystem; mark it as intentionally
-# unused until then instead of dropping the dependency from the lock file.
-[lints.cargo]
-unused_dependencies = "allow"
 
 # Fast dev builds with smooth 3D viewport frame rates
 [profile.dev]

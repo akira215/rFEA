@@ -7,7 +7,7 @@
 | Language | Rust, edition 2024 |
 | Toolchain | rustc/cargo 1.100.1, stable-x86_64-pc-windows-msvc |
 | Engine | bevy 0.20.1, `default-features = false` |
-| GUI | bevy_egui 0.43.1 -> egui 0.36.2 |
+| GUI | bevy_egui 0.43.1 (features `render`, `default_fonts` only) -> egui 0.36.2 |
 | Renderer | wgpu 30.0.2 |
 | Math | glam 0.33.12 |
 | License | GPL-3.0 |
@@ -86,6 +86,16 @@ cargo add <crate>                                  # add deps; never hand-edit v
   taskbar); Explorer and Alt+Tab read the `.ico` embedded in the exe by `build.rs`.
 - `build.rs` skips icon embedding with a `cargo:warning` when `res/icons/app/rfea.ico` is
   missing, so a fresh checkout can bootstrap (generate, then rebuild).
-- `bevy_egui` is a declared-but-unused dependency until the `ui/` subsystem lands;
-  `[lints.cargo] unused_dependencies = "allow"` in `Cargo.toml` keeps builds warning-free.
+- `bevy_egui` 0.43 is built with `default-features = false, features = ["render", "default_fonts"]`;
+  clipboard, `open_url` and the bevy_ui/picking integration stay off.
+- egui 0.36 has **no** `TopBottomPanel`/`SidePanel`: build a root `Ui`
+  (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(rect))`) and show
+  `egui::Panel::top(id)`/`egui::CentralPanel` inside it. `ui.close()` replaced `close_menu`, and the
+  color pickers live in `egui::widgets::color_picker` (`color_edit_button_srgba`, `Alpha`).
+- Bevy 0.20 shaders ship as WESL (`.wesl`). Plain `.wgsl` still loads through the asset server, but
+  the `#{MATERIAL_BIND_GROUP}` substitution only happens for WESL, so custom materials must bind
+  `@group(3)` (`bevy::pbr::MATERIAL_BIND_GROUP_INDEX`) explicitly.
+- `ClearColor` does not implement `PartialEq`; compare its `.0` (`Color`) in tests.
+- Running the built exe directly does **not** find `res/` (the asset root is the exe directory);
+  set `BEVY_ASSET_ROOT` (or start it through `cargo run`, which sets `CARGO_MANIFEST_DIR`).
 

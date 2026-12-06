@@ -15,14 +15,14 @@ use bevy::prelude::*;
 use bevy::window::WindowResolution;
 use bevy::winit::{UpdateMode, WinitSettings};
 
+use crate::ui::UiPlugin;
 use crate::viewport::ViewportPlugin;
 
 mod icon;
+pub(crate) mod settings;
 
 use icon::AppIconPlugin;
-
-/// Background color used to clear the viewport.
-const BACKGROUND: Color = Color::srgb(0.06, 0.07, 0.09);
+use settings::GuiColors;
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -48,7 +48,12 @@ pub struct AppShellPlugin;
 
 impl Plugin for AppShellPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClearColor(BACKGROUND))
+        // One owner for the editable colors: the clear color is derived from
+        // them, so later edits keep the frame and the background in sync.
+        let gui_colors = GuiColors::default();
+
+        app.insert_resource(gui_colors.clear_color())
+            .insert_resource(gui_colors)
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
             // screen actually needs to be redrawn.
@@ -73,6 +78,6 @@ impl Plugin for AppShellPlugin {
                         ..default()
                     }),
             )
-            .add_plugins((ViewportPlugin, AppIconPlugin));
+            .add_plugins((ViewportPlugin, UiPlugin, AppIconPlugin));
     }
 }
