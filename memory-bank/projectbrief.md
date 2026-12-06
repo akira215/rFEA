@@ -7,7 +7,12 @@
 - Project aims to be multi platform: windows, linux, macOS
 - UI should be minimalist. 
 - a command line interface (separated windows that could be moved and hidden) should display the user inputs
-- Every action in the application shall have a command that can be run directly in the command line interface
+- **Command-first (STRICT):** every application action is implemented as a command *before* any
+  GUI control exists; the control is then bound to that command and never implements behaviour of
+  its own (see `.clinerules/40-command-first.md`).
+- **`docs/commands.md` is authoritative:** it lists every command, its arguments and its GUI
+  binding, and must be updated in the same change as the code. A unit test fails when the file and
+  `CommandRegistry` disagree.
 - Project architecture should be divided by subsystem with separated folder to be able to isolate the subsystem during the development to get focus on the current items
 - Plugin interface to run scripts (python), and develop at a later stage modules. Interface shall be documented with example and boilerplate so that the community could developp their own modules
 

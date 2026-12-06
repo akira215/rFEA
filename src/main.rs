@@ -4,6 +4,7 @@
 //! subsystem plugins. All behaviour lives in the subsystem modules.
 
 mod app;
+mod command;
 mod ui;
 mod viewport;
 

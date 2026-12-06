@@ -13,9 +13,9 @@
 | License | GPL-3.0 |
 
 Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used only
-for the `Icon` type), `anyhow` (app boundary). Build dependency: `winresource` 0.1, Windows
-targets only, embeds the exe icon + version metadata. Everything else in the lock file is
-transitive.
+for the `Icon` type), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app boundary). Build
+dependency: `winresource` 0.1, Windows targets only, embeds the exe icon + version metadata.
+Everything else in the lock file is transitive.
 
 ## Bevy features enabled (and why)
 
@@ -61,8 +61,11 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - Asset paths resolved relative to executable/workspace root - never hardcoded absolute.
 - One resource root: `res/` (`ASSET_ROOT` + `AssetPlugin.file_path` in `src/app/mod.rs`); runtime
   asset paths are relative to it and packaged builds ship `res/` next to the executable.
-- Error handling: `thiserror` in subsystems, `anyhow` at the app boundary (add with
-  `cargo add` when the first error types land).
+- Error handling: `thiserror` in subsystems (`CommandError` in `src/command`), `anyhow` at the app
+  boundary. Command failures are user-facing data, printed as console lines - not panics.
+- Command-first is a hard rule (`.clinerules/40-command-first.md`): implement the command, then bind
+  the GUI control to it. `docs/commands.md` is the authoritative command list and must be updated in
+  the same change; a unit test compares it with `CommandRegistry`.
 - `memory-bank/roadmap.md` is off limits (`.clinerules/00-ignore-folder.md`).
 - `memory-bank/activeContext.md` and `memory-bank/progress.md` are git-ignored (local notes).
 
@@ -98,8 +101,17 @@ cargo add <crate>                                  # add deps; never hand-edit v
   clipboard, `open_url` and the bevy_ui/picking integration stay off.
 - egui 0.36 has **no** `TopBottomPanel`/`SidePanel`: build a root `Ui`
   (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(rect))`) and show
-  `egui::Panel::top(id)`/`egui::CentralPanel` inside it. `ui.close()` replaced `close_menu`, and the
+  `egui::Panel::{top,bottom,left,right}(id)` inside it. `ui.close()` replaced `close_menu`, and the
   color pickers live in `egui::widgets::color_picker` (`color_edit_button_srgba`, `Alpha`).
+- `Panel` resizing: `.resizable(true)` is **off by default** for top/bottom panels; `.show()`
+  returns `InnerResponse` whose `.response.rect` is the outer rect (size read-back). egui persists
+  the panel rect in `PanelState` keyed by panel id, so salt ids per dock side. The resize handle
+  width is `Style::interaction.resize_grab_radius_side` (3 by default), read from the **parent**
+  ui and registered after the contents; set it on our own root `Ui` with `root.style_mut()`.
+- `TextEdit` caret control (`prompt` history recall) needs
+  `egui::TextEdit::load_state/store_state` + `egui::text::CCursorRange::one(egui::text::CCursor::new(n))`;
+  `CCursorRange` is not re-exported at the egui crate root. `Context::is_pointer_over_egui()` does
+  not see background-layer panels - use the app's `UiPointerCapture` instead.
 - Bevy 0.20 shaders ship as WESL (`.wesl`). Plain `.wgsl` still loads through the asset server, but
   the `#{MATERIAL_BIND_GROUP}` substitution only happens for WESL, so custom materials must bind
   `@group(3)` (`bevy::pbr::MATERIAL_BIND_GROUP_INDEX`) explicitly.

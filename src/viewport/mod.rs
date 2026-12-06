@@ -6,7 +6,7 @@ mod orbit;
 use bevy::prelude::*;
 
 use background::BackgroundPlugin;
-use orbit::{OrbitCamera, orbit_controls, sync_orbit_transform};
+use orbit::{OrbitCamera, orbit_controls, reset_camera, sync_orbit_transform};
 
 /// Registers the viewport background, the placeholder scene, its lighting and
 /// the camera controls.
@@ -16,7 +16,10 @@ impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(BackgroundPlugin)
             .add_systems(Startup, spawn_scene)
-            .add_systems(Update, (orbit_controls, sync_orbit_transform).chain());
+            .add_systems(
+                Update,
+                (orbit_controls, reset_camera, sync_orbit_transform).chain(),
+            );
     }
 }
 
@@ -33,7 +36,7 @@ fn spawn_scene(
     commands.spawn((
         Name::new("ViewportCamera"),
         Camera3d::default(),
-        OrbitCamera::new(Vec3::new(0.0, 0.9, 0.0), 9.0, 0.7, 0.35),
+        OrbitCamera::default_pose(),
     ));
 
     // Key light. Shadow mapping is opt-in per light in Bevy 0.20.

@@ -9,6 +9,10 @@ use bevy::input::mouse::{
 };
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
+use bevy_egui::input::EguiWantsInput;
+
+use crate::app::input::UiPointerCapture;
+use crate::command::ResetCamera;
 
 /// Orbit rotation in radians per pixel of mouse motion.
 const ROTATE_SPEED: f32 = 0.005;
@@ -32,6 +36,18 @@ const MAX_RADIUS: f32 = 500.0;
 /// Keeps the view direction away from the world up axis, where
 /// `Transform::look_at` would be degenerate.
 const PITCH_LIMIT: f32 = 1.553_343;
+
+/// Focus point the camera is spawned and reset with.
+const DEFAULT_FOCUS: Vec3 = Vec3::new(0.0, 0.9, 0.0);
+
+/// Orbit radius the camera is spawned and reset with.
+const DEFAULT_RADIUS: f32 = 9.0;
+
+/// Yaw the camera is spawned and reset with, in radians.
+const DEFAULT_YAW: f32 = 0.7;
+
+/// Pitch the camera is spawned and reset with, in radians.
+const DEFAULT_PITCH: f32 = 0.35;
 
 /// Parametric orbit camera state.
 ///
@@ -62,6 +78,16 @@ impl OrbitCamera {
         }
     }
 
+    /// The pose a camera is spawned with, and the one `view reset` returns to.
+    pub(crate) fn default_pose() -> Self {
+        Self::new(DEFAULT_FOCUS, DEFAULT_RADIUS, DEFAULT_YAW, DEFAULT_PITCH)
+    }
+
+    /// Puts the camera back to [`Self::default_pose`].
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default_pose();
+    }
+
     /// Vector pointing from the focus point to the camera.
     fn offset(&self) -> Vec3 {
         let (sin_yaw, cos_yaw) = self.yaw.sin_cos();
@@ -82,17 +108,29 @@ impl OrbitCamera {
 /// Rotates with `Ctrl` + middle mouse drag, pans with middle mouse drag and zooms
 /// with the mouse wheel.
 ///
+/// The camera ignores the pointer while it is captured by the egui layer (a panel
+/// or a resize handle), so scrolling the console log never zooms the view.
+///
 /// Emits [`RequestRedraw`] only when the camera state actually changed, so the
 /// event-driven scheduler can keep sleeping while the app is idle.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn orbit_controls(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     pixels_per_line: Res<MouseScrollPixelsPerLine>,
+    capture: Res<UiPointerCapture>,
+    egui_wants: Res<EguiWantsInput>,
     mut cameras: Query<&mut OrbitCamera>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    // `wants_pointer_input` is true while egui drags something itself, e.g. the
+    // band that resizes the console, which sits half outside the panel.
+    if capture.over_ui() || egui_wants.wants_pointer_input() {
+        return;
+    }
+
     let delta = motion.delta;
     // Trackpads report pixels, wheels report lines; normalize to lines.
     let zoom = scroll.to_lines(&pixels_per_line).delta.y;
@@ -128,6 +166,26 @@ pub(crate) fn orbit_controls(
         }
     }
 
+    redraw.write(RequestRedraw);
+}
+
+/// Puts every camera back to its spawn pose when the command bus asks for it.
+pub(crate) fn reset_camera(
+    mut resets: MessageReader<ResetCamera>,
+    mut cameras: Query<&mut OrbitCamera>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let mut requested = false;
+    for _ in resets.read() {
+        requested = true;
+    }
+    if !requested {
+        return;
+    }
+
+    for mut orbit in &mut cameras {
+        orbit.reset();
+    }
     redraw.write(RequestRedraw);
 }
 
@@ -186,6 +244,22 @@ mod tests {
 
         let to_focus = (focus - transform.translation).normalize();
         assert!(transform.forward().as_vec3().dot(to_focus) > 0.9999);
+    }
+
+    #[test]
+    fn reset_restores_the_spawn_pose() {
+        let mut orbit = OrbitCamera::default_pose();
+        orbit.focus = Vec3::new(4.0, 0.0, -2.0);
+        orbit.radius = 2.0;
+        orbit.yaw = -1.0;
+        orbit.pitch = 0.0;
+
+        orbit.reset();
+
+        assert_eq!(orbit.focus, DEFAULT_FOCUS);
+        assert_eq!(orbit.radius, DEFAULT_RADIUS);
+        assert_eq!(orbit.yaw, DEFAULT_YAW);
+        assert_eq!(orbit.pitch, DEFAULT_PITCH);
     }
 
     #[test]

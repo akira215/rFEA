@@ -1,0 +1,473 @@
+//! Command bus: the single channel through which the running application changes.
+//!
+//! Both the console prompt and the GUI widgets send a [`CommandRequest`] instead
+//! of mutating state directly, so every action has a textual form the user can
+//! type, read back in the log, and repeat:
+//!
+//! ```text
+//! console prompt ─┐
+//!                 ├─> CommandRequest ─> dispatch_commands ─> Effect ─> resources
+//! GUI widget   ───┘                                      └─> CommandLog
+//! ```
+//!
+//! A command never touches a resource itself: it returns a [`CommandOutcome`]
+//! with lines to print and [`Effect`]s to apply, and [`dispatch_commands`] is the
+//! only place that writes them. Commands therefore stay pure and testable, and
+//! the log stays honest - what the console shows is what actually happened.
+
+use std::collections::VecDeque;
+
+use bevy::prelude::*;
+use bevy::window::RequestRedraw;
+
+use crate::app::settings::{BackgroundMode, ConsoleLayout, GuiColors};
+use crate::ui::console::ConsolePanel;
+use crate::ui::gui_colors::GuiColorsDialog;
+use crate::ui::help::HelpDialog;
+
+mod builtin;
+mod parser;
+mod registry;
+
+use parser::format_color;
+use registry::{CommandContext, CommandRegistry};
+
+/// How many lines the console keeps; older lines are dropped.
+///
+/// The log is laid out in full on every redraw (egui has no virtualized scroll
+/// area), so the cap also bounds the cost of drawing the console.
+const LOG_CAPACITY: usize = 500;
+
+/// The authoritative command reference, embedded at build time.
+///
+/// `help` shows it in the Command Reference dialog and the doc-sync test in
+/// `registry` compares it with the registered verbs, so the page a user reads
+/// and the commands the application understands are the same document.
+pub(crate) const COMMAND_REFERENCE: &str = include_str!("../../docs/commands.md");
+
+/// A line to run, queued by the console prompt or by a GUI widget.
+#[derive(Message, Debug, Clone)]
+pub(crate) struct CommandRequest {
+    /// The raw command line, e.g. `console dock left`.
+    pub(crate) line: String,
+}
+
+impl CommandRequest {
+    /// Queues `line` for the next dispatch.
+    pub(crate) fn new(line: impl Into<String>) -> Self {
+        Self { line: line.into() }
+    }
+}
+
+/// Request the command bus publishes for the viewport.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct ResetCamera;
+
+/// How a line of the console log is drawn and prefixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogKind {
+    /// A command the user (or a widget) sent.
+    Input,
+    /// Ordinary command output.
+    Output,
+    /// A failed command.
+    Error,
+    /// A message from the application itself, e.g. the banner.
+    Info,
+}
+
+impl LogKind {
+    /// Prefix printed in front of a line of this kind.
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Input => "> ",
+            Self::Output => "",
+            Self::Error => "! ",
+            Self::Info => "",
+        }
+    }
+}
+
+/// One line of the console log.
+#[derive(Debug, Clone)]
+pub(crate) struct LogLine {
+    /// Text without the [`LogKind::prefix`].
+    pub(crate) text: String,
+    /// How the line is drawn.
+    pub(crate) kind: LogKind,
+}
+
+impl LogLine {
+    /// Creates a line of `kind` from `text`.
+    pub(crate) fn new(kind: LogKind, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+        }
+    }
+}
+
+/// Output record of the command bus, drawn by the console.
+#[derive(Resource, Debug)]
+pub(crate) struct CommandLog {
+    lines: VecDeque<LogLine>,
+}
+
+impl Default for CommandLog {
+    fn default() -> Self {
+        Self {
+            lines: VecDeque::with_capacity(LOG_CAPACITY),
+        }
+    }
+}
+
+impl CommandLog {
+    /// Appends a line, dropping the oldest one once the cap is reached.
+    pub(crate) fn push(&mut self, line: LogLine) {
+        self.lines.push_back(line);
+        while self.lines.len() > LOG_CAPACITY {
+            self.lines.pop_front();
+        }
+    }
+
+    /// Appends every line of `lines`.
+    pub(crate) fn extend(&mut self, lines: impl IntoIterator<Item = LogLine>) {
+        for line in lines {
+            self.push(line);
+        }
+    }
+
+    /// Drops everything.
+    pub(crate) fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    /// Every line, oldest first.
+    pub(crate) fn lines(&self) -> impl ExactSizeIterator<Item = &LogLine> {
+        self.lines.iter()
+    }
+
+    /// Prints the greeting every console session starts with.
+    pub(crate) fn welcome(&mut self) {
+        self.push(LogLine::new(
+            LogKind::Info,
+            format!(
+                "rFEA {} - type \"help\" for the command reference",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ));
+    }
+}
+
+/// Everything a command line can change outside the log.
+///
+/// Effects are applied by [`dispatch_commands`], so a command can describe a
+/// change without knowing which subsystem owns it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Effect {
+    /// Replace the GUI colors.
+    Colors(GuiColors),
+    /// Show, hide, dock or resize the console.
+    Console(ConsoleLayout),
+    /// Open the `GUI Colors…` dialog.
+    OpenColorsDialog,
+    /// Open the `Command Reference` dialog.
+    OpenHelpDialog,
+    /// Move keyboard focus to the console prompt.
+    FocusConsole,
+    /// Empty the log.
+    ClearLog,
+    /// Put the orbit camera back to its spawn pose.
+    ResetCamera,
+    /// Quit the application.
+    Exit,
+}
+
+/// Errors a command line can fail with; the text is what the console prints.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub(crate) enum CommandError {
+    /// No command with that name is registered.
+    #[error("unknown command \"{name}\" - type \"help\" for the command reference")]
+    Unknown { name: String },
+    /// The arguments did not match the command's usage line.
+    #[error("usage: {usage}")]
+    Usage { usage: &'static str },
+    /// An argument had the right shape but an unusable value.
+    #[error("invalid value \"{value}\" - expected {expected}")]
+    InvalidValue {
+        value: String,
+        expected: &'static str,
+    },
+    /// The line itself could not be read, e.g. an unterminated quote.
+    #[error("{0}")]
+    Parse(String),
+}
+
+/// Composes the command bus: the request queue, the registry and the log.
+pub struct CommandPlugin;
+
+impl Plugin for CommandPlugin {
+    fn build(&self, app: &mut App) {
+        let mut log = CommandLog::default();
+        log.welcome();
+
+        app.add_message::<CommandRequest>()
+            .add_message::<ResetCamera>()
+            .insert_resource(log)
+            .init_resource::<CommandRegistry>()
+            .add_systems(Update, dispatch_commands);
+    }
+}
+
+/// The commands that would restore `colors`, background first.
+///
+/// The console prints them, and the color dialog sends them on `OK`, so the log
+/// always contains the exact lines that reproduce the current colors.
+pub(crate) fn color_commands(colors: GuiColors) -> [String; 2] {
+    let background = &colors.background;
+    let background = match background.mode {
+        BackgroundMode::Solid => format!(
+            "colors set background solid {}",
+            format_color(background.color)
+        ),
+        BackgroundMode::Gradient => format!(
+            "colors set background gradient {} {} {}",
+            format_color(background.color),
+            format_color(background.gradient.end_color),
+            background.gradient.direction.name(),
+        ),
+    };
+    [
+        background,
+        format!(
+            "colors set console {} {}",
+            format_color(colors.console.background),
+            format_color(colors.console.text)
+        ),
+    ]
+}
+
+/// Runs every queued line and applies the effects it produced.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_commands(
+    mut requests: MessageReader<CommandRequest>,
+    registry: Res<CommandRegistry>,
+    mut colors: ResMut<GuiColors>,
+    mut layout: ResMut<ConsoleLayout>,
+    mut log: ResMut<CommandLog>,
+    mut panel: ResMut<ConsolePanel>,
+    mut dialog: ResMut<GuiColorsDialog>,
+    mut help: ResMut<HelpDialog>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut resets: MessageWriter<ResetCamera>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let mut busy = false;
+
+    for request in requests.read() {
+        busy = true;
+        // The snapshot is rebuilt per line, so `console dock left` followed by
+        // `console size 400` sees the layout the first line produced.
+        let context = CommandContext {
+            colors: *colors,
+            console: *layout,
+            registry: &registry,
+        };
+        let (lines, effects) = run_line(&registry, &request.line, &context);
+
+        for effect in effects {
+            match effect {
+                Effect::Colors(next) => *colors = next,
+                Effect::Console(next) => {
+                    if (next.size - layout.size).abs() > f32::EPSILON {
+                        // The panel is the only place that knows how thick it
+                        // really is, so a size change travels through it.
+                        panel.request_size(next.size);
+                    }
+                    *layout = next;
+                }
+                Effect::OpenColorsDialog => dialog.open(*colors),
+                Effect::OpenHelpDialog => help.open(),
+                Effect::FocusConsole => panel.request_focus(),
+                Effect::ClearLog => log.clear(),
+                Effect::ResetCamera => {
+                    resets.write(ResetCamera);
+                }
+                Effect::Exit => {
+                    exit.write(AppExit::Success);
+                }
+            }
+        }
+
+        log.extend(lines);
+    }
+
+    if busy {
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Parses and runs one line, collecting the log lines to print and the effects.
+///
+/// Failures are ordinary log lines: a command that rejects its arguments is not
+/// an exceptional condition, it just prints its usage.
+fn run_line(
+    registry: &CommandRegistry,
+    line: &str,
+    context: &CommandContext<'_>,
+) -> (Vec<LogLine>, Vec<Effect>) {
+    let echo = line.trim();
+    if echo.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut lines = vec![LogLine::new(LogKind::Input, echo)];
+    let invocation = match parser::parse_line(echo) {
+        Ok(Some(invocation)) => invocation,
+        Ok(None) => return (lines, Vec::new()),
+        Err(error) => {
+            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+            return (lines, Vec::new());
+        }
+    };
+
+    let Some(spec) = registry.find(invocation.verb()) else {
+        let error = CommandError::Unknown {
+            name: invocation.verb().to_owned(),
+        };
+        lines.push(LogLine::new(LogKind::Error, error.to_string()));
+        return (lines, Vec::new());
+    };
+
+    match (spec.run)(context, invocation.args()) {
+        Ok(outcome) => {
+            lines.extend(
+                outcome
+                    .lines
+                    .into_iter()
+                    .map(|text| LogLine::new(LogKind::Output, text)),
+            );
+            (lines, outcome.effects)
+        }
+        Err(error) => {
+            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+            (lines, Vec::new())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Snapshot a command sees while the tests run.
+    fn context(registry: &CommandRegistry) -> CommandContext<'_> {
+        CommandContext {
+            colors: GuiColors::default(),
+            console: ConsoleLayout::default(),
+            registry,
+        }
+    }
+
+    #[test]
+    fn a_successful_line_echoes_its_input_and_prints_the_output() {
+        let registry = CommandRegistry::default();
+        let (lines, _) = run_line(&registry, "echo hi", &context(&registry));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(lines[0].text, "echo hi");
+        assert_eq!(lines[1].kind, LogKind::Output);
+        assert_eq!(lines[1].text, "hi");
+    }
+
+    #[test]
+    fn an_unknown_command_prints_one_error_line() {
+        let registry = CommandRegistry::default();
+        let (lines, effects) = run_line(&registry, "nope", &context(&registry));
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(lines[1].kind, LogKind::Error);
+        assert!(lines[1].text.contains("unknown command"));
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn a_blank_line_does_nothing() {
+        let registry = CommandRegistry::default();
+        let (lines, effects) = run_line(&registry, "   ", &context(&registry));
+        assert!(lines.is_empty());
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn failing_commands_apply_no_effects() {
+        let registry = CommandRegistry::default();
+        let (lines, effects) = run_line(&registry, "console dock sideways", &context(&registry));
+        assert_eq!(lines[1].kind, LogKind::Error);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn a_line_the_tokenizer_rejects_prints_a_parse_error() {
+        let registry = CommandRegistry::default();
+        let (lines, effects) = run_line(&registry, "echo \"open", &context(&registry));
+        assert_eq!(lines[1].kind, LogKind::Error);
+        assert!(lines[1].text.contains("unterminated"));
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn changing_the_size_reaches_the_console_panel() {
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(&registry, "console size 300", &context(&registry));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Console(layout)] if layout.size == 300.0
+        ));
+    }
+
+    #[test]
+    fn the_log_drops_the_oldest_lines_beyond_its_capacity() {
+        let mut log = CommandLog::default();
+        for index in 0..LOG_CAPACITY + 10 {
+            log.push(LogLine::new(LogKind::Output, index.to_string()));
+        }
+        assert_eq!(log.lines().len(), LOG_CAPACITY);
+        assert_eq!(log.lines().next().unwrap().text, "10");
+    }
+
+    #[test]
+    fn the_log_can_be_cleared_and_greeted() {
+        let mut log = CommandLog::default();
+        log.welcome();
+        assert_eq!(log.lines().len(), 1);
+        assert_eq!(log.lines().next().unwrap().kind, LogKind::Info);
+
+        log.clear();
+        assert_eq!(log.lines().len(), 0);
+    }
+
+    #[test]
+    fn prefixes_mark_input_and_errors() {
+        assert_eq!(LogKind::Input.prefix(), "> ");
+        assert_eq!(LogKind::Error.prefix(), "! ");
+        assert_eq!(LogKind::Output.prefix(), "");
+        assert_eq!(LogKind::Info.prefix(), "");
+    }
+
+    #[test]
+    fn color_commands_reproduce_the_current_colors() {
+        let [background, console] = color_commands(GuiColors::default());
+        assert_eq!(
+            background,
+            "colors set background gradient #5B9EE8 #999B9F vertical"
+        );
+        assert_eq!(console, "colors set console #121214 #E2E2E4");
+
+        // ... and running them again reproduces the same colors.
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(&registry, &background, &context(&registry));
+        assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
+        let (_, effects) = run_line(&registry, &console, &context(&registry));
+        assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
+    }
+}

@@ -1,9 +1,13 @@
 //! `Settings ▸ GUI Colors…`: a modal dialog that edits [`GuiColors`].
 //!
 //! Edits are previewed live: the draft is copied into [`GuiColors`] on every
-//! change, so the viewport background and the frame clear color follow the color
-//! pickers while the dialog is open. Cancel - or `Esc`, or a click on the
-//! backdrop - puts back the colors that were applied when the dialog opened.
+//! change, so the viewport background, the frame clear color and the console
+//! follow the color pickers while the dialog is open. Cancel - or `Esc`, or a
+//! click on the backdrop - puts back the colors that were applied when the dialog
+//! opened.
+//!
+//! `OK` does not write the colors itself: it sends the accepted colors to the
+//! command bus, so the console log contains the exact lines that reproduce them.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -11,6 +15,7 @@ use bevy_egui::egui::widgets::color_picker::{Alpha, color_edit_button_srgba};
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{BackgroundMode, GradientDirection, GuiColors};
+use crate::command::{CommandRequest, color_commands};
 
 /// Width of the dialog contents in egui points.
 const DIALOG_WIDTH: f32 = 360.0;
@@ -57,6 +62,7 @@ pub(crate) fn gui_colors_dialog(
     mut contexts: EguiContexts,
     mut dialog: ResMut<GuiColorsDialog>,
     mut colors: ResMut<GuiColors>,
+    mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if !dialog.open {
@@ -116,6 +122,16 @@ pub(crate) fn gui_colors_dialog(
 
         ui.separator();
 
+        ui.label("Command line:");
+        ui.horizontal(|ui| {
+            ui.label("Background:");
+            color_edit_button_srgba(ui, &mut dialog.draft.console.background, Alpha::Opaque);
+            ui.label("Text:");
+            color_edit_button_srgba(ui, &mut dialog.draft.console.text, Alpha::Opaque);
+        });
+
+        ui.separator();
+
         ui.horizontal(|ui| {
             reset = ui.button("Reset").clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -139,6 +155,11 @@ pub(crate) fn gui_colors_dialog(
     }
 
     if accept {
+        // The accepted colors are recorded as commands, so the log always holds
+        // the exact lines that reproduce the current palette.
+        for command in color_commands(dialog.draft) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
         dialog.cancel(&mut colors);
@@ -149,7 +170,7 @@ pub(crate) fn gui_colors_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::settings::{BackgroundTheme, Gradient};
+    use crate::app::settings::{BackgroundTheme, ConsolePalette, Gradient};
 
     /// Colors that differ from the defaults in every field.
     fn sample_colors() -> GuiColors {
@@ -161,6 +182,10 @@ mod tests {
                     end_color: egui::Color32::from_rgb(10, 200, 20),
                     direction: GradientDirection::DiagonalUp,
                 },
+            },
+            console: ConsolePalette {
+                background: egui::Color32::from_rgb(5, 6, 7),
+                text: egui::Color32::from_rgb(120, 130, 140),
             },
         }
     }

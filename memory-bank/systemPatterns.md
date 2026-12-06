@@ -10,14 +10,15 @@ Planned layout (folders marked `*` exist, the rest is planned):
 ```
 src/
   main.rs      thin entrypoint: build App, register plugins, run
-  app/    *    app shell: window, states, schedules, settings, hotkeys
-  ui/     *    egui layer: app bar, dialogs, command palette / console
-  command/     Command registry + parser + dispatcher (single source of truth)
+  app/    *    app shell: window, states, schedules, settings, pointer capture
+  ui/     *    egui layer: app bar, console panel, dialogs
+  command/ *   command registry + parser + dispatcher (single source of truth)
   viewport/ *  3D background material, camera controller, grid, picking, redraw signalling
   model/       domain: nodes, members, materials, sections, loads, supports
   solver/      assembly, linear solve, post-processing
   plugin/      script/module host + documented public plugin API
   io/          project (de)serialization, import/export
+docs/     *    user-facing reference: commands.md is the authoritative command list
 ```
 
 ## Core patterns
@@ -25,10 +26,38 @@ src/
 - **Plugin composition (Bevy)**: every subsystem exposes `fn plugin(app: &mut App)`.
   `main.rs` only composes plugins. Subsystems never reach into each other's internals;
   they communicate through resources and events.
-- **Command bus is the spine**: every user action is a `Command` value registered with
-  name, args, help text and undo/redo semantics. GUI widgets and the CLI both emit
-  commands; neither mutates the model directly. This satisfies "every action has a CLI
-  command" and gives uniform scripting + undo for free.
+- **Command bus is the spine**: every user action is a command line. Widgets and the console
+  prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
+  and is the *only* place that writes resources, through `Effect` values
+  (`Colors`, `Console`, `OpenColorsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`,
+  `ResetCamera`, `Exit`).
+  Consequences to preserve:
+  - command handlers are plain functions over `CommandContext { colors, console, registry }` and
+    return `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
+  - errors are data (`CommandError`: unknown/usage/invalid value/parse) and are printed as log
+    lines, never as panics;
+  - GUI widgets emit the same strings the user can type, and `color_commands()` produces the
+    canonical lines that both the log and the color dialog use;
+  - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
+- **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
+  command *first*, bind the GUI *second*. Order for every new action:
+  1. `CommandSpec` + handler in `src/command/builtin.rs` (+ tests: happy path, bad arguments,
+     unknown sub-command, effect payload);
+  2. new `Effect` variants handled in `dispatch_commands`; the owning subsystem consumes the
+     request through its own resource/`Message` (never let `src/command` poke another module);
+  3. **update `docs/commands.md`** (usage, arguments, examples, GUI binding) - a unit test in
+     `src/command/registry.rs` compares the doc's per-verb headings with `CommandRegistry` and
+     fails on drift; the same file is embedded as `COMMAND_REFERENCE`, so update it *and* the
+     `help` dialog (its only display) change together;
+  4. only then bind the GUI control: it writes `CommandRequest::new("…")` and nothing else.
+  Allowed direct writes are limited to widget-owned transients (dialog draft/preview, prompt
+  buffer/history/focus, scroll offsets) and continuous gestures (console resize drag writes
+  `ConsoleLayout.size`, the same field `console size` writes).
+- **UI pointer capture**: `Context::is_pointer_over_egui()` cannot see background-layer panels, so
+  the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
+  (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus
+  `bevy_egui::input::EguiWantsInput::wants_pointer_input()` (covers the resize band, which
+  straddles the panel edge). New panels must publish their rect the same way.
 - **Domain model is the single source of truth**: the model lives in one resource; the
   render scene is *derived* from it. Never treat ECS transforms as authoritative
   geometry - rebuild the derived scene on model-change events.
@@ -44,9 +73,14 @@ src/
   snapshot it restores on cancel.
 - **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is
   created inside a root `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background())
-  .max_rect(..))`) and the root `Ui` is kept to the panel's strip so egui never claims pointer
-  input over the 3D viewport. Menus use `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use
-  `egui::Modal`. Each UI system returns early when its panel is closed.
+  .max_rect(..))`). The bar's root `Ui` is the bar strip; the console's root `Ui` is the strip
+  below `app_bar::BAR_HEIGHT`, so both can dock without fighting each other. Menus use
+  `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use `egui::Modal`. Each UI system returns
+  early when its panel is closed.
+- **Console panel look**: a 1 px outline (`Frame::NONE.fill(console bg).stroke(1 px edge color)`)
+  plus a 10 px invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never
+  a thick bezel. The edge color is `ConsolePalette::edge()` (50/50 blend of the two console colors).
+  Panel ids are salted per dock side because egui persists the outer rect per id.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z)
   with `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`. Four linear corner colors
   cover solid and gradient modes with a single shader/draw call.
@@ -63,8 +97,8 @@ src/
 
 ## Critical paths
 
-1. Input (egui / CLI / winit) -> `Command` -> dispatcher -> model mutation + undo entry
-   -> model-change event -> derived scene refresh -> `RequestRedraw`.
+1. Input (egui widget / console prompt) -> `CommandRequest` -> `dispatch_commands` ->
+   `Effect` -> resource write + `CommandLog` lines -> derived state refresh -> `RequestRedraw`.
 2. Model change -> solver request (state) -> assembly -> solve -> results resource ->
    UI/viewport read the results.
 3. Startup: App builder -> minimal plugin set -> window + camera + grid -> egui context

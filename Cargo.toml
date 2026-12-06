@@ -55,6 +55,7 @@ bevy_egui = { version = "0.43.1", default-features = false, features = [
     "render",
     "default_fonts",
 ] }
+thiserror = "2.0.21"
 winit = { version = "0.30", default-features = false }
 
 # Fast dev builds with smooth 3D viewport frame rates

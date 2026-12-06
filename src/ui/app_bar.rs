@@ -3,12 +3,16 @@
 //! The bar is an egui panel rather than a native menu: Bevy 0.20 has no OS menu
 //! API, and a panel keeps the menu inside the same input/redraw path as the rest
 //! of the UI.
+//!
+//! Menu items never change the application themselves; they queue a command, so
+//! `Settings ▸ GUI Colors…` and typing `gui colors` do exactly the same thing.
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::gui_colors::GuiColorsDialog;
-use crate::app::settings::GuiColors;
+use crate::app::input::UiPointerCapture;
+use crate::app::settings::ConsoleLayout;
+use crate::command::CommandRequest;
 
 /// Id of the root [`egui::Ui`] the bar is drawn in.
 const ROOT_UI_ID: &str = "rfea_app_bar_root";
@@ -17,13 +21,16 @@ const ROOT_UI_ID: &str = "rfea_app_bar_root";
 const PANEL_ID: &str = "rfea_app_bar";
 
 /// Height of the bar in egui points.
-const BAR_HEIGHT: f32 = 24.0;
+///
+/// The console panel starts right below it, so it needs the same value.
+pub(super) const BAR_HEIGHT: f32 = 24.0;
 
-/// Draws the application bar with its `Settings` menu.
+/// Draws the application bar with its `View`, `Settings` and `Help` menus.
 pub(crate) fn app_bar(
     mut contexts: EguiContexts,
-    colors: Res<GuiColors>,
-    mut dialog: ResMut<GuiColorsDialog>,
+    console: Res<ConsoleLayout>,
+    mut requests: MessageWriter<CommandRequest>,
+    mut capture: ResMut<UiPointerCapture>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -45,18 +52,40 @@ pub(crate) fn app_bar(
             )),
     );
 
-    egui::Panel::top(PANEL_ID)
+    let response = egui::Panel::top(PANEL_ID)
         .exact_size(BAR_HEIGHT)
         .show(&mut root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("View", |ui| {
+                    // The command toggles the panel, so the checkbox only shows
+                    // the state this layout pass started from.
+                    let mut visible = console.visible;
+                    if ui.checkbox(&mut visible, "Command Line").changed() {
+                        requests.write(CommandRequest::new("console toggle"));
+                    }
+                });
                 ui.menu_button("Settings", |ui| {
                     if ui.button("GUI Colors…").clicked() {
-                        // The dialog starts from the applied colors, so opening it
-                        // after a cancelled edit never shows stale values.
-                        dialog.open(*colors);
+                        requests.write(CommandRequest::new("gui colors"));
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    // Same string the user can type: the dialog is the command's
+                    // display, not a second implementation of it.
+                    if ui.button("Command Reference").clicked() {
+                        requests.write(CommandRequest::new("help"));
                         ui.close();
                     }
                 });
             });
         });
+
+    // The bar sits on top of the 3D viewport, so the camera must not react to
+    // pointers that land on it.
+    let bar = response.response.rect;
+    let hovered = ctx
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| bar.contains(pos));
+    capture.capture(hovered);
 }

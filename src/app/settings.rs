@@ -1,9 +1,14 @@
-//! Application settings: the colors the GUI and the viewport are drawn with.
+//! Application settings: the colors the GUI and the viewport are drawn with, and
+//! the layout of the docked console.
 //!
-//! [`GuiColors`] is the single owner of that state. The egui layer edits it
-//! through the `Settings ▸ GUI Colors…` dialog, and both the frame clear color
-//! and the viewport background material are derived from it, so a color change
-//! never has to be propagated to several places by hand.
+//! [`GuiColors`] is the single owner of the color state. The egui layer edits it
+//! through the `Settings ▸ GUI Colors…` dialog and the color commands, and both
+//! the frame clear color and the viewport background material are derived from
+//! it, so a color change never has to be propagated to several places by hand.
+//!
+//! [`ConsoleLayout`] owns where the command-line console sits and how thick it
+//! is; the panel draws itself from it and writes the dragged size back, so a
+//! `console size` command and a drag on the panel edge share one value.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
@@ -55,6 +60,23 @@ impl GradientDirection {
             Self::DiagonalDown => "Diagonal top-left to bottom-right",
             Self::DiagonalUp => "Diagonal bottom-left to top-right",
         }
+    }
+
+    /// Name used on the command line, e.g. `diagonal-down`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+            Self::DiagonalDown => "diagonal-down",
+            Self::DiagonalUp => "diagonal-up",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|direction| direction.name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -130,6 +152,8 @@ impl Default for BackgroundTheme {
 pub(crate) struct GuiColors {
     /// How the 3D viewport background is painted.
     pub(crate) background: BackgroundTheme,
+    /// Colors the command-line console is painted with.
+    pub(crate) console: ConsolePalette,
 }
 
 impl GuiColors {
@@ -139,6 +163,125 @@ impl GuiColors {
     /// flashes a color the viewport background does not start with.
     pub(crate) fn clear_color(self) -> ClearColor {
         ClearColor(to_color(self.background.color))
+    }
+}
+
+/// Default console background: near black, so the log reads like a terminal.
+const DEFAULT_CONSOLE_BACKGROUND: Color32 = Color32::from_rgb(18, 18, 20);
+
+/// Default console text: a light grey that stays readable on that background.
+const DEFAULT_CONSOLE_TEXT: Color32 = Color32::from_rgb(226, 226, 228);
+
+/// Smallest thickness the console panel can be dragged to, in egui points.
+pub(crate) const CONSOLE_MIN_SIZE: f32 = 80.0;
+
+/// Thickness a freshly opened console panel starts with, in egui points.
+pub(crate) const CONSOLE_DEFAULT_SIZE: f32 = 220.0;
+
+/// Largest fraction of the viewport the console may take along its axis.
+pub(crate) const CONSOLE_MAX_FRACTION: f32 = 0.85;
+
+/// The two colors the command-line console is painted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConsolePalette {
+    /// Fill of the console panel.
+    pub(crate) background: Color32,
+    /// Color of the log, the prompt and its hint text.
+    pub(crate) text: Color32,
+}
+
+impl ConsolePalette {
+    /// Color of the console outline and of the line above the prompt.
+    ///
+    /// A half-way blend keeps the edge a shade of the palette instead of
+    /// introducing a third color the settings dialog would have to expose.
+    pub(crate) fn edge(self) -> Color32 {
+        let blend = |start: u8, end: u8| ((u16::from(start) + u16::from(end)) / 2) as u8;
+        Color32::from_rgb(
+            blend(self.background.r(), self.text.r()),
+            blend(self.background.g(), self.text.g()),
+            blend(self.background.b(), self.text.b()),
+        )
+    }
+}
+
+impl Default for ConsolePalette {
+    /// A dark terminal palette: readable without competing with the 3D view.
+    fn default() -> Self {
+        Self {
+            background: DEFAULT_CONSOLE_BACKGROUND,
+            text: DEFAULT_CONSOLE_TEXT,
+        }
+    }
+}
+
+/// Edge of the window the console panel is docked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DockSide {
+    /// Along the bottom edge.
+    #[default]
+    Bottom,
+    /// Along the top edge, right below the application bar.
+    Top,
+    /// Along the left edge.
+    Left,
+    /// Along the right edge.
+    Right,
+}
+
+impl DockSide {
+    /// Every side, in the order `help` lists them.
+    pub(crate) const ALL: [Self; 4] = [Self::Bottom, Self::Top, Self::Left, Self::Right];
+
+    /// Name used on the command line, also used to salt the egui panel id.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|side| side.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Axis the panel grows along: `1` for top/bottom, `0` for left/right.
+    pub(crate) fn axis(self) -> usize {
+        match self {
+            Self::Top | Self::Bottom => 1,
+            Self::Left | Self::Right => 0,
+        }
+    }
+}
+
+/// Where the console panel is docked and how much room it takes.
+///
+/// `size` is measured along [`DockSide::axis`] and is written back by the panel
+/// whenever the user drags its edge, so a `console size` command and a drag
+/// never disagree about how thick the panel is.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ConsoleLayout {
+    /// Whether the panel is shown.
+    pub(crate) visible: bool,
+    /// Edge of the window the panel is docked to.
+    pub(crate) dock: DockSide,
+    /// Thickness of the panel along [`DockSide::axis`], in egui points.
+    pub(crate) size: f32,
+}
+
+impl Default for ConsoleLayout {
+    /// A visible panel docked to the bottom edge.
+    fn default() -> Self {
+        Self {
+            visible: true,
+            dock: DockSide::default(),
+            size: CONSOLE_DEFAULT_SIZE,
+        }
     }
 }
 
@@ -292,7 +435,74 @@ mod tests {
                 color,
                 ..BackgroundTheme::default()
             },
+            ..GuiColors::default()
         };
         assert_eq!(colors.clear_color().0, to_color(color));
+    }
+
+    #[test]
+    fn gradient_direction_names_round_trip() {
+        for direction in GradientDirection::ALL {
+            assert_eq!(
+                GradientDirection::from_name(direction.name()),
+                Some(direction)
+            );
+        }
+        // Parsing ignores case and rejects everything else.
+        assert_eq!(
+            GradientDirection::from_name("DIAGONAL-DOWN"),
+            Some(GradientDirection::DiagonalDown)
+        );
+        assert_eq!(GradientDirection::from_name("diagonal"), None);
+    }
+
+    #[test]
+    fn gradient_direction_names_are_unique() {
+        for direction in GradientDirection::ALL {
+            let duplicates = GradientDirection::ALL
+                .iter()
+                .filter(|other| other.name() == direction.name())
+                .count();
+            assert_eq!(duplicates, 1, "name {:?} is not unique", direction);
+        }
+    }
+
+    #[test]
+    fn dock_sides_round_trip_and_cover_both_axes() {
+        for side in DockSide::ALL {
+            assert_eq!(DockSide::from_name(side.name()), Some(side));
+        }
+        assert_eq!(DockSide::from_name("LEFT"), Some(DockSide::Left));
+        assert_eq!(DockSide::from_name("middle"), None);
+
+        // Top/bottom panels grow vertically, left/right panels horizontally.
+        assert_eq!(DockSide::Bottom.axis(), 1);
+        assert_eq!(DockSide::Top.axis(), 1);
+        assert_eq!(DockSide::Left.axis(), 0);
+        assert_eq!(DockSide::Right.axis(), 0);
+    }
+
+    #[test]
+    fn console_edge_is_the_midpoint_of_the_palette() {
+        let palette = ConsolePalette {
+            background: Color32::from_rgb(0, 100, 200),
+            text: Color32::from_rgb(200, 100, 0),
+        };
+        assert_eq!(palette.edge(), Color32::from_rgb(100, 100, 100));
+
+        // The default palette keeps a dark background and a light edge.
+        let default = ConsolePalette::default();
+        assert_eq!(default.background, Color32::from_rgb(18, 18, 20));
+        assert_eq!(default.text, Color32::from_rgb(226, 226, 228));
+        assert_eq!(default.edge(), Color32::from_rgb(122, 122, 124));
+    }
+
+    #[test]
+    fn console_layout_starts_visible_at_the_bottom_edge() {
+        let layout = ConsoleLayout::default();
+        assert!(layout.visible);
+        assert_eq!(layout.dock, DockSide::Bottom);
+        assert_eq!(layout.size, CONSOLE_DEFAULT_SIZE);
+        assert!(layout.size >= CONSOLE_MIN_SIZE);
     }
 }
