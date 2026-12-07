@@ -10,6 +10,16 @@ To keep token usage low and responses fast as the codebase grows, I MUST enforce
 - **Promote Lasting Knowledge**: Move permanent architectural rules to `systemPatterns.md` and completed features to `progress.md` instead of leaving them in `activeContext.md`.
 - **Keep `progress.md` High-Level**: Keep `progress.md` under **150 lines** by grouping older completed milestones into brief summary lines.
 - **Lazy-Load Additional Context**: Read Core Files at the start of every task, but ONLY read files inside `memory-bank/` subfolders when actively working on that specific feature or domain.
+- **Read the map, not the tree**: `systemPatterns.md` -> *Architecture: one folder per subsystem* is the file-level index into `src/`. Follow it to the owning file; never explore the whole `src/` tree to find where something lives (see below).
+
+## Navigating `src/` (map first - STRICT)
+
+`systemPatterns.md` -> *Architecture: one folder per subsystem* lists every file under `src/` with the one thing it owns. Use it as the entry point of every task:
+
+1. Read the Core Files, then that map, and open the owning file directly.
+2. Read only the owning folder (`src/<subsystem>/*.rs`) plus the collaborators the map names - e.g. `src/command` together with `src/app/settings.rs`, `src/i18n/mod.rs` and `src/ui/console.rs`.
+3. A tree-wide scan (`Get-ChildItem -Recurse`, glob, regex across all of `src/`) is allowed only when the map has no entry for the symbol or is stale - a symbol search (`search_codebase`) is always cheaper than reading folders. Every scan starts at `src/`, `res/`, `docs/` or `memory-bank/`: **`target/` and `Cargo.lock` are never read, listed or searched** (`.clinerules/00-ignore-folder.md`).
+4. The map is part of the deliverable: a file added, renamed, moved or deleted updates its entry in the same change. A file with no entry is unfinished work, because the next session has to scan the tree again.
 
 ## Memory Bank Structure
 

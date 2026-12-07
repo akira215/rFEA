@@ -14,6 +14,11 @@
 //! language, navigation style, gizmo placement, context menu appearance and grid
 //! settings to the command bus, so the console log contains the exact lines that
 //! reproduce them.
+//!
+//! The dialog is a modal, so egui centres it. The user can move it out of the way
+//! by dragging its title bar: that drag writes [`UiSettingsDialog::offset`], a
+//! widget-owned transient (it is neither a setting nor persisted), and the dialog
+//! opens centred again the next time.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -84,6 +89,21 @@ enum SettingsTab {
 pub(crate) struct UiSettingsDialog {
     /// Whether the dialog is currently shown.
     open: bool,
+    /// Where the dialog sits, as a displacement from the centre of the view.
+    ///
+    /// This is widget-owned transient state: the title-bar drag writes it (it is
+    /// how egui's centred modal is moved) and [`Self::open`] puts it back to
+    /// `ZERO`, so the dialog always opens centred. It is never persisted - where a
+    /// dialog was left is not a setting.
+    offset: egui::Vec2,
+    /// Where the pointer grabbed the title bar, as a displacement from the centre
+    /// of the dialog; `None` unless a drag is running.
+    ///
+    /// The drag is *not* an accumulated per-frame delta: keeping the grab point
+    /// lets the dialog be placed from the pointer before it is laid out, so it is
+    /// drawn where the pointer is in the same frame - like a desktop window -
+    /// instead of trailing it by a frame.
+    grab: Option<egui::Vec2>,
     /// Tab shown by the last layout pass.
     tab: SettingsTab,
     /// Colors being edited, previewed live into [`GuiColors`].
@@ -131,6 +151,8 @@ impl UiSettingsDialog {
         grid: GridSettings,
     ) {
         self.open = true;
+        self.offset = egui::Vec2::ZERO;
+        self.grab = None;
         self.draft = colors;
         self.applied = colors;
         self.draft_fonts = fonts;
@@ -191,6 +213,81 @@ impl UiSettingsDialog {
         *grid = self.applied_grid;
         self.open = false;
     }
+
+    /// The offset that places the dialog in this frame, as a displacement from the
+    /// centre of the view.
+    ///
+    /// While the title bar is held the position is derived from the pointer, not
+    /// from a delta accumulated over frames: the button grabbed the handle at
+    /// `grab` (pointer minus the dialog centre), so wherever the pointer is now is
+    /// where the dialog belongs - and this is computed *before* the modal is laid
+    /// out, so the dialog is drawn there in this very frame. That is what makes the
+    /// move keep up with the pointer like a desktop window instead of trailing it.
+    fn placement(&self, pointer: Option<egui::Pos2>, view_centre: egui::Pos2) -> egui::Vec2 {
+        match (self.grab, pointer) {
+            (Some(grab), Some(pointer)) => pointer.to_vec2() - grab - view_centre.to_vec2(),
+            // No drag running (or the pointer position is unknown): stay where the
+            // dialog was left.
+            _ => self.offset,
+        }
+    }
+
+    /// Records where the frame actually put the dialog, and re-anchors a running
+    /// drag on it.
+    ///
+    /// `centre` is the rect the area reached, which egui clamps to the window: the
+    /// stored offset follows it, so the dialog opens where it was left and cannot be
+    /// left outside the window; and because the grab is re-anchored on the position
+    /// the clamp allowed, pushing the title bar past the edge leaves no dead zone to
+    /// drag back through.
+    fn follow(&mut self, centre: egui::Pos2, view_centre: egui::Pos2, pointer: Option<egui::Pos2>) {
+        self.offset = centre - view_centre;
+        self.grab = pointer.map(|pointer| pointer - centre);
+    }
+}
+
+/// The area of the settings modal, moved by `offset` from the centred position.
+///
+/// A modal is centred by egui, so the title-bar drag is expressed as this
+/// displacement: `ZERO` is the centre of the view, which is where the dialog
+/// opens. Egui still constrains the area to the window, so the dialog cannot be
+/// dragged out of sight.
+fn dialog_area(offset: egui::Vec2) -> egui::Area {
+    egui::Modal::default_area(MODAL_ID.into()).anchor(egui::Align2::CENTER_CENTER, offset)
+}
+
+/// Id of the title-bar move handle of the dialog.
+///
+/// The id is fixed instead of being the id egui gives the title row, because the
+/// running drag is read back *before* the modal is laid out - that is what lets
+/// the dialog be placed from the pointer in the same frame it moves.
+fn drag_handle_id() -> egui::Id {
+    egui::Id::new((MODAL_ID, "title_drag"))
+}
+
+/// Draws the title row of the dialog and makes it the move handle.
+///
+/// The whole row - not just the text - is the handle, and it only senses *drags*,
+/// so the controls below keep their own gestures. The cursor turns into a grab
+/// hand while the pointer is over it, so the handle is discoverable.
+fn drag_title(ui: &mut egui::Ui, title: &str) {
+    let width = ui.available_width();
+    let row = ui
+        .horizontal(|ui| {
+            // Span the dialog, so the handle is as wide as its title bar.
+            ui.set_width(width);
+            ui.heading(title);
+        })
+        .response;
+    // The row itself senses nothing; the drag is registered on top of the labels it
+    // contains, which only sense hovers.
+    let handle = ui.interact(row.rect, drag_handle_id(), egui::Sense::drag());
+
+    if handle.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if handle.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
 }
 
 /// Draws the UI settings dialog and previews the drafts while the user edits them.
@@ -223,54 +320,75 @@ pub(crate) fn ui_settings_dialog(
     let mut accept = false;
     let mut cancel = false;
 
-    let modal = egui::Modal::new(MODAL_ID.into()).show(ctx, |ui| {
-        ui.set_width(DIALOG_WIDTH);
-        ui.heading(t.ui_settings_title);
-        ui.separator();
+    // The title bar is the move handle. A running drag is read here, *before* the
+    // modal is laid out, and the placement comes from the pointer: that is what
+    // makes the dialog follow the pointer in the frame it moves - a desktop window
+    // does not trail the cursor.
+    let handle_id = drag_handle_id();
+    let dragging = ctx.is_being_dragged(handle_id);
+    // The gesture started or ended this frame: the cursor and the paint must be
+    // refreshed once even when the dialog does not move. A running drag is what
+    // `grab` remembers between frames, so it is also how the previous frame is read.
+    let gesture_changed = dragging != dialog.grab.is_some();
+    if !dragging {
+        // The gesture is over (or has not started): it no longer owns the position.
+        dialog.grab = None;
+    }
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    let view_centre = ctx.content_rect().center();
+    let placement = dialog.placement(pointer, view_centre);
+    let before = dialog.offset;
 
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut dialog.tab, SettingsTab::Colors, t.tab_colors);
-            ui.selectable_value(&mut dialog.tab, SettingsTab::Fonts, t.tab_fonts);
-            ui.selectable_value(&mut dialog.tab, SettingsTab::Language, t.tab_language);
-            ui.selectable_value(
-                &mut dialog.tab,
-                SettingsTab::ViewControl,
-                t.tab_view_control,
-            );
-            ui.selectable_value(&mut dialog.tab, SettingsTab::Gizmo, t.tab_gizmo);
-            ui.selectable_value(
-                &mut dialog.tab,
-                SettingsTab::ContextMenu,
-                t.tab_context_menu,
-            );
-            ui.selectable_value(&mut dialog.tab, SettingsTab::Grid, t.tab_grid);
-        });
-        ui.separator();
+    let modal = egui::Modal::new(MODAL_ID.into())
+        .area(dialog_area(placement))
+        .show(ctx, |ui| {
+            ui.set_width(DIALOG_WIDTH);
+            drag_title(ui, t.ui_settings_title);
+            ui.separator();
 
-        // Read once, so the panes never borrow the field the tab row mutated.
-        let tab = dialog.tab;
-        match tab {
-            SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
-            SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
-            SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
-            SettingsTab::ViewControl => {
-                view_control_tab(ui, &mut dialog.draft_navigation, t);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut dialog.tab, SettingsTab::Colors, t.tab_colors);
+                ui.selectable_value(&mut dialog.tab, SettingsTab::Fonts, t.tab_fonts);
+                ui.selectable_value(&mut dialog.tab, SettingsTab::Language, t.tab_language);
+                ui.selectable_value(
+                    &mut dialog.tab,
+                    SettingsTab::ViewControl,
+                    t.tab_view_control,
+                );
+                ui.selectable_value(&mut dialog.tab, SettingsTab::Gizmo, t.tab_gizmo);
+                ui.selectable_value(
+                    &mut dialog.tab,
+                    SettingsTab::ContextMenu,
+                    t.tab_context_menu,
+                );
+                ui.selectable_value(&mut dialog.tab, SettingsTab::Grid, t.tab_grid);
+            });
+            ui.separator();
+
+            // Read once, so the panes never borrow the field the tab row mutated.
+            let tab = dialog.tab;
+            match tab {
+                SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
+                SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
+                SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
+                SettingsTab::ViewControl => {
+                    view_control_tab(ui, &mut dialog.draft_navigation, t);
+                }
+                SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
+                SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
+                SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
             }
-            SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
-            SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
-            SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
-        }
 
-        ui.separator();
+            ui.separator();
 
-        ui.horizontal(|ui| {
-            reset = ui.button(t.button_reset).clicked();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                accept = ui.button(t.button_ok).clicked();
-                cancel = ui.button(t.button_cancel).clicked();
+            ui.horizontal(|ui| {
+                reset = ui.button(t.button_reset).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    accept = ui.button(t.button_ok).clicked();
+                    cancel = ui.button(t.button_cancel).clicked();
+                });
             });
         });
-    });
 
     if reset {
         // Reset only what the visible tab edits, so a font reset cannot silently
@@ -280,6 +398,20 @@ pub(crate) fn ui_settings_dialog(
     // `Esc` and a click on the backdrop both close the modal.
     if modal.should_close() {
         cancel = true;
+    }
+
+    // Settle the frame. While the title bar is held, the dialog remembers where it
+    // ended up and where the pointer grabbed it (re-anchored on the position egui's
+    // constrain allowed, so an overshoot at the window edge leaves nothing to drag
+    // back through); on release the grab is forgotten, so the stored offset is what
+    // the next move starts from.
+    if dragging {
+        dialog.follow(modal.response.rect.center(), view_centre, pointer);
+    }
+    // Only a move - or the start/end of the gesture - needs a repaint: a reactive
+    // app must not spin while the title bar is merely held.
+    if gesture_changed || dialog.offset != before {
+        redraw.write(RequestRedraw);
     }
 
     if dialog.draft != *colors {
@@ -1241,5 +1373,216 @@ mod tests {
                 assert_eq!(grid, shown, "the tab changed the grid it shows");
             }
         }
+    }
+
+    /// The screen the headless dialog tests lay out in.
+    fn test_screen() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
+    }
+
+    /// A pointer move, as the platform integration sends it.
+    fn pointer_moved(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    /// A primary-button press (`pressed`) or release at `pos`.
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// The rect the dialog area settles on at `offset`, in a headless context.
+    fn dialog_rect(screen: egui::Rect, offset: egui::Vec2) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        // The first pass only measures the contents; the second one places them.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |_ui| {
+                rect = egui::Modal::new(MODAL_ID.into())
+                    .area(dialog_area(offset))
+                    .show(&ctx, |ui| {
+                        ui.set_width(DIALOG_WIDTH);
+                        ui.heading("UI Settings");
+                    })
+                    .response
+                    .rect;
+            });
+            // A headless test has no renderer to upload the font atlas to.
+            output.textures_delta.clear();
+        }
+        rect
+    }
+
+    #[test]
+    fn opening_the_dialog_centres_it_again() {
+        let mut dialog = UiSettingsDialog::default();
+        let open = |dialog: &mut UiSettingsDialog| {
+            dialog.open(
+                GuiColors::default(),
+                FontSettings::default(),
+                Language::default(),
+                NavigationStyle::default(),
+                GizmoSettings::default(),
+                MenuSettings::default(),
+                GridSettings::default(),
+            );
+        };
+
+        open(&mut dialog);
+        // The user carried the dialog out of the way by its title bar ...
+        dialog.offset = egui::vec2(-220.0, 96.0);
+        dialog.accept();
+
+        // ... and it opens centred the next time: where it was left is not a
+        // setting, so it is neither remembered nor persisted.
+        open(&mut dialog);
+        assert_eq!(dialog.offset, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_dialog_area_follows_the_move_offset() {
+        let screen = test_screen();
+        let offset = egui::vec2(160.0, -90.0);
+
+        let centred = dialog_rect(screen, egui::Vec2::ZERO);
+        let moved = dialog_rect(screen, offset);
+
+        // `ZERO` is where egui centres a modal ...
+        assert!(
+            (centred.center() - screen.center()).length() < 1.0,
+            "the dialog opened at {:?}, not in the centre {:?}",
+            centred.center(),
+            screen.center()
+        );
+        // ... and the offset is exactly the displacement the drag writes.
+        let delta = moved.center() - centred.center();
+        assert!(
+            (delta - offset).length() < 0.51,
+            "the dialog moved by {delta:?}, not {offset:?}"
+        );
+    }
+
+    #[test]
+    fn the_title_row_is_the_move_handle() {
+        let ctx = egui::Context::default();
+        let screen = test_screen();
+        let title = Language::English.translations().ui_settings_title;
+        // The title row spans the top of the layout, so this press lands on it and
+        // the pointer leaves the row while it is carried down.
+        let press = egui::pos2(200.0, 10.0);
+        let moved = egui::pos2(260.0, 40.0);
+
+        // (hovered, dragged) after the pass, and the cursor it asked for.
+        let mut state = (false, false);
+        let run = |events: Vec<egui::Event>, state: &mut (bool, bool)| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                drag_title(ui, title);
+                // The system reads the drag back by id, before laying the modal out.
+                let handle = ctx.read_response(drag_handle_id());
+                state.0 = handle.is_some_and(|response| response.hovered());
+                state.1 = ctx.is_being_dragged(drag_handle_id());
+            });
+            let cursor = output.platform_output.cursor_icon;
+            output.textures_delta.clear();
+            cursor
+        };
+
+        // egui hit-tests against the previous pass, so the row has to be laid out
+        // once before the pointer can be over it.
+        run(vec![pointer_moved(press)], &mut state);
+
+        // Hovering the title advertises the move with a grab hand.
+        let cursor = run(Vec::new(), &mut state);
+        assert_eq!(state, (true, false), "the title row is not hovered");
+        assert_eq!(
+            cursor,
+            egui::CursorIcon::Grab,
+            "the title row does not advertise the drag"
+        );
+
+        // Pressing closes the hand on the handle: egui marks a drag-only widget as
+        // dragged at once, before the pointer has moved.
+        let cursor = run(vec![pointer_button(press, true)], &mut state);
+        assert_eq!(state, (true, true), "the press did not grab the handle");
+        assert_eq!(
+            cursor,
+            egui::CursorIcon::Grabbing,
+            "the pressed handle is not grabbed"
+        );
+
+        // The drag survives the pointer leaving the row.
+        run(vec![pointer_moved(moved)], &mut state);
+        assert_eq!(state, (true, true), "the drag ended when the pointer left");
+
+        // Releasing the button ends the gesture.
+        run(vec![pointer_button(moved, false)], &mut state);
+        assert!(!state.1, "the drag continued after the release");
+    }
+
+    #[test]
+    fn the_dialog_is_placed_where_the_pointer_is_while_it_is_dragged() {
+        // A centred dialog on a 1280x720 view.
+        let view_centre = egui::pos2(640.0, 360.0);
+        let mut dialog = UiSettingsDialog::default();
+        dialog.open(
+            GuiColors::default(),
+            FontSettings::default(),
+            Language::default(),
+            NavigationStyle::default(),
+            GizmoSettings::default(),
+            MenuSettings::default(),
+            GridSettings::default(),
+        );
+
+        // Nothing grabbed: the dialog sits where it was left.
+        assert_eq!(
+            dialog.placement(Some(egui::pos2(10.0, 700.0)), view_centre),
+            egui::Vec2::ZERO
+        );
+
+        // The press grabs the title bar 60 points above the centre ...
+        let press = egui::pos2(400.0, 300.0);
+        dialog.follow(view_centre, view_centre, Some(press));
+        assert_eq!(dialog.offset, egui::Vec2::ZERO);
+        assert_eq!(dialog.grab, Some(press - view_centre));
+
+        // ... so a pointer 60 points right and 40 down of that puts the dialog
+        // there in the *same* frame, instead of trailing a frame behind it.
+        let moved = egui::pos2(460.0, 340.0);
+        let placement = dialog.placement(Some(moved), view_centre);
+        assert_eq!(placement, egui::vec2(60.0, 40.0));
+        // The grab keeps the point of the title bar that was caught under the
+        // pointer: the dialog centre is the pointer minus the grab.
+        assert_eq!(view_centre + placement, moved - dialog.grab.unwrap());
+
+        // Pushing it past the window edge leaves nothing to drag back through: the
+        // grab is re-anchored on the position the constrain allowed.
+        let clamped = egui::pos2(1000.0, 360.0);
+        dialog.follow(clamped, view_centre, Some(moved));
+        assert_eq!(dialog.offset, clamped - view_centre);
+        assert_eq!(
+            dialog.placement(Some(moved), view_centre),
+            clamped - view_centre
+        );
+
+        // Releasing forgets the grab, so the next move starts from the offset.
+        dialog.grab = None;
+        assert_eq!(
+            dialog.placement(Some(moved), view_centre),
+            clamped - view_centre
+        );
     }
 }

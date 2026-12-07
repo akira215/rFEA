@@ -267,6 +267,10 @@ the canonical `menu background …` / `menu text …` / `menu font size …` lin
 `grid …` lines (so the log records the accepted settings). `Cancel`, `Esc` and a backdrop click restore
 the values captured when the dialog opened.
 
+The dialog opens centred on the view and can be moved out of the way by dragging its title bar (the
+pointer shows a grab hand there). The position is not a setting: it is never written to
+`settings.toml`, and the dialog opens centred again the next time.
+
 Effect: `OpenUiSettingsDialog`.
 
 ### `view`

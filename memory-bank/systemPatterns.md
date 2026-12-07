@@ -5,22 +5,46 @@
 Rule: each subsystem lives in its own folder under `src/` so it can be developed
 and reasoned about in isolation.
 
-Planned layout (folders marked `*` exist, the rest is planned):
+**This block is the navigation index** (`.clinerules/30-memory-bank.md`): open the owning
+file from here instead of scanning `src/`. Every file has exactly one entry, and adding,
+renaming, moving or deleting a file updates this block in the same change.
 
 ```
-src/
-  main.rs      thin entrypoint: build App, register plugins, run
-  app/    *    app shell: window, states, schedules, settings, pointer capture
-  ui/     *    egui layer: app bar, console panel, dialogs
-  command/ *   command registry + parser + dispatcher (single source of truth)
-  viewport/ *  3D background material, camera controller, grid, picking, redraw signalling
-  i18n/   *    compile-time UI translations (res/i18n TOML -> static tables via build.rs)
-  model/       domain: nodes, members, materials, sections, loads, supports
-  solver/      assembly, linear solve, post-processing
-  plugin/      script/module host + documented public plugin API
-  io/          project (de)serialization, import/export
-docs/     *    user-facing reference: commands.md is the authoritative command list
+src/main.rs                thin entrypoint: build App, compose AppShellPlugin, dev-linking guard
+src/bin/gen_app_icons.rs   dev tool: res/icons/app/png/*.png -> rfea.ico / rfea.icns
+src/app/mod.rs             AppShellPlugin: window, WinitSettings, ASSET_ROOT, plugin composition
+src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
+                           NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers)
+src/app/persist.rs         SettingsFile schema, ConfigStore (file + write policy), PersistPlugin
+src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
+src/app/icon.rs            AppIconPlugin: runtime title-bar icon
+src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
+                           dispatch_commands (the only writer), canonical-line helpers, COMMAND_REFERENCE
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour
+src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
+src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
+src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture
+src/ui/app_bar.rs          top menu bar (bar_height); menu items only queue commands
+src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
+                           title-bar move (UiSettingsDialog::offset)
+src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
+src/ui/gizmo.rs            orientation gizmo overlay + context-menu style
+src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
+src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
+src/viewport/mod.rs        ViewportPlugin: Z-up scene, plugin chain, camera system order
+src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture
+src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
+src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
+build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
+
+Planned, no files yet: `model/` domain (nodes, members, materials, sections, loads, supports),
+`solver/` assembly + solve + post-processing, `plugin/` script/module host, `io/` project
+(de)serialization and import/export.
+
+`docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
+embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
 
 ## Core patterns
 
@@ -139,7 +163,21 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs `egui::Modal` (`Order::Foreground`). The chain ends
   with the orientation gizmo, drawn last on the background layer. Every UI system returns early when its
   panel is closed. `ui settings` has seven tabs (`Colors`, `Fonts`, `Language`, `View control`, `Gizmo`,
-  `Context menu`, `Grid`); `DIALOG_WIDTH` (560 pt) is sized for that tab row.
+  `Context menu`, `Grid`); `DIALOG_WIDTH` (560 pt) is sized for that tab row. **Moving a modal**: an
+  `egui::Modal` is anchored `CENTER_CENTER` and cannot be dragged, so the dialog's title row is the
+  move handle - it senses only *drags* (so the sliders/pickers below keep their gestures) and sets the
+  grab/grabbing cursor. The drag is **not** an accumulated delta: the handle has a *fixed* id
+  (`drag_handle_id`), `ctx.is_being_dragged(id)` and `pointer.latest_pos()` are read **before** the
+  modal is laid out, and the placement is `pointer - grab` with `grab` = pointer minus dialog centre at
+  the press (`UiSettingsDialog::placement`). That is what makes the dialog keep up with the cursor in
+  the same frame; accumulating a per-frame drag delta instead places it one frame late and looks
+  rubber-banded on fast drags. After the pass `follow` stores `offset = achieved_centre -
+  content_rect.center()` and re-anchors `grab` on the achieved centre, so egui's constrain-to-window
+  leaves no dead zone at the edges. The offset/grab are widget-owned transients (never persisted,
+  cleared by `open`, so a dialog always reopens centred), a repaint is requested only when the dialog
+  moved or the gesture started/ended (never while the title bar is merely held), and a drag-only widget
+  is marked dragged at the press. Egui hit-tests against the *previous* pass, so headless pointer tests
+  need a warm-up frame.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
@@ -212,3 +250,6 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - Units: SI internally; conversion only at IO/UI boundaries.
 - No `unsafe` without a `// SAFETY:` justification comment.
 - Doc comments (`///`) with `# Errors` / `# Panics` on all public items.
+- Scans start in `src/`, `res/`, `docs/` or `memory-bank/`; `target/` and `Cargo.lock` are never read
+  or searched (`.clinerules/00-ignore-folder.md`). Dependency facts from `Cargo.toml`, resolved
+  versions from `cargo tree`.

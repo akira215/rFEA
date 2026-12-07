@@ -69,6 +69,10 @@ cargo add <crate>                                  # add deps; never hand-edit v
   the GUI control to it. `docs/commands.md` is the authoritative command list and must be updated in
   the same change; a unit test compares it with `CommandRegistry`.
 - `memory-bank/roadmap.md` is off limits (`.clinerules/00-ignore-folder.md`).
+- `target/` and `Cargo.lock` are **excluded from every read and scan** (`.clinerules/00-ignore-folder.md`):
+  build output and generated resolution data, not source. Dependency facts come from `Cargo.toml`;
+  a resolved version from `cargo tree` / `cargo metadata`. Scan roots are `src/`, `res/`, `docs/`,
+  `memory-bank/`.
 - `memory-bank/activeContext.md` and `memory-bank/progress.md` are git-ignored (local notes).
 
 ## Gotchas
