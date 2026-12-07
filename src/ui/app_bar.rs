@@ -5,15 +5,18 @@
 //! of the UI.
 //!
 //! Menu items never change the application themselves; they queue a command, so
-//! `Settings ▸ UI Settings…` and typing `ui settings` do exactly the same thing.
+//! `Settings ▸ UI Settings…` and typing `ui settings` do exactly the same thing,
+//! and `View ▸ Perspective mode ▸ Orthographic|Perspective` sends `view projection
+//! parallel` / `view projection perspective`.
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{ConsoleLayout, FontSettings};
-use crate::command::CommandRequest;
-use crate::i18n::Language;
+use crate::command::{CommandRequest, projection_command};
+use crate::i18n::{Language, Translations};
+use crate::viewport::ViewProjection;
 
 /// Id of the root [`egui::Ui`] the bar is drawn in.
 const ROOT_UI_ID: &str = "rfea_app_bar_root";
@@ -41,6 +44,7 @@ pub(crate) fn app_bar(
     console: Res<ConsoleLayout>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
+    projection: Res<ViewProjection>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -79,6 +83,19 @@ pub(crate) fn app_bar(
                     if ui.checkbox(&mut visible, t.command_line).changed() {
                         requests.write(CommandRequest::new("console toggle"));
                     }
+                    ui.separator();
+                    // A submenu of radio items, one per projection mode: the filled
+                    // one is the mode in use, and picking one queues the command
+                    // that switches to it.
+                    ui.menu_button(t.projection_mode, |ui| {
+                        for mode in ViewProjection::ALL {
+                            let selected = *projection == mode;
+                            if ui.radio(selected, projection_label(t, mode)).clicked() {
+                                requests.write(CommandRequest::new(projection_command(mode)));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
                 ui.menu_button(t.menu_settings, |ui| {
                     if ui.button(t.ui_settings_item).clicked() {
@@ -104,4 +121,50 @@ pub(crate) fn app_bar(
         .input(|input| input.pointer.hover_pos())
         .is_some_and(|pos| bar.contains(pos));
     capture.capture(hovered);
+}
+
+/// The translated label of a projection mode.
+///
+/// The `View ▸ <mode menu>` submenu and the contextual menu of the orientation gizmo
+/// name the modes the same way, so the interface never offers two spellings for one
+/// setting; the command line still spells them `perspective` / `parallel`.
+fn projection_label(t: &Translations, mode: ViewProjection) -> &'static str {
+    match mode {
+        ViewProjection::Perspective => t.projection_perspective,
+        ViewProjection::Parallel => t.projection_parallel,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_projection_submenu_offers_both_modes_with_canonical_commands() {
+        let t = Language::English.translations();
+
+        // One entry per mode, each with its own label...
+        assert_eq!(
+            projection_label(t, ViewProjection::Perspective),
+            "Perspective"
+        );
+        assert_eq!(
+            projection_label(t, ViewProjection::Parallel),
+            "Orthographic"
+        );
+        assert_ne!(
+            projection_label(t, ViewProjection::Perspective),
+            projection_label(t, ViewProjection::Parallel)
+        );
+
+        // ... and picking one sends the line the user could have typed.
+        assert_eq!(
+            projection_command(ViewProjection::Perspective),
+            "view projection perspective"
+        );
+        assert_eq!(
+            projection_command(ViewProjection::Parallel),
+            "view projection parallel"
+        );
+    }
 }

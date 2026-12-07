@@ -73,6 +73,12 @@ cargo add <crate>                                  # add deps; never hand-edit v
 
 ## Gotchas
 
+- **Stale artifacts after restoring a file with `Copy-Item`**: `Copy-Item` stamps the destination with
+  the *source's* timestamp, so a restored file can be older than the last build and Cargo then reuses
+  the artifact it already has - the binary silently lacks the change. Telltale sign: the code is
+  present but the build reports it as `unused` / `dead_code`. Touch the file
+  (`(Get-Item $p).LastWriteTime = Get-Date`) or run `cargo clean -p rFEA` and rebuild. Never judge a
+  change by `cargo run` alone; `cargo check --all-targets` after touching is the reliable gate.
 - Bevy 0.20 / egui 0.36 signatures differ from older training data: when unsure, read the
   crate source in `~/.cargo/registry/src/` instead of guessing.
 - `dev-dynamic-linking` (`Cargo.toml`, **default**) turns on `bevy/dynamic_linking`, so the dev

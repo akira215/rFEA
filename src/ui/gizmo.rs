@@ -17,9 +17,12 @@ use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings};
-use crate::command::CommandRequest;
-use crate::viewport::{OrbitCamera, ViewAxis, ViewTransition};
+use crate::app::settings::{
+    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings,
+};
+use crate::command::{CommandRequest, projection_command};
+use crate::i18n::Language;
+use crate::viewport::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
 use super::app_bar::bar_height;
 use super::console::ConsolePanel;
@@ -48,13 +51,10 @@ const HIT_RADIUS: f32 = 1.25;
 /// Letter height, as a fraction of the disc radius.
 const LETTER_SIZE: f32 = 0.30;
 
-/// Where a coloured spoke starts, as a fraction of the disc radius.
-///
-/// A little away from the centre, so the three spokes do not melt together at the
-/// hub.
-const SPOKE_INNER: f32 = 0.08;
-
 /// Width of a spoke, as a fraction of the disc radius.
+///
+/// The three spokes start exactly at the hub - the way Blender's do - and run to
+/// the near edge of their ball.
 const SPOKE_WIDTH: f32 = 0.030;
 
 /// Width of a spoke whose ball is hovered, as a fraction of the disc radius.
@@ -62,9 +62,6 @@ const SPOKE_HOVER_WIDTH: f32 = 0.042;
 
 /// Minimum stroke width of anything in the gizmo, in egui points.
 const MIN_STROKE: f32 = 1.2;
-
-/// Extra width of the dark underlay that keeps a spoke readable on any background.
-const UNDERLAY: f32 = 1.2;
 
 /// Alpha of the grey disc shown while the pointer is on the gizmo.
 const DISC_ALPHA: u8 = 70;
@@ -117,7 +114,7 @@ impl ViewportGizmo {
 
 /// One drawn element of the gizmo.
 ///
-/// Everything is collected first and sorted by [`Glyph::depth`], so elements
+/// Everything is collected first and sorted with [`paint_order`], so elements
 /// further from the viewer are painted first and the near ones cover them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Glyph {
@@ -151,6 +148,24 @@ impl Glyph {
             Self::Spoke { axis, .. } | Self::Ball { axis, .. } => axis,
         }
     }
+
+    /// Which of two elements at the same depth is painted first.
+    ///
+    /// A spoke always gives way to its own ball, so the line can never show inside
+    /// the circle.
+    fn layer(self) -> u8 {
+        match self {
+            Self::Spoke { .. } => 0,
+            Self::Ball { .. } => 1,
+        }
+    }
+}
+
+/// Painter's order: farthest first, and a spoke under the ball it points at.
+fn paint_order(a: &Glyph, b: &Glyph) -> core::cmp::Ordering {
+    a.depth()
+        .total_cmp(&b.depth())
+        .then_with(|| a.layer().cmp(&b.layer()))
 }
 
 /// Screen offset of an axis end from the gizmo centre, in points, with its depth.
@@ -164,6 +179,22 @@ fn project(camera: &OrbitCamera, axis: ViewAxis, radius: f32) -> (egui::Vec2, f3
     let direction = axis.direction();
     let offset = egui::vec2(direction.dot(right), -direction.dot(up)) * (BALL_DISTANCE * radius);
     (offset, -direction.dot(forward))
+}
+
+/// Screen offset from the hub where the spoke of `axis` stops.
+///
+/// It ends exactly on the near edge of the ball - one ball radius short of the
+/// ball centre, measured along the axis - so the coloured line never reaches inside
+/// the circle. The spoke itself always starts at the hub. An axis pointing straight
+/// at the viewer collapses onto the hub, so its spoke disappears with it.
+fn spoke_end(camera: &OrbitCamera, axis: ViewAxis, radius: f32) -> egui::Vec2 {
+    let (offset, _) = project(camera, axis, radius);
+    let length = offset.length();
+    if length <= f32::EPSILON {
+        return egui::Vec2::ZERO;
+    }
+    let end = (length - BALL_RADIUS * radius).max(0.0);
+    offset * (end / length)
 }
 
 /// The nine elements of the gizmo: six balls and the three positive spokes.
@@ -319,7 +350,7 @@ fn paint(
 
     // Farthest first, so the near elements cover the far ones.
     let mut list = glyphs(camera);
-    list.sort_by(|a, b| a.depth().total_cmp(&b.depth()));
+    list.sort_by(paint_order);
 
     for glyph in list {
         let axis = glyph.axis();
@@ -331,6 +362,9 @@ fn paint(
 }
 
 /// Paints the coloured line that ties a positive ball to the hub.
+///
+/// One plain stroke, starting at the hub and stopping on the near edge of the
+/// ball, with no dark underlay: the Blender look.
 fn paint_spoke(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -339,12 +373,7 @@ fn paint_spoke(
     axis: ViewAxis,
     hovered: Option<ViewAxis>,
 ) {
-    let (offset, _) = project(camera, axis, radius);
-    // `offset` already reaches the ball; the spoke starts a little away from the
-    // hub and ends under the ball.
-    let start = center + offset * (SPOKE_INNER / BALL_DISTANCE);
-    let end = center + offset;
-
+    let end = center + spoke_end(camera, axis, radius);
     let active = hovered == Some(axis);
     let width = if active {
         SPOKE_HOVER_WIDTH
@@ -355,12 +384,7 @@ fn paint_spoke(
     let color = axis_color(axis);
     let color = if active { brighten(color) } else { color };
 
-    // A dark underlay keeps the spoke readable on a light background too.
-    painter.line_segment(
-        [start, end],
-        egui::Stroke::new(width + UNDERLAY, egui::Color32::from_black_alpha(120)),
-    );
-    painter.line_segment([start, end], egui::Stroke::new(width, color));
+    painter.line_segment([center, end], egui::Stroke::new(width, color));
 }
 
 /// Paints one end ball: labelled and filled on the positive side, hollow on the
@@ -382,12 +406,8 @@ fn paint_ball(
 
     if axis.is_positive() {
         let fill = if active { brighten(color) } else { color };
+        // A plain filled circle, no rim: Blender's balls have no outline.
         painter.circle_filled(position, ball_radius, fill);
-        painter.circle_stroke(
-            position,
-            ball_radius,
-            egui::Stroke::new(MIN_STROKE * 0.8, egui::Color32::from_black_alpha(110)),
-        );
         // The letter is dark at rest and turns white when the ball lights up.
         let text = if active {
             egui::Color32::WHITE
@@ -437,8 +457,11 @@ pub(crate) fn orientation_gizmo(
     mut contexts: EguiContexts,
     settings: Res<GizmoSettings>,
     fonts: Res<FontSettings>,
+    menu: Res<MenuSettings>,
     layout: Res<ConsoleLayout>,
     panel: Res<ConsolePanel>,
+    language: Res<Language>,
+    projection: Res<ViewProjection>,
     mut gizmo: ResMut<ViewportGizmo>,
     mut transition: ResMut<ViewTransition>,
     mut cameras: Query<&mut OrbitCamera>,
@@ -449,6 +472,7 @@ pub(crate) fn orientation_gizmo(
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    let t = language.translations();
 
     // The gizmo lives in the free part of the 3D view, and never grows past it.
     let area = view_area(ctx.viewport_rect(), *fonts, *layout, panel.rect());
@@ -474,6 +498,11 @@ pub(crate) fn orientation_gizmo(
     };
 
     let mut hovered: Option<ViewAxis> = None;
+    // Filled by the contextual menu; sent once the egui pass is over.
+    let mut menu_command: Option<String> = None;
+    // Whether the menu was already open when this frame started, so a click that
+    // only dismisses it does not also snap the view.
+    let mut menu_was_open = false;
     let response = egui::Area::new(GIZMO_ID.into())
         // The same layer as the console panel, so a modal always covers the gizmo.
         .order(egui::Order::Background)
@@ -495,6 +524,42 @@ pub(crate) fn orientation_gizmo(
                 response.hovered() || response.dragged(),
             );
 
+            menu_was_open = response.context_menu_opened();
+            // Only touch the popup when it is (or should be) open: a popup left on the
+            // ui makes egui ask for repaints, which would stop the app from sleeping
+            // while nothing happens.
+            if menu_was_open || response.secondary_clicked() {
+                // egui draws a popup from the *global* style, so the appearance is
+                // swapped in for the duration of the popup and restored right after:
+                // the menu gets the user's colour, transparency and font size, and no
+                // other egui surface ever sees them.
+                let ctx = ui.ctx();
+                let previous = ctx.global_style();
+                let theme = ctx.theme();
+                let styled = context_menu_style(&previous, *menu);
+                ctx.set_style_of(theme, styled);
+
+                // The first item is the projection toggle; its label names the mode
+                // the click would switch to, and the line it sends is the command the
+                // user could have typed.
+                let (next, label) = match *projection {
+                    ViewProjection::Perspective => {
+                        (ViewProjection::Parallel, t.projection_parallel)
+                    }
+                    ViewProjection::Parallel => {
+                        (ViewProjection::Perspective, t.projection_perspective)
+                    }
+                };
+                let _ = response.context_menu(|ui| {
+                    if ui.button(label).clicked() {
+                        menu_command = Some(projection_command(next));
+                        ui.close();
+                    }
+                });
+
+                ctx.set_style_of(theme, previous);
+            }
+
             let cursor = if response.dragged() {
                 egui::CursorIcon::Grabbing
             } else {
@@ -503,6 +568,10 @@ pub(crate) fn orientation_gizmo(
             response.on_hover_cursor(cursor)
         })
         .inner;
+
+    if let Some(command) = menu_command {
+        requests.write(CommandRequest::new(command));
+    }
 
     if gizmo.set_hovered(hovered) {
         redraw.write(RequestRedraw);
@@ -517,15 +586,61 @@ pub(crate) fn orientation_gizmo(
             transition.cancel();
             redraw.write(RequestRedraw);
         }
-    } else if response.clicked_by(egui::PointerButton::Primary) {
-        // A click (no drag) snaps the view; the widget only queues the command.
+    } else if !menu_was_open && response.clicked_by(egui::PointerButton::Primary) {
+        // A click (no drag) snaps the view; the widget only queues the command. A
+        // click that only dismisses the menu must not also snap the view.
         if let Some(axis) = hovered {
             requests.write(CommandRequest::new(axis_command(axis)));
         }
     }
 
-    // The viewport camera must not also act on a pointer that sits on the gizmo.
-    capture.capture(response.hovered() || response.dragged());
+    // The viewport camera must not also act on a pointer that sits on the gizmo,
+    // nor on one that is using the menu the gizmo opened.
+    let menu_open = response.context_menu_opened();
+    capture.capture(menu_open || response.hovered() || response.dragged());
+}
+
+/// The style a contextual menu is drawn with, derived from `base`.
+///
+/// egui builds a popup's frame and its widgets from the **global** style, which a
+/// widget's own style cannot reach, so the caller swaps this in for the duration
+/// of the popup instead of styling the area that owns the response.
+fn context_menu_style(base: &egui::Style, menu: MenuSettings) -> egui::Style {
+    let mut style = base.clone();
+    let background = menu.background;
+
+    // The frame: the user's colour at the user's transparency, without a rim.
+    style.visuals.window_fill = menu.fill();
+    style.visuals.window_stroke = egui::Stroke::NONE;
+
+    // Flat items - the frame is the menu, not the buttons - with a faint hover
+    // overlay that reads on any background colour.
+    style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.hovered.weak_bg_fill = hover_overlay(background);
+
+    // The text: the menu's own colour and size.
+    style.override_font_id = Some(egui::FontId::proportional(menu.font_size()));
+    style.visuals.override_text_color = Some(menu.text);
+
+    style
+}
+
+/// A faint hover overlay that stays visible on `background`.
+fn hover_overlay(background: egui::Color32) -> egui::Color32 {
+    if luma(background) > 140.0 {
+        egui::Color32::from_black_alpha(28)
+    } else {
+        egui::Color32::from_white_alpha(28)
+    }
+}
+
+/// Rec. 601 luma of `color`, in `0 … 255`.
+fn luma(color: egui::Color32) -> f32 {
+    0.299 * f32::from(color.r()) + 0.587 * f32::from(color.g()) + 0.114 * f32::from(color.b())
 }
 
 #[cfg(test)]
@@ -566,7 +681,7 @@ mod tests {
         // Looking straight down, `-Z` sits behind the `+Z` ball.
         let top = OrbitCamera::default_pose().with_view_axis(ViewAxis::PosZ);
         let mut list = glyphs(&top);
-        list.sort_by(|a, b| a.depth().total_cmp(&b.depth()));
+        list.sort_by(paint_order);
 
         let position = |axis: ViewAxis| {
             list.iter()
@@ -577,6 +692,58 @@ mod tests {
             position(ViewAxis::NegZ) < position(ViewAxis::PosZ),
             "the far ball must be painted first"
         );
+    }
+
+    #[test]
+    fn a_spoke_starts_at_the_hub_and_stops_before_its_ball() {
+        let orbit = camera();
+        let radius = 48.0;
+
+        for axis in [ViewAxis::PosX, ViewAxis::PosY, ViewAxis::PosZ] {
+            let (ball, _) = project(&orbit, axis, radius);
+            let end = spoke_end(&orbit, axis, radius);
+
+            // The line points at the ball: same direction, shorter.
+            assert!(end.length() > 0.0);
+            assert!(
+                (end.x * ball.y - end.y * ball.x).abs() < 1e-4,
+                "the {axis:?} spoke left its axis"
+            );
+            assert!(end.length() < ball.length());
+
+            // It stops on the near edge: one ball radius short of the centre.
+            let expected = ball.length() - BALL_RADIUS * radius;
+            assert!(
+                (end.length() - expected).abs() < 1e-3,
+                "the {axis:?} spoke ends {} points out, expected {expected}",
+                end.length()
+            );
+        }
+    }
+
+    #[test]
+    fn a_spoke_is_painted_under_its_own_ball() {
+        let mut list = glyphs(&camera());
+        list.sort_by(paint_order);
+
+        for axis in [ViewAxis::PosX, ViewAxis::PosY, ViewAxis::PosZ] {
+            let spoke = list
+                .iter()
+                .position(
+                    |glyph| matches!(glyph, Glyph::Spoke { axis: other, .. } if *other == axis),
+                )
+                .expect("the positive axis has a spoke");
+            let ball = list
+                .iter()
+                .position(
+                    |glyph| matches!(glyph, Glyph::Ball { axis: other, .. } if *other == axis),
+                )
+                .expect("every axis has a ball");
+            assert!(
+                spoke < ball,
+                "the {axis:?} spoke must be painted before its ball"
+            );
+        }
     }
 
     #[test]
@@ -741,5 +908,168 @@ mod tests {
         );
         assert!((left.min.x - 200.0).abs() < f32::EPSILON);
         assert!((left.max.y - 600.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn the_gizmo_paints_only_coloured_spokes_and_no_rims() {
+        // A headless paint pass: what the painter records is what the user sees.
+        let ctx = egui::Context::default();
+        let orbit = camera();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::Vec2::splat(200.0));
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(ui, rect, &orbit, None, false);
+        });
+
+        let mut segments = Vec::new();
+        let mut circles = Vec::new();
+        let mut letters = 0;
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    segments.push((points[0], points[1], *stroke));
+                }
+                egui::Shape::Circle(circle) => circles.push(*circle),
+                egui::Shape::Text(_) => letters += 1,
+                _ => {}
+            }
+        }
+        output.textures_delta.clear();
+
+        // One plain stroke per positive axis - no dark underlay - and every one of
+        // them starts exactly at the hub.
+        assert_eq!(
+            segments.len(),
+            3,
+            "one stroke per positive axis, nothing else"
+        );
+        for (start, _, stroke) in &segments {
+            assert!(
+                (*start - rect.center()).length() < 0.01,
+                "a spoke does not start at the hub"
+            );
+            assert!(stroke.width > 0.0);
+        }
+        for axis in [ViewAxis::PosX, ViewAxis::PosY, ViewAxis::PosZ] {
+            assert!(
+                segments
+                    .iter()
+                    .any(|(_, _, stroke)| stroke.color == axis_color(axis)),
+                "the {axis:?} spoke is missing"
+            );
+        }
+
+        // Six balls: the three positive ones are plain filled circles without a
+        // rim, the three hollow ones keep their coloured ring.
+        let filled = circles
+            .iter()
+            .filter(|circle| circle.fill != egui::Color32::TRANSPARENT)
+            .count();
+        assert_eq!(filled, 6, "one filled circle per ball");
+        let rimmed = circles
+            .iter()
+            .filter(|circle| circle.stroke != egui::Stroke::NONE)
+            .count();
+        assert_eq!(rimmed, 3, "only the hollow balls may have a ring");
+        for circle in &circles {
+            if circle.stroke != egui::Stroke::NONE {
+                assert!(
+                    [ViewAxis::NegX, ViewAxis::NegY, ViewAxis::NegZ]
+                        .iter()
+                        .any(|axis| circle.stroke.color == axis_color(*axis)),
+                    "a ball rim is not an axis colour"
+                );
+            }
+        }
+
+        // Three letters, one per labelled ball.
+        assert_eq!(letters, 3);
+    }
+
+    #[test]
+    fn the_context_menu_style_follows_the_menu_settings() {
+        let base = egui::Style::default();
+        let menu = MenuSettings {
+            background: egui::Color32::from_rgb(0x10, 0x20, 0x30),
+            opacity: 0.5,
+            text: egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
+            font_size: 22.0,
+        };
+
+        let style = context_menu_style(&base, menu);
+
+        // The frame: the chosen colour at the chosen transparency, without a rim.
+        assert_eq!(style.visuals.window_fill, menu.fill());
+        assert_eq!(style.visuals.window_fill.a(), 128);
+        assert_eq!(style.visuals.window_stroke, egui::Stroke::NONE);
+        // The items: the chosen text colour and size.
+        assert_eq!(style.visuals.override_text_color, Some(menu.text));
+        assert_eq!(
+            style.override_font_id.as_ref().map(|font| font.size),
+            Some(22.0)
+        );
+        // A dark background gets a light hover overlay, a light one a dark overlay.
+        assert_eq!(
+            style.visuals.widgets.hovered.weak_bg_fill,
+            egui::Color32::from_white_alpha(28)
+        );
+        let light = context_menu_style(
+            &base,
+            MenuSettings {
+                background: egui::Color32::WHITE,
+                ..menu
+            },
+        );
+        assert_eq!(
+            light.visuals.widgets.hovered.weak_bg_fill,
+            egui::Color32::from_black_alpha(28)
+        );
+
+        // The base style is untouched, so restoring it is a no-op.
+        assert_eq!(
+            base.visuals.window_fill,
+            egui::Style::default().visuals.window_fill
+        );
+        assert!(base.override_font_id.is_none());
+        assert!(base.visuals.override_text_color.is_none());
+    }
+
+    #[test]
+    fn the_popup_frame_takes_the_swapped_global_style() {
+        // A real context: the popup builds its frame from `Context::global_style()`,
+        // so that is what the gizmo swaps for the duration of the menu.
+        let ctx = egui::Context::default();
+        let menu = MenuSettings {
+            background: egui::Color32::from_rgb(0x40, 0x10, 0x10),
+            opacity: 0.4,
+            text: egui::Color32::from_rgb(0xC0, 0xD0, 0xE0),
+            font_size: 20.0,
+        };
+        let original = ctx.global_style();
+        let theme = ctx.theme();
+
+        ctx.set_style_of(theme, context_menu_style(&original, menu));
+        let current = ctx.global_style();
+        // What `Popup::show` does with the style it finds.
+        let frame = egui::Frame::popup(&current);
+        assert_eq!(frame.fill, menu.fill(), "the menu frame ignores the colour");
+        assert_eq!(frame.fill.a(), 102, "opacity 0.4 is not applied");
+        assert_eq!(
+            current.visuals.override_text_color,
+            Some(menu.text),
+            "the menu text ignores the chosen colour"
+        );
+        assert_eq!(
+            current.override_font_id.as_ref().map(|font| font.size),
+            Some(20.0),
+            "the menu text ignores the chosen size"
+        );
+
+        // Restoring puts the application's own style back.
+        ctx.set_style_of(theme, original);
+        assert_eq!(
+            ctx.global_style().visuals.window_fill,
+            egui::Style::default().visuals.window_fill
+        );
     }
 }

@@ -6,7 +6,7 @@ use bevy::prelude::*;
 
 use super::{CommandError, Effect};
 use crate::app::settings::{
-    ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle,
+    ConsoleLayout, FontSettings, GizmoSettings, GuiColors, MenuSettings, NavigationStyle,
 };
 use crate::i18n::Language;
 use crate::viewport::ViewProjection;
@@ -46,6 +46,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) navigation: NavigationStyle,
     /// Corner and size of the orientation gizmo currently applied.
     pub(crate) gizmo: GizmoSettings,
+    /// Background colour and opacity of the contextual menus.
+    pub(crate) menu: MenuSettings,
     /// Projection of the 3D view currently applied.
     pub(crate) projection: ViewProjection,
     /// Where the settings file lives, `None` when nothing can be persisted.

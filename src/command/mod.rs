@@ -24,7 +24,8 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
 use crate::app::settings::{
-    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle,
+    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GuiColors, MenuSettings,
+    NavigationStyle,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
@@ -190,6 +191,8 @@ pub(crate) enum Effect {
     Navigation(NavigationStyle),
     /// Replace the corner and size of the orientation gizmo.
     Gizmo(GizmoSettings),
+    /// Replace the background colour and opacity of the contextual menus.
+    Menu(MenuSettings),
     /// Replace the projection of the 3D view.
     Projection(ViewProjection),
     /// Glide the camera onto an axis.
@@ -292,6 +295,24 @@ pub(crate) fn font_commands(fonts: FontSettings) -> [String; 2] {
     ]
 }
 
+/// The commands that would restore the contextual menu appearance.
+///
+/// Like [`font_commands`], these are the lines the console prints and the lines the
+/// `Context menu` tab sends on `OK`, so the log always contains the exact commands
+/// that reproduce the background, the text colour and the text size.
+pub(crate) fn menu_commands(menu: MenuSettings) -> [String; 3] {
+    let menu = menu.clamped();
+    [
+        format!(
+            "menu background {} {}",
+            crate::app::settings::format_hex(menu.background),
+            menu.opacity()
+        ),
+        format!("menu text {}", crate::app::settings::format_hex(menu.text)),
+        format!("menu font size {}", menu.font_size()),
+    ]
+}
+
 /// The command that selects `language`.
 ///
 /// Like [`font_commands`], this is the line the console prints and the line the
@@ -345,6 +366,8 @@ pub(crate) struct CommandTargets<'w> {
     navigation: ResMut<'w, NavigationStyle>,
     /// Corner and size of the orientation gizmo.
     gizmo: ResMut<'w, GizmoSettings>,
+    /// Background colour and opacity of the contextual menus.
+    menu: ResMut<'w, MenuSettings>,
     /// Projection of the 3D view.
     projection: ResMut<'w, ViewProjection>,
     /// Where the console sits and how thick it is.
@@ -386,6 +409,7 @@ pub(crate) fn dispatch_commands(
             language: *targets.language,
             navigation: *targets.navigation,
             gizmo: *targets.gizmo,
+            menu: *targets.menu,
             projection: *targets.projection,
             config_path: targets.store.path(),
             registry: &registry,
@@ -399,6 +423,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Language(next) => *targets.language = next,
                 Effect::Navigation(next) => *targets.navigation = next,
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
+                Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
                     aligns.write(AlignCamera(axis));
@@ -417,6 +442,7 @@ pub(crate) fn dispatch_commands(
                     *targets.language,
                     *targets.navigation,
                     *targets.gizmo,
+                    *targets.menu,
                 ),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
@@ -514,6 +540,7 @@ mod tests {
             language: Language::default(),
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
+            menu: MenuSettings::default(),
             projection: ViewProjection::default(),
             config_path: None,
             registry,
@@ -655,6 +682,49 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::Fonts(applied)] if applied.menu() == 18.0));
         let (_, effects) = run_line(&registry, &console, &context(&registry));
         assert!(matches!(effects.as_slice(), [Effect::Fonts(applied)] if applied.console() == 9.0));
+    }
+
+    #[test]
+    fn menu_commands_reproduce_the_current_appearance() {
+        assert_eq!(
+            menu_commands(MenuSettings::default()),
+            [
+                "menu background #1B1B1F 0.85",
+                "menu text #EBEBEB",
+                "menu font size 13"
+            ]
+        );
+
+        // Out-of-range values are echoed clamped, like `font` does.
+        let clamped = MenuSettings {
+            background: bevy_egui::egui::Color32::from_rgb(0x10, 0x20, 0x30),
+            text: bevy_egui::egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
+            opacity: 0.0,
+            font_size: 99.0,
+        };
+        assert_eq!(
+            menu_commands(clamped),
+            [
+                "menu background #102030 0.2",
+                "menu text #F0E0D0",
+                "menu font size 32"
+            ]
+        );
+
+        // ... and running the lines again applies the same appearance.
+        let registry = CommandRegistry::default();
+        for line in menu_commands(MenuSettings {
+            background: bevy_egui::egui::Color32::from_rgb(1, 2, 3),
+            text: bevy_egui::egui::Color32::from_rgb(4, 5, 6),
+            opacity: 0.5,
+            font_size: 18.0,
+        }) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Menu(_)]),
+                "`{line}` did not set the menu appearance"
+            );
+        }
     }
 
     #[test]

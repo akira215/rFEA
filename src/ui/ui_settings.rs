@@ -1,17 +1,18 @@
 //! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language`,
-//! `View control` and `Gizmo` tabs.
+//! `View control`, `Gizmo` and `Context menu` tabs.
 //!
 //! Edits are previewed live: the drafts are copied into [`GuiColors`],
-//! [`FontSettings`], [`Language`], [`NavigationStyle`] and [`GizmoSettings`] on
-//! every change, so the viewport background, the frame clear color, the console,
-//! the size of the menu text, the language, the mouse bindings of the 3D view and
-//! the corner and size of the orientation gizmo follow the controls while the
-//! dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts back the
-//! values that were applied when the dialog opened.
+//! [`FontSettings`], [`Language`], [`NavigationStyle`], [`GizmoSettings`] and
+//! [`MenuSettings`] on every change, so the viewport background, the frame clear
+//! color, the console, the size of the menu text, the language, the mouse bindings
+//! of the 3D view, the corner and size of the orientation gizmo and the appearance
+//! of the contextual menus follow the controls while the dialog is open. Cancel -
+//! or `Esc`, or a click on the backdrop - puts back the values that were applied
+//! when the dialog opened.
 //!
 //! `OK` does not write anything itself: it sends the accepted colors, font sizes,
-//! language, navigation style and gizmo placement to the command bus, so the
-//! console log contains the exact lines that reproduce them.
+//! language, navigation style, gizmo placement and context menu appearance to the
+//! command bus, so the console log contains the exact lines that reproduce them.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -20,18 +21,20 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
     BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN,
-    GizmoCorner, GizmoSettings, GradientDirection, GuiColors, NavigationStyle,
+    GizmoCorner, GizmoSettings, GradientDirection, GuiColors, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
+    MenuSettings, NavigationStyle,
 };
 use crate::command::{
-    CommandRequest, color_commands, font_commands, gizmo_commands, language_command,
+    CommandRequest, color_commands, font_commands, gizmo_commands, language_command, menu_commands,
     navigation_command,
 };
 use crate::i18n::{Language, Translations};
 
 /// Width of the dialog contents in egui points.
 ///
-/// Wide enough for the four-column navigation table of the `View control` tab.
-const DIALOG_WIDTH: f32 = 460.0;
+/// Wide enough for the four-column navigation table of the `View control` tab and
+/// for the six tab labels on one row.
+const DIALOG_WIDTH: f32 = 520.0;
 
 /// Id of the modal, used by egui to key the dialog area.
 const MODAL_ID: &str = "rfea_ui_settings_modal";
@@ -65,6 +68,8 @@ enum SettingsTab {
     ViewControl,
     /// Corner and size of the orientation gizmo.
     Gizmo,
+    /// Background colour and opacity of the contextual menus.
+    ContextMenu,
 }
 
 /// Open state plus the pending edit of the UI settings dialog.
@@ -94,10 +99,16 @@ pub(crate) struct UiSettingsDialog {
     draft_gizmo: GizmoSettings,
     /// Gizmo placement as applied when the dialog opened, restored on cancel.
     applied_gizmo: GizmoSettings,
+    /// Contextual menu appearance being edited, previewed into [`MenuSettings`].
+    draft_menu: MenuSettings,
+    /// Contextual menu appearance as applied when the dialog opened, restored on
+    /// cancel.
+    applied_menu: MenuSettings,
 }
 
 impl UiSettingsDialog {
     /// Opens the dialog on a copy of the currently applied settings.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         &mut self,
         colors: GuiColors,
@@ -105,6 +116,7 @@ impl UiSettingsDialog {
         language: Language,
         navigation: NavigationStyle,
         gizmo: GizmoSettings,
+        menu: MenuSettings,
     ) {
         self.open = true;
         self.draft = colors;
@@ -117,6 +129,8 @@ impl UiSettingsDialog {
         self.applied_navigation = navigation;
         self.draft_gizmo = gizmo;
         self.applied_gizmo = gizmo;
+        self.draft_menu = menu;
+        self.applied_menu = menu;
     }
 
     /// Closes the dialog and keeps the edited values.
@@ -125,6 +139,7 @@ impl UiSettingsDialog {
     }
 
     /// Closes the dialog and puts the values back to what they were on open.
+    #[allow(clippy::too_many_arguments)]
     fn cancel(
         &mut self,
         colors: &mut GuiColors,
@@ -132,12 +147,14 @@ impl UiSettingsDialog {
         language: &mut Language,
         navigation: &mut NavigationStyle,
         gizmo: &mut GizmoSettings,
+        menu: &mut MenuSettings,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
         *language = self.applied_language;
         *navigation = self.applied_navigation;
         *gizmo = self.applied_gizmo;
+        *menu = self.applied_menu;
         self.open = false;
     }
 }
@@ -152,6 +169,7 @@ pub(crate) fn ui_settings_dialog(
     mut language: ResMut<Language>,
     mut navigation: ResMut<NavigationStyle>,
     mut gizmo: ResMut<GizmoSettings>,
+    mut menu: ResMut<MenuSettings>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -185,6 +203,11 @@ pub(crate) fn ui_settings_dialog(
                 t.tab_view_control,
             );
             ui.selectable_value(&mut dialog.tab, SettingsTab::Gizmo, t.tab_gizmo);
+            ui.selectable_value(
+                &mut dialog.tab,
+                SettingsTab::ContextMenu,
+                t.tab_context_menu,
+            );
         });
         ui.separator();
 
@@ -198,6 +221,7 @@ pub(crate) fn ui_settings_dialog(
                 view_control_tab(ui, &mut dialog.draft_navigation, t);
             }
             SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
+            SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
         }
 
         ui.separator();
@@ -220,6 +244,7 @@ pub(crate) fn ui_settings_dialog(
             SettingsTab::Language => dialog.draft_language = Language::default(),
             SettingsTab::ViewControl => dialog.draft_navigation = NavigationStyle::default(),
             SettingsTab::Gizmo => dialog.draft_gizmo = GizmoSettings::default(),
+            SettingsTab::ContextMenu => dialog.draft_menu = MenuSettings::default(),
         }
     }
     // `Esc` and a click on the backdrop both close the modal.
@@ -252,6 +277,12 @@ pub(crate) fn ui_settings_dialog(
         *gizmo = dialog.draft_gizmo.clamped();
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_menu != *menu {
+        // The next contextual menu the user opens uses the new appearance, so the
+        // preview in this dialog is the truth; `Cancel` puts the old one back.
+        *menu = dialog.draft_menu.clamped();
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -269,6 +300,9 @@ pub(crate) fn ui_settings_dialog(
         for command in gizmo_commands(dialog.draft_gizmo) {
             requests.write(CommandRequest::new(command));
         }
+        for command in menu_commands(dialog.draft_menu) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
         dialog.cancel(
@@ -277,6 +311,7 @@ pub(crate) fn ui_settings_dialog(
             &mut language,
             &mut navigation,
             &mut gizmo,
+            &mut menu,
         );
         redraw.write(RequestRedraw);
     }
@@ -344,6 +379,7 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
 ///
 /// The two sizes are edited by two sliders over the same range; they are
 /// independent settings, so each one previews only its own part of the interface.
+/// The contextual menu's text size belongs to the `Context menu` tab.
 fn fonts_tab(ui: &mut egui::Ui, fonts: &mut FontSettings, t: &Translations) {
     ui.label(t.fonts_description);
     ui.horizontal(|ui| {
@@ -561,6 +597,90 @@ fn paint_gizmo_preview(ui: &egui::Ui, rect: egui::Rect, gizmo: GizmoSettings) {
     );
 }
 
+/// Draws the `Context menu` tab: the background picker, the opacity slider and a
+/// live preview of a menu item over a checkerboard.
+fn context_menu_tab(ui: &mut egui::Ui, menu: &mut MenuSettings, t: &Translations) {
+    ui.label(t.context_menu_description);
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_background);
+        color_edit_button_srgba(ui, &mut menu.background, Alpha::Opaque);
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.label_menu_opacity);
+        ui.add(
+            egui::Slider::new(&mut menu.opacity, MENU_OPACITY_MIN..=MENU_OPACITY_MAX)
+                .step_by(0.05)
+                .fixed_decimals(2),
+        );
+    });
+
+    ui.separator();
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_text);
+        color_edit_button_srgba(ui, &mut menu.text, Alpha::Opaque);
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.label_context_font_size);
+        ui.add(
+            egui::Slider::new(&mut menu.font_size, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+                .suffix(" pt")
+                .step_by(1.0),
+        );
+    });
+
+    ui.separator();
+
+    ui.label(t.label_preview);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 56.0), egui::Sense::hover());
+    paint_context_menu_preview(ui, rect, *menu, t.projection_parallel);
+}
+
+/// Paints a sample menu item over a checkerboard, so the transparency is visible.
+fn paint_context_menu_preview(ui: &egui::Ui, rect: egui::Rect, menu: MenuSettings, sample: &str) {
+    let painter = ui.painter();
+    let cell = 8.0;
+
+    // The checkerboard comes first: an opaque preview would hide the very setting
+    // the slider edits.
+    let columns = (rect.width() / cell).ceil() as usize;
+    let rows = (rect.height() / cell).ceil() as usize;
+    for row in 0..rows {
+        for column in 0..columns {
+            let min = rect.min + egui::vec2(column as f32 * cell, row as f32 * cell);
+            let max = egui::pos2(
+                (min.x + cell).min(rect.max.x),
+                (min.y + cell).min(rect.max.y),
+            );
+            let shade = if (row + column) % 2 == 0 { 96 } else { 64 };
+            painter.rect_filled(
+                egui::Rect::from_min_max(min, max),
+                0.0,
+                egui::Color32::from_gray(shade),
+            );
+        }
+    }
+
+    painter.rect_filled(rect, 4.0, menu.fill());
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+        egui::StrokeKind::Inside,
+    );
+    // The sample uses the menu's own colour and size, so the preview is the truth
+    // about both settings.
+    painter.text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        sample,
+        egui::FontId::proportional(menu.font_size()),
+        menu.text,
+    );
+}
+
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
 fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
     let rect = response.rect;
@@ -622,6 +742,16 @@ mod tests {
         }
     }
 
+    /// A contextual menu appearance that differs from the default.
+    fn sample_menu() -> MenuSettings {
+        MenuSettings {
+            background: egui::Color32::from_rgb(0x20, 0x22, 0x28),
+            opacity: 0.5,
+            text: egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
+            font_size: 17.0,
+        }
+    }
+
     #[test]
     fn open_starts_from_the_applied_values() {
         let mut dialog = UiSettingsDialog::default();
@@ -630,8 +760,9 @@ mod tests {
         let language = sample_language();
         let navigation = sample_navigation();
         let gizmo = sample_gizmo();
+        let menu = sample_menu();
 
-        dialog.open(colors, fonts, language, navigation, gizmo);
+        dialog.open(colors, fonts, language, navigation, gizmo, menu);
 
         assert!(dialog.open);
         assert_eq!(dialog.draft, colors);
@@ -644,6 +775,8 @@ mod tests {
         assert_eq!(dialog.applied_navigation, navigation);
         assert_eq!(dialog.draft_gizmo, gizmo);
         assert_eq!(dialog.applied_gizmo, gizmo);
+        assert_eq!(dialog.draft_menu, menu);
+        assert_eq!(dialog.applied_menu, menu);
         // The dialog opens on the first tab.
         assert_eq!(dialog.tab, SettingsTab::Colors);
     }
@@ -656,18 +789,21 @@ mod tests {
         let mut language = Language::default();
         let mut navigation = NavigationStyle::default();
         let mut gizmo = GizmoSettings::default();
-        dialog.open(colors, fonts, language, navigation, gizmo);
+        let mut menu = MenuSettings::default();
+        dialog.open(colors, fonts, language, navigation, gizmo, menu);
 
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
         dialog.draft_language = sample_language();
         dialog.draft_navigation = sample_navigation();
         dialog.draft_gizmo = sample_gizmo();
+        dialog.draft_menu = sample_menu();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
         gizmo = dialog.draft_gizmo;
+        menu = dialog.draft_menu;
         dialog.accept();
 
         assert!(!dialog.open);
@@ -676,6 +812,7 @@ mod tests {
         assert_eq!(language, sample_language());
         assert_eq!(navigation, sample_navigation());
         assert_eq!(gizmo, sample_gizmo());
+        assert_eq!(menu, sample_menu());
     }
 
     #[test]
@@ -685,13 +822,15 @@ mod tests {
         let original_language = Language::default();
         let original_navigation = NavigationStyle::default();
         let original_gizmo = GizmoSettings::default();
+        let original_menu = MenuSettings::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
         let mut language = original_language;
         let mut navigation = original_navigation;
         let mut gizmo = original_gizmo;
-        dialog.open(colors, fonts, language, navigation, gizmo);
+        let mut menu = original_menu;
+        dialog.open(colors, fonts, language, navigation, gizmo, menu);
 
         // Simulate a live preview of edits that the user then abandons.
         dialog.draft = sample_colors();
@@ -699,17 +838,20 @@ mod tests {
         dialog.draft_language = sample_language();
         dialog.draft_navigation = sample_navigation();
         dialog.draft_gizmo = sample_gizmo();
+        dialog.draft_menu = sample_menu();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
         gizmo = dialog.draft_gizmo;
+        menu = dialog.draft_menu;
         dialog.cancel(
             &mut colors,
             &mut fonts,
             &mut language,
             &mut navigation,
             &mut gizmo,
+            &mut menu,
         );
 
         assert!(!dialog.open);
@@ -718,6 +860,7 @@ mod tests {
         assert_eq!(language, original_language);
         assert_eq!(navigation, original_navigation);
         assert_eq!(gizmo, original_gizmo);
+        assert_eq!(menu, original_menu);
     }
 
     #[test]
@@ -729,6 +872,7 @@ mod tests {
             Language::default(),
             NavigationStyle::Blender,
             GizmoSettings::default(),
+            MenuSettings::default(),
         );
         dialog.tab = SettingsTab::ViewControl;
 
@@ -741,6 +885,7 @@ mod tests {
             Language::default(),
             NavigationStyle::Blender,
             GizmoSettings::default(),
+            MenuSettings::default(),
         );
         assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
         assert_eq!(dialog.tab, SettingsTab::ViewControl);
@@ -755,6 +900,7 @@ mod tests {
             Language::default(),
             NavigationStyle::default(),
             GizmoSettings::default(),
+            MenuSettings::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -765,6 +911,7 @@ mod tests {
             Language::default(),
             NavigationStyle::default(),
             GizmoSettings::default(),
+            MenuSettings::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
     }
@@ -840,6 +987,31 @@ mod tests {
     fn the_corner_picker_covers_every_edge_combination() {
         for corner in GizmoCorner::ALL {
             assert_eq!(corner_at(corner.is_left(), corner.is_top()), corner);
+        }
+    }
+
+    #[test]
+    fn the_context_menu_tab_lays_out_and_keeps_its_draft() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        for opacity in [MENU_OPACITY_MIN, 0.5, MENU_OPACITY_MAX] {
+            let mut menu = MenuSettings {
+                background: egui::Color32::from_rgb(0x10, 0x20, 0x30),
+                opacity,
+                ..MenuSettings::default()
+            };
+            let shown = menu;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                context_menu_tab(ui, &mut menu, t);
+            });
+
+            // The checkerboard, the translucent fill, the outline and the sample
+            // text all reach the painter.
+            assert!(output.shapes.len() > 10, "opacity {opacity} drew little");
+            output.textures_delta.clear();
+            // Laying the tab out never changes the values it shows.
+            assert_eq!(menu, shown);
         }
     }
 }

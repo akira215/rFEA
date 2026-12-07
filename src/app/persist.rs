@@ -53,7 +53,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandLog, LogKind, LogLine};
 
-use super::settings::{ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle};
+use super::settings::{
+    ConsoleLayout, FontSettings, GizmoSettings, GuiColors, MenuSettings, NavigationStyle,
+};
 use crate::i18n::Language;
 
 /// Version of the settings schema; raised when an old file needs migrating.
@@ -360,6 +362,8 @@ pub(crate) struct SettingsFile {
     navigation: NavigationStyle,
     /// Where the orientation gizmo sits and how big it is.
     gizmo: GizmoSettings,
+    /// Background colour and opacity of the contextual menus.
+    menu: MenuSettings,
 }
 
 impl Default for SettingsFile {
@@ -374,6 +378,7 @@ impl Default for SettingsFile {
             language: Language::default(),
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
+            menu: MenuSettings::default(),
         }
     }
 }
@@ -414,6 +419,11 @@ impl SettingsFile {
         self.gizmo
     }
 
+    /// Background colour and opacity of the contextual menus.
+    pub(crate) fn menu(&self) -> MenuSettings {
+        self.menu
+    }
+
     /// The file with every value pulled back into its allowed range.
     ///
     /// A hand-edited file can hold a font size of `0.0` or `nan`; normalizing it
@@ -421,6 +431,7 @@ impl SettingsFile {
     fn clamped(mut self) -> Self {
         self.fonts = self.fonts.clamped();
         self.gizmo = self.gizmo.clamped();
+        self.menu = self.menu.clamped();
         self
     }
 }
@@ -538,6 +549,16 @@ impl ConfigStore {
         let gizmo = gizmo.clamped();
         if self.file.gizmo != gizmo {
             self.file.gizmo = gizmo;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the contextual menu appearance, marking the file dirty when it
+    /// differs.
+    pub(crate) fn set_menu(&mut self, menu: MenuSettings) {
+        let menu = menu.clamped();
+        if self.file.menu != menu {
+            self.file.menu = menu;
             self.dirty = true;
         }
     }
@@ -758,6 +779,7 @@ fn capture_settings(
     language: Res<Language>,
     navigation: Res<NavigationStyle>,
     gizmo: Res<GizmoSettings>,
+    menu: Res<MenuSettings>,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -780,6 +802,9 @@ fn capture_settings(
     }
     if gizmo.is_changed() {
         store.set_gizmo(*gizmo);
+    }
+    if menu.is_changed() {
+        store.set_menu(*menu);
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -948,6 +973,12 @@ mod tests {
                 corner: GizmoCorner::BottomLeft,
                 size: 180.0,
             },
+            menu: MenuSettings {
+                background: Color32::from_rgb(0x20, 0x22, 0x28),
+                opacity: 0.6,
+                text: Color32::from_rgb(0xF0, 0xE0, 0xD0),
+                font_size: 15.0,
+            },
         }
     }
 
@@ -1078,6 +1109,11 @@ mod tests {
             "[gizmo]",
             "corner = \"bottom-left\"",
             "size = 180.0",
+            "[menu]",
+            "background = \"#202228\"",
+            "opacity = 0.6",
+            "text = \"#F0E0D0\"",
+            "font-size = 15.0",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }

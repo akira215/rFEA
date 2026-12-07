@@ -30,118 +30,118 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Projection`, `ViewAxis`, `Console`,
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Projection`, `ViewAxis`, `Console`,
   `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
   `SaveSettings`, `Exit`). The resources it writes are grouped in the `CommandTargets`
   `SystemParam`, so the write sites stay in one auditable place.
   Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, navigation, gizmo, projection, config_path,
+    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, projection, config_path,
     registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
   - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_commands()`/
-    `language_command()`/`navigation_command()`/`gizmo_commands()`/`projection_command()` produce the
+    `language_command()`/`navigation_command()`/`gizmo_commands()`/`menu_commands()`/`projection_command()` produce the
     canonical lines that both the log and the UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
-  command *first*, bind the GUI *second*. Order for every new action:
+  command *first*, bind the GUI *second*:
   1. `CommandSpec` + handler in `src/command/builtin.rs` (+ tests: happy path, bad arguments,
      unknown sub-command, effect payload);
-  2. new `Effect` variants handled in `dispatch_commands`; the owning subsystem consumes the
-     request through its own resource/`Message` (never let `src/command` poke another module);
-  3. **update `docs/commands.md`** (usage, arguments, examples, GUI binding) - a unit test in
-     `src/command/registry.rs` compares the doc's per-verb headings with `CommandRegistry` and
-     fails on drift; the same file is embedded as `COMMAND_REFERENCE`, so update it *and* the
-     `help` dialog (its only display) change together;
+  2. new `Effect` variants handled in `dispatch_commands`; the owning subsystem consumes the request
+     through its own resource/`Message` (never let `src/command` poke another module);
+  3. **update `docs/commands.md`** (usage, arguments, GUI binding) - `registry.rs` compares the doc's
+     per-verb headings with `CommandRegistry`, and the same file is embedded as `COMMAND_REFERENCE`;
   4. only then bind the GUI control: it writes `CommandRequest::new("…")` and nothing else.
-  Allowed direct writes are limited to widget-owned transients (dialog draft/preview, prompt
-  buffer/history/focus, scroll offsets) and continuous gestures (console resize drag writes
-  `ConsoleLayout.size`, the same field `console size` writes).
+  Direct writes are limited to widget-owned transients (dialog draft/preview, prompt buffer/history/
+  focus, hover flags) and continuous gestures (console resize drag, gizmo orbit drag).
 - **UI pointer capture**: `Context::is_pointer_over_egui()` cannot see background-layer panels, so
   the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
   (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus
   `bevy_egui::input::EguiWantsInput::wants_pointer_input()` (covers the resize band, which
   straddles the panel edge). New panels must publish their rect the same way.
-- **Domain model is the single source of truth**: the model lives in one resource; the
-  render scene is *derived* from it. Never treat ECS transforms as authoritative
-  geometry - rebuild the derived scene on model-change events.
+- **Domain model is the single source of truth**: the model lives in one resource; the render scene is
+  *derived* from it. Never treat ECS transforms as authoritative geometry - rebuild the derived scene
+  on model-change events.
 - **World is Z-up**: `+X`/`+Y` span the ground plane, `+Z` points up - the structural-engineering
-  convention the model will use. `OrbitCamera` therefore measures `yaw` around `+Z` from `+X`, pans
-  against `OrbitCamera::up()`, and `up()` falls back to the analytic pole limit `-flat(yaw)` so an
-  exact top/bottom view stays well defined where `look_at(focus, +Z)` would be degenerate. New
-  scene geometry, lights and any domain-to-screen helper must assume Z-up, never Y-up.
-- **Orientation gizmo = egui overlay, not 3D geometry** (`src/ui/gizmo.rs`): six axis balls plus the
-  three positive spokes are painted with `Painter` primitives inside an `egui::Area` on the
-  background layer, projected with `OrbitCamera::basis()` (the same basis `look_at` derives, pinned by
-  a test). It needs no second camera, render pass or picking, and hit-testing is plain screen-space
-  maths. Clicking a ball only queues `view axis <name>`; dragging the disc (or a ball) orbits by
-  writing `OrbitCamera` directly, the same "gesture, not command" exception as the console resize
-  handle, and it publishes `UiPointerCapture` so the viewport camera stays out of the way.
+  convention the model will use. `OrbitCamera` measures `yaw` around `+Z` from `+X` and pans against
+  `OrbitCamera::up()`, which falls back to the analytic pole limit `-flat(yaw)` so an exact top/bottom
+  view stays well defined where `look_at(focus, +Z)` would be degenerate. New scene geometry, lights
+  and domain-to-screen helpers must assume Z-up, never Y-up.
+- **Orientation gizmo = egui overlay, not 3D geometry** (`src/ui/gizmo.rs`): six axis balls plus three
+  positive spokes are `Painter` primitives inside an `egui::Area` on the background layer, projected
+  with `OrbitCamera::basis()` (the same basis `look_at` derives, pinned by a test) - no second camera,
+  pass or picking. Clicking a ball only queues `view axis <name>`; dragging orbits by writing
+  `OrbitCamera` directly (a gesture, like the console resize) and publishes `UiPointerCapture`.
+  Blender 5.x look: spokes run from the hub to the ball's near edge, painted *under* their ball by the
+  `paint_order` tie-break, with **no dark underlay and no rim** - asserted by a headless paint test.
+- **Contextual menus are commands too**: right-clicking the gizmo opens a `Response::context_menu`
+  popup whose items only queue the command the user could have typed (`view projection …`).
+  **A popup is drawn from `Context::global_style()`, not from the style of the widget that owns the
+  response** - styling the gizmo area does nothing. So the appearance (`visuals.window_fill` =
+  `MenuSettings::fill()`, `window_stroke = NONE`, flat items, `override_text_color` = `menu.text`,
+  `override_font_id` = `menu.font_size()`) is built by the pure `context_menu_style()` and swapped
+  in with `set_style_of(theme, …)` for the duration of the popup, then restored, so no other egui
+  surface sees it. The popup is only built while it is open (or on the opening click) so the idle app
+  sleeps, and a dismissing click does not snap the view.
 - **Camera flights**: `view axis` does not jump the camera. `ViewTransition` (a `Resource` holding a
   `Copy` of the from/to poses) is advanced by `advance_view_transition`, eased with smoothstep over
-  0.3 s, taking the short yaw arc; any manual gesture or `view reset` cancels it. `view projection`
-  is a separate resource (`ViewProjection`) the same sync system derives the `Projection` component
-  from - `Projection` has no `PartialEq`, so it is written from change ticks only.
-- **Reactive scheduling**: `UpdateMode::reactive_low_power(60s)` for both `focused_mode`
-  and `unfocused_mode`. Any system mutating camera, materials, geometry or UI writes
-  `RequestRedraw`. Never redraw continuously while idle.
+  0.3 s, taking the short yaw arc; any gesture or `view reset` cancels it. `ViewProjection` is a
+  separate resource the same sync system derives the `Projection` component from - `Projection` has no
+  `PartialEq`, so it is written from change ticks only.
+- **Reactive scheduling**: `UpdateMode::reactive_low_power(60s)` for both focus states; any system
+  mutating camera, materials, geometry or UI writes `RequestRedraw`. Never redraw while idle.
 - **Thin egui systems**: UI closures only compute layout and emit commands/state flags.
   No solver steps, mesh generation or disk I/O inside a UI closure.
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
   owner of user-editable colors. Everything visual (`ClearColor`, the background material
   uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
-  has exactly one write site. `FontSettings` owns the two text sizes the same way: `menu`
-  (egui `text_styles`, app bar height, command reference) and `console` (console log/prompt),
-  both with `FONT_SIZE_MIN..=FONT_SIZE_MAX`; `ui::fonts::apply_font_size` derives the styles from
+  has exactly one write site. `FontSettings` owns two text sizes: `menu`
+  (egui `text_styles`, app bar height, command reference) and `console` (console log/prompt), both
+  with `FONT_SIZE_MIN..=FONT_SIZE_MAX`; `ui::fonts::apply_font_size` derives the styles from
   `menu_scale()`. `NavigationStyle` owns the mouse bindings: `viewport::orbit::drag_gesture()` is the
   only mapping (the camera and the `View control` table are tested against the same three rows).
   `GizmoSettings` owns the gizmo corner and size the same way: the overlay draws itself from it and the
-  `Gizmo` tab edits it. `ViewProjection` owns the projection (not persisted).
-  The dialog keeps a `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
+  `Gizmo` tab edits it. `MenuSettings` owns everything a contextual menu is painted with - background
+  colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
+  projection (not persisted). The dialog keeps a `draft` (previewed live) plus an `applied` snapshot it
+  restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
-  not. One flat `res/i18n/<code>.toml` per language; `build.rs` parses them and writes
-  `$OUT_DIR/translations.rs` (a `Translations` struct of `&'static str` + one `static` per language +
-  `all()`), which `src/i18n/mod.rs` `include!`s. `en.toml` is the canonical key set and every other
-  language must match it exactly (a missing/extra key fails the build). At runtime selecting a
-  language is one `match` -> `&'static Translations`; reading a string is a field load - no I/O, no
-  parsing, no hashing. `Language` is persisted; the `Language` tab lives in `ui settings` and OK
-  emits `language <code>`. Commands/args/usage/log stay English (`.clinerules/50-localization.md`).
+  not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
+  `Translations` struct of `&'static str` + one `static` per language + `all()`), which `src/i18n/mod.rs`
+  `include!`s. `en.toml` is the canonical key set (a missing/extra key fails the build); at runtime a
+  language is one `match` -> `&'static Translations` and a string is a field load - no I/O, no parsing.
+  `Language` is persisted; `language <code>` and the `Language` tab switch it. Commands/args/usage/log
+  stay English (`.clinerules/50-localization.md`).
 - **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
   - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`,
-    `navigation`, `gizmo`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
+    `navigation`, `gizmo`, `menu`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
     XDG `rfea`; `RFEA_CONFIG` overrides the path);
-  - `ConfigStore` (resource) owns the file, the dirty flag and the write policy (on exit, plus at
-    most once per second while running, atomic `.tmp` + rename); systems describe changes with
-    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_window`, commands
-    with `Effect::SaveSettings`;
-  - the file is read in `AppShellPlugin::build`, *before* the window exists, so size/position/
-    maximized are applied by the platform window; a `Startup` system then clamps the geometry
-    (`fit_to_monitors`, pure + tested) and requests maximization, and `capture_settings` (`Last`,
-    `NonSendMarker`) samples `WindowMoved`/`WindowResized` + `is_maximized()`;
-  - a struct reachable from `SettingsFile` gets `Serialize`/`Deserialize` +
-    `#[serde(default)]`, so a new field is persisted automatically and an old file keeps defaults;
-    the round-trip test builds its fixture without `..Default::default()`, so adding a field breaks
-    its *compilation* until it is covered. Never `#[serde(skip)]` a user setting;
-  - a written-by-a-newer-rFEA file is never loaded or overwritten; an unparsable one is copied to
-    `settings.toml.bak` and the defaults are used - a settings problem never stops the app, it
-    produces one console line.
-- **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is
-  created inside a root `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background())
-  .max_rect(..))`). The bar's root `Ui` is the bar strip; the console's root `Ui` is the strip
-  below `app_bar::bar_height(fonts)`, so both can dock without fighting each other. Menus use
-  `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use `egui::Modal`. The chain ends with the
-  orientation gizmo, which draws last on the background layer - above the 3D view, below any modal
-  (modals live on `Order::Foreground`). Each UI system returns
-  early when its panel is closed.
-- **Console panel look**: a 1 px outline (`Frame::NONE.fill(console bg).stroke(1 px edge color)`)
-  plus a 10 px invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never
-  a thick bezel. The edge color is `ConsolePalette::edge()` (50/50 blend of the two console colors).
-  Panel ids are salted per dock side because egui persists the outer rect per id.
-- **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z)
-  with `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`. Four linear corner colors
-  cover solid and gradient modes with a single shader/draw call.
+  - `ConfigStore` owns the file, the dirty flag and the write policy (on exit, plus at most once per
+    second, atomic `.tmp` + rename); systems call
+    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_menu/set_window`,
+    commands `Effect::SaveSettings`;
+  - read in `AppShellPlugin::build` *before* the window exists, so the platform window applies the
+    saved geometry; `Startup` clamps it (`fit_to_monitors`) and `capture_settings` (`Last`,
+    `NonSendMarker`) samples moves/resizes/maximized;
+  - every reachable struct derives serde with `#[serde(default)]`, so a new field persists itself and
+    an old file keeps defaults; the round-trip test builds its fixture without `..Default::default()`,
+    so a new field breaks its *compilation* until covered. Never `#[serde(skip)]` a user setting;
+  - a newer-rFEA file is never loaded or overwritten; an unparsable one is copied to
+    `settings.toml.bak` - a settings problem never stops the app, it produces one console line.
+- **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is a root
+  `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(..))`) - the bar
+  owns the top strip, the console the strip below `app_bar::bar_height(fonts)`. Menus use
+  `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs `egui::Modal` (`Order::Foreground`). The chain ends
+  with the orientation gizmo, drawn last on the background layer. Every UI system returns early when its
+  panel is closed.
+- **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
+  invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
+  edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
+- **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
+  `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
+  and gradient modes in a single draw call.
 - **Error strategy**: subsystem/lib code returns `Result<T, E>` with `thiserror` enums and
   `?`; only the binary/application boundary uses `anyhow`. No `.unwrap()`/`.expect()`
   outside tests.
@@ -170,14 +170,11 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - `res/icons/app/png/rfea_<size>.png` is the master PNG set; `rfea.ico` and `rfea.icns` are
   **generated** by `src/bin/gen_app_icons.rs` (`cargo run --bin gen_app_icons`) - never hand-edit.
 - Windows: `build.rs` (`winresource`) embeds `rfea.ico` + version info into the exe (Explorer,
-  taskbar, Alt+Tab). The title-bar/taskbar `ICON_SMALL` is applied at runtime by
-  `src/app/icon.rs` with a `NonSendMarker` system over `WINIT_WINDOWS`, using a PNG embedded
-  through `include_bytes!` so it works from any CWD.
-- Linux: X11 uses the runtime `_NET_WM_ICON`; Wayland resolves the icon through
-  `res/packaging/linux/rfea.desktop` and the app id `rfea` (`WINDOW_APP_ID` = `Window::name`).
-- macOS: `.app` bundle only (`res/packaging/macos/Info.plist` + `rfea.icns`).
-- `res/i18n/<code>.toml`: UI translations, **compile-time only** (parsed by `build.rs`, embedded as
-  `&'static str`; never read at runtime). `en.toml` is the canonical key set.
+  taskbar, Alt+Tab); the title-bar icon is applied at runtime by `src/app/icon.rs` from an
+  `include_bytes!` PNG (works from any CWD, `ICON_SMALL` only).
+- Linux: X11 uses the runtime `_NET_WM_ICON`; Wayland resolves it through
+  `res/packaging/linux/rfea.desktop` and the app id `rfea` (`WINDOW_APP_ID`). macOS: `.app` bundle only.
+- `res/i18n/<code>.toml`: translations, **compile-time only**; `en.toml` is the canonical key set.
 - Install/regeneration details live in `res/README.md`, `res/i18n/README.md` and `res/packaging/README.md`.
 
 ## Conventions

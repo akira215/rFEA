@@ -33,6 +33,7 @@ Everything listed here can be typed into the command-line console panel
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
 | Console colors | background `#121214`, text `#7FEB80` (outline = 50/50 blend of both) |
 | UI font | menus `13` points, command line `13` points; both in the range `8 … 32`, set separately |
+| Context menus | background `#1B1B1F` at opacity `0.85` (range `0.2 … 1`), text `#EBEBEB` at `13` points (range `8 … 32`); right-click the orientation gizmo to open one |
 | Interface language | `english` (or `french`); commands and the command reference stay English in both |
 | 3D navigation | `viewer` standard: `Ctrl` + middle drag orbits, middle drag pans, wheel zooms |
 | Camera | Z-up view: focus `(0, 0, 0.9)`, radius `9`, yaw `0.7 rad` measured from `+X`, pitch `0.35 rad` above the ground plane |
@@ -46,14 +47,17 @@ Everything listed here can be typed into the command-line console panel
 | GUI control | Command |
 |---|---|
 | `View ▸ Command Line` (checkbox) | `console toggle` |
+| `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ UI Settings…` | `ui settings` |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` (the lines `colors`, `font`, `language`, `view navigation` and `gizmo` print) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
+| UI Settings ▸ `Context menu` tab | `menu background <#rrggbb> <opacity>` + `menu text <#rrggbb>` + `menu font size <points>` on `OK`; previews the appearance and the text size live while the dialog is open |
 | orientation gizmo, click a ball | `view axis <x\|-x\|y\|-y\|z\|-z>` |
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
+| orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
 | console prompt `Enter` | the typed line, verbatim |
 | console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
 | window move / resize / maximize | written to `settings.toml` directly (gesture), restored on the next start |
@@ -72,8 +76,9 @@ Every user-facing setting is stored in one file per user, so the next start look
   the one in effect.
 - Stored today: GUI and console colors, the menu and command-line font sizes, the interface language,
   the 3D navigation style, the console's visibility, dock and size, the orientation gizmo's corner and
-  size, the window size and position and whether it is maximized. The camera pose, the projection and
-  the console history are **not** stored.
+  size, the contextual menus' background colour, opacity, text colour and text size, the window size and
+  position and whether it is maximized. The camera pose, the projection and the console history are
+  **not** stored.
 - The file is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
@@ -184,9 +189,35 @@ font [menu|console] [size <points>|reset]
 - `<target>` is `menu` (menu bar, dialogs, labels and the command reference) or `console` (the
   command-line log and prompt). The two sizes are independent settings with the same limits and the
   same default, so tuning one never moves the other.
-- Both sizes are stored in the `[fonts]` table of `settings.toml`, as `menu` and `console`.
+- Both sizes are stored in the `[fonts]` table of `settings.toml`, as `menu` and `console`. The text
+  size of a contextual menu is part of [`menu`](#menu), not of `font`.
 
 Effect: `Fonts(FontSettings)`.
+
+### `menu`
+
+```
+menu [background <#rrggbb> <opacity> | text <#rrggbb> | font size <points> | reset]
+```
+
+| Form | Behaviour |
+|---|---|
+| `menu` | Prints the three canonical commands that reproduce the current appearance (`menu background …`, `menu text …` and `menu font size …`). |
+| `menu background <color> <opacity>` | Sets the background colour of every contextual menu and its opacity. `<opacity>` is a fraction in `0 … 1`, clamped to `0.2 … 1`. |
+| `menu text <color>` | Sets the colour of the menu items. |
+| `menu font size <points>` | Sets the menu text size, clamped to `8 … 32` points like every other text size. |
+| `menu reset` | Background, opacity, text colour and text size back to their defaults (`#1B1B1F`, `0.85`, `#EBEBEB`, `13` points); the line it ran is echoed. |
+
+- A contextual menu opens on a **right-click on the orientation gizmo** (see [`gizmo`](#gizmo)); its
+  first item switches the projection, i.e. it sends `view projection parallel` or
+  `view projection perspective`.
+- The colours are stored opaque and the transparency separately (`background`, `opacity`, `text` and
+  `font-size` in the `[menu]` table of `settings.toml`), so fading a menu never loses the colour that
+  was picked and the text colour is never faded along with the frame.
+- The text size lives here rather than in [`font`](#font) because a menu is the only surface it sizes.
+- The `Context menu` tab of `ui settings` edits all four values and previews them on a checkerboard.
+
+Effect: `Menu(MenuSettings)`.
 
 ### `language`
 
@@ -214,16 +245,19 @@ ui settings
 ```
 
 Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab, a
-`View control` tab and a `Gizmo` tab. The `Fonts` tab holds one slider per text size (menu and command
-line); the `View control` tab holds the `3D navigation` listbox plus a table of the `Orbit`/`Pan`/`Zoom`
-chords of each style (see [`view`](#view)) - the row of the style in use is bold and framed by two light
-rules, so the chords that actually apply stand out while the other styles stay comparable; the `Gizmo`
-tab holds a live preview of the view with the gizmo in place, a 2x2 corner picker laid out like the
-view itself, and the size slider (see [`gizmo`](#gizmo)). Edits are previewed live and, on `OK`, the
-dialog sends the canonical `colors set …` lines, the canonical `font menu size …` and
-`font console size …` lines, the canonical `language …` line, the canonical `view navigation …` line
-and the canonical `gizmo corner …` / `gizmo size …` lines (so the log records the accepted settings).
-`Cancel`, `Esc` and a backdrop click restore the values captured when the dialog opened.
+`View control` tab, a `Gizmo` tab and a `Context menu` tab. The `Fonts` tab holds one slider per text
+size (menu and command line); the `View control` tab holds the `3D navigation` listbox plus a table of
+the `Orbit`/`Pan`/`Zoom` chords of each style (see [`view`](#view)) - the row of the style in use is
+bold and framed by two light rules, so the chords that actually apply stand out while the other styles
+stay comparable; the `Gizmo` tab holds a live preview of the view with the gizmo in place, a 2x2 corner
+picker laid out like the view itself, and the size slider (see [`gizmo`](#gizmo)); the `Context menu`
+tab holds the background colour, the opacity, the text colour, the text size and a preview of a menu
+item over a checkerboard, so the transparency is visible (see [`menu`](#menu)). Edits are previewed live
+and, on `OK`, the dialog sends the canonical `colors set …` lines, the canonical `font menu size …` and
+`font console size …` lines, the canonical `language …` line, the canonical `view navigation …` line,
+the canonical `gizmo corner …` / `gizmo size …` lines and the canonical `menu background …` /
+`menu text …` / `menu font size …` lines (so the log records the accepted settings). `Cancel`, `Esc` and
+a backdrop click restore the values captured when the dialog opened.
 
 Effect: `OpenUiSettingsDialog`.
 
@@ -250,7 +284,9 @@ straight down with `+Y` up and `+X` to the right, and `view axis -y` is the clas
 - An axis view is the same action as clicking a ball of the [orientation gizmo](#gizmo); a running flight
   is cancelled by any manual orbit, pan or zoom, so the mouse always wins.
 - The `projection` mode is session state, not a setting: it is not written to `settings.toml`, and
-  `view reset` puts it back to `perspective`.
+  `view reset` puts it back to `perspective`. The `View ▸ Perspective mode` submenu lists both modes as
+  radio items and fills the one in use, so the menu, the orientation gizmo's contextual menu and the
+  console always agree.
 - Switching projection keeps the zoom: the parallel view covers the same world height the perspective
   one sees at the focus distance, and it keeps that height when the window is resized.
 

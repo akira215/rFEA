@@ -1,6 +1,6 @@
 //! Application settings: the colors the GUI and the viewport are drawn with, the
-//! layout of the docked console, the UI text sizes and the mouse navigation style
-//! of the 3D view.
+//! layout of the docked console, the UI text sizes, the appearance of the
+//! contextual menus and the mouse navigation style of the 3D view.
 //!
 //! [`GuiColors`] is the single owner of the color state. The egui layer edits it
 //! through the `Settings ▸ UI Settings…` dialog and the color commands, and both
@@ -8,9 +8,15 @@
 //! it, so a color change never has to be propagated to several places by hand.
 //!
 //! [`FontSettings`] owns the text sizes the same way, in two independent values:
-//! the egui layer derives every menu/dialog text style from `menu`, and the
-//! console log and prompt are drawn at `console`, so changing one size never
-//! disturbs the other. Both share the same limits and default.
+//! the egui layer derives every menu/dialog text style from `menu`, and the console
+//! log and prompt are drawn at `console`, so changing one size never disturbs the
+//! other. Both share the same limits and default.
+//!
+//! [`MenuSettings`] owns everything a contextual menu is painted with: a background
+//! colour, an opacity, a text colour and a text size. The colour is kept apart from
+//! the opacity so fading a menu never loses the colour that was picked, and the text
+//! size lives here rather than in [`FontSettings`] because a menu is the only
+//! surface it sizes.
 //!
 //! [`ConsoleLayout`] owns where the command-line console sits and how thick it
 //! is; the panel draws itself from it and writes the dragged size back, so a
@@ -25,12 +31,12 @@
 //! egui overlay draws itself from it and the `Gizmo` tab edits it, so the corner
 //! and size have a single owner.
 //!
-//! The structs are serialized as the `[colors]`, `[console]` and `[fonts]` tables
-//! of the per-user `settings.toml`, and [`NavigationStyle`] as its top-level
-//! `navigation` key (see [`super::persist`]), so a new field on any of them is
-//! persisted automatically. A brand-new settings struct only has to be reachable
-//! from [`super::persist::SettingsFile`] and appear in that module's round-trip
-//! test.
+//! The structs are serialized as the `[colors]`, `[console]`, `[fonts]`, `[menu]`
+//! and `[gizmo]` tables of the per-user `settings.toml`, and [`NavigationStyle`] as
+//! its top-level `navigation` key (see [`super::persist`]), so a new field on any of
+//! them is persisted automatically. A brand-new settings struct only has to be
+//! reachable from [`super::persist::SettingsFile`] and appear in that module's
+//! round-trip test.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
@@ -339,7 +345,8 @@ pub(crate) const FONT_SIZE_DEFAULT: f32 = 13.0;
 /// vice versa - but they share the same limits ([`FONT_SIZE_MIN`]..=
 /// [`FONT_SIZE_MAX`]) and the same default. The egui text styles, the app bar
 /// height and the command reference are derived from [`Self::menu`]; the console
-/// log and prompt are drawn at [`Self::console`].
+/// log and prompt are drawn at [`Self::console`]. The contextual menu has its own
+/// size in [`MenuSettings::font_size`], because a menu is the only surface it sizes.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct FontSettings {
@@ -352,12 +359,12 @@ pub(crate) struct FontSettings {
 }
 
 impl FontSettings {
-    /// Both sizes floored and capped into the allowed range.
+    /// Every size floored and capped into the allowed range.
     ///
     /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so
     /// the values are clamped whenever they are read, set or applied: the UI can
     /// never be scaled into something unusable. The fields are clamped
-    /// independently, so one bad value does not reset the other.
+    /// independently, so one bad value does not reset the others.
     pub(crate) fn clamped(self) -> Self {
         Self {
             menu: clamp_font_size(self.menu),
@@ -382,8 +389,8 @@ impl FontSettings {
 }
 
 impl Default for FontSettings {
-    /// egui's body size for both the menu text and the console: the interface is
-    /// unchanged until the user edits one of them.
+    /// egui's body size for both sizes: the interface is unchanged until the user
+    /// edits one of them.
     fn default() -> Self {
         Self {
             menu: FONT_SIZE_DEFAULT,
@@ -401,6 +408,112 @@ pub(crate) fn clamp_font_size(size: f32) -> f32 {
         size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
     } else {
         FONT_SIZE_DEFAULT
+    }
+}
+
+/// Smallest opacity a contextual menu may be set to, as a fraction of the
+/// background colour.
+///
+/// A menu the user cannot see is a menu the user cannot use, so the range stops
+/// well short of fully transparent.
+pub(crate) const MENU_OPACITY_MIN: f32 = 0.2;
+
+/// Largest opacity a contextual menu may be set to, i.e. fully opaque.
+pub(crate) const MENU_OPACITY_MAX: f32 = 1.0;
+
+/// Opacity contextual menus start with.
+pub(crate) const MENU_OPACITY_DEFAULT: f32 = 0.85;
+
+/// Background contextual menus start with: a dark neutral, one shade above the
+/// console.
+const DEFAULT_MENU_BACKGROUND: Color32 = Color32::from_rgb(27, 27, 31);
+
+/// Text colour contextual menus start with: a near-white that reads on the default
+/// background.
+const DEFAULT_MENU_TEXT: Color32 = Color32::from_gray(235);
+
+/// How a contextual menu is painted.
+///
+/// The colour is stored opaque and the transparency separately, so a user can fade
+/// a menu without losing the colour they picked, and the `Context menu` tab can
+/// offer one picker and one slider. The text colour and size belong to the menu -
+/// not to [`FontSettings`] - because a menu is the only surface they affect.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct MenuSettings {
+    /// Background colour of a contextual menu, at full opacity.
+    #[serde(with = "hex_color")]
+    pub(crate) background: Color32,
+    /// Opacity of the background, in [`MENU_OPACITY_MIN`]..=[`MENU_OPACITY_MAX`].
+    pub(crate) opacity: f32,
+    /// Colour of the menu items.
+    #[serde(with = "hex_color")]
+    pub(crate) text: Color32,
+    /// Size of the menu text, in egui points, kept inside
+    /// [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
+    pub(crate) font_size: f32,
+}
+
+impl MenuSettings {
+    /// Every value pulled back into its allowed range.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the
+    /// opacity and the text size are clamped whenever they are read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            background: self.background,
+            opacity: clamp_menu_opacity(self.opacity),
+            text: self.text,
+            font_size: clamp_font_size(self.font_size),
+        }
+    }
+
+    /// Opacity in use, inside the allowed range.
+    pub(crate) fn opacity(self) -> f32 {
+        self.clamped().opacity
+    }
+
+    /// Size of the menu text, in egui points, inside the allowed range.
+    pub(crate) fn font_size(self) -> f32 {
+        self.clamped().font_size
+    }
+
+    /// The colour a contextual menu is filled with: the background at the chosen
+    /// opacity.
+    pub(crate) fn fill(self) -> Color32 {
+        let settings = self.clamped();
+        let alpha = (settings.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgba_unmultiplied(
+            settings.background.r(),
+            settings.background.g(),
+            settings.background.b(),
+            alpha,
+        )
+    }
+}
+
+impl Default for MenuSettings {
+    /// A dark, slightly transparent menu with near-white text.
+    fn default() -> Self {
+        Self {
+            background: DEFAULT_MENU_BACKGROUND,
+            opacity: MENU_OPACITY_DEFAULT,
+            text: DEFAULT_MENU_TEXT,
+            font_size: FONT_SIZE_DEFAULT,
+        }
+    }
+}
+
+/// `opacity` floored and capped into
+/// [`MENU_OPACITY_MIN`]..=[`MENU_OPACITY_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`MENU_OPACITY_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_menu_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(MENU_OPACITY_MIN, MENU_OPACITY_MAX)
+    } else {
+        MENU_OPACITY_DEFAULT
     }
 }
 
@@ -959,6 +1072,84 @@ mod tests {
             FONT_SIZE_DEFAULT,
             "a non-finite size falls back to the default"
         );
+    }
+
+    #[test]
+    fn menu_settings_default_and_clamp_their_numbers() {
+        let default = MenuSettings::default();
+        assert_eq!(default.background, Color32::from_rgb(27, 27, 31));
+        assert_eq!(default.text, Color32::from_gray(235));
+        assert_eq!(default.opacity(), MENU_OPACITY_DEFAULT);
+        assert_eq!(default.font_size(), FONT_SIZE_DEFAULT);
+
+        // Out-of-range opacities are pulled back into their range...
+        assert_eq!(
+            MenuSettings {
+                opacity: 0.0,
+                ..default
+            }
+            .opacity(),
+            MENU_OPACITY_MIN
+        );
+        assert_eq!(
+            MenuSettings {
+                opacity: 4.0,
+                ..default
+            }
+            .opacity(),
+            MENU_OPACITY_MAX
+        );
+        // ... and so is the text size, with the same limits as every other text.
+        assert_eq!(
+            MenuSettings {
+                font_size: 1.0,
+                ..default
+            }
+            .font_size(),
+            FONT_SIZE_MIN
+        );
+        assert_eq!(
+            MenuSettings {
+                font_size: 999.0,
+                ..default
+            }
+            .font_size(),
+            FONT_SIZE_MAX
+        );
+
+        // Non-finite numbers fall back to the defaults, the colours survive.
+        let broken = MenuSettings {
+            background: Color32::from_rgb(1, 2, 3),
+            text: Color32::from_rgb(4, 5, 6),
+            opacity: f32::NAN,
+            font_size: f32::NAN,
+        };
+        assert_eq!(broken.clamped().opacity(), MENU_OPACITY_DEFAULT);
+        assert_eq!(broken.clamped().font_size(), FONT_SIZE_DEFAULT);
+        assert_eq!(broken.clamped().background, Color32::from_rgb(1, 2, 3));
+        assert_eq!(broken.clamped().text, Color32::from_rgb(4, 5, 6));
+        assert_eq!(clamp_menu_opacity(f32::INFINITY), MENU_OPACITY_DEFAULT);
+    }
+
+    #[test]
+    fn menu_fill_is_the_background_at_the_chosen_opacity() {
+        let menu = MenuSettings {
+            background: Color32::from_rgb(0x10, 0x20, 0x30),
+            opacity: 1.0,
+            ..MenuSettings::default()
+        };
+        assert_eq!(menu.fill(), Color32::from_rgb(0x10, 0x20, 0x30));
+
+        let half = MenuSettings {
+            opacity: 0.5,
+            ..menu
+        };
+        // The fill is premultiplied, like every egui colour with transparency.
+        assert_eq!(
+            half.fill(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 128)
+        );
+        assert_eq!(half.fill().a(), 128);
     }
 
     #[test]

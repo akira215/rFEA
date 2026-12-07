@@ -9,8 +9,8 @@ use super::registry::{CommandContext, CommandOutcome, CommandSpec};
 use super::{CommandError, Effect};
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GizmoCorner,
-    GizmoSettings, GradientDirection, GuiColors, NavigationStyle, clamp_font_size,
-    clamp_gizmo_size,
+    GizmoSettings, GradientDirection, GuiColors, MenuSettings, NavigationStyle, clamp_font_size,
+    clamp_gizmo_size, clamp_menu_opacity,
 };
 use crate::i18n::Language;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -25,6 +25,10 @@ const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
+
+/// Usage line of the `menu` command.
+const MENU_USAGE: &str = "menu [background <#rrggbb> <opacity 0…1> | text <#rrggbb> | \
+                          font size <points> | reset]";
 
 /// Usage line of the `language` command.
 const LANGUAGE_USAGE: &str = "language [en|fr]";
@@ -78,6 +82,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: FONT_USAGE,
             summary: "Print or change the menu and command-line font sizes.",
             run: font,
+        },
+        CommandSpec {
+            name: "menu",
+            usage: MENU_USAGE,
+            summary: "Print or change the contextual menu colours and text size.",
+            run: menu,
         },
         CommandSpec {
             name: "language",
@@ -434,6 +444,78 @@ fn font(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     Ok(outcome.effect(Effect::Fonts(fonts)))
 }
 
+/// `menu [background <#rrggbb> <opacity> | reset]`: prints or changes the
+/// contextual menu appearance.
+///
+/// The colour is stored opaque and the transparency separately, so `reset` and a
+/// hand-edited `settings.toml` never have to deal with a faded colour value. The
+/// text size lives here rather than in `font` because a menu is the only surface it
+/// sizes.
+fn menu(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_menu(context.menu));
+    };
+    let rest = &args[1..];
+
+    if subcommand.eq_ignore_ascii_case("reset") {
+        no_more_args(rest, MENU_USAGE)?;
+        let defaults = MenuSettings::default();
+        let mut outcome = describe_menu(defaults);
+        outcome.lines.insert(0, "menu reset".to_owned());
+        return Ok(outcome.effect(Effect::Menu(defaults)));
+    }
+
+    let mut settings = context.menu.clamped();
+    match subcommand {
+        "background" => {
+            let [color, opacity] = rest else {
+                return Err(usage(MENU_USAGE));
+            };
+            settings.background = parse_color(color)?;
+            settings.opacity = parse_opacity(opacity)?;
+        }
+        "text" => {
+            let [color] = rest else {
+                return Err(usage(MENU_USAGE));
+            };
+            settings.text = parse_color(color)?;
+        }
+        "font" => {
+            let [size, points] = rest else {
+                return Err(usage(MENU_USAGE));
+            };
+            if !size.eq_ignore_ascii_case("size") {
+                return Err(usage(MENU_USAGE));
+            }
+            settings.font_size = parse_font_size(points)?;
+        }
+        _ => return Err(usage(MENU_USAGE)),
+    }
+
+    Ok(describe_menu(settings).effect(Effect::Menu(settings)))
+}
+
+/// Prints `settings` as the commands that would set them again, background first.
+fn describe_menu(settings: MenuSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::menu_commands(settings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses an opacity in `0 … 1`, clamped into the allowed range.
+fn parse_opacity(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "an opacity between 0 and 1",
+    };
+    match text.parse::<f32>() {
+        Ok(opacity) if opacity.is_finite() => Ok(clamp_menu_opacity(opacity)),
+        _ => Err(invalid()),
+    }
+}
+
 /// `language [<code>]`: prints or changes the interface language.
 ///
 /// The verb and its argument are always English, like every other command; only
@@ -625,7 +707,7 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
-        GIZMO_SIZE_MIN,
+        GIZMO_SIZE_MIN, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
     };
     use crate::command::registry::CommandRegistry;
     use bevy_egui::egui::Color32;
@@ -649,6 +731,7 @@ mod tests {
             language: Language::default(),
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
+            menu: MenuSettings::default(),
             projection: ViewProjection::default(),
             config_path,
             registry: &registry,
@@ -716,6 +799,7 @@ mod tests {
             language: Language::default(),
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
+            menu: MenuSettings::default(),
             projection: ViewProjection::default(),
             config_path: None,
             registry: &registry,
@@ -1254,5 +1338,122 @@ mod tests {
         // An unknown corner names the corners that are accepted.
         let error = run("gizmo", &["corner", "middle"]).unwrap_err();
         assert!(error.to_string().contains("top-right"), "{error}");
+    }
+
+    /// The contextual menu appearance an outcome applies.
+    fn menu_of(outcome: CommandOutcome) -> MenuSettings {
+        match outcome.effects[0] {
+            Effect::Menu(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    #[test]
+    fn menu_prints_the_current_appearance() {
+        let outcome = run("menu", &[]).unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "menu background #1B1B1F 0.85",
+                "menu text #EBEBEB",
+                "menu font size 13"
+            ]
+        );
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn menu_sets_the_background_and_opacity() {
+        let set = run("menu", &["background", "#102030", "0.5"]).unwrap();
+        assert_eq!(
+            set.lines,
+            [
+                "menu background #102030 0.5",
+                "menu text #EBEBEB",
+                "menu font size 13"
+            ]
+        );
+        let settings = menu_of(set);
+        assert_eq!(settings.background, Color32::from_rgb(0x10, 0x20, 0x30));
+        assert_eq!(settings.opacity(), 0.5);
+
+        // Out-of-range opacities are pulled into the allowed range.
+        assert_eq!(
+            menu_of(run("menu", &["background", "#000000", "0"]).unwrap()).opacity(),
+            MENU_OPACITY_MIN
+        );
+        assert_eq!(
+            menu_of(run("menu", &["background", "#000000", "7"]).unwrap()).opacity(),
+            MENU_OPACITY_MAX
+        );
+    }
+
+    #[test]
+    fn menu_sets_the_text_colour_and_size() {
+        let text = run("menu", &["text", "#F0E0D0"]).unwrap();
+        assert_eq!(
+            text.lines,
+            [
+                "menu background #1B1B1F 0.85",
+                "menu text #F0E0D0",
+                "menu font size 13"
+            ]
+        );
+        assert_eq!(menu_of(text).text, Color32::from_rgb(0xF0, 0xE0, 0xD0));
+
+        let sized = run("menu", &["font", "size", "20"]).unwrap();
+        assert_eq!(
+            sized.lines,
+            [
+                "menu background #1B1B1F 0.85",
+                "menu text #EBEBEB",
+                "menu font size 20"
+            ]
+        );
+        assert_eq!(menu_of(sized).font_size(), 20.0);
+
+        // The same limits as every other text size.
+        assert_eq!(
+            menu_of(run("menu", &["font", "size", "1"]).unwrap()).font_size(),
+            FONT_SIZE_MIN
+        );
+        assert_eq!(
+            menu_of(run("menu", &["font", "size", "999"]).unwrap()).font_size(),
+            FONT_SIZE_MAX
+        );
+
+        // `reset` restores the defaults and echoes the line it ran.
+        let reset = run("menu", &["reset"]).unwrap();
+        assert_eq!(reset.effects, [Effect::Menu(MenuSettings::default())]);
+        assert_eq!(reset.lines[0], "menu reset");
+        assert_eq!(reset.lines[1], "menu background #1B1B1F 0.85");
+        assert_eq!(reset.lines[3], "menu font size 13");
+    }
+
+    #[test]
+    fn menu_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["background"],
+            vec!["background", "#102030"],
+            vec!["background", "#102030", "half"],
+            vec!["background", "#102030", "nan"],
+            vec!["background", "#12", "0.5"],
+            vec!["background", "#102030", "0.5", "extra"],
+            vec!["text"],
+            vec!["text", "#12"],
+            vec!["text", "#102030", "extra"],
+            vec!["font"],
+            vec!["font", "size"],
+            vec!["font", "size", "big"],
+            vec!["font", "colour", "20"],
+            vec!["font", "size", "20", "extra"],
+            vec!["reset", "now"],
+        ] {
+            assert!(run("menu", &args).is_err(), "accepted {args:?}");
+        }
+        // A bad opacity says which range it expects.
+        let error = run("menu", &["background", "#102030", "half"]).unwrap_err();
+        assert!(error.to_string().contains("opacity"), "{error}");
     }
 }
