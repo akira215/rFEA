@@ -1,0 +1,47 @@
+# French user-interface strings.
+#
+# Must contain exactly the keys of `en.toml` (the canonical set); a missing or
+# extra key fails the build. See `en.toml` for the format and the rule that
+# commands themselves stay in English.
+
+menu_view = "Affichage"
+menu_settings = "Paramètres"
+menu_help = "Aide"
+command_line = "Ligne de commande"
+ui_settings_item = "Paramètres de l'interface…"
+save_settings_now = "Enregistrer les paramètres"
+command_reference = "Référence des commandes"
+
+ui_settings_title = "Paramètres de l'interface"
+tab_colors = "Couleurs"
+tab_fonts = "Polices"
+tab_language = "Langue"
+
+label_background = "Arrière-plan :"
+background_solid = "Uni"
+background_gradient = "Dégradé"
+label_color = "Couleur :"
+label_start_color = "Couleur de départ :"
+label_end_color = "Couleur d'arrivée :"
+label_direction = "Direction :"
+direction_vertical = "Vertical"
+direction_horizontal = "Horizontal"
+direction_diagonal_down = "Diagonale haut-gauche vers bas-droite"
+direction_diagonal_up = "Diagonale bas-gauche vers haut-droite"
+label_command_line = "Ligne de commande :"
+label_text = "Texte :"
+
+fonts_description = "Taille du texte des menus, des boîtes de dialogue et de la ligne de commande."
+label_font_size = "Taille de police :"
+label_preview = "Aperçu :"
+preview_sample = "> texte de la console à la taille choisie"
+
+language_description = "Langue de l'interface. Les commandes se tapent et s'affichent toujours en anglais."
+commands_english_note = "Les commandes restent en anglais dans toutes les langues."
+
+button_reset = "Réinitialiser"
+button_ok = "OK"
+button_cancel = "Annuler"
+button_close = "Fermer"
+
+console_hint = "tapez une commande - \"help\" ouvre la référence"

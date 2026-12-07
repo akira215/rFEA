@@ -5,6 +5,7 @@
 
 mod app;
 mod command;
+mod i18n;
 mod ui;
 mod viewport;
 

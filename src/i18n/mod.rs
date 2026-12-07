@@ -1,0 +1,187 @@
+//! Compile-time UI translations (English, French).
+//!
+//! The strings live in one TOML file per language (`res/i18n/<language>.toml`);
+//! `build.rs` parses them at build time and writes `$OUT_DIR/translations.rs`,
+//! which is `include!`d below. The running binary therefore only holds
+//! `&'static str` values: choosing a language is a single `match`, and reading a
+//! string is a struct-field load - no file is read, nothing is parsed and no
+//! lookup table is searched at runtime.
+//!
+//! Only the user-interface chrome is translated. Command names, arguments, usage
+//! lines and console log output are always English (see
+//! `.clinerules/50-localization.md`).
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::app::settings::GradientDirection;
+
+include!(concat!(env!("OUT_DIR"), "/translations.rs"));
+
+/// Language the user interface is drawn in.
+///
+/// Stored in `settings.toml` as `language = "english"` / `language = "french"`;
+/// a missing or unknown value falls back to English through the
+/// `#[serde(default)]` on [`crate::app::persist::SettingsFile`].
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Language {
+    /// English (the default).
+    #[default]
+    English,
+    /// French.
+    French,
+}
+
+impl Language {
+    /// Every language, in the order the settings dialog lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::English, Self::French];
+
+    /// Short code used on the command line, e.g. `language fr`.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::French => "fr",
+        }
+    }
+
+    /// Name shown in the `Language` tab: each language in its own tongue.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::French => "Français",
+        }
+    }
+
+    /// Parses a [`Self::code`] or an English name, ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|language| {
+            language.code().eq_ignore_ascii_case(name)
+                || language.english_name().eq_ignore_ascii_case(name)
+        })
+    }
+
+    /// English name of the language, also accepted by [`Self::from_name`].
+    fn english_name(self) -> &'static str {
+        match self {
+            Self::English => "english",
+            Self::French => "french",
+        }
+    }
+
+    /// The compiled string table for this language.
+    pub(crate) fn translations(self) -> &'static Translations {
+        match self {
+            Self::English => &EN,
+            Self::French => &FR,
+        }
+    }
+}
+
+impl Translations {
+    /// Display name of a gradient direction, translated.
+    pub(crate) fn gradient_direction(&self, direction: GradientDirection) -> &'static str {
+        match direction {
+            GradientDirection::Vertical => self.direction_vertical,
+            GradientDirection::Horizontal => self.direction_horizontal,
+            GradientDirection::DiagonalDown => self.direction_diagonal_down,
+            GradientDirection::DiagonalUp => self.direction_diagonal_up,
+        }
+    }
+}
+
+/// Panics if any translation string is empty; runs in debug builds only.
+///
+/// A blank value in a `res/i18n/*.toml` file would otherwise only show up as a
+/// missing label in the UI, far from the file that caused it.
+#[cfg(debug_assertions)]
+pub(crate) fn validate() {
+    for language in Language::ALL {
+        for text in language.translations().all() {
+            debug_assert!(!text.is_empty(), "empty {language:?} translation");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_languages_with_distinct_codes_and_labels() {
+        assert_eq!(Language::ALL.len(), 2);
+        for (index, language) in Language::ALL.iter().copied().enumerate() {
+            for other in &Language::ALL[index + 1..] {
+                assert_ne!(other.code(), language.code(), "duplicate code {language:?}");
+                assert_ne!(
+                    other.label(),
+                    language.label(),
+                    "duplicate label {language:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codes_and_names_round_trip_and_reject_junk() {
+        for language in Language::ALL {
+            assert_eq!(Language::from_name(language.code()), Some(language));
+            assert_eq!(Language::from_name(language.english_name()), Some(language));
+        }
+        assert_eq!(Language::from_name("FR"), Some(Language::French));
+        assert_eq!(Language::from_name("English"), Some(Language::English));
+        assert_eq!(Language::from_name("german"), None);
+        assert_eq!(Language::from_name("de"), None);
+    }
+
+    #[test]
+    fn the_translation_tables_are_complete_and_translated() {
+        for language in Language::ALL {
+            assert!(
+                language
+                    .translations()
+                    .all()
+                    .iter()
+                    .all(|text| !text.is_empty()),
+                "{language:?} has an empty string"
+            );
+        }
+        // French must actually differ from English; a spot check pins the table.
+        assert_ne!(
+            Language::English.translations().all(),
+            Language::French.translations().all()
+        );
+        assert_eq!(Language::English.translations().menu_view, "View");
+        assert_eq!(Language::French.translations().menu_view, "Affichage");
+    }
+
+    #[test]
+    fn direction_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = [
+                table.gradient_direction(GradientDirection::Vertical),
+                table.gradient_direction(GradientDirection::Horizontal),
+                table.gradient_direction(GradientDirection::DiagonalDown),
+                table.gradient_direction(GradientDirection::DiagonalUp),
+            ];
+            for (index, label) in labels.iter().enumerate() {
+                assert!(
+                    !label.is_empty(),
+                    "{language:?} has an empty direction label"
+                );
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} direction {index} label {label:?} is not unique"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_default_language_is_english() {
+        assert_eq!(Language::default(), Language::English);
+        assert_eq!(Language::default().code(), "en");
+    }
+}

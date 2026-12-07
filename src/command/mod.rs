@@ -23,6 +23,7 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
 use crate::app::settings::{BackgroundMode, ConsoleLayout, FontSettings, GuiColors};
+use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::ui_settings::UiSettingsDialog;
@@ -171,6 +172,8 @@ pub(crate) enum Effect {
     Colors(GuiColors),
     /// Replace the UI font size.
     Fonts(FontSettings),
+    /// Replace the interface language.
+    Language(Language),
     /// Show, hide, dock or resize the console.
     Console(ConsoleLayout),
     /// Open the `UI Settings…` dialog.
@@ -265,6 +268,15 @@ pub(crate) fn font_command(fonts: FontSettings) -> String {
     format!("font size {}", fonts.size())
 }
 
+/// The command that selects `language`.
+///
+/// Like [`font_command`], this is the line the console prints and the line the
+/// `Language` tab sends on `OK`, so the log always contains the exact command that
+/// reproduces the current language. The verb and its argument stay English.
+pub(crate) fn language_command(language: Language) -> String {
+    format!("language {}", language.code())
+}
+
 /// Runs every queued line and applies the effects it produced.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_commands(
@@ -272,6 +284,7 @@ pub(crate) fn dispatch_commands(
     registry: Res<CommandRegistry>,
     mut colors: ResMut<GuiColors>,
     mut fonts: ResMut<FontSettings>,
+    mut language: ResMut<Language>,
     mut layout: ResMut<ConsoleLayout>,
     mut store: ResMut<ConfigStore>,
     mut log: ResMut<CommandLog>,
@@ -292,6 +305,7 @@ pub(crate) fn dispatch_commands(
             colors: *colors,
             console: *layout,
             fonts: *fonts,
+            language: *language,
             config_path: store.path(),
             registry: &registry,
         };
@@ -301,6 +315,7 @@ pub(crate) fn dispatch_commands(
             match effect {
                 Effect::Colors(next) => *colors = next,
                 Effect::Fonts(next) => *fonts = next,
+                Effect::Language(next) => *language = next,
                 Effect::Console(next) => {
                     if (next.size - layout.size).abs() > f32::EPSILON {
                         // The panel is the only place that knows how thick it
@@ -309,7 +324,7 @@ pub(crate) fn dispatch_commands(
                     }
                     *layout = next;
                 }
-                Effect::OpenUiSettingsDialog => dialog.open(*colors, *fonts),
+                Effect::OpenUiSettingsDialog => dialog.open(*colors, *fonts, *language),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
                 Effect::ClearLog => log.clear(),
@@ -403,6 +418,7 @@ mod tests {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
+            language: Language::default(),
             config_path: None,
             registry,
         }
@@ -537,5 +553,23 @@ mod tests {
             &context(&registry),
         );
         assert!(matches!(effects.as_slice(), [Effect::Fonts(fonts)] if fonts.size() == 18.0));
+    }
+
+    #[test]
+    fn language_command_reproduces_the_current_language() {
+        assert_eq!(language_command(Language::English), "language en");
+        assert_eq!(language_command(Language::French), "language fr");
+
+        // ... and running it again applies the same language.
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(
+            &registry,
+            &language_command(Language::French),
+            &context(&registry),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Language(Language::French)]
+        ));
     }
 }

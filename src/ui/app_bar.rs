@@ -13,6 +13,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{ConsoleLayout, FontSettings};
 use crate::command::CommandRequest;
+use crate::i18n::Language;
 
 /// Id of the root [`egui::Ui`] the bar is drawn in.
 const ROOT_UI_ID: &str = "rfea_app_bar_root";
@@ -38,6 +39,7 @@ pub(crate) fn app_bar(
     mut contexts: EguiContexts,
     console: Res<ConsoleLayout>,
     fonts: Res<FontSettings>,
+    language: Res<Language>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -45,6 +47,9 @@ pub(crate) fn app_bar(
         return;
     };
     let height = bar_height(*fonts);
+    // Menu labels are the only translatable strings here; the command strings the
+    // items send stay English.
+    let t = language.translations();
 
     // egui 0.36 hosts panels inside a `Ui`, so the bar needs a root one; the panel
     // then reserves its own height at the top of that strip.
@@ -66,30 +71,30 @@ pub(crate) fn app_bar(
         .exact_size(height)
         .show(&mut root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("View", |ui| {
+                ui.menu_button(t.menu_view, |ui| {
                     // The command toggles the panel, so the checkbox only shows
                     // the state this layout pass started from.
                     let mut visible = console.visible;
-                    if ui.checkbox(&mut visible, "Command Line").changed() {
+                    if ui.checkbox(&mut visible, t.command_line).changed() {
                         requests.write(CommandRequest::new("console toggle"));
                     }
                 });
-                ui.menu_button("Settings", |ui| {
-                    if ui.button("UI Settings…").clicked() {
+                ui.menu_button(t.menu_settings, |ui| {
+                    if ui.button(t.ui_settings_item).clicked() {
                         requests.write(CommandRequest::new("ui settings"));
                         ui.close();
                     }
                     // The settings are written on exit anyway; this is the way to
                     // write them now, e.g. before editing the file by hand.
-                    if ui.button("Save Settings Now").clicked() {
+                    if ui.button(t.save_settings_now).clicked() {
                         requests.write(CommandRequest::new("settings save"));
                         ui.close();
                     }
                 });
-                ui.menu_button("Help", |ui| {
+                ui.menu_button(t.menu_help, |ui| {
                     // Same string the user can type: the dialog is the command's
                     // display, not a second implementation of it.
-                    if ui.button("Command Reference").clicked() {
+                    if ui.button(t.command_reference).clicked() {
                         requests.write(CommandRequest::new("help"));
                         ui.close();
                     }

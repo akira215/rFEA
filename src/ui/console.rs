@@ -16,6 +16,7 @@ use crate::app::settings::{
     CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings, GuiColors,
 };
 use crate::command::{CommandLog, CommandRequest, LogKind};
+use crate::i18n::Language;
 
 /// Width of the outline drawn around the console, in egui points.
 const EDGE_WIDTH: f32 = 1.0;
@@ -149,6 +150,7 @@ pub(crate) fn console_panel(
     mut contexts: EguiContexts,
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
+    language: Res<Language>,
     mut layout: ResMut<ConsoleLayout>,
     mut panel: ResMut<ConsolePanel>,
     log: Res<CommandLog>,
@@ -166,6 +168,9 @@ pub(crate) fn console_panel(
     };
     let ctx = ctx.clone();
     let font_size = fonts.size();
+    // Only the prompt hint is translated; the log lines are command output and
+    // stay English.
+    let t = language.translations();
 
     // The bar owns the top strip; the console is built in the rest of the window.
     let viewport = ctx.viewport_rect();
@@ -288,7 +293,7 @@ pub(crate) fn console_panel(
                 .frame(egui::Frame::NONE)
                 .margin(egui::Margin::ZERO)
                 .prefix("> ")
-                .hint_text("type a command - \"help\" opens the reference")
+                .hint_text(t.console_hint)
                 .desired_width(f32::INFINITY),
         );
 

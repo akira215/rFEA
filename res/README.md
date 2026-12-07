@@ -19,6 +19,9 @@ res/
     macos/Info.plist     .app bundle manifest
   shaders/               WGSL sources loaded through the asset server
     viewport_background.wgsl
+  i18n/                  UI translations (compile-time only: parsed by build.rs,
+    en.toml              embedded as `static &str`, never read at runtime)
+    fr.toml
 ```
 
 ## App icon

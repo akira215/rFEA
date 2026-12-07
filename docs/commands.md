@@ -33,6 +33,7 @@ Everything listed here can be typed into the command-line console panel
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
 | Console colors | background `#121214`, text `#7FEB80` (outline = 50/50 blend of both) |
 | UI font | `13` points, allowed range `8 … 32` |
+| Interface language | `english` (or `french`); commands and the command reference stay English in both |
 | Camera | focus `(0, 0.9, 0)`, radius `9`, yaw `0.7 rad`, pitch `0.35 rad` |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings file | `settings.toml` in the per-user configuration folder (see [Persistence](#persistence)) |
@@ -45,7 +46,8 @@ Everything listed here can be typed into the command-line console panel
 | `Settings ▸ UI Settings…` | `ui settings` |
 | `Settings ▸ Save Settings Now` | `settings save` |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font size …` (the lines `colors` and `font` print) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font size …` + `language …` (the lines `colors`, `font` and `language` print) |
+| UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | console prompt `Enter` | the typed line, verbatim |
 | console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
 | window move / resize / maximize | written to `settings.toml` directly (gesture), restored on the next start |
@@ -62,9 +64,9 @@ Every user-facing setting is stored in one file per user, so the next start look
 
 - `RFEA_CONFIG` replaces the whole path, which is what a portable install uses; `settings path` prints
   the one in effect.
-- Stored today: GUI and console colors, the UI font size, the console's visibility, dock and size, the
-  window size and position and whether it is maximized. The camera pose and the console history are
-  **not** stored.
+- Stored today: GUI and console colors, the UI font size, the interface language, the console's
+  visibility, dock and size, the window size and position and whether it is maximized. The camera
+  pose and the console history are **not** stored.
 - The file is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
@@ -173,16 +175,35 @@ font [size <points>|reset]
 
 Effect: `Fonts(FontSettings)`.
 
+### `language`
+
+```
+language [en|fr]
+```
+
+| Form | Behaviour |
+|---|---|
+| `language` | Prints the canonical `language …` command that reproduces the current interface language. |
+| `language <code>` | Switches the interface language. `<code>` is `en`/`fr`, also accepted as `english`/`french` (case-insensitive). |
+
+- Only the interface chrome (menus, dialog titles, tabs, labels, buttons and the console prompt hint)
+  is translated. **Command names, arguments, usage lines and console log output are always English**
+  in every language - see `.clinerules/50-localization.md`.
+- The strings live in `res/i18n/<language>.toml`, compiled into the binary at build time (`build.rs`
+  -> `static Translations`); nothing is read or parsed at runtime.
+
+Effect: `Language(Language)`.
+
 ### `ui`
 
 ```
 ui settings
 ```
 
-Opens the modal `UI Settings…` dialog, which has a `Colors` tab and a `Fonts` tab. Edits are
-previewed live and, on `OK`, the dialog sends the canonical `colors set …` lines plus the canonical
-`font size …` line (so the log records the accepted settings). `Cancel`, `Esc` and a backdrop click
-restore the values captured when the dialog opened.
+Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab and a `Language` tab.
+Edits are previewed live and, on `OK`, the dialog sends the canonical `colors set …` lines, the
+canonical `font size …` line and the canonical `language …` line (so the log records the accepted
+settings). `Cancel`, `Esc` and a backdrop click restore the values captured when the dialog opened.
 
 Effect: `OpenUiSettingsDialog`.
 

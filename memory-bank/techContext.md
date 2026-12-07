@@ -14,9 +14,10 @@
 
 Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used for the
 `Icon` type and `Window::is_maximized()`), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app
-boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml`, `src/app/persist.rs`). Build
-dependency: `winresource` 0.1, Windows targets only, embeds the exe icon + version metadata.
-Everything else in the lock file is transitive.
+boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/app/persist.rs`, and
+build-time parsing of `res/i18n/*.toml`). Build dependencies: `toml` 1.2 (i18n codegen, all targets)
+and `winresource` 0.1 (Windows only, embeds the exe icon + version metadata). Everything else in the
+lock file is transitive.
 
 ## Bevy features enabled (and why)
 
@@ -119,6 +120,11 @@ cargo add <crate>                                  # add deps; never hand-edit v
   taskbar); Explorer and Alt+Tab read the `.ico` embedded in the exe by `build.rs`.
 - `build.rs` skips icon embedding with a `cargo:warning` when `res/icons/app/rfea.ico` is
   missing, so a fresh checkout can bootstrap (generate, then rebuild).
+- i18n codegen (`build.rs`, `build-dependency toml`): every `res/i18n/*.toml` becomes a `static
+  Translations` table in `$OUT_DIR/translations.rs` (+ `EN`/`FR`, `all()`), which `src/i18n/mod.rs`
+  `include!`s. `en.toml` is the canonical key set; another language with a missing/extra key fails the
+  build. `cargo:rerun-if-changed=res/i18n`; **nothing is read or parsed at runtime** - selecting a
+  language is a `match` to `&'static Translations`, reading a string is a field load.
 - `bevy_egui` 0.43 is built with `default-features = false, features = ["render", "default_fonts"]`;
   clipboard, `open_url` and the bevy_ui/picking integration stay off.
 - egui 0.36 has **no** `TopBottomPanel`/`SidePanel`: build a root `Ui`

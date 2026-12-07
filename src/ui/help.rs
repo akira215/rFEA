@@ -15,6 +15,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::FontSettings;
 use crate::command::COMMAND_REFERENCE;
+use crate::i18n::Language;
 
 /// Preferred width of the dialog contents, in egui points.
 const DIALOG_WIDTH: f32 = 720.0;
@@ -67,6 +68,7 @@ impl HelpDialog {
 pub(crate) fn help_dialog(
     mut contexts: EguiContexts,
     fonts: Res<FontSettings>,
+    language: Res<Language>,
     mut dialog: ResMut<HelpDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -76,6 +78,9 @@ pub(crate) fn help_dialog(
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    // The dialog chrome is translated; the embedded reference itself is command
+    // documentation and stays English.
+    let t = language.translations();
 
     let viewport = ctx.viewport_rect();
     let width = DIALOG_WIDTH.min(viewport.width() * MAX_WIDTH_FRACTION);
@@ -90,7 +95,7 @@ pub(crate) fn help_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into()).show(ctx, |ui| {
         ui.set_width(width);
-        ui.heading("Command Reference");
+        ui.heading(t.command_reference);
         ui.separator();
 
         egui::ScrollArea::vertical()
@@ -111,7 +116,7 @@ pub(crate) fn help_dialog(
 
         ui.separator();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.button("Close").clicked();
+            close = ui.button(t.button_close).clicked();
         });
     });
 

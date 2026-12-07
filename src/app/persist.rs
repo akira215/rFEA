@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{ConsoleLayout, FontSettings, GuiColors};
+use crate::i18n::Language;
 
 /// Version of the settings schema; raised when an old file needs migrating.
 const SETTINGS_VERSION: u32 = 1;
@@ -353,6 +354,8 @@ pub(crate) struct SettingsFile {
     console: ConsoleLayout,
     /// Size of the UI text.
     fonts: FontSettings,
+    /// Language the user-interface chrome is drawn in.
+    language: Language,
 }
 
 impl Default for SettingsFile {
@@ -364,6 +367,7 @@ impl Default for SettingsFile {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
+            language: Language::default(),
         }
     }
 }
@@ -387,6 +391,11 @@ impl SettingsFile {
     /// Size of the UI text.
     pub(crate) fn fonts(&self) -> FontSettings {
         self.fonts
+    }
+
+    /// Language the user-interface chrome is drawn in.
+    pub(crate) fn language(&self) -> Language {
+        self.language
     }
 
     /// The file with every value pulled back into its allowed range.
@@ -486,6 +495,14 @@ impl ConfigStore {
         let fonts = fonts.clamped();
         if self.file.fonts != fonts {
             self.file.fonts = fonts;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the interface language, marking the file dirty when it differs.
+    pub(crate) fn set_language(&mut self, language: Language) {
+        if self.file.language != language {
+            self.file.language = language;
             self.dirty = true;
         }
     }
@@ -703,6 +720,7 @@ fn capture_settings(
     colors: Res<GuiColors>,
     console: Res<ConsoleLayout>,
     fonts: Res<FontSettings>,
+    language: Res<Language>,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -716,6 +734,9 @@ fn capture_settings(
     }
     if fonts.is_changed() {
         store.set_fonts(*fonts);
+    }
+    if language.is_changed() {
+        store.set_language(*language);
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -873,6 +894,7 @@ mod tests {
                 size: 512.0,
             },
             fonts: FontSettings { size: 22.0 },
+            language: Language::French,
         }
     }
 
@@ -997,6 +1019,7 @@ mod tests {
             "visible = false",
             "[fonts]",
             "size = 22.0",
+            "language = \"french\"",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }
@@ -1077,6 +1100,7 @@ mod tests {
         assert_eq!(file.colors(), GuiColors::default());
         assert_eq!(file.window(), WindowState::default());
         assert_eq!(file.fonts(), FontSettings::default());
+        assert_eq!(file.language(), Language::default());
     }
 
     #[test]

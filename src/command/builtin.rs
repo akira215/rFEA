@@ -10,6 +10,7 @@ use super::{CommandError, Effect};
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, DockSide, FontSettings, GradientDirection, GuiColors,
 };
+use crate::i18n::Language;
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
@@ -21,6 +22,9 @@ const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [size <points>|reset]";
+
+/// Usage line of the `language` command.
+const LANGUAGE_USAGE: &str = "language [en|fr]";
 
 /// Usage line of the `settings` command.
 const SETTINGS_USAGE: &str = "settings [path|save]";
@@ -63,6 +67,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: FONT_USAGE,
             summary: "Print or change the UI font size.",
             run: font,
+        },
+        CommandSpec {
+            name: "language",
+            usage: LANGUAGE_USAGE,
+            summary: "Print or change the interface language (commands stay English).",
+            run: language,
         },
         CommandSpec {
             name: "ui",
@@ -341,6 +351,24 @@ fn font(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     }
 }
 
+/// `language [<code>]`: prints or changes the interface language.
+///
+/// The verb and its argument are always English, like every other command; only
+/// the interface chrome is translated.
+fn language(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(name) = args.first() else {
+        return Ok(CommandOutcome::text(super::language_command(
+            context.language,
+        )));
+    };
+    no_more_args(&args[1..], LANGUAGE_USAGE)?;
+    let selected = Language::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+        value: name.clone(),
+        expected: "en or fr",
+    })?;
+    Ok(CommandOutcome::text(super::language_command(selected)).effect(Effect::Language(selected)))
+}
+
 /// `ui settings`: opens the modal UI settings dialog.
 fn ui(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     const USAGE: &str = "ui settings";
@@ -421,6 +449,7 @@ mod tests {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
+            language: Language::default(),
             config_path,
             registry: &registry,
         };
@@ -453,6 +482,14 @@ mod tests {
         }
     }
 
+    /// The language an outcome applies.
+    fn language_of(outcome: CommandOutcome) -> Language {
+        match outcome.effects[0] {
+            Effect::Language(language) => language,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
@@ -460,6 +497,7 @@ mod tests {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
+            language: Language::default(),
             config_path: None,
             registry: &registry,
         };
@@ -706,6 +744,34 @@ mod tests {
             vec!["reset", "now"],
         ] {
             assert!(run("font", &args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn language_prints_the_current_language() {
+        let outcome = run("language", &[]).unwrap();
+        assert_eq!(outcome.lines, ["language en"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn language_sets_the_interface_language() {
+        assert_eq!(
+            language_of(run("language", &["fr"]).unwrap()),
+            Language::French
+        );
+        assert_eq!(
+            language_of(run("language", &["English"]).unwrap()),
+            Language::English
+        );
+        // The accepted value is echoed as the canonical English command.
+        assert_eq!(run("language", &["french"]).unwrap().lines, ["language fr"]);
+    }
+
+    #[test]
+    fn language_rejects_bad_arguments() {
+        for args in [vec!["de"], vec!["en", "now"]] {
+            assert!(run("language", &args).is_err(), "accepted {args:?}");
         }
     }
 

@@ -27,6 +27,8 @@ rFEA targets the gap between "hand calculation" and a full FEM suite:
 - Model entry: pick a node/member/support in the viewport *or* type its command in the CLI.
 - Transparency: the GUI holds no hidden state; the visible command log is the truth.
 - Escape hatch: anything done by clicking can be reproduced as text and pasted into a script.
+- Localized interface (English, French) while the command language stays English, so a script is
+  portable across every UI language.
 
 ## Non-goals (for now)
 

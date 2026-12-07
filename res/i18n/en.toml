@@ -1,0 +1,52 @@
+# English user-interface strings.
+#
+# One flat `key = "value"` table per language; `build.rs` turns every file in
+# this folder into a `static Translations` table embedded in the binary, so
+# nothing is read or parsed at runtime. `en.toml` is the canonical key set:
+# every other language must define exactly these keys (a missing key fails the
+# build).
+#
+# Command names, arguments, usage lines and console log output are NOT here on
+# purpose: commands are always English (see `.clinerules/50-localization.md`).
+
+menu_view = "View"
+menu_settings = "Settings"
+menu_help = "Help"
+command_line = "Command Line"
+ui_settings_item = "UI Settings…"
+save_settings_now = "Save Settings Now"
+command_reference = "Command Reference"
+
+ui_settings_title = "UI Settings"
+tab_colors = "Colors"
+tab_fonts = "Fonts"
+tab_language = "Language"
+
+label_background = "Background:"
+background_solid = "Solid"
+background_gradient = "Gradient"
+label_color = "Color:"
+label_start_color = "Start color:"
+label_end_color = "End color:"
+label_direction = "Direction:"
+direction_vertical = "Vertical"
+direction_horizontal = "Horizontal"
+direction_diagonal_down = "Diagonal top-left to bottom-right"
+direction_diagonal_up = "Diagonal bottom-left to top-right"
+label_command_line = "Command line:"
+label_text = "Text:"
+
+fonts_description = "Size of the text in menus, dialogs and the command line."
+label_font_size = "Font size:"
+label_preview = "Preview:"
+preview_sample = "> console text at the chosen size"
+
+language_description = "Language of the interface. Commands are always typed and shown in English."
+commands_english_note = "Commands stay in English in every language."
+
+button_reset = "Reset"
+button_ok = "OK"
+button_cancel = "Cancel"
+button_close = "Close"
+
+console_hint = "type a command - \"help\" opens the reference"

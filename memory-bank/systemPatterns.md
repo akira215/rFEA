@@ -14,6 +14,7 @@ src/
   ui/     *    egui layer: app bar, console panel, dialogs
   command/ *   command registry + parser + dispatcher (single source of truth)
   viewport/ *  3D background material, camera controller, grid, picking, redraw signalling
+  i18n/   *    compile-time UI translations (res/i18n TOML -> static tables via build.rs)
   model/       domain: nodes, members, materials, sections, loads, supports
   solver/      assembly, linear solve, post-processing
   plugin/      script/module host + documented public plugin API
@@ -29,16 +30,16 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`,
-  `ResetCamera`, `SaveSettings`, `Exit`).
+  (`Colors`, `Fonts`, `Language`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`,
+  `ClearLog`, `ResetCamera`, `SaveSettings`, `Exit`).
   Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, config_path, registry }` and return
+    `CommandContext { colors, console, fonts, language, config_path, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
-  - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_command()`
-    produce the canonical lines that both the log and the UI settings dialog use;
+  - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_command()`/
+    `language_command()` produce the canonical lines that both the log and the UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
   command *first*, bind the GUI *second*. Order for every new action:
@@ -74,9 +75,17 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   `ui::fonts::apply_font_size` derives every egui `text_styles` entry from it, and the console,
   the command reference and the app bar height derive from the same value. The dialog keeps a
   `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
+- **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
+  not. One flat `res/i18n/<code>.toml` per language; `build.rs` parses them and writes
+  `$OUT_DIR/translations.rs` (a `Translations` struct of `&'static str` + one `static` per language +
+  `all()`), which `src/i18n/mod.rs` `include!`s. `en.toml` is the canonical key set and every other
+  language must match it exactly (a missing/extra key fails the build). At runtime selecting a
+  language is one `match` -> `&'static Translations`; reading a string is a field load - no I/O, no
+  parsing, no hashing. `Language` is persisted; the `Language` tab lives in `ui settings` and OK
+  emits `language <code>`. Commands/args/usage/log stay English (`.clinerules/50-localization.md`).
 - **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
-  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`) in the per-user
-    `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`, XDG `rfea`;
+  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`) in the
+    per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`, XDG `rfea`;
     `RFEA_CONFIG` overrides the path);
   - `ConfigStore` (resource) owns the file, the dirty flag and the write policy (on exit, plus at
     most once per second while running, atomic `.tmp` + rename); systems describe changes with
@@ -139,7 +148,9 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - Linux: X11 uses the runtime `_NET_WM_ICON`; Wayland resolves the icon through
   `res/packaging/linux/rfea.desktop` and the app id `rfea` (`WINDOW_APP_ID` = `Window::name`).
 - macOS: `.app` bundle only (`res/packaging/macos/Info.plist` + `rfea.icns`).
-- Install/regeneration details live in `res/README.md` and `res/packaging/README.md`.
+- `res/i18n/<code>.toml`: UI translations, **compile-time only** (parsed by `build.rs`, embedded as
+  `&'static str`; never read at runtime). `en.toml` is the canonical key set.
+- Install/regeneration details live in `res/README.md`, `res/i18n/README.md` and `res/packaging/README.md`.
 
 ## Conventions
 

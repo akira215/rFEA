@@ -66,16 +66,6 @@ impl GradientDirection {
         Self::DiagonalUp,
     ];
 
-    /// Display name used by the settings dialog.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Vertical => "Vertical",
-            Self::Horizontal => "Horizontal",
-            Self::DiagonalDown => "Diagonal top-left to bottom-right",
-            Self::DiagonalUp => "Diagonal bottom-left to top-right",
-        }
-    }
-
     /// Name used on the command line, e.g. `diagonal-down`.
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -554,17 +544,6 @@ mod tests {
         assert_eq!(bottom_left, linear(Color32::WHITE));
         assert_eq!(top_left, middle);
         assert_eq!(bottom_right, middle);
-    }
-
-    #[test]
-    fn gradient_direction_labels_are_unique() {
-        for direction in GradientDirection::ALL {
-            let duplicates = GradientDirection::ALL
-                .iter()
-                .filter(|other| other.label() == direction.label())
-                .count();
-            assert_eq!(duplicates, 1, "label {:?} is not unique", direction);
-        }
     }
 
     #[test]

@@ -13,6 +13,9 @@
 - **`docs/commands.md` is authoritative:** it lists every command, its arguments and its GUI
   binding, and must be updated in the same change as the code. A unit test fails when the file and
   `CommandRegistry` disagree.
+- **Localization (STRICT):** the interface chrome is translated (English, French) from compile-time
+  `res/i18n/*.toml`; **commands, arguments, usage lines and all console output stay English** in every
+  language (see `.clinerules/50-localization.md`).
 - Project architecture should be divided by subsystem with separated folder to be able to isolate the subsystem during the development to get focus on the current items
 - Plugin interface to run scripts (python), and develop at a later stage modules. Interface shall be documented with example and boilerplate so that the community could developp their own modules
 
