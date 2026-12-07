@@ -22,7 +22,9 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
-use crate::app::settings::{BackgroundMode, ConsoleLayout, FontSettings, GuiColors};
+use crate::app::settings::{
+    BackgroundMode, ConsoleLayout, FontSettings, GuiColors, NavigationStyle,
+};
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
@@ -170,10 +172,12 @@ impl CommandLog {
 pub(crate) enum Effect {
     /// Replace the GUI colors.
     Colors(GuiColors),
-    /// Replace the UI font size.
+    /// Replace the menu and command-line font sizes.
     Fonts(FontSettings),
     /// Replace the interface language.
     Language(Language),
+    /// Replace the mouse bindings of the 3D view.
+    Navigation(NavigationStyle),
     /// Show, hide, dock or resize the console.
     Console(ConsoleLayout),
     /// Open the `UI Settings…` dialog.
@@ -259,22 +263,34 @@ pub(crate) fn color_commands(colors: GuiColors) -> [String; 2] {
     ]
 }
 
-/// The command that would restore `fonts`.
+/// The commands that would restore `fonts`, menu first.
 ///
-/// Like [`color_commands`], this is the line the console prints and the line the
-/// UI settings dialog sends on `OK`, so the log always contains the exact command
-/// that reproduces the current font size.
-pub(crate) fn font_command(fonts: FontSettings) -> String {
-    format!("font size {}", fonts.size())
+/// Like [`color_commands`], these are the lines the console prints and the lines
+/// the UI settings dialog sends on `OK`, so the log always contains the exact
+/// commands that reproduce the current text sizes.
+pub(crate) fn font_commands(fonts: FontSettings) -> [String; 2] {
+    [
+        format!("font menu size {}", fonts.menu()),
+        format!("font console size {}", fonts.console()),
+    ]
 }
 
 /// The command that selects `language`.
 ///
-/// Like [`font_command`], this is the line the console prints and the line the
+/// Like [`font_commands`], this is the line the console prints and the line the
 /// `Language` tab sends on `OK`, so the log always contains the exact command that
 /// reproduces the current language. The verb and its argument stay English.
 pub(crate) fn language_command(language: Language) -> String {
     format!("language {}", language.code())
+}
+
+/// The command that selects the 3D navigation `style`.
+///
+/// Like [`language_command`], this is the line the console prints and the line the
+/// `View control` tab sends on `OK`, so the log always contains the exact command
+/// that reproduces the current mouse bindings.
+pub(crate) fn navigation_command(style: NavigationStyle) -> String {
+    format!("view navigation {}", style.name())
 }
 
 /// Runs every queued line and applies the effects it produced.
@@ -285,6 +301,7 @@ pub(crate) fn dispatch_commands(
     mut colors: ResMut<GuiColors>,
     mut fonts: ResMut<FontSettings>,
     mut language: ResMut<Language>,
+    mut navigation: ResMut<NavigationStyle>,
     mut layout: ResMut<ConsoleLayout>,
     mut store: ResMut<ConfigStore>,
     mut log: ResMut<CommandLog>,
@@ -306,6 +323,7 @@ pub(crate) fn dispatch_commands(
             console: *layout,
             fonts: *fonts,
             language: *language,
+            navigation: *navigation,
             config_path: store.path(),
             registry: &registry,
         };
@@ -316,6 +334,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Colors(next) => *colors = next,
                 Effect::Fonts(next) => *fonts = next,
                 Effect::Language(next) => *language = next,
+                Effect::Navigation(next) => *navigation = next,
                 Effect::Console(next) => {
                     if (next.size - layout.size).abs() > f32::EPSILON {
                         // The panel is the only place that knows how thick it
@@ -324,7 +343,9 @@ pub(crate) fn dispatch_commands(
                     }
                     *layout = next;
                 }
-                Effect::OpenUiSettingsDialog => dialog.open(*colors, *fonts, *language),
+                Effect::OpenUiSettingsDialog => {
+                    dialog.open(*colors, *fonts, *language, *navigation)
+                }
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
                 Effect::ClearLog => log.clear(),
@@ -419,6 +440,7 @@ mod tests {
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
+            navigation: NavigationStyle::default(),
             config_path: None,
             registry,
         }
@@ -542,17 +564,23 @@ mod tests {
     }
 
     #[test]
-    fn font_command_reproduces_the_current_size() {
-        assert_eq!(font_command(FontSettings::default()), "font size 13");
-
-        // ... and running it again applies the same size.
-        let registry = CommandRegistry::default();
-        let (_, effects) = run_line(
-            &registry,
-            &font_command(FontSettings { size: 18.0 }),
-            &context(&registry),
+    fn font_commands_reproduce_the_current_sizes() {
+        assert_eq!(
+            font_commands(FontSettings::default()),
+            ["font menu size 13", "font console size 13"]
         );
-        assert!(matches!(effects.as_slice(), [Effect::Fonts(fonts)] if fonts.size() == 18.0));
+
+        // ... and running them again applies the same sizes.
+        let registry = CommandRegistry::default();
+        let fonts = FontSettings {
+            menu: 18.0,
+            console: 9.0,
+        };
+        let [menu, console] = font_commands(fonts);
+        let (_, effects) = run_line(&registry, &menu, &context(&registry));
+        assert!(matches!(effects.as_slice(), [Effect::Fonts(applied)] if applied.menu() == 18.0));
+        let (_, effects) = run_line(&registry, &console, &context(&registry));
+        assert!(matches!(effects.as_slice(), [Effect::Fonts(applied)] if applied.console() == 9.0));
     }
 
     #[test]
@@ -570,6 +598,30 @@ mod tests {
         assert!(matches!(
             effects.as_slice(),
             [Effect::Language(Language::French)]
+        ));
+    }
+
+    #[test]
+    fn navigation_command_reproduces_the_current_style() {
+        assert_eq!(
+            navigation_command(NavigationStyle::Viewer),
+            "view navigation viewer"
+        );
+        assert_eq!(
+            navigation_command(NavigationStyle::Blender),
+            "view navigation blender"
+        );
+
+        // ... and running it again applies the same style.
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(
+            &registry,
+            &navigation_command(NavigationStyle::Maya),
+            &context(&registry),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Navigation(NavigationStyle::Maya)]
         ));
     }
 }

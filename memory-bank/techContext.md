@@ -100,10 +100,11 @@ cargo add <crate>                                  # add deps; never hand-edit v
   only runs while the pointer is down (a drag).
 - UI font size: `Style::text_styles` is a public `BTreeMap<TextStyle, FontId>`; rebuild it from
   `egui::style::default_text_styles()` (Body/Monospace 13, Small 9, Heading 18) scaled by
-  `FontSettings::scale()`. `TextStyle` and `FontId` are `Clone` but **not** `Copy`. Apply through
-  `Context::all_styles_mut` (mutates the dark *and* light styles) and only when the size actually
-  changes - `ui::fonts::apply_font_size` guards that with a `Local<Option<f32>>`. The app bar height
-  is `bar_height(fonts)` (13 pt text -> 24 pt bar) so it grows with the chosen size.
+  `FontSettings::menu_scale()` (the menu size; the console has its own `console` size). `TextStyle`
+  and `FontId` are `Clone` but **not** `Copy`. Apply through `Context::all_styles_mut` (mutates the
+  dark *and* light styles) and only when the size actually changes - `ui::fonts::apply_font_size`
+  guards that with a `Local<Option<f32>>`. The app bar height is `bar_height(fonts)` (13 pt text ->
+  24 pt bar) so it grows with the chosen menu size.
 - `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.
 - Legacy event APIs are gone: use `MessageWriter<RequestRedraw>` (`write`), `MessageReader`.
   `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`.

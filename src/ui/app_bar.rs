@@ -28,10 +28,11 @@ const BAR_PADDING: f32 = 11.0;
 
 /// Height of the bar for the chosen `fonts`, in egui points.
 ///
-/// The console panel starts right below the bar, so both derive the height from
-/// the same font size instead of hard-coding one.
+/// The bar is menu text, so it follows the menu font size; the console panel
+/// starts right below the bar, so both derive the height from the same value
+/// instead of hard-coding one.
 pub(super) fn bar_height(fonts: FontSettings) -> f32 {
-    fonts.size() + BAR_PADDING
+    fonts.menu() + BAR_PADDING
 }
 
 /// Draws the application bar with its `View`, `Settings` and `Help` menus.
@@ -82,12 +83,6 @@ pub(crate) fn app_bar(
                 ui.menu_button(t.menu_settings, |ui| {
                     if ui.button(t.ui_settings_item).clicked() {
                         requests.write(CommandRequest::new("ui settings"));
-                        ui.close();
-                    }
-                    // The settings are written on exit anyway; this is the way to
-                    // write them now, e.g. before editing the file by hand.
-                    if ui.button(t.save_settings_now).clicked() {
-                        requests.write(CommandRequest::new("settings save"));
                         ui.close();
                     }
                 });

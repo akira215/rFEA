@@ -1,24 +1,32 @@
-//! Application settings: the colors the GUI and the viewport are drawn with, and
-//! the layout of the docked console.
+//! Application settings: the colors the GUI and the viewport are drawn with, the
+//! layout of the docked console, the UI text sizes and the mouse navigation style
+//! of the 3D view.
 //!
 //! [`GuiColors`] is the single owner of the color state. The egui layer edits it
 //! through the `Settings ▸ UI Settings…` dialog and the color commands, and both
 //! the frame clear color and the viewport background material are derived from
 //! it, so a color change never has to be propagated to several places by hand.
 //!
-//! [`FontSettings`] owns the size of the UI text the same way: the egui layer
-//! derives every text style and the console/reference monospace font from it, so
-//! one value changes the whole interface.
+//! [`FontSettings`] owns the text sizes the same way, in two independent values:
+//! the egui layer derives every menu/dialog text style from `menu`, and the
+//! console log and prompt are drawn at `console`, so changing one size never
+//! disturbs the other. Both share the same limits and default.
 //!
 //! [`ConsoleLayout`] owns where the command-line console sits and how thick it
 //! is; the panel draws itself from it and writes the dragged size back, so a
 //! `console size` command and a drag on the panel edge share one value.
 //!
+//! [`NavigationStyle`] owns which mouse chords orbit, pan and zoom the 3D view. It
+//! is the only description of that mapping the interface has: the camera controller
+//! reads the resource and the `View control` tab prints the table of the same
+//! styles, so a screenshot of the dialog is the truth about the bindings.
+//!
 //! The structs are serialized as the `[colors]`, `[console]` and `[fonts]` tables
-//! of the per-user `settings.toml` (see [`super::persist`]), so a new field on any
-//! of them is persisted automatically. A brand-new settings struct only has to be
-//! reachable from [`super::persist::SettingsFile`] and appear in that module's
-//! round-trip test.
+//! of the per-user `settings.toml`, and [`NavigationStyle`] as its top-level
+//! `navigation` key (see [`super::persist`]), so a new field on any of them is
+//! persisted automatically. A brand-new settings struct only has to be reachable
+//! from [`super::persist::SettingsFile`] and appear in that module's round-trip
+//! test.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
@@ -309,63 +317,141 @@ impl Default for ConsoleLayout {
     }
 }
 
-/// Smallest UI font size the user can choose, in egui points.
+/// Smallest font size the user can choose for either text size, in egui points.
 pub(crate) const FONT_SIZE_MIN: f32 = 8.0;
 
-/// Largest UI font size the user can choose, in egui points.
+/// Largest font size the user can choose for either text size, in egui points.
 pub(crate) const FONT_SIZE_MAX: f32 = 32.0;
 
-/// UI font size used until the user picks another one, in egui points.
+/// Font size both text sizes start with, in egui points.
 ///
-/// This is egui's own body text size, so the interface looks unchanged until the
-/// setting is edited.
+/// This is egui's own body text size, so the interface looks unchanged until one
+/// of the two settings is edited.
 pub(crate) const FONT_SIZE_DEFAULT: f32 = 13.0;
 
-/// Size of the UI text, shared by every egui surface.
+/// Size of the text in menus and dialogs, and of the command-line console.
 ///
-/// The egui text styles are derived from [`Self::size`] by the UI layer, and the
-/// console and the command reference scale their own monospace font from it, so a
-/// single value changes the whole interface.
+/// The two sizes are independent - tuning the console never moves the menus and
+/// vice versa - but they share the same limits ([`FONT_SIZE_MIN`]..=
+/// [`FONT_SIZE_MAX`]) and the same default. The egui text styles, the app bar
+/// height and the command reference are derived from [`Self::menu`]; the console
+/// log and prompt are drawn at [`Self::console`].
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct FontSettings {
-    /// Font size in egui points, kept inside [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
-    pub(crate) size: f32,
+    /// Size of the menu, dialog and label text, in egui points, kept inside
+    /// [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
+    pub(crate) menu: f32,
+    /// Size of the command-line console text, in egui points, kept inside
+    /// [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
+    pub(crate) console: f32,
 }
 
 impl FontSettings {
-    /// `size` floored and capped into the allowed range.
+    /// Both sizes floored and capped into the allowed range.
     ///
     /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so
-    /// the value is clamped whenever it is read, set or applied: the UI can never
-    /// be scaled into something unusable.
+    /// the values are clamped whenever they are read, set or applied: the UI can
+    /// never be scaled into something unusable. The fields are clamped
+    /// independently, so one bad value does not reset the other.
     pub(crate) fn clamped(self) -> Self {
-        if self.size.is_finite() {
-            Self {
-                size: self.size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX),
-            }
-        } else {
-            Self::default()
+        Self {
+            menu: clamp_font_size(self.menu),
+            console: clamp_font_size(self.console),
         }
     }
 
-    /// Font size in egui points, inside the allowed range.
-    pub(crate) fn size(self) -> f32 {
-        self.clamped().size
+    /// Menu, dialog and label text size, in egui points, inside the allowed range.
+    pub(crate) fn menu(self) -> f32 {
+        self.clamped().menu
     }
 
-    /// Factor that turns egui's default text sizes into the chosen size.
-    pub(crate) fn scale(self) -> f32 {
-        self.size() / FONT_SIZE_DEFAULT
+    /// Command-line console text size, in egui points, inside the allowed range.
+    pub(crate) fn console(self) -> f32 {
+        self.clamped().console
+    }
+
+    /// Factor that turns egui's default text sizes into the chosen menu size.
+    pub(crate) fn menu_scale(self) -> f32 {
+        self.menu() / FONT_SIZE_DEFAULT
     }
 }
 
 impl Default for FontSettings {
-    /// egui's body size: the interface is unchanged until the user edits it.
+    /// egui's body size for both the menu text and the console: the interface is
+    /// unchanged until the user edits one of them.
     fn default() -> Self {
         Self {
-            size: FONT_SIZE_DEFAULT,
+            menu: FONT_SIZE_DEFAULT,
+            console: FONT_SIZE_DEFAULT,
         }
+    }
+}
+
+/// `size` floored and capped into [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`FONT_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_font_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX)
+    } else {
+        FONT_SIZE_DEFAULT
+    }
+}
+
+/// Mouse chords that orbit, pan and zoom the 3D view.
+///
+/// The styles differ only in which buttons and modifier keys they use; the wheel
+/// zooms in all of them. The mapping itself lives in
+/// `viewport::orbit::drag_gesture` - one function, so the camera and the table the
+/// `View control` tab prints can never describe different bindings.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NavigationStyle {
+    /// Blender: middle drag orbits, `Shift` + middle drag pans, wheel zooms.
+    Blender,
+    /// AutoCAD: middle drag pans, `Shift` + middle drag orbits, wheel zooms.
+    ///
+    /// Renamed explicitly because `kebab-case` would spell it `auto-cad`, which
+    /// is not the [`Self::name`] the command line and `settings.toml` use.
+    #[serde(rename = "autocad")]
+    AutoCad,
+    /// Maya: `Alt` + left drag orbits, `Alt` + middle drag pans, wheel zooms.
+    Maya,
+    /// rFEA's own bindings and the default: `Ctrl` + middle drag orbits, middle
+    /// drag pans, wheel zooms.
+    #[default]
+    Viewer,
+}
+
+impl NavigationStyle {
+    /// Every style, in the order the `View control` tab lists them.
+    pub(crate) const ALL: [Self; 4] = [Self::Blender, Self::AutoCad, Self::Maya, Self::Viewer];
+
+    /// The accepted styles, as an `invalid value` error lists them.
+    ///
+    /// `CommandError::InvalidValue` holds a `&'static str`, so the list is a
+    /// constant; a unit test rebuilds it from [`Self::ALL`] so it cannot drift.
+    pub(crate) const EXPECTED_NAMES: &str = "blender, autocad, maya or viewer";
+
+    /// Name used on the command line, e.g. `maya`.
+    ///
+    /// The variants are single words, so this is also what `settings.toml` stores.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Blender => "blender",
+            Self::AutoCad => "autocad",
+            Self::Maya => "maya",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|style| style.name().eq_ignore_ascii_case(name))
     }
 }
 
@@ -609,6 +695,77 @@ mod tests {
     }
 
     #[test]
+    fn navigation_styles_round_trip_and_default_to_the_viewer() {
+        for style in NavigationStyle::ALL {
+            assert_eq!(NavigationStyle::from_name(style.name()), Some(style));
+        }
+        // Parsing ignores case and rejects everything else.
+        assert_eq!(
+            NavigationStyle::from_name("BLENDER"),
+            Some(NavigationStyle::Blender)
+        );
+        assert_eq!(
+            NavigationStyle::from_name("AUTOCAD"),
+            Some(NavigationStyle::AutoCad)
+        );
+        assert_eq!(NavigationStyle::from_name("blend"), None);
+
+        // The current bindings are the default: an existing settings file (or a
+        // missing `navigation` key) keeps behaving the way it always did.
+        assert_eq!(NavigationStyle::default(), NavigationStyle::Viewer);
+
+        // Same order the `View control` tab lists them in: AutoCAD right after
+        // Blender.
+        assert_eq!(
+            NavigationStyle::ALL.map(NavigationStyle::name),
+            ["blender", "autocad", "maya", "viewer"]
+        );
+    }
+
+    #[test]
+    fn navigation_style_names_match_their_persisted_form() {
+        /// The one key `settings.toml` stores the style under.
+        #[derive(Serialize, Deserialize)]
+        struct Wrapper {
+            navigation: NavigationStyle,
+        }
+
+        for style in NavigationStyle::ALL {
+            let text = toml::to_string(&Wrapper { navigation: style })
+                .expect("a navigation style is serializable");
+            // The file spelling is the command-line name, not a kebab-case one.
+            assert!(
+                text.contains(&format!("navigation = \"{}\"", style.name())),
+                "{style:?} was stored as {text}"
+            );
+
+            let read: Wrapper = toml::from_str(&text).expect("the written style is readable");
+            assert_eq!(read.navigation, style, "{style:?} did not round trip");
+        }
+    }
+
+    #[test]
+    fn the_expected_names_list_the_styles_in_order() {
+        let names = NavigationStyle::ALL.map(NavigationStyle::name);
+        let (last, first) = names.split_last().expect("there is at least one style");
+        assert_eq!(
+            NavigationStyle::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+    }
+
+    #[test]
+    fn navigation_style_names_are_unique() {
+        for style in NavigationStyle::ALL {
+            let duplicates = NavigationStyle::ALL
+                .iter()
+                .filter(|other| other.name() == style.name())
+                .count();
+            assert_eq!(duplicates, 1, "name {:?} is not unique", style);
+        }
+    }
+
+    #[test]
     fn console_edge_is_the_midpoint_of_the_palette() {
         let palette = ConsolePalette {
             background: Color32::from_rgb(0, 100, 200),
@@ -635,24 +792,43 @@ mod tests {
     #[test]
     fn font_settings_default_to_the_body_size_and_clamp() {
         let default = FontSettings::default();
-        assert_eq!(default.size(), FONT_SIZE_DEFAULT);
-        assert_eq!(default.scale(), 1.0);
+        assert_eq!(default.menu(), FONT_SIZE_DEFAULT);
+        assert_eq!(default.console(), FONT_SIZE_DEFAULT);
+        assert_eq!(default.menu_scale(), 1.0);
 
-        // A valid size is kept and scales the text.
-        let large = FontSettings { size: 26.0 };
-        assert_eq!(large.size(), 26.0);
-        assert!((large.scale() - 2.0).abs() < f32::EPSILON);
+        // The two sizes are independent and share the same limits.
+        let custom = FontSettings {
+            menu: 26.0,
+            console: 9.0,
+        };
+        assert_eq!(custom.menu(), 26.0);
+        assert_eq!(custom.console(), 9.0);
+        assert!((custom.menu_scale() - 2.0).abs() < f32::EPSILON);
 
-        // Out-of-range and non-finite sizes are pulled back into the range.
-        assert_eq!(FontSettings { size: 1.0 }.size(), FONT_SIZE_MIN);
-        assert_eq!(FontSettings { size: 999.0 }.size(), FONT_SIZE_MAX);
-        assert_eq!(FontSettings { size: f32::NAN }.clamped(), default);
+        // Out-of-range sizes are pulled back into the range, field by field.
+        let mixed = FontSettings {
+            menu: 1.0,
+            console: 999.0,
+        };
+        assert_eq!(mixed.menu(), FONT_SIZE_MIN);
+        assert_eq!(mixed.console(), FONT_SIZE_MAX);
+
+        // A non-finite size falls back to the default without touching the other.
+        let broken = FontSettings {
+            menu: f32::NAN,
+            console: 20.0,
+        };
         assert_eq!(
+            broken.clamped(),
             FontSettings {
-                size: f32::INFINITY
+                menu: FONT_SIZE_DEFAULT,
+                console: 20.0
             }
-            .clamped(),
-            default
+        );
+        assert_eq!(
+            clamp_font_size(f32::INFINITY),
+            FONT_SIZE_DEFAULT,
+            "a non-finite size falls back to the default"
         );
     }
 

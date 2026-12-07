@@ -12,6 +12,7 @@ use bevy::window::RequestRedraw;
 use bevy_egui::input::EguiWantsInput;
 
 use crate::app::input::UiPointerCapture;
+use crate::app::settings::NavigationStyle;
 use crate::command::ResetCamera;
 
 /// Orbit rotation in radians per pixel of mouse motion.
@@ -105,8 +106,78 @@ impl OrbitCamera {
     }
 }
 
-/// Rotates with `Ctrl` + middle mouse drag, pans with middle mouse drag and zooms
-/// with the mouse wheel.
+/// What a mouse drag does under a [`NavigationStyle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drag {
+    /// The buttons and modifiers held do not move the camera.
+    None,
+    /// Rotate around the focus point.
+    Orbit,
+    /// Pan the focus point within the camera plane.
+    Pan,
+}
+
+/// Buttons and modifier keys held at the same moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PointerState {
+    /// Left mouse button.
+    primary: bool,
+    /// Middle mouse button.
+    middle: bool,
+    /// Either `Shift` key.
+    shift: bool,
+    /// Either `Ctrl` key.
+    ctrl: bool,
+    /// Either `Alt` key.
+    alt: bool,
+}
+
+/// The gesture `style` binds to the buttons held in `pointer`.
+///
+/// This function is the single description of the navigation styles: the
+/// `View control` tab prints a table of exactly these chords, so the documentation
+/// the user reads and the camera cannot disagree. Zoom is not here - the wheel
+/// zooms in every style.
+fn drag_gesture(style: NavigationStyle, pointer: PointerState) -> Drag {
+    let PointerState {
+        primary,
+        middle,
+        shift,
+        ctrl,
+        alt,
+    } = pointer;
+
+    match style {
+        // Blender: middle drag orbits, `Shift` + middle drag pans.
+        NavigationStyle::Blender => match (middle, shift) {
+            (true, true) => Drag::Pan,
+            (true, false) => Drag::Orbit,
+            _ => Drag::None,
+        },
+        // AutoCAD: middle drag pans, `Shift` + middle drag orbits - the two
+        // chords of the Blender style, swapped.
+        NavigationStyle::AutoCad => match (middle, shift) {
+            (true, true) => Drag::Orbit,
+            (true, false) => Drag::Pan,
+            _ => Drag::None,
+        },
+        // Maya: `Alt` + left drag orbits, `Alt` + middle drag pans.
+        NavigationStyle::Maya => match (alt, primary, middle) {
+            (true, true, _) => Drag::Orbit,
+            (true, false, true) => Drag::Pan,
+            _ => Drag::None,
+        },
+        // rFEA's own bindings: `Ctrl` + middle drag orbits, middle drag pans.
+        NavigationStyle::Viewer => match (middle, ctrl) {
+            (true, true) => Drag::Orbit,
+            (true, false) => Drag::Pan,
+            _ => Drag::None,
+        },
+    }
+}
+
+/// Orbits, pans and zooms the camera with the chords of the chosen
+/// [`NavigationStyle`]; the wheel zooms in every style.
 ///
 /// The camera ignores the pointer while it is captured by the egui layer (a panel
 /// or a resize handle), so scrolling the console log never zooms the view.
@@ -122,6 +193,7 @@ pub(crate) fn orbit_controls(
     pixels_per_line: Res<MouseScrollPixelsPerLine>,
     capture: Res<UiPointerCapture>,
     egui_wants: Res<EguiWantsInput>,
+    navigation: Res<NavigationStyle>,
     mut cameras: Query<&mut OrbitCamera>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -135,27 +207,36 @@ pub(crate) fn orbit_controls(
     // Trackpads report pixels, wheels report lines; normalize to lines.
     let zoom = scroll.to_lines(&pixels_per_line).delta.y;
 
-    let dragging = buttons.pressed(MouseButton::Middle);
-    if (!dragging || delta == Vec2::ZERO) && zoom == 0.0 {
+    let pointer = PointerState {
+        primary: buttons.pressed(MouseButton::Left),
+        middle: buttons.pressed(MouseButton::Middle),
+        shift: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        ctrl: keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+        alt: keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight),
+    };
+    let drag = drag_gesture(*navigation, pointer);
+    if (drag == Drag::None || delta == Vec2::ZERO) && zoom == 0.0 {
         return;
     }
 
-    let rotating = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-
     for mut orbit in &mut cameras {
-        if dragging && delta != Vec2::ZERO {
-            if rotating {
-                // Ctrl + MMB: orbit around the focus point.
-                orbit.yaw -= delta.x * ROTATE_SPEED;
-                orbit.pitch =
-                    (orbit.pitch + delta.y * ROTATE_SPEED).clamp(-PITCH_LIMIT, PITCH_LIMIT);
-            } else {
-                // MMB: pan the focus point within the camera plane.
-                let view_dir = -orbit.offset().normalize_or_zero();
-                let right = view_dir.cross(Vec3::Y).normalize_or_zero();
-                let up = right.cross(view_dir);
-                let pan = (up * delta.y - right * delta.x) * (orbit.radius * PAN_SPEED);
-                orbit.focus += pan;
+        if delta != Vec2::ZERO {
+            match drag {
+                // Orbit around the focus point.
+                Drag::Orbit => {
+                    orbit.yaw -= delta.x * ROTATE_SPEED;
+                    orbit.pitch =
+                        (orbit.pitch + delta.y * ROTATE_SPEED).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+                }
+                // Pan the focus point within the camera plane.
+                Drag::Pan => {
+                    let view_dir = -orbit.offset().normalize_or_zero();
+                    let right = view_dir.cross(Vec3::Y).normalize_or_zero();
+                    let up = right.cross(view_dir);
+                    let pan = (up * delta.y - right * delta.x) * (orbit.radius * PAN_SPEED);
+                    orbit.focus += pan;
+                }
+                Drag::None => {}
             }
         }
 
@@ -260,6 +341,162 @@ mod tests {
         assert_eq!(orbit.radius, DEFAULT_RADIUS);
         assert_eq!(orbit.yaw, DEFAULT_YAW);
         assert_eq!(orbit.pitch, DEFAULT_PITCH);
+    }
+
+    /// A pointer state from the buttons and modifiers it is built with.
+    fn pointer(primary: bool, middle: bool, shift: bool, ctrl: bool, alt: bool) -> PointerState {
+        PointerState {
+            primary,
+            middle,
+            shift,
+            ctrl,
+            alt,
+        }
+    }
+
+    #[test]
+    fn the_viewer_style_orbits_with_ctrl_middle_and_pans_with_middle() {
+        let style = NavigationStyle::Viewer;
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, true, false)),
+            Drag::Orbit
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, false, false)),
+            Drag::Pan
+        );
+        // A modifier on its own, a left drag, or the wheel-only case do nothing.
+        assert_eq!(
+            drag_gesture(style, pointer(false, false, false, true, false)),
+            Drag::None
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(true, false, false, true, false)),
+            Drag::None
+        );
+        assert_eq!(drag_gesture(style, PointerState::default()), Drag::None);
+    }
+
+    #[test]
+    fn the_blender_style_orbits_with_middle_and_pans_with_shift_middle() {
+        let style = NavigationStyle::Blender;
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, false, false)),
+            Drag::Orbit
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, true, false, false)),
+            Drag::Pan
+        );
+        // `Ctrl` is not part of the Blender bindings: Ctrl + middle still orbits.
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, true, false)),
+            Drag::Orbit
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(true, false, true, false, false)),
+            Drag::None
+        );
+    }
+
+    #[test]
+    fn the_maya_style_needs_alt_for_both_chords() {
+        let style = NavigationStyle::Maya;
+        assert_eq!(
+            drag_gesture(style, pointer(true, false, false, false, true)),
+            Drag::Orbit
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, false, true)),
+            Drag::Pan
+        );
+        // Without `Alt` the Maya style is inert, even on the Viewer chords.
+        assert_eq!(
+            drag_gesture(style, pointer(true, false, false, false, false)),
+            Drag::None
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, true, false)),
+            Drag::None
+        );
+        assert_eq!(drag_gesture(style, PointerState::default()), Drag::None);
+    }
+
+    #[test]
+    fn the_autocad_style_pans_with_middle_and_orbits_with_shift_middle() {
+        let style = NavigationStyle::AutoCad;
+        // The opposite of the Blender style: the middle drag pans, `Shift` orbits.
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, false, false)),
+            Drag::Pan
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, true, false, false)),
+            Drag::Orbit
+        );
+        // `Ctrl` and `Alt` are not part of the AutoCAD bindings.
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, true, false)),
+            Drag::Pan
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, true, false, false, true)),
+            Drag::Pan
+        );
+        // A left drag, a modifier on its own, or nothing do not move the camera.
+        assert_eq!(
+            drag_gesture(style, pointer(true, false, true, false, false)),
+            Drag::None
+        );
+        assert_eq!(
+            drag_gesture(style, pointer(false, false, false, false, true)),
+            Drag::None
+        );
+        assert_eq!(drag_gesture(style, PointerState::default()), Drag::None);
+    }
+
+    #[test]
+    fn every_style_binds_the_chords_its_table_row_promises() {
+        // The four rows of the table the `View control` tab prints, as (orbit,
+        // pan) chords. Changing one without the other breaks this test on purpose.
+        let table = [
+            (
+                NavigationStyle::Blender,
+                pointer(false, true, false, false, false),
+                pointer(false, true, true, false, false),
+            ),
+            (
+                NavigationStyle::AutoCad,
+                pointer(false, true, true, false, false),
+                pointer(false, true, false, false, false),
+            ),
+            (
+                NavigationStyle::Maya,
+                pointer(true, false, false, false, true),
+                pointer(false, true, false, false, true),
+            ),
+            (
+                NavigationStyle::Viewer,
+                pointer(false, true, false, true, false),
+                pointer(false, true, false, false, false),
+            ),
+        ];
+
+        // One row per style, so a new style cannot be added without a row here.
+        assert_eq!(table.len(), NavigationStyle::ALL.len());
+
+        for (style, orbit, pan) in table {
+            assert_eq!(
+                drag_gesture(style, orbit),
+                Drag::Orbit,
+                "{style:?} no longer orbits with its documented chord"
+            );
+            assert_eq!(
+                drag_gesture(style, pan),
+                Drag::Pan,
+                "{style:?} no longer pans with its documented chord"
+            );
+        }
     }
 
     #[test]

@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandLog, LogKind, LogLine};
 
-use super::settings::{ConsoleLayout, FontSettings, GuiColors};
+use super::settings::{ConsoleLayout, FontSettings, GuiColors, NavigationStyle};
 use crate::i18n::Language;
 
 /// Version of the settings schema; raised when an old file needs migrating.
@@ -356,6 +356,8 @@ pub(crate) struct SettingsFile {
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
     language: Language,
+    /// Mouse chords that orbit, pan and zoom the 3D view.
+    navigation: NavigationStyle,
 }
 
 impl Default for SettingsFile {
@@ -368,6 +370,7 @@ impl Default for SettingsFile {
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
+            navigation: NavigationStyle::default(),
         }
     }
 }
@@ -396,6 +399,11 @@ impl SettingsFile {
     /// Language the user-interface chrome is drawn in.
     pub(crate) fn language(&self) -> Language {
         self.language
+    }
+
+    /// Mouse chords that orbit, pan and zoom the 3D view.
+    pub(crate) fn navigation(&self) -> NavigationStyle {
+        self.navigation
     }
 
     /// The file with every value pulled back into its allowed range.
@@ -503,6 +511,14 @@ impl ConfigStore {
     pub(crate) fn set_language(&mut self, language: Language) {
         if self.file.language != language {
             self.file.language = language;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the 3D navigation style, marking the file dirty when it differs.
+    pub(crate) fn set_navigation(&mut self, navigation: NavigationStyle) {
+        if self.file.navigation != navigation {
+            self.file.navigation = navigation;
             self.dirty = true;
         }
     }
@@ -721,6 +737,7 @@ fn capture_settings(
     console: Res<ConsoleLayout>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
+    navigation: Res<NavigationStyle>,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -737,6 +754,9 @@ fn capture_settings(
     }
     if language.is_changed() {
         store.set_language(*language);
+    }
+    if navigation.is_changed() {
+        store.set_navigation(*navigation);
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -817,8 +837,8 @@ mod tests {
 
     use super::*;
     use crate::app::settings::{
-        BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, Gradient,
-        GradientDirection,
+        BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
+        Gradient, GradientDirection,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -893,8 +913,12 @@ mod tests {
                 dock: DockSide::Left,
                 size: 512.0,
             },
-            fonts: FontSettings { size: 22.0 },
+            fonts: FontSettings {
+                menu: 22.0,
+                console: 16.0,
+            },
             language: Language::French,
+            navigation: NavigationStyle::Maya,
         }
     }
 
@@ -1018,8 +1042,10 @@ mod tests {
             "dock = \"left\"",
             "visible = false",
             "[fonts]",
-            "size = 22.0",
+            "menu = 22.0",
+            "console = 16.0",
             "language = \"french\"",
+            "navigation = \"maya\"",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }
@@ -1101,17 +1127,24 @@ mod tests {
         assert_eq!(file.window(), WindowState::default());
         assert_eq!(file.fonts(), FontSettings::default());
         assert_eq!(file.language(), Language::default());
+        assert_eq!(file.navigation(), NavigationStyle::default());
     }
 
     #[test]
     fn an_out_of_range_font_size_is_clamped_when_read() {
         let dir = TempDir::new("font-clamp");
         let path = dir.file();
-        std::fs::write(&path, "version = 1\n[fonts]\nsize = 400.0\n").unwrap();
+        std::fs::write(
+            &path,
+            "version = 1\n[fonts]\nmenu = 400.0\nconsole = -3.0\n",
+        )
+        .unwrap();
 
         let (file, status) = read_settings(&path);
         assert_eq!(status, LoadStatus::Loaded);
-        assert_eq!(file.fonts().size(), FONT_SIZE_MAX);
+        // Each size is clamped on its own, so one bad value cannot reset the other.
+        assert_eq!(file.fonts().menu(), FONT_SIZE_MAX);
+        assert_eq!(file.fonts().console(), FONT_SIZE_MIN);
     }
 
     #[test]

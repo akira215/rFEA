@@ -30,16 +30,17 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`,
-  `ClearLog`, `ResetCamera`, `SaveSettings`, `Exit`).
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`,
+  `FocusConsole`, `ClearLog`, `ResetCamera`, `SaveSettings`, `Exit`).
   Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, config_path, registry }` and return
+    `CommandContext { colors, console, fonts, language, navigation, config_path, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
-  - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_command()`/
-    `language_command()` produce the canonical lines that both the log and the UI settings dialog use;
+  - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_commands()`/
+    `language_command()`/`navigation_command()` produce the canonical lines that both the log and the
+    UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
   command *first*, bind the GUI *second*. Order for every new action:
@@ -71,10 +72,12 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
   owner of user-editable colors. Everything visual (`ClearColor`, the background material
   uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
-  has exactly one write site. `FontSettings` owns the UI text size the same way:
-  `ui::fonts::apply_font_size` derives every egui `text_styles` entry from it, and the console,
-  the command reference and the app bar height derive from the same value. The dialog keeps a
-  `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
+  has exactly one write site. `FontSettings` owns the two text sizes the same way: `menu`
+  (egui `text_styles`, app bar height, command reference) and `console` (console log/prompt),
+  both with `FONT_SIZE_MIN..=FONT_SIZE_MAX`; `ui::fonts::apply_font_size` derives the styles from
+  `menu_scale()`. `NavigationStyle` owns the mouse bindings: `viewport::orbit::drag_gesture()` is the
+  only mapping (the camera and the `View control` table are tested against the same three rows).
+  The dialog keeps a `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` parses them and writes
   `$OUT_DIR/translations.rs` (a `Translations` struct of `&'static str` + one `static` per language +
@@ -84,12 +87,13 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   parsing, no hashing. `Language` is persisted; the `Language` tab lives in `ui settings` and OK
   emits `language <code>`. Commands/args/usage/log stay English (`.clinerules/50-localization.md`).
 - **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
-  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`) in the
-    per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`, XDG `rfea`;
-    `RFEA_CONFIG` overrides the path);
+  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`,
+    `navigation`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
+    XDG `rfea`; `RFEA_CONFIG` overrides the path);
   - `ConfigStore` (resource) owns the file, the dirty flag and the write policy (on exit, plus at
     most once per second while running, atomic `.tmp` + rename); systems describe changes with
-    `set_colors/set_console/set_fonts/set_window`, commands with `Effect::SaveSettings`;
+    `set_colors/set_console/set_fonts/set_language/set_navigation/set_window`, commands with
+    `Effect::SaveSettings`;
   - the file is read in `AppShellPlugin::build`, *before* the window exists, so size/position/
     maximized are applied by the platform window; a `Startup` system then clamps the geometry
     (`fit_to_monitors`, pure + tested) and requests maximization, and `capture_settings` (`Last`,

@@ -57,6 +57,7 @@ impl Plugin for AppShellPlugin {
         let console = store.settings().console();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
+        let navigation = store.settings().navigation();
 
         // A blank string in a translation file is a development mistake; catch it
         // once at startup instead of leaving a label empty in the UI.
@@ -74,6 +75,8 @@ impl Plugin for AppShellPlugin {
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.
             .insert_resource(language)
+            // Mouse chords the 3D view is navigated with; the camera reads them.
+            .insert_resource(navigation)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

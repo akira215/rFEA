@@ -8,7 +8,8 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec};
 use super::{CommandError, Effect};
 use crate::app::settings::{
-    BackgroundMode, BackgroundTheme, DockSide, FontSettings, GradientDirection, GuiColors,
+    BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GradientDirection,
+    GuiColors, NavigationStyle, clamp_font_size,
 };
 use crate::i18n::Language;
 
@@ -21,13 +22,16 @@ const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
 const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>|focus>";
 
 /// Usage line of the `font` command.
-const FONT_USAGE: &str = "font [size <points>|reset]";
+const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
 
 /// Usage line of the `language` command.
 const LANGUAGE_USAGE: &str = "language [en|fr]";
 
 /// Usage line of the `settings` command.
 const SETTINGS_USAGE: &str = "settings [path|save]";
+
+/// Usage line of the `view` command.
+const VIEW_USAGE: &str = "view [reset | navigation [blender|autocad|maya|viewer]]";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -65,7 +69,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "font",
             usage: FONT_USAGE,
-            summary: "Print or change the UI font size.",
+            summary: "Print or change the menu and command-line font sizes.",
             run: font,
         },
         CommandSpec {
@@ -82,8 +86,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             name: "view",
-            usage: "view reset",
-            summary: "Put the camera back to its starting pose.",
+            usage: VIEW_USAGE,
+            summary: "Reset the camera, or print/change the 3D navigation style.",
             run: view,
         },
         CommandSpec {
@@ -306,49 +310,114 @@ fn set_background(background: &mut BackgroundTheme, args: &[String]) -> Result<(
     Ok(())
 }
 
-/// Prints `fonts` as the command that would set them again.
-fn describe_font(fonts: FontSettings) -> CommandOutcome {
-    CommandOutcome::text(super::font_command(fonts))
+/// Which text size a `font` sub-command edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontTarget {
+    /// Menu, dialog and label text.
+    Menu,
+    /// Command-line console text.
+    Console,
 }
 
-/// Parses a UI font size in egui points, clamped into the allowed range.
+impl FontTarget {
+    /// Parses the first argument of the `font` command.
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "menu" => Some(Self::Menu),
+            "console" => Some(Self::Console),
+            _ => None,
+        }
+    }
+
+    /// Name used on the command line.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Console => "console",
+        }
+    }
+
+    /// The size `fonts` currently has for this target.
+    fn size(self, fonts: FontSettings) -> f32 {
+        match self {
+            Self::Menu => fonts.menu(),
+            Self::Console => fonts.console(),
+        }
+    }
+
+    /// The field of `fonts` this target edits.
+    fn field(self, fonts: &mut FontSettings) -> &mut f32 {
+        match self {
+            Self::Menu => &mut fonts.menu,
+            Self::Console => &mut fonts.console,
+        }
+    }
+}
+
+/// Prints `fonts` as the commands that would set them again, menu first.
+fn describe_fonts(fonts: FontSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::font_commands(fonts) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses a font size in egui points, clamped into the allowed range.
 fn parse_font_size(text: &str) -> Result<f32, CommandError> {
     let invalid = || CommandError::InvalidValue {
         value: text.to_owned(),
         expected: "a font size in points",
     };
     match text.parse::<f32>() {
-        Ok(points) if points.is_finite() => Ok(FontSettings { size: points }.size()),
+        Ok(points) if points.is_finite() => Ok(clamp_font_size(points)),
         _ => Err(invalid()),
     }
 }
 
-/// `font [size <points>|reset]`: prints or changes the UI font size.
+/// `font [menu|console] [size <points>|reset]`: prints or changes one text size.
+///
+/// The menu and command-line sizes are separate settings with the same limits, so
+/// each sub-command names the one it edits and leaves the other alone.
 fn font(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
-    let Some(subcommand) = args.first().map(String::as_str) else {
-        return Ok(describe_font(context.fonts));
+    let Some(name) = args.first() else {
+        return Ok(describe_fonts(context.fonts));
     };
+    let target = FontTarget::from_name(name).ok_or_else(|| usage(FONT_USAGE))?;
     let rest = &args[1..];
 
-    match subcommand {
-        "reset" => {
-            no_more_args(rest, FONT_USAGE)?;
-            let defaults = FontSettings::default();
-            let mut outcome = describe_font(defaults);
-            outcome.lines.insert(0, "font reset".to_owned());
-            Ok(outcome.effect(Effect::Fonts(defaults)))
-        }
-        "size" => {
-            let [size] = rest else {
+    if rest.is_empty() {
+        // Print only the size the command names; `font` prints both.
+        return Ok(CommandOutcome::text(format!(
+            "font {} size {}",
+            target.name(),
+            target.size(context.fonts)
+        )));
+    }
+
+    let mut fonts = context.fonts;
+    let echo = match rest.first().map(String::as_str) {
+        Some("size") => {
+            let [size] = &rest[1..] else {
                 return Err(usage(FONT_USAGE));
             };
-            let fonts = FontSettings {
-                size: parse_font_size(size)?,
-            };
-            Ok(describe_font(fonts).effect(Effect::Fonts(fonts)))
+            *target.field(&mut fonts) = parse_font_size(size)?;
+            None
         }
-        _ => Err(usage(FONT_USAGE)),
+        Some("reset") => {
+            no_more_args(&rest[1..], FONT_USAGE)?;
+            *target.field(&mut fonts) = FONT_SIZE_DEFAULT;
+            // The reset is echoed like `colors reset` is.
+            Some(format!("font {} reset", target.name()))
+        }
+        _ => return Err(usage(FONT_USAGE)),
+    };
+
+    let mut outcome = describe_fonts(fonts);
+    if let Some(echo) = echo {
+        outcome.lines.insert(0, echo);
     }
+    Ok(outcome.effect(Effect::Fonts(fonts)))
 }
 
 /// `language [<code>]`: prints or changes the interface language.
@@ -383,16 +452,40 @@ fn ui(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, 
     }
 }
 
-/// `view reset`: puts the orbit camera back to its spawn pose.
-fn view(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
-    const USAGE: &str = "view reset";
+/// `view [reset | navigation [<style>]]`: resets the camera, or prints/changes the
+/// 3D navigation style.
+///
+/// The style names accepted here are the ones the `View control` tab lists; the
+/// mapping itself belongs to the camera controller, which reads the resource the
+/// [`Effect::Navigation`] write lands in.
+fn view(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Err(usage(VIEW_USAGE));
+    };
+    let rest = &args[1..];
 
-    match args.first().map(String::as_str) {
-        Some("reset") => {
-            no_more_args(&args[1..], USAGE)?;
+    match subcommand {
+        "reset" => {
+            no_more_args(rest, VIEW_USAGE)?;
             Ok(CommandOutcome::text("camera reset").effect(Effect::ResetCamera))
         }
-        _ => Err(usage(USAGE)),
+        "navigation" => {
+            let Some(name) = rest.first() else {
+                // Print the canonical line, like `font menu` prints one size.
+                return Ok(CommandOutcome::text(super::navigation_command(
+                    context.navigation,
+                )));
+            };
+            no_more_args(&rest[1..], VIEW_USAGE)?;
+            let selected =
+                NavigationStyle::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: NavigationStyle::EXPECTED_NAMES,
+                })?;
+            Ok(CommandOutcome::text(super::navigation_command(selected))
+                .effect(Effect::Navigation(selected)))
+        }
+        _ => Err(usage(VIEW_USAGE)),
     }
 }
 
@@ -450,6 +543,7 @@ mod tests {
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
+            navigation: NavigationStyle::default(),
             config_path,
             registry: &registry,
         };
@@ -490,6 +584,14 @@ mod tests {
         }
     }
 
+    /// The navigation style an outcome applies.
+    fn navigation_of(outcome: CommandOutcome) -> NavigationStyle {
+        match outcome.effects[0] {
+            Effect::Navigation(style) => style,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
@@ -498,6 +600,7 @@ mod tests {
             console: ConsoleLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
+            navigation: NavigationStyle::default(),
             config_path: None,
             registry: &registry,
         };
@@ -708,40 +811,67 @@ mod tests {
     }
 
     #[test]
-    fn font_prints_the_current_size() {
-        let outcome = run("font", &[]).unwrap();
-        assert_eq!(outcome.lines, ["font size 13"]);
-        assert!(outcome.effects.is_empty());
+    fn font_prints_the_current_sizes() {
+        let both = run("font", &[]).unwrap();
+        assert_eq!(both.lines, ["font menu size 13", "font console size 13"]);
+        assert!(both.effects.is_empty());
+
+        // A target on its own prints only that size.
+        let menu = run("font", &["menu"]).unwrap();
+        assert_eq!(menu.lines, ["font menu size 13"]);
+        assert!(menu.effects.is_empty());
+
+        let console = run("font", &["console"]).unwrap();
+        assert_eq!(console.lines, ["font console size 13"]);
+        assert!(console.effects.is_empty());
     }
 
     #[test]
-    fn font_sets_clamps_and_resets_the_size() {
-        assert_eq!(fonts(run("font", &["size", "18"]).unwrap()).size(), 18.0);
+    fn font_sets_clamps_and_resets_each_size_independently() {
+        let set = run("font", &["menu", "size", "18"]).unwrap();
+        // The whole canonical state is printed, like `colors set …`.
+        assert_eq!(set.lines, ["font menu size 18", "font console size 13"]);
+        assert_eq!(fonts(set).menu(), 18.0);
+
+        let console = fonts(run("font", &["console", "size", "9"]).unwrap());
+        assert_eq!(console.console(), 9.0);
+        // The size that was not named keeps its value.
+        assert_eq!(console.menu(), FONT_SIZE_DEFAULT);
+
         // Out-of-range values are pulled into the allowed range.
         assert_eq!(
-            fonts(run("font", &["size", "1"]).unwrap()).size(),
+            fonts(run("font", &["menu", "size", "1"]).unwrap()).menu(),
             FONT_SIZE_MIN
         );
         assert_eq!(
-            fonts(run("font", &["size", "999"]).unwrap()).size(),
+            fonts(run("font", &["console", "size", "999"]).unwrap()).console(),
             FONT_SIZE_MAX
         );
 
-        let reset = run("font", &["reset"]).unwrap();
+        // A reset only touches the size it names, and echoes the line it ran.
+        let reset = run("font", &["console", "reset"]).unwrap();
         assert_eq!(reset.effects, [Effect::Fonts(FontSettings::default())]);
-        assert_eq!(reset.lines.first().map(String::as_str), Some("font reset"));
+        assert_eq!(
+            reset.lines.first().map(String::as_str),
+            Some("font console reset")
+        );
     }
 
     #[test]
     fn font_rejects_bad_arguments() {
         for args in [
             vec!["nonsense"],
-            vec!["size"],
-            vec!["size", "big"],
-            vec!["size", "nan"],
-            vec!["size", "inf"],
-            vec!["size", "18", "extra"],
-            vec!["reset", "now"],
+            // The target is missing: a bare size is ambiguous now.
+            vec!["size", "18"],
+            vec!["menu", "18"],
+            vec!["menu", "size"],
+            vec!["menu", "size", "big"],
+            vec!["menu", "size", "nan"],
+            vec!["menu", "size", "inf"],
+            vec!["menu", "size", "18", "extra"],
+            vec!["menu", "reset", "now"],
+            vec!["console", "nonsense"],
+            vec!["nonsense", "size", "18"],
         ] {
             assert!(run("font", &args).is_err(), "accepted {args:?}");
         }
@@ -785,6 +915,53 @@ mod tests {
 
         let outcome = run("quit", &[]).unwrap();
         assert_eq!(outcome.effects, [Effect::Exit]);
+    }
+
+    #[test]
+    fn view_navigation_prints_the_current_style() {
+        let outcome = run("view", &["navigation"]).unwrap();
+        // The canonical English command, like `font menu` prints one size.
+        assert_eq!(outcome.lines, ["view navigation viewer"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn view_navigation_selects_a_style() {
+        assert_eq!(
+            navigation_of(run("view", &["navigation", "maya"]).unwrap()),
+            NavigationStyle::Maya
+        );
+
+        // Parsing ignores case, and the accepted value is echoed canonically.
+        let blender = run("view", &["navigation", "BLENDER"]).unwrap();
+        assert_eq!(blender.lines, ["view navigation blender"]);
+        assert_eq!(navigation_of(blender), NavigationStyle::Blender);
+
+        let autocad = run("view", &["navigation", "AUTOCAD"]).unwrap();
+        assert_eq!(autocad.lines, ["view navigation autocad"]);
+        assert_eq!(navigation_of(autocad), NavigationStyle::AutoCad);
+    }
+
+    #[test]
+    fn view_navigation_rejects_unknown_styles_and_bad_arguments() {
+        for args in [
+            vec!["navigation", "teapot"],
+            vec!["navigation", "blender", "now"],
+            vec!["reset", "now"],
+            vec![],
+            vec!["nonsense"],
+        ] {
+            assert!(run("view", &args).is_err(), "accepted {args:?}");
+        }
+
+        // An unknown style names the styles that are accepted.
+        let error = run("view", &["navigation", "teapot"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("blender, autocad, maya or viewer"),
+            "{error}"
+        );
     }
 
     #[test]

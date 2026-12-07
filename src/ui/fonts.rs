@@ -1,10 +1,12 @@
-//! Applies the persisted UI font size to egui.
+//! Applies the persisted menu font size to egui.
 //!
-//! [`FontSettings`] is the single owner of the chosen size. The text styles egui
-//! uses for menus, buttons, labels and dialogs are *derived* from it here, the
-//! same way the clear color is derived from [`GuiColors`](crate::app::settings::GuiColors),
-//! so a size change has exactly one write site. The console and the command
-//! reference scale their own monospace font from the same resource.
+//! [`FontSettings`] is the single owner of the two chosen sizes.
+//! [`FontSettings::menu`] drives the text styles egui uses for menus, buttons,
+//! labels and dialogs; they are *derived* from it here, the same way the clear
+//! color is derived from [`GuiColors`](crate::app::settings::GuiColors), so a size
+//! change has exactly one write site. The console draws itself at
+//! [`FontSettings::console`] instead, and the command reference scales from the
+//! menu size.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -12,7 +14,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::FontSettings;
 
-/// Rebuilds egui's text styles when the chosen font size changes.
+/// Rebuilds egui's text styles when the chosen menu font size changes.
 ///
 /// Every style is recomputed from egui's own defaults, so dragging the size
 /// slider back and forth can never compound rounding, and the scale is applied to
@@ -29,7 +31,7 @@ pub(crate) fn apply_font_size(
         return;
     };
 
-    let size = fonts.size();
+    let size = fonts.menu();
     if applied.is_some_and(|last| last == size) {
         return;
     }
@@ -37,7 +39,7 @@ pub(crate) fn apply_font_size(
 
     // Built before taking the style lock, so no allocation happens inside
     // `all_styles_mut` (this only runs when the size actually changes).
-    let scale = fonts.scale();
+    let scale = fonts.menu_scale();
     let styles: Vec<(egui::TextStyle, egui::FontId)> = egui::style::default_text_styles()
         .into_iter()
         .map(|(text_style, mut font_id)| {
@@ -61,9 +63,9 @@ mod tests {
     use super::*;
     use crate::app::settings::{FONT_SIZE_DEFAULT, FONT_SIZE_MAX};
 
-    /// The text styles a given font size produces.
+    /// The text styles a given menu font size produces.
     fn styles_for(fonts: FontSettings) -> Vec<(egui::TextStyle, egui::FontId)> {
-        let scale = fonts.scale();
+        let scale = fonts.menu_scale();
         egui::style::default_text_styles()
             .into_iter()
             .map(|(text_style, mut font_id)| {
@@ -81,12 +83,15 @@ mod tests {
         {
             assert_eq!(applied.size, default.size);
         }
-        assert_eq!(FontSettings::default().size(), FONT_SIZE_DEFAULT);
+        assert_eq!(FontSettings::default().menu(), FONT_SIZE_DEFAULT);
     }
 
     #[test]
     fn every_text_style_scales_with_the_chosen_size() {
-        let large = FontSettings { size: 26.0 };
+        let large = FontSettings {
+            menu: 26.0,
+            ..FontSettings::default()
+        };
         for ((text_style, scaled), (_, default)) in styles_for(large)
             .into_iter()
             .zip(egui::style::default_text_styles())
@@ -97,10 +102,28 @@ mod tests {
 
         // The largest size stays finite and proportional.
         let max = FontSettings {
-            size: FONT_SIZE_MAX,
+            menu: FONT_SIZE_MAX,
+            ..FontSettings::default()
         };
         for (_, font_id) in styles_for(max) {
             assert!(font_id.size.is_finite() && font_id.size > 0.0);
+        }
+    }
+
+    #[test]
+    fn the_console_size_leaves_the_menu_text_alone() {
+        let fonts = FontSettings {
+            console: 28.0,
+            ..FontSettings::default()
+        };
+        for ((_, applied), (_, default)) in styles_for(fonts)
+            .into_iter()
+            .zip(egui::style::default_text_styles())
+        {
+            assert_eq!(
+                applied.size, default.size,
+                "the console size must not scale the menu text"
+            );
         }
     }
 }

@@ -14,7 +14,7 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::settings::GradientDirection;
+use crate::app::settings::{GradientDirection, NavigationStyle};
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
 
@@ -86,6 +86,30 @@ impl Translations {
             GradientDirection::Horizontal => self.direction_horizontal,
             GradientDirection::DiagonalDown => self.direction_diagonal_down,
             GradientDirection::DiagonalUp => self.direction_diagonal_up,
+        }
+    }
+
+    /// Display name of a 3D navigation style, translated.
+    pub(crate) fn navigation_style(&self, style: NavigationStyle) -> &'static str {
+        match style {
+            NavigationStyle::Blender => self.navigation_blender,
+            NavigationStyle::AutoCad => self.navigation_autocad,
+            NavigationStyle::Maya => self.navigation_maya,
+            NavigationStyle::Viewer => self.navigation_viewer,
+        }
+    }
+
+    /// Mouse chords of a navigation style, in the order the table prints them:
+    /// orbit, pan, zoom.
+    ///
+    /// One row of the table the `View control` tab shows; the bindings themselves
+    /// are `viewport::orbit::drag_gesture`.
+    pub(crate) fn navigation_gestures(&self, style: NavigationStyle) -> [&'static str; 3] {
+        match style {
+            NavigationStyle::Blender => [self.blender_orbit, self.blender_pan, self.blender_zoom],
+            NavigationStyle::AutoCad => [self.autocad_orbit, self.autocad_pan, self.autocad_zoom],
+            NavigationStyle::Maya => [self.maya_orbit, self.maya_pan, self.maya_zoom],
+            NavigationStyle::Viewer => [self.viewer_orbit, self.viewer_pan, self.viewer_zoom],
         }
     }
 }
@@ -175,6 +199,38 @@ mod tests {
                     duplicates, 1,
                     "{language:?} direction {index} label {label:?} is not unique"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = NavigationStyle::ALL.map(|style| table.navigation_style(style));
+            for label in labels {
+                assert!(!label.is_empty(), "{language:?} has an empty style label");
+            }
+            // Blender, AutoCAD, Maya and the viewer must be told apart in the listbox.
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} navigation style {index} label {label:?} is not unique"
+                );
+            }
+
+            // Every row of the table has a chord for orbit, pan and zoom.
+            for style in NavigationStyle::ALL {
+                for (column, cell) in ["orbit", "pan", "zoom"]
+                    .into_iter()
+                    .zip(table.navigation_gestures(style))
+                {
+                    assert!(
+                        !cell.is_empty(),
+                        "{language:?} has no {column} chord for {style:?}"
+                    );
+                }
             }
         }
     }

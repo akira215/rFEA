@@ -86,8 +86,8 @@ pub(crate) fn help_dialog(
     let width = DIALOG_WIDTH.min(viewport.width() * MAX_WIDTH_FRACTION);
     let height = CONTENT_HEIGHT.min(viewport.height() * MAX_HEIGHT_FRACTION);
     // The reference is monospace and a little smaller than the body text, but it
-    // follows the same UI font size setting.
-    let font_size = FONT_SIZE * fonts.scale();
+    // is a dialog, so it follows the menu font size setting.
+    let font_size = FONT_SIZE * fonts.menu_scale();
 
     // The button press is collected instead of acted on inside the closure, so
     // the resource is only mutated once the egui pass is over.

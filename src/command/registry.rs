@@ -5,7 +5,7 @@ use std::path::Path;
 use bevy::prelude::*;
 
 use super::{CommandError, Effect};
-use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors};
+use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors, NavigationStyle};
 use crate::i18n::Language;
 
 /// A command handler: receives the app snapshot and the parsed arguments.
@@ -35,10 +35,12 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) colors: GuiColors,
     /// Where the console currently sits.
     pub(crate) console: ConsoleLayout,
-    /// UI font size currently applied.
+    /// Menu and console font sizes currently applied.
     pub(crate) fonts: FontSettings,
     /// Interface language currently applied (commands themselves stay English).
     pub(crate) language: Language,
+    /// Mouse bindings of the 3D view currently applied.
+    pub(crate) navigation: NavigationStyle,
     /// Where the settings file lives, `None` when nothing can be persisted.
     pub(crate) config_path: Option<&'a Path>,
     /// Every registered command, so `help` can list them.

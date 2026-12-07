@@ -167,7 +167,8 @@ pub(crate) fn console_panel(
         return;
     };
     let ctx = ctx.clone();
-    let font_size = fonts.size();
+    // The console is drawn at its own size, independent of the menu text.
+    let font_size = fonts.console();
     // Only the prompt hint is translated; the log lines are command output and
     // stay English.
     let t = language.translations();

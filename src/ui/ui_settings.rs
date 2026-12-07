@@ -1,14 +1,16 @@
-//! `Settings ▸ UI Settings…`: a modal with a `Colors` and a `Fonts` tab.
+//! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language` and
+//! `View control` tabs.
 //!
-//! Edits are previewed live: the drafts are copied into [`GuiColors`] and
-//! [`FontSettings`] on every change, so the viewport background, the frame clear
-//! color, the console and the size of the UI text follow the controls while the
-//! dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts back the
-//! values that were applied when the dialog opened.
+//! Edits are previewed live: the drafts are copied into [`GuiColors`],
+//! [`FontSettings`], [`Language`] and [`NavigationStyle`] on every change, so the
+//! viewport background, the frame clear color, the console, the size of the menu
+//! text, the language and the mouse bindings of the 3D view follow the controls
+//! while the dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts
+//! back the values that were applied when the dialog opened.
 //!
-//! `OK` does not write anything itself: it sends the accepted colors and font size
-//! to the command bus, so the console log contains the exact lines that reproduce
-//! them.
+//! `OK` does not write anything itself: it sends the accepted colors, font sizes,
+//! language and navigation style to the command bus, so the console log contains
+//! the exact lines that reproduce them.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -17,18 +19,29 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
     BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GradientDirection, GuiColors,
+    NavigationStyle,
 };
-use crate::command::{CommandRequest, color_commands, font_command, language_command};
+use crate::command::{
+    CommandRequest, color_commands, font_commands, language_command, navigation_command,
+};
 use crate::i18n::{Language, Translations};
 
 /// Width of the dialog contents in egui points.
-const DIALOG_WIDTH: f32 = 380.0;
+///
+/// Wide enough for the four-column navigation table of the `View control` tab.
+const DIALOG_WIDTH: f32 = 460.0;
 
 /// Id of the modal, used by egui to key the dialog area.
 const MODAL_ID: &str = "rfea_ui_settings_modal";
 
 /// Id of the gradient direction combo box.
 const DIRECTION_COMBO_ID: &str = "rfea_gradient_direction";
+
+/// Id of the 3D navigation style listbox.
+const NAVIGATION_COMBO_ID: &str = "rfea_navigation_style";
+
+/// Id of the table explaining the navigation styles.
+const NAVIGATION_TABLE_ID: &str = "rfea_navigation_table";
 
 /// Tab selected in the dialog.
 ///
@@ -43,6 +56,8 @@ enum SettingsTab {
     Fonts,
     /// Interface language.
     Language,
+    /// Mouse bindings of the 3D view.
+    ViewControl,
 }
 
 /// Open state plus the pending edit of the UI settings dialog.
@@ -64,11 +79,21 @@ pub(crate) struct UiSettingsDialog {
     draft_language: Language,
     /// Language as applied when the dialog opened, restored on cancel.
     applied_language: Language,
+    /// Navigation style being edited, previewed live into [`NavigationStyle`].
+    draft_navigation: NavigationStyle,
+    /// Navigation style as applied when the dialog opened, restored on cancel.
+    applied_navigation: NavigationStyle,
 }
 
 impl UiSettingsDialog {
-    /// Opens the dialog on a copy of the currently applied colors, fonts and language.
-    pub(crate) fn open(&mut self, colors: GuiColors, fonts: FontSettings, language: Language) {
+    /// Opens the dialog on a copy of the currently applied settings.
+    pub(crate) fn open(
+        &mut self,
+        colors: GuiColors,
+        fonts: FontSettings,
+        language: Language,
+        navigation: NavigationStyle,
+    ) {
         self.open = true;
         self.draft = colors;
         self.applied = colors;
@@ -76,6 +101,8 @@ impl UiSettingsDialog {
         self.applied_fonts = fonts;
         self.draft_language = language;
         self.applied_language = language;
+        self.draft_navigation = navigation;
+        self.applied_navigation = navigation;
     }
 
     /// Closes the dialog and keeps the edited values.
@@ -89,10 +116,12 @@ impl UiSettingsDialog {
         colors: &mut GuiColors,
         fonts: &mut FontSettings,
         language: &mut Language,
+        navigation: &mut NavigationStyle,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
         *language = self.applied_language;
+        *navigation = self.applied_navigation;
         self.open = false;
     }
 }
@@ -105,6 +134,7 @@ pub(crate) fn ui_settings_dialog(
     mut colors: ResMut<GuiColors>,
     mut fonts: ResMut<FontSettings>,
     mut language: ResMut<Language>,
+    mut navigation: ResMut<NavigationStyle>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -132,6 +162,11 @@ pub(crate) fn ui_settings_dialog(
             ui.selectable_value(&mut dialog.tab, SettingsTab::Colors, t.tab_colors);
             ui.selectable_value(&mut dialog.tab, SettingsTab::Fonts, t.tab_fonts);
             ui.selectable_value(&mut dialog.tab, SettingsTab::Language, t.tab_language);
+            ui.selectable_value(
+                &mut dialog.tab,
+                SettingsTab::ViewControl,
+                t.tab_view_control,
+            );
         });
         ui.separator();
 
@@ -141,6 +176,9 @@ pub(crate) fn ui_settings_dialog(
             SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
             SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
             SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
+            SettingsTab::ViewControl => {
+                view_control_tab(ui, &mut dialog.draft_navigation, t);
+            }
         }
 
         ui.separator();
@@ -161,6 +199,7 @@ pub(crate) fn ui_settings_dialog(
             SettingsTab::Colors => dialog.draft = GuiColors::default(),
             SettingsTab::Fonts => dialog.draft_fonts = FontSettings::default(),
             SettingsTab::Language => dialog.draft_language = Language::default(),
+            SettingsTab::ViewControl => dialog.draft_navigation = NavigationStyle::default(),
         }
     }
     // `Esc` and a click on the backdrop both close the modal.
@@ -181,6 +220,12 @@ pub(crate) fn ui_settings_dialog(
         *language = dialog.draft_language;
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_navigation != *navigation {
+        // The camera reads the resource, so the new chords can be tried with the
+        // dialog still open; `Cancel` puts the previous style back.
+        *navigation = dialog.draft_navigation;
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -188,11 +233,16 @@ pub(crate) fn ui_settings_dialog(
         for command in color_commands(dialog.draft) {
             requests.write(CommandRequest::new(command));
         }
-        requests.write(CommandRequest::new(font_command(dialog.draft_fonts)));
+        for command in font_commands(dialog.draft_fonts) {
+            requests.write(CommandRequest::new(command));
+        }
         requests.write(CommandRequest::new(language_command(dialog.draft_language)));
+        requests.write(CommandRequest::new(navigation_command(
+            dialog.draft_navigation,
+        )));
         dialog.accept();
     } else if cancel {
-        dialog.cancel(&mut colors, &mut fonts, &mut language);
+        dialog.cancel(&mut colors, &mut fonts, &mut language, &mut navigation);
         redraw.write(RequestRedraw);
     }
 }
@@ -256,12 +306,23 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
 }
 
 /// Draws the `Fonts` tab, editing `fonts` in place.
+///
+/// The two sizes are edited by two sliders over the same range; they are
+/// independent settings, so each one previews only its own part of the interface.
 fn fonts_tab(ui: &mut egui::Ui, fonts: &mut FontSettings, t: &Translations) {
     ui.label(t.fonts_description);
     ui.horizontal(|ui| {
-        ui.label(t.label_font_size);
+        ui.label(t.label_menu_font_size);
         ui.add(
-            egui::Slider::new(&mut fonts.size, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+            egui::Slider::new(&mut fonts.menu, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+                .suffix(" pt")
+                .step_by(1.0),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.label_console_font_size);
+        ui.add(
+            egui::Slider::new(&mut fonts.console, FONT_SIZE_MIN..=FONT_SIZE_MAX)
                 .suffix(" pt")
                 .step_by(1.0),
         );
@@ -269,10 +330,11 @@ fn fonts_tab(ui: &mut egui::Ui, fonts: &mut FontSettings, t: &Translations) {
 
     ui.separator();
 
-    // The sample uses the draft directly, so it follows the slider in the same
-    // frame the value changes.
+    // The sample is drawn in the console font, so it follows the slider in the
+    // same frame the value changes; the menu size previews itself on this very
+    // dialog, whose labels are menu text.
     ui.label(t.label_preview);
-    ui.label(egui::RichText::new(t.preview_sample).font(egui::FontId::monospace(fonts.size())));
+    ui.label(egui::RichText::new(t.preview_sample).font(egui::FontId::monospace(fonts.console())));
 }
 
 /// Draws the `Language` tab, selecting the interface language in place.
@@ -288,6 +350,99 @@ fn language_tab(ui: &mut egui::Ui, language: &mut Language, t: &Translations) {
     }
     ui.separator();
     ui.label(t.commands_english_note);
+}
+
+/// Draws the `View control` tab: the 3D navigation listbox and the table that
+/// explains what each style does with the mouse.
+///
+/// The table lists every style, not just the selected one, so the user can compare
+/// the chord sets before choosing. The row of the style in use is emphasised:
+/// its name *and* its `Orbit`/`Pan`/`Zoom` chords are drawn in bold, and the row is
+/// framed by two light rules that make it easy to follow across the columns. Its
+/// cells are the translated description of `viewport::orbit::drag_gesture`, which is
+/// the code the camera actually runs.
+fn view_control_tab(ui: &mut egui::Ui, style: &mut NavigationStyle, t: &Translations) {
+    ui.label(t.view_control_description);
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_navigation_style);
+        // A listbox: the popup lists every style, the closed control shows the one
+        // in effect.
+        egui::ComboBox::from_id_salt(NAVIGATION_COMBO_ID)
+            .selected_text(t.navigation_style(*style))
+            .show_ui(ui, |ui| {
+                for choice in NavigationStyle::ALL {
+                    ui.selectable_value(style, choice, t.navigation_style(choice));
+                }
+            });
+    });
+
+    ui.separator();
+
+    // The bounds of the table and of the chosen row are collected while the grid is
+    // laid out: the two framing rules need the final width, which is only known once
+    // every column has been measured.
+    let mut table: Option<egui::Rect> = None;
+    let mut selected_row: Option<egui::Rect> = None;
+
+    egui::Grid::new(NAVIGATION_TABLE_ID)
+        .num_columns(4)
+        .striped(true)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            let mut header = None;
+            for heading in [t.table_style, t.table_orbit, t.table_pan, t.table_zoom] {
+                grow(
+                    &mut header,
+                    &ui.label(egui::RichText::new(heading).strong()),
+                );
+            }
+            ui.end_row();
+            table = header;
+
+            for choice in NavigationStyle::ALL {
+                let selected = choice == *style;
+                let mut bounds = None;
+
+                let name = t.navigation_style(choice);
+                grow(&mut bounds, &ui.label(emphasised(name, selected)));
+                for chord in t.navigation_gestures(choice) {
+                    // For the style in use these are the chords that actually apply,
+                    // so they are highlighted with the style name.
+                    grow(&mut bounds, &ui.label(emphasised(chord, selected)));
+                }
+                ui.end_row();
+
+                // Every cell produced a label, so `bounds` always holds the row.
+                if let Some(bounds) = bounds {
+                    table = Some(table.map_or(bounds, |table| table.union(bounds)));
+                    if selected {
+                        selected_row = Some(bounds);
+                    }
+                }
+            }
+        });
+
+    if let (Some(row), Some(table)) = (selected_row, table) {
+        // Two light rules around the chosen row, one spacing step away from its text.
+        let stroke = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
+        ui.painter().hline(table.x_range(), row.top() - 1.0, stroke);
+        ui.painter()
+            .hline(table.x_range(), row.bottom() + 1.0, stroke);
+    }
+}
+
+/// Grows `bounds` - the bounding box of one table row - to cover `response`.
+fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
+    let rect = response.rect;
+    *bounds = Some(bounds.map_or(rect, |current| current.union(rect)));
+}
+
+/// `text` in bold when it belongs to the chosen navigation style.
+fn emphasised(text: &'static str, emphasised: bool) -> egui::RichText {
+    let text = egui::RichText::new(text);
+    if emphasised { text.strong() } else { text }
 }
 
 #[cfg(test)]
@@ -313,14 +468,22 @@ mod tests {
         }
     }
 
-    /// Font settings that differ from the default.
+    /// Font settings that differ from the default in both sizes.
     fn sample_fonts() -> FontSettings {
-        FontSettings { size: 20.0 }
+        FontSettings {
+            menu: 20.0,
+            console: 16.0,
+        }
     }
 
     /// A language that differs from the default.
     fn sample_language() -> Language {
         Language::French
+    }
+
+    /// A navigation style that differs from the default.
+    fn sample_navigation() -> NavigationStyle {
+        NavigationStyle::Maya
     }
 
     #[test]
@@ -329,8 +492,9 @@ mod tests {
         let colors = sample_colors();
         let fonts = sample_fonts();
         let language = sample_language();
+        let navigation = sample_navigation();
 
-        dialog.open(colors, fonts, language);
+        dialog.open(colors, fonts, language, navigation);
 
         assert!(dialog.open);
         assert_eq!(dialog.draft, colors);
@@ -339,6 +503,8 @@ mod tests {
         assert_eq!(dialog.applied_fonts, fonts);
         assert_eq!(dialog.draft_language, language);
         assert_eq!(dialog.applied_language, language);
+        assert_eq!(dialog.draft_navigation, navigation);
+        assert_eq!(dialog.applied_navigation, navigation);
         // The dialog opens on the first tab.
         assert_eq!(dialog.tab, SettingsTab::Colors);
     }
@@ -349,20 +515,24 @@ mod tests {
         let mut colors = GuiColors::default();
         let mut fonts = FontSettings::default();
         let mut language = Language::default();
-        dialog.open(colors, fonts, language);
+        let mut navigation = NavigationStyle::default();
+        dialog.open(colors, fonts, language, navigation);
 
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
         dialog.draft_language = sample_language();
+        dialog.draft_navigation = sample_navigation();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
+        navigation = dialog.draft_navigation;
         dialog.accept();
 
         assert!(!dialog.open);
         assert_eq!(colors, sample_colors());
         assert_eq!(fonts, sample_fonts());
         assert_eq!(language, sample_language());
+        assert_eq!(navigation, sample_navigation());
     }
 
     #[test]
@@ -370,25 +540,54 @@ mod tests {
         let original_colors = GuiColors::default();
         let original_fonts = FontSettings::default();
         let original_language = Language::default();
+        let original_navigation = NavigationStyle::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
         let mut language = original_language;
-        dialog.open(colors, fonts, language);
+        let mut navigation = original_navigation;
+        dialog.open(colors, fonts, language, navigation);
 
         // Simulate a live preview of edits that the user then abandons.
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
         dialog.draft_language = sample_language();
+        dialog.draft_navigation = sample_navigation();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
-        dialog.cancel(&mut colors, &mut fonts, &mut language);
+        navigation = dialog.draft_navigation;
+        dialog.cancel(&mut colors, &mut fonts, &mut language, &mut navigation);
 
         assert!(!dialog.open);
         assert_eq!(colors, original_colors);
         assert_eq!(fonts, original_fonts);
         assert_eq!(language, original_language);
+        assert_eq!(navigation, original_navigation);
+    }
+
+    #[test]
+    fn the_view_control_tab_starts_from_the_applied_style() {
+        let mut dialog = UiSettingsDialog::default();
+        dialog.open(
+            GuiColors::default(),
+            FontSettings::default(),
+            Language::default(),
+            NavigationStyle::Blender,
+        );
+        dialog.tab = SettingsTab::ViewControl;
+
+        // Reopening the dialog picks the style that is in effect, not a stale draft.
+        dialog.draft_navigation = NavigationStyle::Viewer;
+        dialog.accept();
+        dialog.open(
+            GuiColors::default(),
+            FontSettings::default(),
+            Language::default(),
+            NavigationStyle::Blender,
+        );
+        assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
+        assert_eq!(dialog.tab, SettingsTab::ViewControl);
     }
 
     #[test]
@@ -398,6 +597,7 @@ mod tests {
             GuiColors::default(),
             FontSettings::default(),
             Language::default(),
+            NavigationStyle::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -406,7 +606,51 @@ mod tests {
             GuiColors::default(),
             FontSettings::default(),
             Language::default(),
+            NavigationStyle::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
+    }
+
+    #[test]
+    fn the_view_control_tab_lays_out_and_frames_the_chosen_row() {
+        // A headless context: the tab is drawn twice per style, because a `Grid`
+        // discards its first frame while it measures the columns and the framing
+        // rules are only meaningful once those measurements exist.
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let rule = ctx.style_of(egui::Theme::Dark).visuals.weak_text_color();
+
+        for mut style in NavigationStyle::ALL {
+            let shown = style;
+            for pass in 0..2 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    view_control_tab(ui, &mut style, t);
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "pass {pass} of {shown:?} drew nothing"
+                );
+                // Exactly the two light rules frame the chosen row.
+                let rules = output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| match &clipped.shape {
+                        egui::Shape::LineSegment { stroke, .. } => stroke.color == rule,
+                        _ => false,
+                    })
+                    .count();
+                assert_eq!(
+                    rules, 2,
+                    "pass {pass} of {shown:?} framed the row with {rules} rules"
+                );
+
+                // A headless test has no renderer to upload the font atlas to, so the
+                // deltas are dropped explicitly instead of tripping the debug check in
+                // `TexturesDelta::drop`.
+                output.textures_delta.clear();
+            }
+            // Laying the tab out never changes the style it displays.
+            assert_eq!(style, shown, "the tab changed the style it shows");
+        }
     }
 }

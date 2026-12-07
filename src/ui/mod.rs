@@ -34,8 +34,9 @@ impl Plugin for UiPlugin {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<ConsolePanel>()
-            // The font size is applied first, so every panel below is laid out
-            // with the size the user chose. The bar runs next, so a click on its
+            // The menu font size is applied first, so every panel below is laid
+            // out with the size the user chose (the console reads its own size
+            // from `FontSettings` directly). The bar runs next, so a click on its
             // menu opens the dialog or toggles the console without waiting for a
             // second frame, and the console then draws itself in the space the bar
             // left over. The dialogs come last so they cover the panels below them.
