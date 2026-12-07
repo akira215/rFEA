@@ -3,16 +3,17 @@
 //! The panel is the only resizable edge in the window. Its outline is a single
 //! point wide, while the invisible band that drags it is thick, so the console
 //! stays easy to resize without a heavy bezel. Everything it draws comes from
-//! [`GuiColors`] and everything it runs goes through the command bus.
+//! [`GuiColors`] and [`FontSettings`] and everything it runs goes through the
+//! command bus.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
-use super::app_bar::BAR_HEIGHT;
+use super::app_bar::bar_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, GuiColors,
+    CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings, GuiColors,
 };
 use crate::command::{CommandLog, CommandRequest, LogKind};
 
@@ -31,18 +32,15 @@ const GRAB_WIDTH: f32 = 10.0;
 /// ever sits under the resize handle.
 const INNER_MARGIN: egui::Margin = egui::Margin::symmetric(12, 10);
 
-/// Height of the prompt row, in egui points.
-const PROMPT_HEIGHT: f32 = 22.0;
+/// Height of the prompt row beyond the font size, in egui points.
+const PROMPT_PADDING: f32 = 9.0;
 
-/// Space reserved for the separator above the prompt, in egui points.
+/// Space reserved above the prompt for the separator, beyond the font size.
 ///
 /// egui derives the separator's padding from the style, so the reservation is
 /// generous: the log is clipped at the panel edge, and the prompt must never be
 /// pushed out of it.
-const SEPARATOR_HEIGHT: f32 = 14.0;
-
-/// Font size of the log and the prompt, in egui points.
-const FONT_SIZE: f32 = 13.0;
+const SEPARATOR_PADDING: f32 = 1.0;
 
 /// Color of failed command lines.
 const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 110, 110);
@@ -59,9 +57,9 @@ const PROMPT_ID: &str = "rfea_console_prompt";
 /// Id of the log scroll area, so its offset survives a redock.
 const LOG_ID: &str = "rfea_console_log";
 
-/// Monospace font shared by the log and the prompt.
-fn monospace() -> egui::FontId {
-    egui::FontId::monospace(FONT_SIZE)
+/// Monospace font shared by the log and the prompt, at the chosen `size`.
+fn monospace(size: f32) -> egui::FontId {
+    egui::FontId::monospace(size)
 }
 
 /// Transient console widget state: the prompt buffer, its history, and the
@@ -150,6 +148,7 @@ impl ConsolePanel {
 pub(crate) fn console_panel(
     mut contexts: EguiContexts,
     colors: Res<GuiColors>,
+    fonts: Res<FontSettings>,
     mut layout: ResMut<ConsoleLayout>,
     mut panel: ResMut<ConsolePanel>,
     log: Res<CommandLog>,
@@ -166,11 +165,12 @@ pub(crate) fn console_panel(
         return;
     };
     let ctx = ctx.clone();
+    let font_size = fonts.size();
 
     // The bar owns the top strip; the console is built in the rest of the window.
     let viewport = ctx.viewport_rect();
     let strip = egui::Rect::from_min_max(
-        egui::pos2(viewport.min.x, viewport.min.y + BAR_HEIGHT),
+        egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
         viewport.max,
     );
     let dock = layout.dock;
@@ -234,7 +234,10 @@ pub(crate) fn console_panel(
             egui::Stroke::new(EDGE_WIDTH, palette.edge());
         ui.spacing_mut().item_spacing.y = 2.0;
 
-        let log_height = (ui.available_height() - PROMPT_HEIGHT - SEPARATOR_HEIGHT).max(0.0);
+        let log_height = (ui.available_height()
+            - (font_size + PROMPT_PADDING)
+            - (font_size + SEPARATOR_PADDING))
+            .max(0.0);
         egui::ScrollArea::vertical()
             .id_salt(LOG_ID)
             .stick_to_bottom(true)
@@ -249,8 +252,12 @@ pub(crate) fn console_panel(
                     };
                     let text = format!("{}{}", line.kind.prefix(), line.text);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(text).font(monospace()).color(color))
-                            .selectable(true),
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .font(monospace(font_size))
+                                .color(color),
+                        )
+                        .selectable(true),
                     );
                 }
             });
@@ -277,7 +284,7 @@ pub(crate) fn console_panel(
         let response = ui.add(
             egui::TextEdit::singleline(&mut panel.input)
                 .id(PROMPT_ID.into())
-                .font(monospace())
+                .font(monospace(font_size))
                 .frame(egui::Frame::NONE)
                 .margin(egui::Margin::ZERO)
                 .prefix("> ")
@@ -332,9 +339,15 @@ pub(crate) fn console_panel(
 
     // Mirror the size the user dragged back into the layout, so a later
     // `console size` command and a redock both start from the real value.
+    //
+    // Only a gesture writes it: `Panel::default_size` is laid out a frame margin
+    // (~11 points) larger than the rect `show` reports, so mirroring the measured
+    // size on every pass would shrink the panel by that margin per frame - and
+    // the size is persisted, which would make the shrinkage permanent.
     let outer = response.response.rect;
     let actual = outer.size_along(dock.axis());
-    if (layout.size - actual).abs() > 0.5 {
+    let dragging = ctx.input(|input| input.pointer.any_down());
+    if dragging && (layout.size - actual).abs() > 0.5 {
         layout.size = actual;
         redraw.write(RequestRedraw);
     }

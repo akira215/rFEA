@@ -1,9 +1,11 @@
 //! Command table: the static list of verbs, their usage text and their handlers.
 
+use std::path::Path;
+
 use bevy::prelude::*;
 
 use super::{CommandError, Effect};
-use crate::app::settings::{ConsoleLayout, GuiColors};
+use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
@@ -32,6 +34,10 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) colors: GuiColors,
     /// Where the console currently sits.
     pub(crate) console: ConsoleLayout,
+    /// UI font size currently applied.
+    pub(crate) fonts: FontSettings,
+    /// Where the settings file lives, `None` when nothing can be persisted.
+    pub(crate) config_path: Option<&'a Path>,
     /// Every registered command, so `help` can list them.
     pub(crate) registry: &'a CommandRegistry,
 }

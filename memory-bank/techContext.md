@@ -12,8 +12,9 @@
 | Math | glam 0.33.12 |
 | License | GPL-3.0 |
 
-Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used only
-for the `Icon` type), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app boundary). Build
+Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used for the
+`Icon` type and `Window::is_maximized()`), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app
+boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml`, `src/app/persist.rs`). Build
 dependency: `winresource` 0.1, Windows targets only, embeds the exe icon + version metadata.
 Everything else in the lock file is transitive.
 
@@ -80,7 +81,28 @@ cargo add <crate>                                  # add deps; never hand-edit v
   crates and relinks the 83 MB dylib (+ its PDB). Release: `cargo build --release
   --no-default-features`; `src/main.rs` has a `compile_error!` guard if this is forgotten.
 - `WindowResolution` is **not** in `bevy_window::prelude`; import it from `bevy::window`.
-  Only `new(u32, u32)` / `From<(u32, u32)>` exist (no f32 tuples).
+  `new(u32, u32)` / `From<(u32, u32)>` take **physical** pixels (no f32 tuples);
+  `set_physical_resolution(w, h)` changes the size of a live window, `set(w, h)` takes points.
+- Persistence (`src/app/persist.rs`): save on exit + max once per second, atomically (`.tmp` +
+  rename). Bevy keeps `Window::position` (`WindowPosition::At`) and `Window::resolution` in sync with
+  the real window, but `Window::maximized` is only a *request* - the truth is
+  `WINIT_WINDOWS … get_window(entity).is_maximized()` (`bool`, not `Result`, in winit 0.30.13),
+  which needs a `NonSendMarker` system. `Window::set_maximized(..)` is applied by
+  `changed_windows` on the next frame, never at creation. `Monitor` components
+  (`physical_position`, `physical_width/height`) are spawned in `about_to_wait` *before* the first
+  `app.update()`, so `Startup` systems can clamp a restored position against them.
+- `egui::Color32` implements `Default` but not serde (its `serde` feature is off): the settings file
+  stores colors as `#RRGGBB` through `app::settings::hex_color`, the same syntax the `colors`
+  commands parse (`settings::parse_hex` is the single implementation).
+- `Panel::default_size` is laid out ~11 points larger than the rect `show()` reports, so mirroring
+  the measured panel size every frame shrinks it by that margin per frame: the console write-back
+  only runs while the pointer is down (a drag).
+- UI font size: `Style::text_styles` is a public `BTreeMap<TextStyle, FontId>`; rebuild it from
+  `egui::style::default_text_styles()` (Body/Monospace 13, Small 9, Heading 18) scaled by
+  `FontSettings::scale()`. `TextStyle` and `FontId` are `Clone` but **not** `Copy`. Apply through
+  `Context::all_styles_mut` (mutates the dark *and* light styles) and only when the size actually
+  changes - `ui::fonts::apply_font_size` guards that with a `Local<Option<f32>>`. The app bar height
+  is `bar_height(fonts)` (13 pt text -> 24 pt bar) so it grows with the chosen size.
 - `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.
 - Legacy event APIs are gone: use `MessageWriter<RequestRedraw>` (`write`), `MessageReader`.
   `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`.

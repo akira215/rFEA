@@ -8,7 +8,7 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec};
 use super::{CommandError, Effect};
 use crate::app::settings::{
-    BackgroundMode, BackgroundTheme, DockSide, GradientDirection, GuiColors,
+    BackgroundMode, BackgroundTheme, DockSide, FontSettings, GradientDirection, GuiColors,
 };
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
@@ -18,6 +18,12 @@ const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
 
 /// Usage line of the `console` command.
 const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>|focus>";
+
+/// Usage line of the `font` command.
+const FONT_USAGE: &str = "font [size <points>|reset]";
+
+/// Usage line of the `settings` command.
+const SETTINGS_USAGE: &str = "settings [path|save]";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -53,16 +59,28 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             run: colors,
         },
         CommandSpec {
-            name: "gui",
-            usage: "gui colors",
-            summary: "Open the GUI Colors dialog.",
-            run: gui,
+            name: "font",
+            usage: FONT_USAGE,
+            summary: "Print or change the UI font size.",
+            run: font,
+        },
+        CommandSpec {
+            name: "ui",
+            usage: "ui settings",
+            summary: "Open the UI Settings dialog.",
+            run: ui,
         },
         CommandSpec {
             name: "view",
             usage: "view reset",
             summary: "Put the camera back to its starting pose.",
             run: view,
+        },
+        CommandSpec {
+            name: "settings",
+            usage: SETTINGS_USAGE,
+            summary: "Show where the settings file is, or save it now.",
+            run: settings,
         },
         CommandSpec {
             name: "quit",
@@ -278,15 +296,60 @@ fn set_background(background: &mut BackgroundTheme, args: &[String]) -> Result<(
     Ok(())
 }
 
-/// `gui colors`: opens the modal color dialog.
-fn gui(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
-    const USAGE: &str = "gui colors";
+/// Prints `fonts` as the command that would set them again.
+fn describe_font(fonts: FontSettings) -> CommandOutcome {
+    CommandOutcome::text(super::font_command(fonts))
+}
+
+/// Parses a UI font size in egui points, clamped into the allowed range.
+fn parse_font_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a font size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(points) if points.is_finite() => Ok(FontSettings { size: points }.size()),
+        _ => Err(invalid()),
+    }
+}
+
+/// `font [size <points>|reset]`: prints or changes the UI font size.
+fn font(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_font(context.fonts));
+    };
+    let rest = &args[1..];
+
+    match subcommand {
+        "reset" => {
+            no_more_args(rest, FONT_USAGE)?;
+            let defaults = FontSettings::default();
+            let mut outcome = describe_font(defaults);
+            outcome.lines.insert(0, "font reset".to_owned());
+            Ok(outcome.effect(Effect::Fonts(defaults)))
+        }
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(FONT_USAGE));
+            };
+            let fonts = FontSettings {
+                size: parse_font_size(size)?,
+            };
+            Ok(describe_font(fonts).effect(Effect::Fonts(fonts)))
+        }
+        _ => Err(usage(FONT_USAGE)),
+    }
+}
+
+/// `ui settings`: opens the modal UI settings dialog.
+fn ui(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    const USAGE: &str = "ui settings";
 
     match args.first().map(String::as_str) {
-        Some("colors") => {
+        Some("settings") => {
             no_more_args(&args[1..], USAGE)?;
-            Ok(CommandOutcome::text("opened the GUI Colors dialog")
-                .effect(Effect::OpenColorsDialog))
+            Ok(CommandOutcome::text("opened the UI Settings dialog")
+                .effect(Effect::OpenUiSettingsDialog))
         }
         _ => Err(usage(USAGE)),
     }
@@ -311,19 +374,54 @@ fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Ok(CommandOutcome::text("closing").effect(Effect::Exit))
 }
 
+/// `settings [path|save]`: prints where the file is, or writes it now.
+///
+/// The command only describes the write: whether the file could actually be
+/// replaced is reported by the dispatcher, next to the write itself.
+fn settings(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Err(usage(SETTINGS_USAGE));
+    };
+    no_more_args(&args[1..], SETTINGS_USAGE)?;
+    if !matches!(subcommand, "path" | "save") {
+        return Err(usage(SETTINGS_USAGE));
+    }
+
+    let path = context.config_path.ok_or(CommandError::Unavailable(
+        "settings are not available: this platform has no configuration folder",
+    ))?;
+    match subcommand {
+        "path" => Ok(CommandOutcome::text(path.display().to_string())),
+        _ => Ok(CommandOutcome::default().effect(Effect::SaveSettings)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::app::settings::ConsoleLayout;
+    use crate::app::settings::{ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN};
     use crate::command::registry::CommandRegistry;
     use bevy_egui::egui::Color32;
 
     /// Runs the command `name` with `args` against the default app state.
     fn run(name: &str, args: &[&str]) -> Result<CommandOutcome, CommandError> {
+        run_with_settings(name, args, None)
+    }
+
+    /// Runs the command `name` against a snapshot that also knows the settings file.
+    fn run_with_settings(
+        name: &str,
+        args: &[&str],
+        config_path: Option<&Path>,
+    ) -> Result<CommandOutcome, CommandError> {
         let registry = CommandRegistry::default();
         let context = CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            fonts: FontSettings::default(),
+            config_path,
             registry: &registry,
         };
         let spec = registry.find(name).expect("command is registered");
@@ -347,12 +445,22 @@ mod tests {
         }
     }
 
+    /// The font size an outcome applies.
+    fn fonts(outcome: CommandOutcome) -> FontSettings {
+        match outcome.effects[0] {
+            Effect::Fonts(fonts) => fonts,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
         let context = CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            fonts: FontSettings::default(),
+            config_path: None,
             registry: &registry,
         };
         let outcome = help(&context, &[]).unwrap();
@@ -562,9 +670,49 @@ mod tests {
     }
 
     #[test]
-    fn gui_view_and_quit_publish_their_effects() {
-        let outcome = run("gui", &["colors"]).unwrap();
-        assert_eq!(outcome.effects, [Effect::OpenColorsDialog]);
+    fn font_prints_the_current_size() {
+        let outcome = run("font", &[]).unwrap();
+        assert_eq!(outcome.lines, ["font size 13"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn font_sets_clamps_and_resets_the_size() {
+        assert_eq!(fonts(run("font", &["size", "18"]).unwrap()).size(), 18.0);
+        // Out-of-range values are pulled into the allowed range.
+        assert_eq!(
+            fonts(run("font", &["size", "1"]).unwrap()).size(),
+            FONT_SIZE_MIN
+        );
+        assert_eq!(
+            fonts(run("font", &["size", "999"]).unwrap()).size(),
+            FONT_SIZE_MAX
+        );
+
+        let reset = run("font", &["reset"]).unwrap();
+        assert_eq!(reset.effects, [Effect::Fonts(FontSettings::default())]);
+        assert_eq!(reset.lines.first().map(String::as_str), Some("font reset"));
+    }
+
+    #[test]
+    fn font_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["size"],
+            vec!["size", "big"],
+            vec!["size", "nan"],
+            vec!["size", "inf"],
+            vec!["size", "18", "extra"],
+            vec!["reset", "now"],
+        ] {
+            assert!(run("font", &args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn ui_view_and_quit_publish_their_effects() {
+        let outcome = run("ui", &["settings"]).unwrap();
+        assert_eq!(outcome.effects, [Effect::OpenUiSettingsDialog]);
 
         let outcome = run("view", &["reset"]).unwrap();
         assert_eq!(outcome.effects, [Effect::ResetCamera]);
@@ -576,15 +724,57 @@ mod tests {
     #[test]
     fn unknown_subcommands_are_rejected() {
         for (name, args) in [
-            ("gui", vec![]),
-            ("gui", vec!["nonsense"]),
-            ("gui", vec!["colors", "now"]),
+            ("ui", vec![]),
+            ("ui", vec!["nonsense"]),
+            ("ui", vec!["settings", "now"]),
             ("view", vec![]),
             ("view", vec!["orbit"]),
             ("quit", vec!["now"]),
             ("clear", vec!["all"]),
         ] {
             assert!(run(name, &args).is_err(), "{name} accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn settings_prints_the_file_and_asks_for_a_save() {
+        let path = Path::new("/home/ada/.config/rfea/settings.toml");
+
+        let printed = run_with_settings("settings", &["path"], Some(path)).unwrap();
+        assert_eq!(printed.lines, [path.display().to_string()]);
+        assert!(printed.effects.is_empty());
+
+        let saved = run_with_settings("settings", &["save"], Some(path)).unwrap();
+        assert_eq!(saved.effects, [Effect::SaveSettings]);
+        // Whether the file was written is the dispatcher's line, not the command's.
+        assert!(saved.lines.is_empty());
+    }
+
+    #[test]
+    fn settings_is_unavailable_without_a_configuration_folder() {
+        for args in [&["path"][..], &["save"][..]] {
+            let error = run("settings", args).unwrap_err();
+            assert!(
+                error.to_string().contains("not available"),
+                "{args:?} produced {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_rejects_bad_arguments() {
+        let path = Path::new("settings.toml");
+        for args in [
+            vec![],
+            vec!["nonsense"],
+            vec!["path", "now"],
+            vec!["save", "now"],
+            vec!["reset"],
+        ] {
+            assert!(
+                run_with_settings("settings", &args, Some(path)).is_err(),
+                "accepted {args:?}"
+            );
         }
     }
 }

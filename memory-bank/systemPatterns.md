@@ -29,15 +29,16 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Console`, `OpenColorsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`,
-  `ResetCamera`, `Exit`).
+  (`Colors`, `Fonts`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`,
+  `ResetCamera`, `SaveSettings`, `Exit`).
   Consequences to preserve:
-  - command handlers are plain functions over `CommandContext { colors, console, registry }` and
-    return `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
-  - errors are data (`CommandError`: unknown/usage/invalid value/parse) and are printed as log
-    lines, never as panics;
-  - GUI widgets emit the same strings the user can type, and `color_commands()` produces the
-    canonical lines that both the log and the color dialog use;
+  - command handlers are plain functions over
+    `CommandContext { colors, console, fonts, config_path, registry }` and return
+    `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
+  - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
+    as log lines, never as panics;
+  - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_command()`
+    produce the canonical lines that both the log and the UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
   command *first*, bind the GUI *second*. Order for every new action:
@@ -69,12 +70,32 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
   owner of user-editable colors. Everything visual (`ClearColor`, the background material
   uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
-  has exactly one write site. The dialog keeps a `draft` (previewed live) plus an `applied`
-  snapshot it restores on cancel.
+  has exactly one write site. `FontSettings` owns the UI text size the same way:
+  `ui::fonts::apply_font_size` derives every egui `text_styles` entry from it, and the console,
+  the command reference and the app bar height derive from the same value. The dialog keeps a
+  `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
+- **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
+  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`) in the per-user
+    `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`, XDG `rfea`;
+    `RFEA_CONFIG` overrides the path);
+  - `ConfigStore` (resource) owns the file, the dirty flag and the write policy (on exit, plus at
+    most once per second while running, atomic `.tmp` + rename); systems describe changes with
+    `set_colors/set_console/set_fonts/set_window`, commands with `Effect::SaveSettings`;
+  - the file is read in `AppShellPlugin::build`, *before* the window exists, so size/position/
+    maximized are applied by the platform window; a `Startup` system then clamps the geometry
+    (`fit_to_monitors`, pure + tested) and requests maximization, and `capture_settings` (`Last`,
+    `NonSendMarker`) samples `WindowMoved`/`WindowResized` + `is_maximized()`;
+  - a struct reachable from `SettingsFile` gets `Serialize`/`Deserialize` +
+    `#[serde(default)]`, so a new field is persisted automatically and an old file keeps defaults;
+    the round-trip test builds its fixture without `..Default::default()`, so adding a field breaks
+    its *compilation* until it is covered. Never `#[serde(skip)]` a user setting;
+  - a written-by-a-newer-rFEA file is never loaded or overwritten; an unparsable one is copied to
+    `settings.toml.bak` and the defaults are used - a settings problem never stops the app, it
+    produces one console line.
 - **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is
   created inside a root `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background())
   .max_rect(..))`). The bar's root `Ui` is the bar strip; the console's root `Ui` is the strip
-  below `app_bar::BAR_HEIGHT`, so both can dock without fighting each other. Menus use
+  below `app_bar::bar_height(fonts)`, so both can dock without fighting each other. Menus use
   `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use `egui::Modal`. Each UI system returns
   early when its panel is closed.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(console bg).stroke(1 px edge color)`)

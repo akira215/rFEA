@@ -3608,7 +3608,9 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "serde",
  "thiserror 2.0.21",
+ "toml",
  "winit",
  "winresource",
 ]

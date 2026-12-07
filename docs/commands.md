@@ -31,19 +31,53 @@ Everything listed here can be typed into the command-line console panel
 |---|---|
 | Console panel | visible, docked `bottom`, `220` points thick |
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
-| Console colors | background `#121214`, text `#E2E2E4` (outline = 50/50 blend of both) |
+| Console colors | background `#121214`, text `#7FEB80` (outline = 50/50 blend of both) |
+| UI font | `13` points, allowed range `8 … 32` |
 | Camera | focus `(0, 0.9, 0)`, radius `9`, yaw `0.7 rad`, pitch `0.35 rad` |
+| Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
+| Settings file | `settings.toml` in the per-user configuration folder (see [Persistence](#persistence)) |
 
 ## GUI bindings
 
 | GUI control | Command |
 |---|---|
 | `View ▸ Command Line` (checkbox) | `console toggle` |
-| `Settings ▸ GUI Colors…` | `gui colors` |
+| `Settings ▸ UI Settings…` | `ui settings` |
+| `Settings ▸ Save Settings Now` | `settings save` |
 | `Help ▸ Command Reference` | `help` |
-| GUI Colors dialog `OK` | `colors set background …` + `colors set console …` (the two lines `colors` prints) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font size …` (the lines `colors` and `font` print) |
 | console prompt `Enter` | the typed line, verbatim |
 | console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
+| window move / resize / maximize | written to `settings.toml` directly (gesture), restored on the next start |
+
+## Persistence
+
+Every user-facing setting is stored in one file per user, so the next start looks like the last session.
+
+| Platform | File |
+|---|---|
+| Windows | `%APPDATA%\rFEA\settings.toml` |
+| macOS | `~/Library/Application Support/rFEA/settings.toml` |
+| Linux/BSD | `$XDG_CONFIG_HOME/rfea/settings.toml`, else `~/.config/rfea/settings.toml` |
+
+- `RFEA_CONFIG` replaces the whole path, which is what a portable install uses; `settings path` prints
+  the one in effect.
+- Stored today: GUI and console colors, the UI font size, the console's visibility, dock and size, the
+  window size and position and whether it is maximized. The camera pose and the console history are
+  **not** stored.
+- The file is written on exit (window close or `quit`) and at most once per second while the
+  application runs; `settings save` writes it immediately.
+- A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
+  stop rFEA first, because the running application owns and rewrites it. Deleting the file restores
+  every default.
+- A file that cannot be parsed is copied to `settings.toml.bak` and the defaults are used; a file
+  written by a newer rFEA is neither loaded nor overwritten.
+- Window geometry is stored in physical pixels and fitted to the monitors that exist at start, so a
+  window saved on a screen that is no longer connected comes back on screen instead of off the
+  desktop.
+- Extending this: a new setting belongs in `SettingsFile` (`src/app/persist.rs`) or in a struct it
+  reaches, with serde defaults. The round-trip test in that module then fails to compile until the
+  new field is covered, and its fixture comment says what to do.
 
 ## Commands
 
@@ -125,17 +159,32 @@ colors [set background solid <#rrggbb>
 
 Effect: `Colors(GuiColors)`.
 
-### `gui`
+### `font`
 
 ```
-gui colors
+font [size <points>|reset]
 ```
 
-Opens the modal `GUI Colors…` dialog, which previews edits live and, on `OK`, sends the two
-canonical `colors set …` lines (so the log records the accepted palette). `Cancel`, `Esc` and a
-backdrop click restore the colors captured when the dialog opened.
+| Form | Behaviour |
+|---|---|
+| `font` | Prints the canonical `font size …` command that reproduces the current size. |
+| `font size <points>` | Sets the size of the UI text (menus, dialogs, console and command reference). The value is clamped to `8 … 32` points. |
+| `font reset` | Back to the default `13` points. |
 
-Effect: `OpenColorsDialog`.
+Effect: `Fonts(FontSettings)`.
+
+### `ui`
+
+```
+ui settings
+```
+
+Opens the modal `UI Settings…` dialog, which has a `Colors` tab and a `Fonts` tab. Edits are
+previewed live and, on `OK`, the dialog sends the canonical `colors set …` lines plus the canonical
+`font size …` line (so the log records the accepted settings). `Cancel`, `Esc` and a backdrop click
+restore the values captured when the dialog opened.
+
+Effect: `OpenUiSettingsDialog`.
 
 ### `view`
 
@@ -147,6 +196,26 @@ Puts the orbit camera back to its spawn pose (focus, radius, yaw, pitch). Pannin
 zooming only move the camera; nothing is persisted.
 
 Effect: `ResetCamera`.
+
+### `settings`
+
+```
+settings [path|save]
+```
+
+| Form | Behaviour |
+|---|---|
+| `settings path` | Prints where `settings.toml` lives, including a `RFEA_CONFIG` override. |
+| `settings save` | Writes the file now; the log reports the path it was written to. |
+
+- Everything the application remembers lives in that one file (see [Persistence](#persistence)); it is
+  written on exit anyway, so `save` is for writing it while rFEA is still running - before editing it
+  by hand, for example.
+- Without a settings file (no `%APPDATA%`/`$HOME`, and no `RFEA_CONFIG`) both forms fail with
+  `settings are not available: this platform has no configuration folder`.
+- A file written by a newer rFEA is never overwritten, and `save` says so instead of pretending.
+
+Effect: `SaveSettings` (`save` only).
 
 ### `quit`
 

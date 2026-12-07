@@ -15,13 +15,15 @@ use crate::app::input::UiPointerCapture;
 
 mod app_bar;
 pub(crate) mod console;
-pub(crate) mod gui_colors;
+mod fonts;
 pub(crate) mod help;
+pub(crate) mod ui_settings;
 
 use app_bar::app_bar;
 use console::{ConsolePanel, console_panel};
-use gui_colors::{GuiColorsDialog, gui_colors_dialog};
+use fonts::apply_font_size;
 use help::{HelpDialog, help_dialog};
+use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 
 /// Composes the egui user interface.
 pub struct UiPlugin;
@@ -29,20 +31,22 @@ pub struct UiPlugin;
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(EguiPlugin::default())
-            .init_resource::<GuiColorsDialog>()
+            .init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<ConsolePanel>()
-            // The bar runs first, so a click on its menu opens the dialog or
-            // toggles the console without waiting for a second frame, and the
-            // console then draws itself in the space the bar left over. The
-            // dialogs come last so they cover the panels below them.
+            // The font size is applied first, so every panel below is laid out
+            // with the size the user chose. The bar runs next, so a click on its
+            // menu opens the dialog or toggles the console without waiting for a
+            // second frame, and the console then draws itself in the space the bar
+            // left over. The dialogs come last so they cover the panels below them.
             .add_systems(
                 EguiPrimaryContextPass,
                 (
+                    apply_font_size,
                     reset_pointer_capture,
                     app_bar,
                     console_panel,
-                    gui_colors_dialog,
+                    ui_settings_dialog,
                     help_dialog,
                 )
                     .chain(),

@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
-use bevy::window::WindowResolution;
 use bevy::winit::{UpdateMode, WinitSettings};
 
 use crate::command::CommandPlugin;
@@ -21,11 +20,12 @@ use crate::viewport::ViewportPlugin;
 
 mod icon;
 pub(crate) mod input;
+pub(crate) mod persist;
 pub(crate) mod settings;
 
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
-use settings::{ConsoleLayout, GuiColors};
+use persist::{ConfigStore, PersistPlugin};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -43,23 +43,29 @@ const WINDOW_APP_ID: &str = "rfea";
 /// "nothing has happened for a long time" tick.
 const IDLE_SLEEP: Duration = Duration::from_secs(60);
 
-/// Initial window size in physical pixels.
-const WINDOW_SIZE: (u32, u32) = (1280, 720);
-
 /// Composes the desktop shell: window, idle scheduling and the 3D viewport.
 pub struct AppShellPlugin;
 
 impl Plugin for AppShellPlugin {
     fn build(&self, app: &mut App) {
+        // The settings are read before the window exists: the platform window has
+        // to be created with the saved size, position and maximized state, or it
+        // would visibly jump on the first frame.
+        let store = ConfigStore::load();
+        let window = store.settings().window();
+        let colors = store.settings().colors();
+        let console = store.settings().console();
+        let fonts = store.settings().fonts();
+
         // One owner for the editable colors: the clear color is derived from
         // them, so later edits keep the frame and the background in sync.
-        let gui_colors = GuiColors::default();
-
-        app.insert_resource(gui_colors.clear_color())
-            .insert_resource(gui_colors)
-            // The console starts docked to the bottom edge and visible; the
-            // pointer capture is filled in by the egui panels every frame.
-            .init_resource::<ConsoleLayout>()
+        app.insert_resource(colors.clear_color())
+            .insert_resource(colors)
+            // The console sits where the user left it; the pointer capture is
+            // filled in by the egui panels every frame.
+            .insert_resource(console)
+            // The UI text size the egui layer derives its styles from.
+            .insert_resource(fonts)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
@@ -79,12 +85,22 @@ impl Plugin for AppShellPlugin {
                         primary_window: Some(Window {
                             title: "rFEA".to_string(),
                             name: Some(WINDOW_APP_ID.to_string()),
-                            resolution: WindowResolution::new(WINDOW_SIZE.0, WINDOW_SIZE.1),
+                            position: window.position(),
+                            resolution: window.resolution(),
                             ..default()
                         }),
                         ..default()
                     }),
             )
-            .add_plugins((ViewportPlugin, UiPlugin, CommandPlugin, AppIconPlugin));
+            .add_plugins((
+                ViewportPlugin,
+                UiPlugin,
+                CommandPlugin,
+                AppIconPlugin,
+                PersistPlugin,
+            ))
+            // After the plugins, so `PersistPlugin` finds the console log the
+            // status line is reported through.
+            .insert_resource(store);
     }
 }

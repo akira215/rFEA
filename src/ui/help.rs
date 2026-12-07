@@ -13,6 +13,7 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
+use crate::app::settings::FontSettings;
 use crate::command::COMMAND_REFERENCE;
 
 /// Preferred width of the dialog contents, in egui points.
@@ -65,6 +66,7 @@ impl HelpDialog {
 /// Draws the command reference dialog while it is open.
 pub(crate) fn help_dialog(
     mut contexts: EguiContexts,
+    fonts: Res<FontSettings>,
     mut dialog: ResMut<HelpDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -78,6 +80,9 @@ pub(crate) fn help_dialog(
     let viewport = ctx.viewport_rect();
     let width = DIALOG_WIDTH.min(viewport.width() * MAX_WIDTH_FRACTION);
     let height = CONTENT_HEIGHT.min(viewport.height() * MAX_HEIGHT_FRACTION);
+    // The reference is monospace and a little smaller than the body text, but it
+    // follows the same UI font size setting.
+    let font_size = FONT_SIZE * fonts.scale();
 
     // The button press is collected instead of acted on inside the closure, so
     // the resource is only mutated once the egui pass is over.
@@ -98,7 +103,7 @@ pub(crate) fn help_dialog(
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(COMMAND_REFERENCE)
-                            .font(egui::FontId::monospace(FONT_SIZE)),
+                            .font(egui::FontId::monospace(font_size)),
                     )
                     .wrap(),
                 );

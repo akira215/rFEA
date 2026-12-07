@@ -16,14 +16,16 @@
 //! the log stays honest - what the console shows is what actually happened.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
-use crate::app::settings::{BackgroundMode, ConsoleLayout, GuiColors};
+use crate::app::persist::ConfigStore;
+use crate::app::settings::{BackgroundMode, ConsoleLayout, FontSettings, GuiColors};
 use crate::ui::console::ConsolePanel;
-use crate::ui::gui_colors::GuiColorsDialog;
 use crate::ui::help::HelpDialog;
+use crate::ui::ui_settings::UiSettingsDialog;
 
 mod builtin;
 mod parser;
@@ -167,10 +169,12 @@ impl CommandLog {
 pub(crate) enum Effect {
     /// Replace the GUI colors.
     Colors(GuiColors),
+    /// Replace the UI font size.
+    Fonts(FontSettings),
     /// Show, hide, dock or resize the console.
     Console(ConsoleLayout),
-    /// Open the `GUI Colors…` dialog.
-    OpenColorsDialog,
+    /// Open the `UI Settings…` dialog.
+    OpenUiSettingsDialog,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -179,6 +183,8 @@ pub(crate) enum Effect {
     ClearLog,
     /// Put the orbit camera back to its spawn pose.
     ResetCamera,
+    /// Write the settings file now.
+    SaveSettings,
     /// Quit the application.
     Exit,
 }
@@ -201,6 +207,9 @@ pub(crate) enum CommandError {
     /// The line itself could not be read, e.g. an unterminated quote.
     #[error("{0}")]
     Parse(String),
+    /// Something the command needs does not exist in this session.
+    #[error("{0}")]
+    Unavailable(&'static str),
 }
 
 /// Composes the command bus: the request queue, the registry and the log.
@@ -247,16 +256,27 @@ pub(crate) fn color_commands(colors: GuiColors) -> [String; 2] {
     ]
 }
 
+/// The command that would restore `fonts`.
+///
+/// Like [`color_commands`], this is the line the console prints and the line the
+/// UI settings dialog sends on `OK`, so the log always contains the exact command
+/// that reproduces the current font size.
+pub(crate) fn font_command(fonts: FontSettings) -> String {
+    format!("font size {}", fonts.size())
+}
+
 /// Runs every queued line and applies the effects it produced.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_commands(
     mut requests: MessageReader<CommandRequest>,
     registry: Res<CommandRegistry>,
     mut colors: ResMut<GuiColors>,
+    mut fonts: ResMut<FontSettings>,
     mut layout: ResMut<ConsoleLayout>,
+    mut store: ResMut<ConfigStore>,
     mut log: ResMut<CommandLog>,
     mut panel: ResMut<ConsolePanel>,
-    mut dialog: ResMut<GuiColorsDialog>,
+    mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
@@ -271,13 +291,16 @@ pub(crate) fn dispatch_commands(
         let context = CommandContext {
             colors: *colors,
             console: *layout,
+            fonts: *fonts,
+            config_path: store.path(),
             registry: &registry,
         };
-        let (lines, effects) = run_line(&registry, &request.line, &context);
+        let (mut lines, effects) = run_line(&registry, &request.line, &context);
 
         for effect in effects {
             match effect {
                 Effect::Colors(next) => *colors = next,
+                Effect::Fonts(next) => *fonts = next,
                 Effect::Console(next) => {
                     if (next.size - layout.size).abs() > f32::EPSILON {
                         // The panel is the only place that knows how thick it
@@ -286,13 +309,25 @@ pub(crate) fn dispatch_commands(
                     }
                     *layout = next;
                 }
-                Effect::OpenColorsDialog => dialog.open(*colors),
+                Effect::OpenUiSettingsDialog => dialog.open(*colors, *fonts),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
                 Effect::ClearLog => log.clear(),
                 Effect::ResetCamera => {
                     resets.write(ResetCamera);
                 }
+                // The command cannot know whether the disk cooperates, so the
+                // line reporting the result is written here, next to the write.
+                Effect::SaveSettings => match store.save_now(Instant::now()) {
+                    Ok(path) => lines.push(LogLine::new(
+                        LogKind::Output,
+                        format!("settings saved to {}", path.display()),
+                    )),
+                    Err(error) => lines.push(LogLine::new(
+                        LogKind::Error,
+                        format!("settings not saved: {error:#}"),
+                    )),
+                },
                 Effect::Exit => {
                     exit.write(AppExit::Success);
                 }
@@ -358,6 +393,8 @@ fn run_line(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     /// Snapshot a command sees while the tests run.
@@ -365,8 +402,25 @@ mod tests {
         CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            fonts: FontSettings::default(),
+            config_path: None,
             registry,
         }
+    }
+
+    #[test]
+    fn settings_save_asks_the_dispatcher_to_write_the_file() {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            config_path: Some(Path::new("settings.toml")),
+            ..context(&registry)
+        };
+        let (lines, effects) = run_line(&registry, "settings save", &context);
+
+        // The outcome line is written by the dispatcher, after the write.
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(effects, [Effect::SaveSettings]);
     }
 
     #[test]
@@ -461,7 +515,7 @@ mod tests {
             background,
             "colors set background gradient #5B9EE8 #999B9F vertical"
         );
-        assert_eq!(console, "colors set console #121214 #E2E2E4");
+        assert_eq!(console, "colors set console #121214 #7FEB80");
 
         // ... and running them again reproduces the same colors.
         let registry = CommandRegistry::default();
@@ -469,5 +523,19 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
         let (_, effects) = run_line(&registry, &console, &context(&registry));
         assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
+    }
+
+    #[test]
+    fn font_command_reproduces_the_current_size() {
+        assert_eq!(font_command(FontSettings::default()), "font size 13");
+
+        // ... and running it again applies the same size.
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(
+            &registry,
+            &font_command(FontSettings { size: 18.0 }),
+            &context(&registry),
+        );
+        assert!(matches!(effects.as_slice(), [Effect::Fonts(fonts)] if fonts.size() == 18.0));
     }
 }

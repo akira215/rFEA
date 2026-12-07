@@ -2,16 +2,27 @@
 //! the layout of the docked console.
 //!
 //! [`GuiColors`] is the single owner of the color state. The egui layer edits it
-//! through the `Settings ▸ GUI Colors…` dialog and the color commands, and both
+//! through the `Settings ▸ UI Settings…` dialog and the color commands, and both
 //! the frame clear color and the viewport background material are derived from
 //! it, so a color change never has to be propagated to several places by hand.
+//!
+//! [`FontSettings`] owns the size of the UI text the same way: the egui layer
+//! derives every text style and the console/reference monospace font from it, so
+//! one value changes the whole interface.
 //!
 //! [`ConsoleLayout`] owns where the command-line console sits and how thick it
 //! is; the panel draws itself from it and writes the dragged size back, so a
 //! `console size` command and a drag on the panel edge share one value.
+//!
+//! The structs are serialized as the `[colors]`, `[console]` and `[fonts]` tables
+//! of the per-user `settings.toml` (see [`super::persist`]), so a new field on any
+//! of them is persisted automatically. A brand-new settings struct only has to be
+//! reachable from [`super::persist::SettingsFile`] and appear in that module's
+//! round-trip test.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
+use serde::{Deserialize, Serialize};
 
 /// Default start color of the gradient background: a sky blue, as an 8-bit sRGB
 /// color.
@@ -21,16 +32,19 @@ const DEFAULT_GRADIENT_START: Color32 = Color32::from_rgb(91, 158, 232);
 const DEFAULT_GRADIENT_END: Color32 = Color32::from_rgb(153, 155, 159);
 
 /// How the viewport background is filled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum BackgroundMode {
     /// A single flat color, [`BackgroundTheme::color`].
     Solid,
     /// Two colors blended across the viewport.
+    #[default]
     Gradient,
 }
 
 /// Axis a [`BackgroundMode::Gradient`] runs along.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum GradientDirection {
     /// [`BackgroundTheme::color`] on the top edge, [`Gradient::end_color`] on the bottom.
     #[default]
@@ -81,23 +95,37 @@ impl GradientDirection {
 }
 
 /// Second color and direction of a gradient background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct Gradient {
     /// Color reached at the far edge or corner selected by `direction`.
+    #[serde(with = "hex_color")]
     pub(crate) end_color: Color32,
     /// Axis the blend runs along.
     pub(crate) direction: GradientDirection,
+}
+
+impl Default for Gradient {
+    /// The gradient the default background uses: sky blue to neutral grey.
+    fn default() -> Self {
+        Self {
+            end_color: DEFAULT_GRADIENT_END,
+            direction: GradientDirection::Vertical,
+        }
+    }
 }
 
 /// How the viewport background is painted.
 ///
 /// Both colors are kept even in [`BackgroundMode::Solid`] mode, so switching
 /// between the two modes never loses an edit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct BackgroundTheme {
     /// Solid or gradient fill.
     pub(crate) mode: BackgroundMode,
     /// Fill color, or the start color of the gradient.
+    #[serde(with = "hex_color")]
     pub(crate) color: Color32,
     /// Second color and direction, only used by [`BackgroundMode::Gradient`].
     pub(crate) gradient: Gradient,
@@ -148,7 +176,8 @@ impl Default for BackgroundTheme {
 }
 
 /// Editable GUI colors, owned by the app shell and edited by the settings dialog.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct GuiColors {
     /// How the 3D viewport background is painted.
     pub(crate) background: BackgroundTheme,
@@ -169,8 +198,8 @@ impl GuiColors {
 /// Default console background: near black, so the log reads like a terminal.
 const DEFAULT_CONSOLE_BACKGROUND: Color32 = Color32::from_rgb(18, 18, 20);
 
-/// Default console text: a light grey that stays readable on that background.
-const DEFAULT_CONSOLE_TEXT: Color32 = Color32::from_rgb(226, 226, 228);
+/// Default console text: a terminal green, readable on that background.
+const DEFAULT_CONSOLE_TEXT: Color32 = Color32::from_rgb(127, 235, 128);
 
 /// Smallest thickness the console panel can be dragged to, in egui points.
 pub(crate) const CONSOLE_MIN_SIZE: f32 = 80.0;
@@ -182,11 +211,14 @@ pub(crate) const CONSOLE_DEFAULT_SIZE: f32 = 220.0;
 pub(crate) const CONSOLE_MAX_FRACTION: f32 = 0.85;
 
 /// The two colors the command-line console is painted with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct ConsolePalette {
     /// Fill of the console panel.
+    #[serde(with = "hex_color")]
     pub(crate) background: Color32,
     /// Color of the log, the prompt and its hint text.
+    #[serde(with = "hex_color")]
     pub(crate) text: Color32,
 }
 
@@ -216,7 +248,8 @@ impl Default for ConsolePalette {
 }
 
 /// Edge of the window the console panel is docked to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum DockSide {
     /// Along the bottom edge.
     #[default]
@@ -264,7 +297,8 @@ impl DockSide {
 /// `size` is measured along [`DockSide::axis`] and is written back by the panel
 /// whenever the user drags its edge, so a `console size` command and a drag
 /// never disagree about how thick the panel is.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
 pub(crate) struct ConsoleLayout {
     /// Whether the panel is shown.
     pub(crate) visible: bool,
@@ -285,9 +319,122 @@ impl Default for ConsoleLayout {
     }
 }
 
+/// Smallest UI font size the user can choose, in egui points.
+pub(crate) const FONT_SIZE_MIN: f32 = 8.0;
+
+/// Largest UI font size the user can choose, in egui points.
+pub(crate) const FONT_SIZE_MAX: f32 = 32.0;
+
+/// UI font size used until the user picks another one, in egui points.
+///
+/// This is egui's own body text size, so the interface looks unchanged until the
+/// setting is edited.
+pub(crate) const FONT_SIZE_DEFAULT: f32 = 13.0;
+
+/// Size of the UI text, shared by every egui surface.
+///
+/// The egui text styles are derived from [`Self::size`] by the UI layer, and the
+/// console and the command reference scale their own monospace font from it, so a
+/// single value changes the whole interface.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct FontSettings {
+    /// Font size in egui points, kept inside [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`].
+    pub(crate) size: f32,
+}
+
+impl FontSettings {
+    /// `size` floored and capped into the allowed range.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so
+    /// the value is clamped whenever it is read, set or applied: the UI can never
+    /// be scaled into something unusable.
+    pub(crate) fn clamped(self) -> Self {
+        if self.size.is_finite() {
+            Self {
+                size: self.size.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Font size in egui points, inside the allowed range.
+    pub(crate) fn size(self) -> f32 {
+        self.clamped().size
+    }
+
+    /// Factor that turns egui's default text sizes into the chosen size.
+    pub(crate) fn scale(self) -> f32 {
+        self.size() / FONT_SIZE_DEFAULT
+    }
+}
+
+impl Default for FontSettings {
+    /// egui's body size: the interface is unchanged until the user edits it.
+    fn default() -> Self {
+        Self {
+            size: FONT_SIZE_DEFAULT,
+        }
+    }
+}
+
 /// Converts an 8-bit sRGB color into a Bevy [`Color`].
 pub(crate) fn to_color(color: Color32) -> Color {
     Color::srgba_u8(color.r(), color.g(), color.b(), color.a())
+}
+
+/// Parses a `#rrggbb` color; the leading `#` is optional.
+///
+/// One implementation of the syntax for everything that reads a color: the
+/// `colors` commands, the `settings.toml` file and the color dialog all accept
+/// and print the same text.
+pub(crate) fn parse_hex(text: &str) -> Option<Color32> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    // Checked first so the byte slicing below can never split a character.
+    if digits.len() != 6 || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let mut channels = [0u8; 3];
+    for (index, channel) in channels.iter_mut().enumerate() {
+        let start = index * 2;
+        *channel = u8::from_str_radix(&digits[start..start + 2], 16).ok()?;
+    }
+    Some(Color32::from_rgb(channels[0], channels[1], channels[2]))
+}
+
+/// Formats a color as `#rrggbb`, the syntax [`parse_hex`] accepts.
+pub(crate) fn format_hex(color: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+/// `#RRGGBB` representation of the colors in `settings.toml`.
+///
+/// `Color32` only implements serde behind an egui feature this build does not
+/// enable, and a four-number byte array in the file would not be editable by
+/// hand anyway, so the colors are stored with the syntax the `colors` commands
+/// print: a value copied out of the console can be pasted into the file.
+pub(crate) mod hex_color {
+    use bevy_egui::egui::Color32;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Writes `color` as `#RRGGBB`.
+    pub(crate) fn serialize<S: Serializer>(
+        color: &Color32,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::format_hex(*color))
+    }
+
+    /// Reads a `#RRGGBB` color, rejecting anything [`super::parse_hex`] rejects.
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Color32, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        super::parse_hex(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("`{text}` is not a #rrggbb color")))
+    }
 }
 
 /// Converts an 8-bit sRGB color into the linear RGBA tuple the shaders expect.
@@ -490,11 +637,11 @@ mod tests {
         };
         assert_eq!(palette.edge(), Color32::from_rgb(100, 100, 100));
 
-        // The default palette keeps a dark background and a light edge.
+        // The default palette keeps a dark background and a readable edge.
         let default = ConsolePalette::default();
         assert_eq!(default.background, Color32::from_rgb(18, 18, 20));
-        assert_eq!(default.text, Color32::from_rgb(226, 226, 228));
-        assert_eq!(default.edge(), Color32::from_rgb(122, 122, 124));
+        assert_eq!(default.text, Color32::from_rgb(127, 235, 128));
+        assert_eq!(default.edge(), Color32::from_rgb(72, 126, 74));
     }
 
     #[test]
@@ -504,5 +651,41 @@ mod tests {
         assert_eq!(layout.dock, DockSide::Bottom);
         assert_eq!(layout.size, CONSOLE_DEFAULT_SIZE);
         assert!(layout.size >= CONSOLE_MIN_SIZE);
+    }
+
+    #[test]
+    fn font_settings_default_to_the_body_size_and_clamp() {
+        let default = FontSettings::default();
+        assert_eq!(default.size(), FONT_SIZE_DEFAULT);
+        assert_eq!(default.scale(), 1.0);
+
+        // A valid size is kept and scales the text.
+        let large = FontSettings { size: 26.0 };
+        assert_eq!(large.size(), 26.0);
+        assert!((large.scale() - 2.0).abs() < f32::EPSILON);
+
+        // Out-of-range and non-finite sizes are pulled back into the range.
+        assert_eq!(FontSettings { size: 1.0 }.size(), FONT_SIZE_MIN);
+        assert_eq!(FontSettings { size: 999.0 }.size(), FONT_SIZE_MAX);
+        assert_eq!(FontSettings { size: f32::NAN }.clamped(), default);
+        assert_eq!(
+            FontSettings {
+                size: f32::INFINITY
+            }
+            .clamped(),
+            default
+        );
+    }
+
+    #[test]
+    fn hex_colors_round_trip_in_the_command_syntax() {
+        let color = Color32::from_rgb(0x12, 0xAB, 0xEF);
+        assert_eq!(format_hex(color), "#12ABEF");
+        assert_eq!(parse_hex(&format_hex(color)), Some(color));
+        // The `#` is optional, and nothing else is accepted.
+        assert_eq!(parse_hex("12abEF"), Some(color));
+        for text in ["#12345", "#1234567", "#GGGGGG", "#12 456", "blue", ""] {
+            assert_eq!(parse_hex(text), None, "{text} was accepted");
+        }
     }
 }

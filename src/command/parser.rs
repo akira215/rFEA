@@ -7,6 +7,8 @@
 
 use bevy_egui::egui::Color32;
 
+use crate::app::settings::{format_hex, parse_hex};
+
 use super::CommandError;
 
 /// A parsed command line: the verb plus its already-split arguments.
@@ -77,28 +79,19 @@ pub(crate) fn parse_line(line: &str) -> Result<Option<Invocation>, CommandError>
 }
 
 /// Parses a `#rrggbb` color; the leading `#` is optional.
+///
+/// The syntax itself belongs to [`crate::app::settings`], which is also what the
+/// `settings.toml` file is read and written with, so both accept one color format.
 pub(crate) fn parse_color(text: &str) -> Result<Color32, CommandError> {
-    let digits = text.strip_prefix('#').unwrap_or(text);
-    let invalid = || CommandError::InvalidValue {
+    parse_hex(text).ok_or_else(|| CommandError::InvalidValue {
         value: text.to_owned(),
         expected: "a #rrggbb color",
-    };
-    // Checked first so the byte slicing below can never split a character.
-    if digits.len() != 6 || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
-        return Err(invalid());
-    }
-
-    let mut channels = [0u8; 3];
-    for (index, channel) in channels.iter_mut().enumerate() {
-        let start = index * 2;
-        *channel = u8::from_str_radix(&digits[start..start + 2], 16).map_err(|_| invalid())?;
-    }
-    Ok(Color32::from_rgb(channels[0], channels[1], channels[2]))
+    })
 }
 
 /// Formats a color as `#rrggbb`, the syntax [`parse_color`] accepts.
 pub(crate) fn format_color(color: Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+    format_hex(color)
 }
 
 #[cfg(test)]

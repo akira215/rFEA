@@ -5,13 +5,13 @@
 //! of the UI.
 //!
 //! Menu items never change the application themselves; they queue a command, so
-//! `Settings ▸ GUI Colors…` and typing `gui colors` do exactly the same thing.
+//! `Settings ▸ UI Settings…` and typing `ui settings` do exactly the same thing.
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::ConsoleLayout;
+use crate::app::settings::{ConsoleLayout, FontSettings};
 use crate::command::CommandRequest;
 
 /// Id of the root [`egui::Ui`] the bar is drawn in.
@@ -20,21 +20,31 @@ const ROOT_UI_ID: &str = "rfea_app_bar_root";
 /// Id of the top panel itself, used by egui to persist its layout state.
 const PANEL_ID: &str = "rfea_app_bar";
 
-/// Height of the bar in egui points.
+/// Space the bar adds around its text, in egui points.
 ///
-/// The console panel starts right below it, so it needs the same value.
-pub(super) const BAR_HEIGHT: f32 = 24.0;
+/// The default 13-point text gives the 24-point bar the UI was designed with.
+const BAR_PADDING: f32 = 11.0;
+
+/// Height of the bar for the chosen `fonts`, in egui points.
+///
+/// The console panel starts right below the bar, so both derive the height from
+/// the same font size instead of hard-coding one.
+pub(super) fn bar_height(fonts: FontSettings) -> f32 {
+    fonts.size() + BAR_PADDING
+}
 
 /// Draws the application bar with its `View`, `Settings` and `Help` menus.
 pub(crate) fn app_bar(
     mut contexts: EguiContexts,
     console: Res<ConsoleLayout>,
+    fonts: Res<FontSettings>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
+    let height = bar_height(*fonts);
 
     // egui 0.36 hosts panels inside a `Ui`, so the bar needs a root one; the panel
     // then reserves its own height at the top of that strip.
@@ -48,12 +58,12 @@ pub(crate) fn app_bar(
             // never reported as "pointer over UI".
             .max_rect(egui::Rect::from_min_size(
                 viewport.min,
-                egui::vec2(viewport.width(), BAR_HEIGHT),
+                egui::vec2(viewport.width(), height),
             )),
     );
 
     let response = egui::Panel::top(PANEL_ID)
-        .exact_size(BAR_HEIGHT)
+        .exact_size(height)
         .show(&mut root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("View", |ui| {
@@ -65,8 +75,14 @@ pub(crate) fn app_bar(
                     }
                 });
                 ui.menu_button("Settings", |ui| {
-                    if ui.button("GUI Colors…").clicked() {
-                        requests.write(CommandRequest::new("gui colors"));
+                    if ui.button("UI Settings…").clicked() {
+                        requests.write(CommandRequest::new("ui settings"));
+                        ui.close();
+                    }
+                    // The settings are written on exit anyway; this is the way to
+                    // write them now, e.g. before editing the file by hand.
+                    if ui.button("Save Settings Now").clicked() {
+                        requests.write(CommandRequest::new("settings save"));
                         ui.close();
                     }
                 });
