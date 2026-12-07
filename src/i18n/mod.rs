@@ -14,7 +14,7 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::settings::{GradientDirection, NavigationStyle};
+use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle};
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
 
@@ -96,6 +96,19 @@ impl Translations {
             NavigationStyle::AutoCad => self.navigation_autocad,
             NavigationStyle::Maya => self.navigation_maya,
             NavigationStyle::Viewer => self.navigation_viewer,
+        }
+    }
+
+    /// Display name of a corner of the 3D view, translated.
+    ///
+    /// The `Gizmo` tab uses it for its corner picker; the corner names on the
+    /// command line (`gizmo corner top-right`) stay English.
+    pub(crate) fn gizmo_corner(&self, corner: GizmoCorner) -> &'static str {
+        match corner {
+            GizmoCorner::TopRight => self.gizmo_corner_top_right,
+            GizmoCorner::TopLeft => self.gizmo_corner_top_left,
+            GizmoCorner::BottomRight => self.gizmo_corner_bottom_right,
+            GizmoCorner::BottomLeft => self.gizmo_corner_bottom_left,
         }
     }
 
@@ -231,6 +244,25 @@ mod tests {
                         "{language:?} has no {column} chord for {style:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gizmo_corner_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = GizmoCorner::ALL.map(|corner| table.gizmo_corner(corner));
+            for label in labels {
+                assert!(!label.is_empty(), "{language:?} has an empty corner label");
+            }
+            // The four corners of the picker must be told apart.
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} corner {index} label {label:?} is not unique"
+                );
             }
         }
     }

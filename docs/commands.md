@@ -35,7 +35,9 @@ Everything listed here can be typed into the command-line console panel
 | UI font | menus `13` points, command line `13` points; both in the range `8 … 32`, set separately |
 | Interface language | `english` (or `french`); commands and the command reference stay English in both |
 | 3D navigation | `viewer` standard: `Ctrl` + middle drag orbits, middle drag pans, wheel zooms |
-| Camera | focus `(0, 0.9, 0)`, radius `9`, yaw `0.7 rad`, pitch `0.35 rad` |
+| Camera | Z-up view: focus `(0, 0, 0.9)`, radius `9`, yaw `0.7 rad` measured from `+X`, pitch `0.35 rad` above the ground plane |
+| Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
+| Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings file | `settings.toml` in the per-user configuration folder (see [Persistence](#persistence)) |
 
@@ -46,9 +48,12 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `Settings ▸ UI Settings…` | `ui settings` |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` (the lines `colors`, `font`, `language` and `view navigation` print) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` (the lines `colors`, `font`, `language`, `view navigation` and `gizmo` print) |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
+| UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
+| orientation gizmo, click a ball | `view axis <x\|-x\|y\|-y\|z\|-z>` |
+| orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | console prompt `Enter` | the typed line, verbatim |
 | console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
 | window move / resize / maximize | written to `settings.toml` directly (gesture), restored on the next start |
@@ -66,8 +71,9 @@ Every user-facing setting is stored in one file per user, so the next start look
 - `RFEA_CONFIG` replaces the whole path, which is what a portable install uses; `settings path` prints
   the one in effect.
 - Stored today: GUI and console colors, the menu and command-line font sizes, the interface language,
-  the 3D navigation style, the console's visibility, dock and size, the window size and position and
-  whether it is maximized. The camera pose and the console history are **not** stored.
+  the 3D navigation style, the console's visibility, dock and size, the orientation gizmo's corner and
+  size, the window size and position and whether it is maximized. The camera pose, the projection and
+  the console history are **not** stored.
 - The file is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
@@ -207,29 +213,46 @@ Effect: `Language(Language)`.
 ui settings
 ```
 
-Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab and a
-`View control` tab. The `Fonts` tab holds one slider per text size (menu and command line); the
-`View control` tab holds the `3D navigation` listbox plus a table of the `Orbit`/`Pan`/`Zoom` chords of
-each style (see [`view`](#view)) - the row of the style in use is bold and framed by two light rules, so
-the chords that actually apply stand out while the other styles stay comparable. Edits are previewed
-live and, on `OK`, the dialog sends the canonical
-`colors set …` lines, the canonical `font menu size …` and `font console size …` lines, the canonical
-`language …` line and the canonical `view navigation …` line (so the log records the accepted
-settings). `Cancel`, `Esc` and a backdrop click restore the values captured when the dialog opened.
+Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab, a
+`View control` tab and a `Gizmo` tab. The `Fonts` tab holds one slider per text size (menu and command
+line); the `View control` tab holds the `3D navigation` listbox plus a table of the `Orbit`/`Pan`/`Zoom`
+chords of each style (see [`view`](#view)) - the row of the style in use is bold and framed by two light
+rules, so the chords that actually apply stand out while the other styles stay comparable; the `Gizmo`
+tab holds a live preview of the view with the gizmo in place, a 2x2 corner picker laid out like the
+view itself, and the size slider (see [`gizmo`](#gizmo)). Edits are previewed live and, on `OK`, the
+dialog sends the canonical `colors set …` lines, the canonical `font menu size …` and
+`font console size …` lines, the canonical `language …` line, the canonical `view navigation …` line
+and the canonical `gizmo corner …` / `gizmo size …` lines (so the log records the accepted settings).
+`Cancel`, `Esc` and a backdrop click restore the values captured when the dialog opened.
 
 Effect: `OpenUiSettingsDialog`.
 
 ### `view`
 
 ```
-view [reset | navigation [blender|autocad|maya|viewer]]
+view [reset | navigation [blender|autocad|maya|viewer] | axis <x|-x|y|-y|z|-z> | projection [perspective|parallel]]
 ```
 
 | Sub-command | Arguments | Behaviour |
 |---|---|---|
-| `reset` | - | Puts the orbit camera back to its spawn pose (focus, radius, yaw, pitch). |
+| `reset` | - | Puts the orbit camera back to its spawn pose (focus, radius, yaw, pitch) **and** back to `perspective`. |
 | `navigation` | - | Prints the canonical `view navigation …` command for the style in use. |
 | `navigation` | `blender` \| `autocad` \| `maya` \| `viewer` (case-insensitive) | Switches the mouse bindings of the 3D viewport. |
+| `axis` | `x` \| `-x` \| `y` \| `-y` \| `z` \| `-z` (case-insensitive) | Glides the camera onto that axis over 0.3 s, looking at the model from that side: `z` is the top view, `-y` the front view. |
+| `projection` | - | Prints the canonical `view projection …` command for the mode in use. |
+| `projection` | `perspective` \| `parallel` (case-insensitive) | Switches between the perspective and the orthographic (parallel rays) projection, keeping the apparent size of the model. |
+
+The world is **Z-up**: `+X` and `+Y` span the ground plane and `+Z` points up, so `view axis z` looks
+straight down with `+Y` up and `+X` to the right, and `view axis -y` is the classic front view.
+
+- `axis` has no printing form: an axis view is an impulse, not a state the camera keeps, so it is only
+  echoed as the line it applied. Every other view setting prints the command that reproduces it.
+- An axis view is the same action as clicking a ball of the [orientation gizmo](#gizmo); a running flight
+  is cancelled by any manual orbit, pan or zoom, so the mouse always wins.
+- The `projection` mode is session state, not a setting: it is not written to `settings.toml`, and
+  `view reset` puts it back to `perspective`.
+- Switching projection keeps the zoom: the parallel view covers the same world height the perspective
+  one sees at the focus distance, and it keeps that height when the window is resized.
 
 The four navigation styles, i.e. the table the `View control` tab of `UI settings` shows:
 
@@ -248,7 +271,34 @@ The four navigation styles, i.e. the table the `View control` tab of `UI setting
   and restored on the next start; the camera pose itself is not persisted.
 - Panning, orbiting and zooming only move the camera.
 
-Effects: `ResetCamera` (`reset` only), `Navigation(NavigationStyle)` (`navigation <style>` only).
+Effects: `ResetCamera` + `Projection(ViewProjection::Perspective)` (`reset`), `Navigation(NavigationStyle)`
+(`navigation <style>`), `ViewAxis(ViewAxis)` (`axis <name>`), `Projection(ViewProjection)`
+(`projection <mode>`).
+
+### `gizmo`
+
+```
+gizmo [corner <top-right|top-left|bottom-right|bottom-left> | size <points>]
+```
+
+| Form | Behaviour |
+|---|---|
+| `gizmo` | Prints the two canonical commands that reproduce the current placement. |
+| `gizmo corner <corner>` | Moves the gizmo to that corner of the 3D view (case-insensitive). |
+| `gizmo size <points>` | Sets the diameter of the gizmo; clamped to `48 … 240` points. |
+
+- The gizmo is the Blender-style axis ball: a coloured ball with its letter at the `+X`, `+Y` and `+Z`
+  ends (each joined to the centre by a coloured spoke) and a hollow ball at the opposite end of each
+  axis.
+- Hovering a ball lights it up: the labelled ones turn their letter white, the hollow ones reveal `-X`,
+  `-Y` or `-Z`. Hovering the gizmo itself shows the grey disc, which is its drag handle: dragging orbits
+  the view (a gesture, so nothing is logged). Clicking a ball is the same as `view axis <name>`.
+- The gizmo is drawn inside the free part of the 3D view - below the menu bar, clear of a docked console
+  - so the corner it names is the corner the user actually sees.
+- The placement is stored in the `[gizmo]` table of `settings.toml` as `corner` and `size`; the `Gizmo`
+  tab of `ui settings` edits the same two values and sends these commands on `OK`.
+
+Effect: `Gizmo(GizmoSettings)`.
 
 ### `settings`
 

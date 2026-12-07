@@ -21,6 +21,10 @@
 //! reads the resource and the `View control` tab prints the table of the same
 //! styles, so a screenshot of the dialog is the truth about the bindings.
 //!
+//! [`GizmoSettings`] owns where the orientation gizmo sits and how big it is; the
+//! egui overlay draws itself from it and the `Gizmo` tab edits it, so the corner
+//! and size have a single owner.
+//!
 //! The structs are serialized as the `[colors]`, `[console]` and `[fonts]` tables
 //! of the per-user `settings.toml`, and [`NavigationStyle`] as its top-level
 //! `navigation` key (see [`super::persist`]), so a new field on any of them is
@@ -455,6 +459,131 @@ impl NavigationStyle {
     }
 }
 
+/// Corner of the 3D view the orientation gizmo is drawn in.
+///
+/// The gizmo floats over the viewport, so the corner names the corner of the
+/// *free* 3D area - the app bar and a docked console are already excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GizmoCorner {
+    /// Top right, the default: away from the menu bar's menus and the console.
+    #[default]
+    TopRight,
+    /// Top left.
+    TopLeft,
+    /// Bottom right.
+    BottomRight,
+    /// Bottom left.
+    BottomLeft,
+}
+
+impl GizmoCorner {
+    /// Every corner, in the order the `Gizmo` tab lists them.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::TopRight,
+        Self::TopLeft,
+        Self::BottomRight,
+        Self::BottomLeft,
+    ];
+
+    /// The accepted corners, as an `invalid value` error lists them.
+    ///
+    /// `CommandError::InvalidValue` holds a `&'static str`, so the list is a
+    /// constant; a unit test rebuilds it from [`Self::ALL`] so it cannot drift.
+    pub(crate) const EXPECTED_NAMES: &str = "top-right, top-left, bottom-right or bottom-left";
+
+    /// Name used on the command line, e.g. `bottom-left`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::TopRight => "top-right",
+            Self::TopLeft => "top-left",
+            Self::BottomRight => "bottom-right",
+            Self::BottomLeft => "bottom-left",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|corner| corner.name().eq_ignore_ascii_case(name))
+    }
+
+    /// Whether this corner sits on the left edge of the view.
+    pub(crate) fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    /// Whether this corner sits on the top edge of the view.
+    pub(crate) fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+}
+
+/// Smallest disc diameter the orientation gizmo may be set to, in egui points.
+pub(crate) const GIZMO_SIZE_MIN: f32 = 48.0;
+
+/// Largest disc diameter the orientation gizmo may be set to, in egui points.
+pub(crate) const GIZMO_SIZE_MAX: f32 = 240.0;
+
+/// Disc diameter the orientation gizmo starts with, in egui points.
+pub(crate) const GIZMO_SIZE_DEFAULT: f32 = 96.0;
+
+/// Where the orientation gizmo sits and how big it is.
+///
+/// `size` is the diameter of the gizmo disc, so a `gizmo size 96` command and the
+/// slider in the `Gizmo` tab mean the same thing: how much room the gizmo takes
+/// in its corner.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct GizmoSettings {
+    /// Corner of the 3D view the gizmo is drawn in.
+    pub(crate) corner: GizmoCorner,
+    /// Diameter of the gizmo, in egui points, kept inside
+    /// [`GIZMO_SIZE_MIN`]..=[`GIZMO_SIZE_MAX`].
+    pub(crate) size: f32,
+}
+
+impl GizmoSettings {
+    /// The size floored and capped into the allowed range.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so
+    /// the value is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            corner: self.corner,
+            size: clamp_gizmo_size(self.size),
+        }
+    }
+
+    /// Diameter of the gizmo, in egui points, inside the allowed range.
+    pub(crate) fn size(self) -> f32 {
+        self.clamped().size
+    }
+}
+
+impl Default for GizmoSettings {
+    /// The design default: a 96-point gizmo in the top-right corner.
+    fn default() -> Self {
+        Self {
+            corner: GizmoCorner::default(),
+            size: GIZMO_SIZE_DEFAULT,
+        }
+    }
+}
+
+/// `size` floored and capped into [`GIZMO_SIZE_MIN`]..=[`GIZMO_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`GIZMO_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_gizmo_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(GIZMO_SIZE_MIN, GIZMO_SIZE_MAX)
+    } else {
+        GIZMO_SIZE_DEFAULT
+    }
+}
+
 /// Converts an 8-bit sRGB color into a Bevy [`Color`].
 pub(crate) fn to_color(color: Color32) -> Color {
     Color::srgba_u8(color.r(), color.g(), color.b(), color.a())
@@ -830,6 +959,87 @@ mod tests {
             FONT_SIZE_DEFAULT,
             "a non-finite size falls back to the default"
         );
+    }
+
+    #[test]
+    fn gizmo_corners_round_trip_and_name_their_edges() {
+        for corner in GizmoCorner::ALL {
+            assert_eq!(GizmoCorner::from_name(corner.name()), Some(corner));
+        }
+        assert_eq!(
+            GizmoCorner::from_name("BOTTOM-LEFT"),
+            Some(GizmoCorner::BottomLeft)
+        );
+        assert_eq!(GizmoCorner::from_name("middle"), None);
+
+        // The tab lays the corners out in a 2x2 grid, so the edges must agree.
+        assert!(GizmoCorner::TopLeft.is_left() && GizmoCorner::TopLeft.is_top());
+        assert!(GizmoCorner::TopRight.is_top() && !GizmoCorner::TopRight.is_left());
+        assert!(GizmoCorner::BottomLeft.is_left() && !GizmoCorner::BottomLeft.is_top());
+        assert!(!GizmoCorner::BottomRight.is_left() && !GizmoCorner::BottomRight.is_top());
+        assert_eq!(GizmoCorner::ALL.iter().filter(|c| c.is_left()).count(), 2);
+        assert_eq!(GizmoCorner::ALL.iter().filter(|c| c.is_top()).count(), 2);
+
+        // The default keeps the gizmo in the top-right corner.
+        assert_eq!(GizmoCorner::default(), GizmoCorner::TopRight);
+    }
+
+    #[test]
+    fn gizmo_corner_names_are_unique_and_listed_in_order() {
+        for corner in GizmoCorner::ALL {
+            let duplicates = GizmoCorner::ALL
+                .iter()
+                .filter(|other| other.name() == corner.name())
+                .count();
+            assert_eq!(duplicates, 1, "name {:?} is not unique", corner);
+        }
+
+        let names = GizmoCorner::ALL.map(GizmoCorner::name);
+        let (last, first) = names.split_last().expect("there is at least one corner");
+        assert_eq!(
+            GizmoCorner::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+    }
+
+    #[test]
+    fn gizmo_settings_default_to_the_top_right_and_clamp_their_size() {
+        let default = GizmoSettings::default();
+        assert_eq!(default.corner, GizmoCorner::TopRight);
+        assert_eq!(default.size(), GIZMO_SIZE_DEFAULT);
+
+        // Out-of-range sizes are pulled back into the range.
+        assert_eq!(
+            GizmoSettings {
+                size: 1.0,
+                ..default
+            }
+            .size(),
+            GIZMO_SIZE_MIN
+        );
+        assert_eq!(
+            GizmoSettings {
+                size: 9999.0,
+                ..default
+            }
+            .size(),
+            GIZMO_SIZE_MAX
+        );
+        // A non-finite size falls back to the default instead of poisoning it.
+        assert_eq!(
+            GizmoSettings {
+                size: f32::NAN,
+                ..default
+            }
+            .clamped(),
+            GizmoSettings::default()
+        );
+        // The corner is never touched by a size clamp.
+        let cornered = GizmoSettings {
+            corner: GizmoCorner::BottomLeft,
+            size: 10_000.0,
+        };
+        assert_eq!(cornered.clamped().corner, GizmoCorner::BottomLeft);
     }
 
     #[test]

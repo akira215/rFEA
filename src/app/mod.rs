@@ -58,6 +58,7 @@ impl Plugin for AppShellPlugin {
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
+        let gizmo = store.settings().gizmo();
 
         // A blank string in a translation file is a development mistake; catch it
         // once at startup instead of leaving a label empty in the UI.
@@ -77,6 +78,8 @@ impl Plugin for AppShellPlugin {
             .insert_resource(language)
             // Mouse chords the 3D view is navigated with; the camera reads them.
             .insert_resource(navigation)
+            // Corner and size of the orientation gizmo drawn over the 3D view.
+            .insert_resource(gizmo)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

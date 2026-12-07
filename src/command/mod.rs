@@ -18,17 +18,19 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
 use crate::app::settings::{
-    BackgroundMode, ConsoleLayout, FontSettings, GuiColors, NavigationStyle,
+    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::ui_settings::UiSettingsDialog;
+use crate::viewport::{ViewAxis, ViewProjection};
 
 mod builtin;
 mod parser;
@@ -67,6 +69,14 @@ impl CommandRequest {
 /// Request the command bus publishes for the viewport.
 #[derive(Message, Debug, Clone, Copy)]
 pub(crate) struct ResetCamera;
+
+/// Ask the viewport to glide the camera onto an axis.
+///
+/// A message rather than an effect write: the flight belongs to the camera, which
+/// owns its own animation state, and `view axis` must also work while one is
+/// already running.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct AlignCamera(pub(crate) ViewAxis);
 
 /// How a line of the console log is drawn and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +188,12 @@ pub(crate) enum Effect {
     Language(Language),
     /// Replace the mouse bindings of the 3D view.
     Navigation(NavigationStyle),
+    /// Replace the corner and size of the orientation gizmo.
+    Gizmo(GizmoSettings),
+    /// Replace the projection of the 3D view.
+    Projection(ViewProjection),
+    /// Glide the camera onto an axis.
+    ViewAxis(ViewAxis),
     /// Show, hide, dock or resize the console.
     Console(ConsoleLayout),
     /// Open the `UI Settings…` dialog.
@@ -229,6 +245,7 @@ impl Plugin for CommandPlugin {
 
         app.add_message::<CommandRequest>()
             .add_message::<ResetCamera>()
+            .add_message::<AlignCamera>()
             .insert_resource(log)
             .init_resource::<CommandRegistry>()
             .add_systems(Update, dispatch_commands);
@@ -293,23 +310,67 @@ pub(crate) fn navigation_command(style: NavigationStyle) -> String {
     format!("view navigation {}", style.name())
 }
 
+/// The commands that would restore `gizmo`, corner first.
+///
+/// Like [`font_commands`], these are the lines the console prints and the lines
+/// the `Gizmo` tab sends on `OK`, so the log always contains the exact commands
+/// that reproduce the gizmo placement.
+pub(crate) fn gizmo_commands(gizmo: GizmoSettings) -> [String; 2] {
+    let gizmo = gizmo.clamped();
+    [
+        format!("gizmo corner {}", gizmo.corner.name()),
+        format!("gizmo size {}", gizmo.size),
+    ]
+}
+
+/// The command that selects `mode`, the projection of the 3D view.
+pub(crate) fn projection_command(mode: ViewProjection) -> String {
+    format!("view projection {}", mode.name())
+}
+
+/// Every resource a command effect can replace.
+///
+/// Bundled into one [`SystemParam`] because a system only has so many parameters
+/// and this dispatcher already takes the log, the widgets and the effect queues;
+/// it also keeps the list of written resources in one auditable place.
+#[derive(SystemParam)]
+pub(crate) struct CommandTargets<'w> {
+    /// GUI and console colors.
+    colors: ResMut<'w, GuiColors>,
+    /// Menu and command-line font sizes.
+    fonts: ResMut<'w, FontSettings>,
+    /// Interface language.
+    language: ResMut<'w, Language>,
+    /// Mouse bindings of the 3D view.
+    navigation: ResMut<'w, NavigationStyle>,
+    /// Corner and size of the orientation gizmo.
+    gizmo: ResMut<'w, GizmoSettings>,
+    /// Projection of the 3D view.
+    projection: ResMut<'w, ViewProjection>,
+    /// Where the console sits and how thick it is.
+    layout: ResMut<'w, ConsoleLayout>,
+    /// The per-user settings file.
+    store: ResMut<'w, ConfigStore>,
+    /// The console log.
+    log: ResMut<'w, CommandLog>,
+}
+
 /// Runs every queued line and applies the effects it produced.
+///
+/// The parameter list is the system's data flow, and this is deliberately the one
+/// place that writes command-owned resources; grouping the queues further would
+/// only hide that.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_commands(
     mut requests: MessageReader<CommandRequest>,
     registry: Res<CommandRegistry>,
-    mut colors: ResMut<GuiColors>,
-    mut fonts: ResMut<FontSettings>,
-    mut language: ResMut<Language>,
-    mut navigation: ResMut<NavigationStyle>,
-    mut layout: ResMut<ConsoleLayout>,
-    mut store: ResMut<ConfigStore>,
-    mut log: ResMut<CommandLog>,
+    mut targets: CommandTargets,
     mut panel: ResMut<ConsolePanel>,
     mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
+    mut aligns: MessageWriter<AlignCamera>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let mut busy = false;
@@ -319,42 +380,53 @@ pub(crate) fn dispatch_commands(
         // The snapshot is rebuilt per line, so `console dock left` followed by
         // `console size 400` sees the layout the first line produced.
         let context = CommandContext {
-            colors: *colors,
-            console: *layout,
-            fonts: *fonts,
-            language: *language,
-            navigation: *navigation,
-            config_path: store.path(),
+            colors: *targets.colors,
+            console: *targets.layout,
+            fonts: *targets.fonts,
+            language: *targets.language,
+            navigation: *targets.navigation,
+            gizmo: *targets.gizmo,
+            projection: *targets.projection,
+            config_path: targets.store.path(),
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
 
         for effect in effects {
             match effect {
-                Effect::Colors(next) => *colors = next,
-                Effect::Fonts(next) => *fonts = next,
-                Effect::Language(next) => *language = next,
-                Effect::Navigation(next) => *navigation = next,
+                Effect::Colors(next) => *targets.colors = next,
+                Effect::Fonts(next) => *targets.fonts = next,
+                Effect::Language(next) => *targets.language = next,
+                Effect::Navigation(next) => *targets.navigation = next,
+                Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
+                Effect::Projection(next) => *targets.projection = next,
+                Effect::ViewAxis(axis) => {
+                    aligns.write(AlignCamera(axis));
+                }
                 Effect::Console(next) => {
-                    if (next.size - layout.size).abs() > f32::EPSILON {
+                    if (next.size - targets.layout.size).abs() > f32::EPSILON {
                         // The panel is the only place that knows how thick it
                         // really is, so a size change travels through it.
                         panel.request_size(next.size);
                     }
-                    *layout = next;
+                    *targets.layout = next;
                 }
-                Effect::OpenUiSettingsDialog => {
-                    dialog.open(*colors, *fonts, *language, *navigation)
-                }
+                Effect::OpenUiSettingsDialog => dialog.open(
+                    *targets.colors,
+                    *targets.fonts,
+                    *targets.language,
+                    *targets.navigation,
+                    *targets.gizmo,
+                ),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
-                Effect::ClearLog => log.clear(),
+                Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
                     resets.write(ResetCamera);
                 }
                 // The command cannot know whether the disk cooperates, so the
                 // line reporting the result is written here, next to the write.
-                Effect::SaveSettings => match store.save_now(Instant::now()) {
+                Effect::SaveSettings => match targets.store.save_now(Instant::now()) {
                     Ok(path) => lines.push(LogLine::new(
                         LogKind::Output,
                         format!("settings saved to {}", path.display()),
@@ -370,7 +442,7 @@ pub(crate) fn dispatch_commands(
             }
         }
 
-        log.extend(lines);
+        targets.log.extend(lines);
     }
 
     if busy {
@@ -441,6 +513,8 @@ mod tests {
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
+            gizmo: GizmoSettings::default(),
+            projection: ViewProjection::default(),
             config_path: None,
             registry,
         }
@@ -622,6 +696,63 @@ mod tests {
         assert!(matches!(
             effects.as_slice(),
             [Effect::Navigation(NavigationStyle::Maya)]
+        ));
+    }
+
+    #[test]
+    fn gizmo_commands_reproduce_the_current_placement() {
+        assert_eq!(
+            gizmo_commands(GizmoSettings::default()),
+            ["gizmo corner top-right", "gizmo size 96"]
+        );
+
+        // Out-of-range sizes are echoed clamped, like `font` does.
+        assert_eq!(
+            gizmo_commands(GizmoSettings {
+                corner: crate::app::settings::GizmoCorner::BottomLeft,
+                size: 1000.0,
+            }),
+            ["gizmo corner bottom-left", "gizmo size 240"]
+        );
+
+        // ... and running them again applies the same placement.
+        let registry = CommandRegistry::default();
+        let [corner, size] = gizmo_commands(GizmoSettings {
+            corner: crate::app::settings::GizmoCorner::TopLeft,
+            size: 120.0,
+        });
+        let (_, effects) = run_line(&registry, &corner, &context(&registry));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Gizmo(settings)] if settings.corner == crate::app::settings::GizmoCorner::TopLeft
+        ));
+        let (_, effects) = run_line(&registry, &size, &context(&registry));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Gizmo(settings)] if settings.size() == 120.0
+        ));
+    }
+
+    #[test]
+    fn projection_command_reproduces_the_current_mode() {
+        assert_eq!(
+            projection_command(ViewProjection::Perspective),
+            "view projection perspective"
+        );
+        assert_eq!(
+            projection_command(ViewProjection::Parallel),
+            "view projection parallel"
+        );
+
+        let registry = CommandRegistry::default();
+        let (_, effects) = run_line(
+            &registry,
+            &projection_command(ViewProjection::Parallel),
+            &context(&registry),
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Projection(ViewProjection::Parallel)]
         ));
     }
 }

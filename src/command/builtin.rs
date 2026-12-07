@@ -8,10 +8,12 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec};
 use super::{CommandError, Effect};
 use crate::app::settings::{
-    BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GradientDirection,
-    GuiColors, NavigationStyle, clamp_font_size,
+    BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GizmoCorner,
+    GizmoSettings, GradientDirection, GuiColors, NavigationStyle, clamp_font_size,
+    clamp_gizmo_size,
 };
 use crate::i18n::Language;
+use crate::viewport::{ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
@@ -31,7 +33,12 @@ const LANGUAGE_USAGE: &str = "language [en|fr]";
 const SETTINGS_USAGE: &str = "settings [path|save]";
 
 /// Usage line of the `view` command.
-const VIEW_USAGE: &str = "view [reset | navigation [blender|autocad|maya|viewer]]";
+const VIEW_USAGE: &str = "view [reset | navigation [blender|autocad|maya|viewer] | \
+                          axis <x|-x|y|-y|z|-z> | projection [perspective|parallel]]";
+
+/// Usage line of the `gizmo` command.
+const GIZMO_USAGE: &str = "gizmo [corner <top-right|top-left|bottom-right|bottom-left> | \
+                           size <points>]";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -87,8 +94,15 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "view",
             usage: VIEW_USAGE,
-            summary: "Reset the camera, or print/change the 3D navigation style.",
+            summary: "Reset the camera, align it to an axis, choose the projection, or \
+                      print/change the 3D navigation style.",
             run: view,
+        },
+        CommandSpec {
+            name: "gizmo",
+            usage: GIZMO_USAGE,
+            summary: "Print or change where the orientation gizmo sits and how big it is.",
+            run: gizmo,
         },
         CommandSpec {
             name: "settings",
@@ -452,12 +466,14 @@ fn ui(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, 
     }
 }
 
-/// `view [reset | navigation [<style>]]`: resets the camera, or prints/changes the
-/// 3D navigation style.
+/// `view [reset | navigation [<style>] | axis <a> | projection [<mode>]]`.
 ///
-/// The style names accepted here are the ones the `View control` tab lists; the
-/// mapping itself belongs to the camera controller, which reads the resource the
-/// [`Effect::Navigation`] write lands in.
+/// The names accepted here are the ones the `View control` tab and the
+/// orientation gizmo use; the mapping itself belongs to the camera controller,
+/// which reads the resources and messages the effects land in.
+///
+/// `axis` has no printing form: an axis view is an impulse, not a piece of state
+/// the camera keeps, so it is printed only as the line it applied.
 fn view(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(usage(VIEW_USAGE));
@@ -467,7 +483,12 @@ fn view(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     match subcommand {
         "reset" => {
             no_more_args(rest, VIEW_USAGE)?;
-            Ok(CommandOutcome::text("camera reset").effect(Effect::ResetCamera))
+            // The spawn pose is a perspective one, so the reset restores the
+            // projection too - and says so, like every other setter.
+            Ok(CommandOutcome::text("camera reset")
+                .line(super::projection_command(ViewProjection::Perspective))
+                .effect(Effect::ResetCamera)
+                .effect(Effect::Projection(ViewProjection::Perspective)))
         }
         "navigation" => {
             let Some(name) = rest.first() else {
@@ -485,7 +506,87 @@ fn view(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
             Ok(CommandOutcome::text(super::navigation_command(selected))
                 .effect(Effect::Navigation(selected)))
         }
+        "axis" => {
+            let [name] = rest else {
+                return Err(usage(VIEW_USAGE));
+            };
+            let axis = ViewAxis::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                value: name.clone(),
+                expected: ViewAxis::EXPECTED_NAMES,
+            })?;
+            Ok(CommandOutcome::text(format!("view axis {}", axis.name()))
+                .effect(Effect::ViewAxis(axis)))
+        }
+        "projection" => {
+            let Some(name) = rest.first() else {
+                // A piece of state, so it prints like `view navigation` does.
+                return Ok(CommandOutcome::text(super::projection_command(
+                    context.projection,
+                )));
+            };
+            no_more_args(&rest[1..], VIEW_USAGE)?;
+            let mode =
+                ViewProjection::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: ViewProjection::EXPECTED_NAMES,
+                })?;
+            Ok(CommandOutcome::text(super::projection_command(mode))
+                .effect(Effect::Projection(mode)))
+        }
         _ => Err(usage(VIEW_USAGE)),
+    }
+}
+
+/// `gizmo [corner <corner> | size <points>]`: prints or changes the orientation
+/// gizmo placement.
+fn gizmo(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_gizmo(context.gizmo));
+    };
+    let rest = &args[1..];
+    let mut settings = context.gizmo.clamped();
+
+    match subcommand {
+        "corner" => {
+            let [name] = rest else {
+                return Err(usage(GIZMO_USAGE));
+            };
+            settings.corner =
+                GizmoCorner::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: GizmoCorner::EXPECTED_NAMES,
+                })?;
+        }
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(GIZMO_USAGE));
+            };
+            settings.size = parse_gizmo_size(size)?;
+        }
+        _ => return Err(usage(GIZMO_USAGE)),
+    }
+
+    Ok(describe_gizmo(settings).effect(Effect::Gizmo(settings)))
+}
+
+/// Prints `settings` as the commands that would set them again, corner first.
+fn describe_gizmo(settings: GizmoSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::gizmo_commands(settings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses a gizmo size in egui points, clamped into the allowed range.
+fn parse_gizmo_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(points) if points.is_finite() => Ok(clamp_gizmo_size(points)),
+        _ => Err(invalid()),
     }
 }
 
@@ -522,7 +623,10 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::app::settings::{ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN};
+    use crate::app::settings::{
+        ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
+        GIZMO_SIZE_MIN,
+    };
     use crate::command::registry::CommandRegistry;
     use bevy_egui::egui::Color32;
 
@@ -544,6 +648,8 @@ mod tests {
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
+            gizmo: GizmoSettings::default(),
+            projection: ViewProjection::default(),
             config_path,
             registry: &registry,
         };
@@ -592,6 +698,14 @@ mod tests {
         }
     }
 
+    /// The gizmo placement an outcome applies.
+    fn gizmo_of(outcome: CommandOutcome) -> GizmoSettings {
+        match outcome.effects[0] {
+            Effect::Gizmo(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
@@ -601,6 +715,8 @@ mod tests {
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
+            gizmo: GizmoSettings::default(),
+            projection: ViewProjection::default(),
             config_path: None,
             registry: &registry,
         };
@@ -911,7 +1027,18 @@ mod tests {
         assert_eq!(outcome.effects, [Effect::OpenUiSettingsDialog]);
 
         let outcome = run("view", &["reset"]).unwrap();
-        assert_eq!(outcome.effects, [Effect::ResetCamera]);
+        // A reset is also a projection change: the spawn pose is perspective.
+        assert_eq!(
+            outcome.effects,
+            [
+                Effect::ResetCamera,
+                Effect::Projection(ViewProjection::Perspective)
+            ]
+        );
+        assert_eq!(
+            outcome.lines,
+            ["camera reset", "view projection perspective"]
+        );
 
         let outcome = run("quit", &[]).unwrap();
         assert_eq!(outcome.effects, [Effect::Exit]);
@@ -1019,5 +1146,113 @@ mod tests {
                 "accepted {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn view_axis_publishes_the_axis_to_align_to() {
+        let outcome = run("view", &["axis", "z"]).unwrap();
+        assert_eq!(outcome.effects, [Effect::ViewAxis(ViewAxis::PosZ)]);
+        assert_eq!(outcome.lines, ["view axis z"]);
+
+        // Case is ignored, and the applied value is echoed canonically.
+        let negative = run("view", &["axis", "-Y"]).unwrap();
+        assert_eq!(negative.effects, [Effect::ViewAxis(ViewAxis::NegY)]);
+        assert_eq!(negative.lines, ["view axis -y"]);
+    }
+
+    #[test]
+    fn view_axis_rejects_bad_arguments() {
+        for args in [
+            vec!["axis"],
+            vec!["axis", "w"],
+            vec!["axis", "x", "now"],
+            vec!["axis", ""],
+        ] {
+            assert!(run("view", &args).is_err(), "accepted {args:?}");
+        }
+        // An unknown axis names the axes that are accepted.
+        let error = run("view", &["axis", "w"]).unwrap_err();
+        assert!(
+            error.to_string().contains("x, -x, y, -y, z or -z"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn view_projection_prints_and_sets_the_mode() {
+        let printed = run("view", &["projection"]).unwrap();
+        // A piece of state, so it prints the canonical command.
+        assert_eq!(printed.lines, ["view projection perspective"]);
+        assert!(printed.effects.is_empty());
+
+        let parallel = run("view", &["projection", "PARALLEL"]).unwrap();
+        assert_eq!(
+            parallel.effects,
+            [Effect::Projection(ViewProjection::Parallel)]
+        );
+        assert_eq!(parallel.lines, ["view projection parallel"]);
+    }
+
+    #[test]
+    fn view_projection_rejects_unknown_modes() {
+        for args in [
+            vec!["projection", "ortho"],
+            vec!["projection", "parallel", "now"],
+        ] {
+            assert!(run("view", &args).is_err(), "accepted {args:?}");
+        }
+        let error = run("view", &["projection", "ortho"]).unwrap_err();
+        assert!(
+            error.to_string().contains("perspective or parallel"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gizmo_prints_its_current_placement() {
+        let outcome = run("gizmo", &[]).unwrap();
+        assert_eq!(outcome.lines, ["gizmo corner top-right", "gizmo size 96"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn gizmo_sets_the_corner_and_the_size() {
+        let corner = gizmo_of(run("gizmo", &["corner", "bottom-left"]).unwrap());
+        assert_eq!(corner.corner, GizmoCorner::BottomLeft);
+        // The size is untouched, and both canonical lines are printed.
+        assert_eq!(corner.size(), GIZMO_SIZE_DEFAULT);
+
+        let sized = run("gizmo", &["size", "140"]).unwrap();
+        assert_eq!(sized.lines, ["gizmo corner top-right", "gizmo size 140"]);
+        assert_eq!(gizmo_of(sized).size(), 140.0);
+
+        // Out-of-range sizes are pulled into the allowed range.
+        assert_eq!(
+            gizmo_of(run("gizmo", &["size", "1"]).unwrap()).size(),
+            GIZMO_SIZE_MIN
+        );
+        assert_eq!(
+            gizmo_of(run("gizmo", &["size", "9999"]).unwrap()).size(),
+            GIZMO_SIZE_MAX
+        );
+    }
+
+    #[test]
+    fn gizmo_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["corner"],
+            vec!["corner", "middle"],
+            vec!["corner", "top-left", "now"],
+            vec!["size"],
+            vec!["size", "big"],
+            vec!["size", "nan"],
+            vec!["size", "140", "extra"],
+        ] {
+            assert!(run("gizmo", &args).is_err(), "accepted {args:?}");
+        }
+        // An unknown corner names the corners that are accepted.
+        let error = run("gizmo", &["corner", "middle"]).unwrap_err();
+        assert!(error.to_string().contains("top-right"), "{error}");
     }
 }

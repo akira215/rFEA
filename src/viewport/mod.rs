@@ -1,12 +1,19 @@
-//! 3D viewport: background, placeholder scene, lighting rig and orbit camera controls.
+//! 3D viewport: background, placeholder scene, lighting rig and orbit camera
+//! controls.
+//!
+//! The world is **Z-up** - `+X`/`+Y` span the ground plane and `+Z` points up -
+//! the convention structural engineering uses and the one the orientation gizmo
+//! shows.
 
 mod background;
-mod orbit;
+pub(crate) mod orbit;
 
 use bevy::prelude::*;
 
 use background::BackgroundPlugin;
-use orbit::{OrbitCamera, orbit_controls, reset_camera, sync_orbit_transform};
+use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
+
+pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
 /// Registers the viewport background, the placeholder scene, its lighting and
 /// the camera controls.
@@ -15,10 +22,21 @@ pub struct ViewportPlugin;
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(BackgroundPlugin)
+            .init_resource::<ViewProjection>()
+            .init_resource::<ViewTransition>()
             .add_systems(Startup, spawn_scene)
+            // The camera systems run in this order: user input first, then the
+            // command-driven flight, then the derived transform and projection.
             .add_systems(
                 Update,
-                (orbit_controls, reset_camera, sync_orbit_transform).chain(),
+                (
+                    orbit_controls,
+                    reset_camera,
+                    align_camera,
+                    advance_view_transition,
+                    sync_camera,
+                )
+                    .chain(),
             );
     }
 }
@@ -46,22 +64,22 @@ fn spawn_scene(
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+        Transform::from_xyz(4.0, 8.0, 6.0).looking_at(Vec3::new(0.0, 0.0, 0.9), Vec3::Z),
     ));
 
-    // Ground slab.
+    // Ground slab: a thin plate lying in the XY plane, under everything.
     commands.spawn((
         Name::new("Ground"),
-        Mesh3d(meshes.add(Cuboid::new(24.0, 0.2, 24.0))),
+        Mesh3d(meshes.add(Cuboid::new(24.0, 24.0, 0.2))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.18, 0.19, 0.21),
             perceptual_roughness: 0.9,
             ..default()
         })),
-        Transform::from_xyz(0.0, -0.1, 0.0),
+        Transform::from_xyz(0.0, 0.0, -0.1),
     ));
 
-    // Diffuse block.
+    // Diffuse block, standing on the ground.
     commands.spawn((
         Name::new("Block"),
         Mesh3d(meshes.add(Cuboid::new(1.6, 1.6, 1.6))),
@@ -71,7 +89,7 @@ fn spawn_scene(
             metallic: 0.1,
             ..default()
         })),
-        Transform::from_xyz(-1.5, 0.8, 0.0),
+        Transform::from_xyz(-1.5, 0.0, 0.8),
     ));
 
     // Glossy metallic sphere, to make lighting and reflections easy to judge.
@@ -84,6 +102,6 @@ fn spawn_scene(
             metallic: 0.9,
             ..default()
         })),
-        Transform::from_xyz(1.6, 0.85, -0.4),
+        Transform::from_xyz(1.6, -0.4, 0.85),
     ));
 }

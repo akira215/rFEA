@@ -30,17 +30,20 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`,
-  `FocusConsole`, `ClearLog`, `ResetCamera`, `SaveSettings`, `Exit`).
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Projection`, `ViewAxis`, `Console`,
+  `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
+  `SaveSettings`, `Exit`). The resources it writes are grouped in the `CommandTargets`
+  `SystemParam`, so the write sites stay in one auditable place.
   Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, navigation, config_path, registry }` and return
+    `CommandContext { colors, console, fonts, language, navigation, gizmo, projection, config_path,
+    registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
   - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_commands()`/
-    `language_command()`/`navigation_command()` produce the canonical lines that both the log and the
-    UI settings dialog use;
+    `language_command()`/`navigation_command()`/`gizmo_commands()`/`projection_command()` produce the
+    canonical lines that both the log and the UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
   command *first*, bind the GUI *second*. Order for every new action:
@@ -64,6 +67,23 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Domain model is the single source of truth**: the model lives in one resource; the
   render scene is *derived* from it. Never treat ECS transforms as authoritative
   geometry - rebuild the derived scene on model-change events.
+- **World is Z-up**: `+X`/`+Y` span the ground plane, `+Z` points up - the structural-engineering
+  convention the model will use. `OrbitCamera` therefore measures `yaw` around `+Z` from `+X`, pans
+  against `OrbitCamera::up()`, and `up()` falls back to the analytic pole limit `-flat(yaw)` so an
+  exact top/bottom view stays well defined where `look_at(focus, +Z)` would be degenerate. New
+  scene geometry, lights and any domain-to-screen helper must assume Z-up, never Y-up.
+- **Orientation gizmo = egui overlay, not 3D geometry** (`src/ui/gizmo.rs`): six axis balls plus the
+  three positive spokes are painted with `Painter` primitives inside an `egui::Area` on the
+  background layer, projected with `OrbitCamera::basis()` (the same basis `look_at` derives, pinned by
+  a test). It needs no second camera, render pass or picking, and hit-testing is plain screen-space
+  maths. Clicking a ball only queues `view axis <name>`; dragging the disc (or a ball) orbits by
+  writing `OrbitCamera` directly, the same "gesture, not command" exception as the console resize
+  handle, and it publishes `UiPointerCapture` so the viewport camera stays out of the way.
+- **Camera flights**: `view axis` does not jump the camera. `ViewTransition` (a `Resource` holding a
+  `Copy` of the from/to poses) is advanced by `advance_view_transition`, eased with smoothstep over
+  0.3 s, taking the short yaw arc; any manual gesture or `view reset` cancels it. `view projection`
+  is a separate resource (`ViewProjection`) the same sync system derives the `Projection` component
+  from - `Projection` has no `PartialEq`, so it is written from change ticks only.
 - **Reactive scheduling**: `UpdateMode::reactive_low_power(60s)` for both `focused_mode`
   and `unfocused_mode`. Any system mutating camera, materials, geometry or UI writes
   `RequestRedraw`. Never redraw continuously while idle.
@@ -77,6 +97,8 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   both with `FONT_SIZE_MIN..=FONT_SIZE_MAX`; `ui::fonts::apply_font_size` derives the styles from
   `menu_scale()`. `NavigationStyle` owns the mouse bindings: `viewport::orbit::drag_gesture()` is the
   only mapping (the camera and the `View control` table are tested against the same three rows).
+  `GizmoSettings` owns the gizmo corner and size the same way: the overlay draws itself from it and the
+  `Gizmo` tab edits it. `ViewProjection` owns the projection (not persisted).
   The dialog keeps a `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` parses them and writes
@@ -88,12 +110,12 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   emits `language <code>`. Commands/args/usage/log stay English (`.clinerules/50-localization.md`).
 - **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
   - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`,
-    `navigation`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
+    `navigation`, `gizmo`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
     XDG `rfea`; `RFEA_CONFIG` overrides the path);
   - `ConfigStore` (resource) owns the file, the dirty flag and the write policy (on exit, plus at
     most once per second while running, atomic `.tmp` + rename); systems describe changes with
-    `set_colors/set_console/set_fonts/set_language/set_navigation/set_window`, commands with
-    `Effect::SaveSettings`;
+    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_window`, commands
+    with `Effect::SaveSettings`;
   - the file is read in `AppShellPlugin::build`, *before* the window exists, so size/position/
     maximized are applied by the platform window; a `Startup` system then clamps the geometry
     (`fit_to_monitors`, pure + tested) and requests maximization, and `capture_settings` (`Last`,
@@ -109,7 +131,9 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   created inside a root `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background())
   .max_rect(..))`). The bar's root `Ui` is the bar strip; the console's root `Ui` is the strip
   below `app_bar::bar_height(fonts)`, so both can dock without fighting each other. Menus use
-  `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use `egui::Modal`. Each UI system returns
+  `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs use `egui::Modal`. The chain ends with the
+  orientation gizmo, which draws last on the background layer - above the 3D view, below any modal
+  (modals live on `Order::Foreground`). Each UI system returns
   early when its panel is closed.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(console bg).stroke(1 px edge color)`)
   plus a 10 px invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never

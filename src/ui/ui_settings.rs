@@ -1,16 +1,17 @@
-//! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language` and
-//! `View control` tabs.
+//! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language`,
+//! `View control` and `Gizmo` tabs.
 //!
 //! Edits are previewed live: the drafts are copied into [`GuiColors`],
-//! [`FontSettings`], [`Language`] and [`NavigationStyle`] on every change, so the
-//! viewport background, the frame clear color, the console, the size of the menu
-//! text, the language and the mouse bindings of the 3D view follow the controls
-//! while the dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts
-//! back the values that were applied when the dialog opened.
+//! [`FontSettings`], [`Language`], [`NavigationStyle`] and [`GizmoSettings`] on
+//! every change, so the viewport background, the frame clear color, the console,
+//! the size of the menu text, the language, the mouse bindings of the 3D view and
+//! the corner and size of the orientation gizmo follow the controls while the
+//! dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts back the
+//! values that were applied when the dialog opened.
 //!
 //! `OK` does not write anything itself: it sends the accepted colors, font sizes,
-//! language and navigation style to the command bus, so the console log contains
-//! the exact lines that reproduce them.
+//! language, navigation style and gizmo placement to the command bus, so the
+//! console log contains the exact lines that reproduce them.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -18,11 +19,12 @@ use bevy_egui::egui::widgets::color_picker::{Alpha, color_edit_button_srgba};
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
-    BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GradientDirection, GuiColors,
-    NavigationStyle,
+    BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN,
+    GizmoCorner, GizmoSettings, GradientDirection, GuiColors, NavigationStyle,
 };
 use crate::command::{
-    CommandRequest, color_commands, font_commands, language_command, navigation_command,
+    CommandRequest, color_commands, font_commands, gizmo_commands, language_command,
+    navigation_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -43,6 +45,9 @@ const NAVIGATION_COMBO_ID: &str = "rfea_navigation_style";
 /// Id of the table explaining the navigation styles.
 const NAVIGATION_TABLE_ID: &str = "rfea_navigation_table";
 
+/// Id of the 2x2 gizmo corner picker.
+const CORNER_GRID_ID: &str = "rfea_gizmo_corner_grid";
+
 /// Tab selected in the dialog.
 ///
 /// This is widget-owned transient state: it survives closing and reopening the
@@ -58,6 +63,8 @@ enum SettingsTab {
     Language,
     /// Mouse bindings of the 3D view.
     ViewControl,
+    /// Corner and size of the orientation gizmo.
+    Gizmo,
 }
 
 /// Open state plus the pending edit of the UI settings dialog.
@@ -83,6 +90,10 @@ pub(crate) struct UiSettingsDialog {
     draft_navigation: NavigationStyle,
     /// Navigation style as applied when the dialog opened, restored on cancel.
     applied_navigation: NavigationStyle,
+    /// Gizmo placement being edited, previewed live into [`GizmoSettings`].
+    draft_gizmo: GizmoSettings,
+    /// Gizmo placement as applied when the dialog opened, restored on cancel.
+    applied_gizmo: GizmoSettings,
 }
 
 impl UiSettingsDialog {
@@ -93,6 +104,7 @@ impl UiSettingsDialog {
         fonts: FontSettings,
         language: Language,
         navigation: NavigationStyle,
+        gizmo: GizmoSettings,
     ) {
         self.open = true;
         self.draft = colors;
@@ -103,6 +115,8 @@ impl UiSettingsDialog {
         self.applied_language = language;
         self.draft_navigation = navigation;
         self.applied_navigation = navigation;
+        self.draft_gizmo = gizmo;
+        self.applied_gizmo = gizmo;
     }
 
     /// Closes the dialog and keeps the edited values.
@@ -117,11 +131,13 @@ impl UiSettingsDialog {
         fonts: &mut FontSettings,
         language: &mut Language,
         navigation: &mut NavigationStyle,
+        gizmo: &mut GizmoSettings,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
         *language = self.applied_language;
         *navigation = self.applied_navigation;
+        *gizmo = self.applied_gizmo;
         self.open = false;
     }
 }
@@ -135,6 +151,7 @@ pub(crate) fn ui_settings_dialog(
     mut fonts: ResMut<FontSettings>,
     mut language: ResMut<Language>,
     mut navigation: ResMut<NavigationStyle>,
+    mut gizmo: ResMut<GizmoSettings>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -167,6 +184,7 @@ pub(crate) fn ui_settings_dialog(
                 SettingsTab::ViewControl,
                 t.tab_view_control,
             );
+            ui.selectable_value(&mut dialog.tab, SettingsTab::Gizmo, t.tab_gizmo);
         });
         ui.separator();
 
@@ -179,6 +197,7 @@ pub(crate) fn ui_settings_dialog(
             SettingsTab::ViewControl => {
                 view_control_tab(ui, &mut dialog.draft_navigation, t);
             }
+            SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
         }
 
         ui.separator();
@@ -200,6 +219,7 @@ pub(crate) fn ui_settings_dialog(
             SettingsTab::Fonts => dialog.draft_fonts = FontSettings::default(),
             SettingsTab::Language => dialog.draft_language = Language::default(),
             SettingsTab::ViewControl => dialog.draft_navigation = NavigationStyle::default(),
+            SettingsTab::Gizmo => dialog.draft_gizmo = GizmoSettings::default(),
         }
     }
     // `Esc` and a click on the backdrop both close the modal.
@@ -226,6 +246,12 @@ pub(crate) fn ui_settings_dialog(
         *navigation = dialog.draft_navigation;
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_gizmo != *gizmo {
+        // The overlay draws itself from the resource, so the new corner and size
+        // are previewed live; `Cancel` puts the previous placement back.
+        *gizmo = dialog.draft_gizmo.clamped();
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -240,9 +266,18 @@ pub(crate) fn ui_settings_dialog(
         requests.write(CommandRequest::new(navigation_command(
             dialog.draft_navigation,
         )));
+        for command in gizmo_commands(dialog.draft_gizmo) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
-        dialog.cancel(&mut colors, &mut fonts, &mut language, &mut navigation);
+        dialog.cancel(
+            &mut colors,
+            &mut fonts,
+            &mut language,
+            &mut navigation,
+            &mut gizmo,
+        );
         redraw.write(RequestRedraw);
     }
 }
@@ -433,6 +468,99 @@ fn view_control_tab(ui: &mut egui::Ui, style: &mut NavigationStyle, t: &Translat
     }
 }
 
+/// Draws the `Gizmo` tab: a live preview, the corner picker and the size slider.
+///
+/// The preview is a miniature of the 3D view with the gizmo disc where it will be
+/// drawn, so both settings can be judged before the dialog is accepted.
+fn gizmo_tab(ui: &mut egui::Ui, gizmo: &mut GizmoSettings, t: &Translations) {
+    ui.label(t.gizmo_description);
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_preview);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 120.0), egui::Sense::hover());
+        paint_gizmo_preview(ui, rect, *gizmo);
+    });
+    ui.add_space(4.0);
+
+    ui.label(t.label_gizmo_corner);
+    egui::Grid::new(CORNER_GRID_ID)
+        .num_columns(2)
+        .spacing([8.0, 2.0])
+        .show(ui, |ui| {
+            // Laid out like the view itself, so the buttons sit where the gizmo
+            // would appear.
+            for top in [true, false] {
+                for left in [true, false] {
+                    let corner = corner_at(left, top);
+                    let selected = gizmo.corner == corner;
+                    if ui
+                        .selectable_label(selected, t.gizmo_corner(corner))
+                        .clicked()
+                    {
+                        gizmo.corner = corner;
+                    }
+                }
+                ui.end_row();
+            }
+        });
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_gizmo_size);
+        ui.add(
+            egui::Slider::new(&mut gizmo.size, GIZMO_SIZE_MIN..=GIZMO_SIZE_MAX)
+                .suffix(" pt")
+                .step_by(1.0),
+        );
+    });
+}
+
+/// The corner of the 2x2 picker at `left`/`top`.
+fn corner_at(left: bool, top: bool) -> GizmoCorner {
+    GizmoCorner::ALL
+        .into_iter()
+        .find(|corner| corner.is_left() == left && corner.is_top() == top)
+        .expect("every combination of edges exists")
+}
+
+/// Paints a miniature of the 3D view with the gizmo disc where it will sit.
+fn paint_gizmo_preview(ui: &egui::Ui, rect: egui::Rect, gizmo: GizmoSettings) {
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
+    painter.rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0, visuals.weak_text_color()),
+        egui::StrokeKind::Inside,
+    );
+
+    let margin = 6.0;
+    let radius = (gizmo.size() * 0.12).clamp(6.0, rect.height() * 0.35);
+    let x = if gizmo.corner.is_left() {
+        rect.min.x + margin + radius
+    } else {
+        rect.max.x - margin - radius
+    };
+    let y = if gizmo.corner.is_top() {
+        rect.min.y + margin + radius
+    } else {
+        rect.max.y - margin - radius
+    };
+    let center = egui::pos2(x, y);
+
+    painter.circle_filled(
+        center,
+        radius,
+        visuals.selection.bg_fill.gamma_multiply(0.6),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.0, visuals.weak_text_color()),
+    );
+}
+
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
 fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
     let rect = response.rect;
@@ -486,6 +614,14 @@ mod tests {
         NavigationStyle::Maya
     }
 
+    /// A gizmo placement that differs from the default.
+    fn sample_gizmo() -> GizmoSettings {
+        GizmoSettings {
+            corner: GizmoCorner::BottomLeft,
+            size: 132.0,
+        }
+    }
+
     #[test]
     fn open_starts_from_the_applied_values() {
         let mut dialog = UiSettingsDialog::default();
@@ -493,8 +629,9 @@ mod tests {
         let fonts = sample_fonts();
         let language = sample_language();
         let navigation = sample_navigation();
+        let gizmo = sample_gizmo();
 
-        dialog.open(colors, fonts, language, navigation);
+        dialog.open(colors, fonts, language, navigation, gizmo);
 
         assert!(dialog.open);
         assert_eq!(dialog.draft, colors);
@@ -505,6 +642,8 @@ mod tests {
         assert_eq!(dialog.applied_language, language);
         assert_eq!(dialog.draft_navigation, navigation);
         assert_eq!(dialog.applied_navigation, navigation);
+        assert_eq!(dialog.draft_gizmo, gizmo);
+        assert_eq!(dialog.applied_gizmo, gizmo);
         // The dialog opens on the first tab.
         assert_eq!(dialog.tab, SettingsTab::Colors);
     }
@@ -516,16 +655,19 @@ mod tests {
         let mut fonts = FontSettings::default();
         let mut language = Language::default();
         let mut navigation = NavigationStyle::default();
-        dialog.open(colors, fonts, language, navigation);
+        let mut gizmo = GizmoSettings::default();
+        dialog.open(colors, fonts, language, navigation, gizmo);
 
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
         dialog.draft_language = sample_language();
         dialog.draft_navigation = sample_navigation();
+        dialog.draft_gizmo = sample_gizmo();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
+        gizmo = dialog.draft_gizmo;
         dialog.accept();
 
         assert!(!dialog.open);
@@ -533,6 +675,7 @@ mod tests {
         assert_eq!(fonts, sample_fonts());
         assert_eq!(language, sample_language());
         assert_eq!(navigation, sample_navigation());
+        assert_eq!(gizmo, sample_gizmo());
     }
 
     #[test]
@@ -541,29 +684,40 @@ mod tests {
         let original_fonts = FontSettings::default();
         let original_language = Language::default();
         let original_navigation = NavigationStyle::default();
+        let original_gizmo = GizmoSettings::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
         let mut language = original_language;
         let mut navigation = original_navigation;
-        dialog.open(colors, fonts, language, navigation);
+        let mut gizmo = original_gizmo;
+        dialog.open(colors, fonts, language, navigation, gizmo);
 
         // Simulate a live preview of edits that the user then abandons.
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
         dialog.draft_language = sample_language();
         dialog.draft_navigation = sample_navigation();
+        dialog.draft_gizmo = sample_gizmo();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
-        dialog.cancel(&mut colors, &mut fonts, &mut language, &mut navigation);
+        gizmo = dialog.draft_gizmo;
+        dialog.cancel(
+            &mut colors,
+            &mut fonts,
+            &mut language,
+            &mut navigation,
+            &mut gizmo,
+        );
 
         assert!(!dialog.open);
         assert_eq!(colors, original_colors);
         assert_eq!(fonts, original_fonts);
         assert_eq!(language, original_language);
         assert_eq!(navigation, original_navigation);
+        assert_eq!(gizmo, original_gizmo);
     }
 
     #[test]
@@ -574,6 +728,7 @@ mod tests {
             FontSettings::default(),
             Language::default(),
             NavigationStyle::Blender,
+            GizmoSettings::default(),
         );
         dialog.tab = SettingsTab::ViewControl;
 
@@ -585,6 +740,7 @@ mod tests {
             FontSettings::default(),
             Language::default(),
             NavigationStyle::Blender,
+            GizmoSettings::default(),
         );
         assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
         assert_eq!(dialog.tab, SettingsTab::ViewControl);
@@ -598,6 +754,7 @@ mod tests {
             FontSettings::default(),
             Language::default(),
             NavigationStyle::default(),
+            GizmoSettings::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -607,6 +764,7 @@ mod tests {
             FontSettings::default(),
             Language::default(),
             NavigationStyle::default(),
+            GizmoSettings::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
     }
@@ -651,6 +809,37 @@ mod tests {
             }
             // Laying the tab out never changes the style it displays.
             assert_eq!(style, shown, "the tab changed the style it shows");
+        }
+    }
+
+    #[test]
+    fn the_gizmo_tab_lays_out_and_previews_every_corner() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        for corner in GizmoCorner::ALL {
+            let mut gizmo = GizmoSettings { corner, size: 96.0 };
+            let shown = gizmo;
+            // A `Grid` discards its first pass while it measures the columns.
+            for pass in 0..2 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    gizmo_tab(ui, &mut gizmo, t);
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "pass {pass} of {corner:?} drew nothing"
+                );
+                output.textures_delta.clear();
+            }
+            // Laying the tab out never changes the placement it shows.
+            assert_eq!(gizmo, shown, "the tab changed the placement it shows");
+        }
+    }
+
+    #[test]
+    fn the_corner_picker_covers_every_edge_combination() {
+        for corner in GizmoCorner::ALL {
+            assert_eq!(corner_at(corner.is_left(), corner.is_top()), corner);
         }
     }
 }

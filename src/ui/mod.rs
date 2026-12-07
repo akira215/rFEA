@@ -1,4 +1,5 @@
-//! egui layer: the application bar, the docked console and the dialogs they open.
+//! egui layer: the application bar, the docked console, the orientation gizmo and
+//! the dialogs they open.
 //!
 //! Every system here is a thin layout pass over plain resources - no simulation
 //! or asset work happens inside an egui closure - and each one returns early
@@ -16,12 +17,14 @@ use crate::app::input::UiPointerCapture;
 mod app_bar;
 pub(crate) mod console;
 mod fonts;
+pub(crate) mod gizmo;
 pub(crate) mod help;
 pub(crate) mod ui_settings;
 
 use app_bar::app_bar;
 use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
+use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 
@@ -34,12 +37,15 @@ impl Plugin for UiPlugin {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<ConsolePanel>()
+            .init_resource::<ViewportGizmo>()
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
             // from `FontSettings` directly). The bar runs next, so a click on its
             // menu opens the dialog or toggles the console without waiting for a
             // second frame, and the console then draws itself in the space the bar
-            // left over. The dialogs come last so they cover the panels below them.
+            // left over. The dialogs come after the panels so they cover them, and
+            // the gizmo is drawn last on the background layer: it is an overlay
+            // that must sit above the 3D view but below any modal.
             .add_systems(
                 EguiPrimaryContextPass,
                 (
@@ -49,6 +55,7 @@ impl Plugin for UiPlugin {
                     console_panel,
                     ui_settings_dialog,
                     help_dialog,
+                    orientation_gizmo,
                 )
                     .chain(),
             );

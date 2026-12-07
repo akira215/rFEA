@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{CommandLog, LogKind, LogLine};
 
-use super::settings::{ConsoleLayout, FontSettings, GuiColors, NavigationStyle};
+use super::settings::{ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle};
 use crate::i18n::Language;
 
 /// Version of the settings schema; raised when an old file needs migrating.
@@ -358,6 +358,8 @@ pub(crate) struct SettingsFile {
     language: Language,
     /// Mouse chords that orbit, pan and zoom the 3D view.
     navigation: NavigationStyle,
+    /// Where the orientation gizmo sits and how big it is.
+    gizmo: GizmoSettings,
 }
 
 impl Default for SettingsFile {
@@ -371,6 +373,7 @@ impl Default for SettingsFile {
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
+            gizmo: GizmoSettings::default(),
         }
     }
 }
@@ -406,12 +409,18 @@ impl SettingsFile {
         self.navigation
     }
 
+    /// Where the orientation gizmo sits and how big it is.
+    pub(crate) fn gizmo(&self) -> GizmoSettings {
+        self.gizmo
+    }
+
     /// The file with every value pulled back into its allowed range.
     ///
     /// A hand-edited file can hold a font size of `0.0` or `nan`; normalizing it
     /// on the way in keeps the invalid value from ever reaching egui.
     fn clamped(mut self) -> Self {
         self.fonts = self.fonts.clamped();
+        self.gizmo = self.gizmo.clamped();
         self
     }
 }
@@ -519,6 +528,16 @@ impl ConfigStore {
     pub(crate) fn set_navigation(&mut self, navigation: NavigationStyle) {
         if self.file.navigation != navigation {
             self.file.navigation = navigation;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the orientation gizmo placement, marking the file dirty when it
+    /// differs.
+    pub(crate) fn set_gizmo(&mut self, gizmo: GizmoSettings) {
+        let gizmo = gizmo.clamped();
+        if self.file.gizmo != gizmo {
+            self.file.gizmo = gizmo;
             self.dirty = true;
         }
     }
@@ -738,6 +757,7 @@ fn capture_settings(
     fonts: Res<FontSettings>,
     language: Res<Language>,
     navigation: Res<NavigationStyle>,
+    gizmo: Res<GizmoSettings>,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -757,6 +777,9 @@ fn capture_settings(
     }
     if navigation.is_changed() {
         store.set_navigation(*navigation);
+    }
+    if gizmo.is_changed() {
+        store.set_gizmo(*gizmo);
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -838,7 +861,7 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        Gradient, GradientDirection,
+        GizmoCorner, Gradient, GradientDirection,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -919,6 +942,12 @@ mod tests {
             },
             language: Language::French,
             navigation: NavigationStyle::Maya,
+            // Deliberately not the defaults: the round-trip test compares the
+            // whole struct, so this is what proves the gizmo is persisted.
+            gizmo: GizmoSettings {
+                corner: GizmoCorner::BottomLeft,
+                size: 180.0,
+            },
         }
     }
 
@@ -1046,6 +1075,9 @@ mod tests {
             "console = 16.0",
             "language = \"french\"",
             "navigation = \"maya\"",
+            "[gizmo]",
+            "corner = \"bottom-left\"",
+            "size = 180.0",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }

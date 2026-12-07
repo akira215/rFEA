@@ -83,6 +83,9 @@ pub(crate) struct ConsolePanel {
     shown: bool,
     /// Set when the prompt text was replaced and the caret has to move to its end.
     caret_to_end: bool,
+    /// Outer rectangle the panel occupied in the last layout pass, `None` while it
+    /// is hidden. The orientation gizmo anchors inside the room this leaves.
+    rect: Option<egui::Rect>,
 }
 
 impl ConsolePanel {
@@ -94,6 +97,14 @@ impl ConsolePanel {
     /// Asks the panel to take exactly `size` points on the next layout pass.
     pub(crate) fn request_size(&mut self, size: f32) {
         self.apply_size = Some(size);
+    }
+
+    /// Outer rectangle the panel took in the last layout pass.
+    ///
+    /// `None` while the panel is hidden, so an overlay that wants to stay clear of
+    /// the console (the orientation gizmo) knows the whole view is free.
+    pub(crate) fn rect(&self) -> Option<egui::Rect> {
+        self.rect
     }
 
     /// Remembers `line` as the most recent command.
@@ -161,6 +172,7 @@ pub(crate) fn console_panel(
     if !layout.visible {
         panel.shown = false;
         panel.focused = false;
+        panel.rect = None;
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -184,6 +196,7 @@ pub(crate) fn console_panel(
     // instead of squeezing a clipped console into it.
     if strip.size_along(dock.axis()) <= CONSOLE_MIN_SIZE {
         panel.shown = false;
+        panel.rect = None;
         return;
     }
 
@@ -366,6 +379,7 @@ pub(crate) fn console_panel(
     capture.capture(hovered);
 
     panel.shown = true;
+    panel.rect = Some(outer);
 }
 
 /// Puts the prompt caret at the end of its text, after a history recall.

@@ -5,8 +5,11 @@ use std::path::Path;
 use bevy::prelude::*;
 
 use super::{CommandError, Effect};
-use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors, NavigationStyle};
+use crate::app::settings::{
+    ConsoleLayout, FontSettings, GizmoSettings, GuiColors, NavigationStyle,
+};
 use crate::i18n::Language;
+use crate::viewport::ViewProjection;
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
@@ -41,6 +44,10 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) language: Language,
     /// Mouse bindings of the 3D view currently applied.
     pub(crate) navigation: NavigationStyle,
+    /// Corner and size of the orientation gizmo currently applied.
+    pub(crate) gizmo: GizmoSettings,
+    /// Projection of the 3D view currently applied.
+    pub(crate) projection: ViewProjection,
     /// Where the settings file lives, `None` when nothing can be persisted.
     pub(crate) config_path: Option<&'a Path>,
     /// Every registered command, so `help` can list them.
