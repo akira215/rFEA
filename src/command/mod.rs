@@ -16,13 +16,14 @@
 //! the log stays honest - what the console shows is what actually happened.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
-use crate::app::persist::ConfigStore;
+use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
     GuiColors, MenuSettings, NavigationStyle,
@@ -30,6 +31,7 @@ use crate::app::settings::{
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
+use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::viewport::{ViewAxis, ViewProjection};
 
@@ -38,7 +40,7 @@ mod parser;
 mod registry;
 
 use parser::format_color;
-use registry::{CommandContext, CommandRegistry};
+use registry::{CommandContext, CommandRegistry, SettingsPaths};
 
 /// How many lines the console keeps; older lines are dropped.
 ///
@@ -179,7 +181,7 @@ impl CommandLog {
 ///
 /// Effects are applied by [`dispatch_commands`], so a command can describe a
 /// change without knowing which subsystem owns it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Effect {
     /// Replace the GUI colors.
     Colors(GuiColors),
@@ -211,8 +213,13 @@ pub(crate) enum Effect {
     ClearLog,
     /// Put the orbit camera back to its spawn pose.
     ResetCamera,
-    /// Write the settings file now.
+    /// Write the active user settings file now.
     SaveSettings,
+    /// Write the settings to `path` and make it the active file; `None` opens the
+    /// save dialog, so the user can pick the file.
+    SaveSettingsAs(Option<PathBuf>),
+    /// Read `path` and make it the active file; `None` opens the load dialog.
+    LoadSettings(Option<PathBuf>),
     /// Quit the application.
     Exit,
 }
@@ -423,15 +430,22 @@ pub(crate) fn dispatch_commands(
     mut panel: ResMut<ConsolePanel>,
     mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
+    mut files: ResMut<SettingsFileDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
     mut aligns: MessageWriter<AlignCamera>,
+    mut windows: MessageWriter<ApplyWindow>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let mut busy = false;
 
     for request in requests.read() {
         busy = true;
+        // The paths are copied out of the store before the snapshot is built: the
+        // context borrows them while the effects below write the store itself.
+        let folder = targets.store.folder().map(Path::to_path_buf);
+        let current = targets.store.current_path().map(Path::to_path_buf);
+        let defaults = targets.store.defaults_path();
         // The snapshot is rebuilt per line, so `console dock left` followed by
         // `console size 400` sees the layout the first line produced.
         let context = CommandContext {
@@ -444,7 +458,11 @@ pub(crate) fn dispatch_commands(
             menu: *targets.menu,
             grid: *targets.grid,
             projection: *targets.projection,
-            config_path: targets.store.path(),
+            settings: SettingsPaths {
+                folder: folder.as_deref(),
+                current: current.as_deref(),
+                defaults: defaults.as_deref(),
+            },
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
@@ -497,6 +515,42 @@ pub(crate) fn dispatch_commands(
                         format!("settings not saved: {error:#}"),
                     )),
                 },
+                Effect::SaveSettingsAs(path) => match path {
+                    Some(path) => match targets.store.save_as(path) {
+                        Ok(path) => lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!("settings saved to {}", path.display()),
+                        )),
+                        Err(error) => lines.push(LogLine::new(
+                            LogKind::Error,
+                            format!("settings not saved: {error:#}"),
+                        )),
+                    },
+                    None => open_settings_dialog(
+                        &targets.store,
+                        &mut files,
+                        SettingsFileDialogMode::Save,
+                        &mut lines,
+                    ),
+                },
+                Effect::LoadSettings(path) => match path {
+                    Some(path) => match targets.store.load_from(path, Instant::now()) {
+                        Ok(loaded) => {
+                            apply_loaded_settings(&mut targets, &mut panel, &mut windows);
+                            lines.push(loaded_line(&loaded, targets.store.current_path()));
+                        }
+                        Err(error) => lines.push(LogLine::new(
+                            LogKind::Error,
+                            format!("settings not loaded: {error:#}"),
+                        )),
+                    },
+                    None => open_settings_dialog(
+                        &targets.store,
+                        &mut files,
+                        SettingsFileDialogMode::Load,
+                        &mut lines,
+                    ),
+                },
                 Effect::Exit => {
                     exit.write(AppExit::Success);
                 }
@@ -509,6 +563,64 @@ pub(crate) fn dispatch_commands(
     if busy {
         redraw.write(RequestRedraw);
     }
+}
+
+/// Opens the settings file dialog, or says why there is no layout to browse.
+fn open_settings_dialog(
+    store: &ConfigStore,
+    files: &mut SettingsFileDialog,
+    mode: SettingsFileDialogMode,
+    lines: &mut Vec<LogLine>,
+) {
+    match (store.folder(), store.defaults_path()) {
+        (Some(folder), Some(defaults)) => files.open(
+            mode,
+            folder.to_path_buf(),
+            defaults,
+            store.current_path().map(Path::to_path_buf),
+        ),
+        // The command already refuses this, so the line is a safeguard.
+        _ => lines.push(LogLine::new(
+            LogKind::Error,
+            "settings are not available: this platform has no configuration folder",
+        )),
+    }
+}
+
+/// Writes every loaded setting into the resource that owns it.
+///
+/// A load replaces all of them at once, so it happens here: the dispatcher stays
+/// the only writer, and the store is not allowed to reach into the subsystems.
+fn apply_loaded_settings(
+    targets: &mut CommandTargets<'_>,
+    panel: &mut ConsolePanel,
+    windows: &mut MessageWriter<ApplyWindow>,
+) {
+    let file = *targets.store.settings();
+
+    *targets.colors = file.colors();
+    *targets.fonts = file.fonts();
+    *targets.language = file.language();
+    *targets.navigation = file.navigation();
+    *targets.gizmo = file.gizmo();
+    *targets.menu = file.menu();
+    // Only the fading distance and the two greys are user settings: the grid's
+    // visibility, cell size and subdivision count describe the project.
+    let look = file.grid();
+    *targets.grid = GridSettings {
+        fade: look.fade(),
+        colors: look.colors,
+        ..*targets.grid
+    };
+
+    let console = file.console();
+    if (console.size - targets.layout.size).abs() > f32::EPSILON {
+        panel.request_size(console.size);
+    }
+    *targets.layout = console;
+
+    // The window belongs to the shell, which applies the geometry in `Last`.
+    windows.write(ApplyWindow(file.window()));
 }
 
 /// Parses and runs one line, collecting the log lines to print and the effects.
@@ -560,6 +672,23 @@ fn run_line(
     }
 }
 
+/// The line a successful load prints, naming where the live file is now.
+fn loaded_line(loaded: &LoadedSettings, current: Option<&Path>) -> LogLine {
+    let shown = current.map_or_else(|| "?".to_owned(), |path| path.display().to_string());
+    let line = if loaded.defaults {
+        format!(
+            "settings reset to the defaults of {} - changes are saved to {shown}",
+            loaded.source.display()
+        )
+    } else {
+        format!(
+            "settings loaded from {} - changes are saved to {shown}",
+            loaded.source.display()
+        )
+    };
+    LogLine::new(LogKind::Output, line)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -578,24 +707,105 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             projection: ViewProjection::default(),
-            config_path: None,
+            settings: SettingsPaths::default(),
             registry,
+        }
+    }
+
+    /// A snapshot that knows the settings layout of a test user.
+    fn context_with_settings<'a>(registry: &'a CommandRegistry) -> CommandContext<'a> {
+        CommandContext {
+            settings: SettingsPaths {
+                folder: Some(Path::new("app/user_settings")),
+                current: Some(Path::new("app/user_settings/current.toml")),
+                defaults: Some(Path::new("app/user_settings/defaults.toml")),
+            },
+            ..context(registry)
         }
     }
 
     #[test]
     fn settings_save_asks_the_dispatcher_to_write_the_file() {
         let registry = CommandRegistry::default();
-        let context = CommandContext {
-            config_path: Some(Path::new("settings.toml")),
-            ..context(&registry)
-        };
-        let (lines, effects) = run_line(&registry, "settings save", &context);
+        let (lines, effects) = run_line(
+            &registry,
+            "settings save",
+            &context_with_settings(&registry),
+        );
 
         // The outcome line is written by the dispatcher, after the write.
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].kind, LogKind::Input);
         assert_eq!(effects, [Effect::SaveSettings]);
+    }
+
+    #[test]
+    fn the_settings_file_forms_reach_the_dispatcher_with_their_paths() {
+        let registry = CommandRegistry::default();
+        let context = context_with_settings(&registry);
+
+        let (_, effects) = run_line(&registry, "settings save as ada", &context);
+        assert_eq!(
+            effects,
+            [Effect::SaveSettingsAs(Some(PathBuf::from(
+                "app/user_settings/ada.toml"
+            )))]
+        );
+
+        let (_, effects) = run_line(&registry, "settings load ada", &context);
+        assert_eq!(
+            effects,
+            [Effect::LoadSettings(Some(PathBuf::from(
+                "app/user_settings/ada.toml"
+            )))]
+        );
+
+        // Without a file both forms ask for the dialog instead.
+        let (_, effects) = run_line(&registry, "settings save as", &context);
+        assert_eq!(effects, [Effect::SaveSettingsAs(None)]);
+        let (_, effects) = run_line(&registry, "settings load", &context);
+        assert_eq!(effects, [Effect::LoadSettings(None)]);
+    }
+
+    #[test]
+    fn a_load_line_says_where_the_changes_go_now() {
+        let current = Path::new("app/user_settings/current.toml");
+
+        // Loading a snapshot: the values come from it, the live file keeps changing.
+        let snapshot = LoadedSettings {
+            source: PathBuf::from("app/user_settings/ada.toml"),
+            defaults: false,
+        };
+        let line = loaded_line(&snapshot, Some(current));
+        assert!(
+            line.text.starts_with("settings loaded from "),
+            "{}",
+            line.text
+        );
+        assert!(
+            line.text
+                .ends_with("changes are saved to app/user_settings/current.toml"),
+            "{}",
+            line.text
+        );
+
+        // Loading the defaults is a reset of the same live file.
+        let reset = LoadedSettings {
+            source: PathBuf::from("app/user_settings/defaults.toml"),
+            defaults: true,
+        };
+        let line = loaded_line(&reset, Some(current));
+        assert!(
+            line.text.starts_with("settings reset to the defaults of "),
+            "{}",
+            line.text
+        );
+        assert!(
+            line.text
+                .ends_with("changes are saved to app/user_settings/current.toml"),
+            "{}",
+            line.text
+        );
     }
 
     #[test]

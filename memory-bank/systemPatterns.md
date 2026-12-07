@@ -15,7 +15,8 @@ src/bin/gen_app_icons.rs   dev tool: res/icons/app/png/*.png -> rfea.ico / rfea.
 src/app/mod.rs             AppShellPlugin: window, WinitSettings, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers)
-src/app/persist.rs         SettingsFile schema, ConfigStore (file + write policy), PersistPlugin
+src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
+                           ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
@@ -24,8 +25,11 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture
-src/ui/app_bar.rs          top menu bar (bar_height); menu items only queue commands
+src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
+                           drag_handle_id, drag_title)
+src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
@@ -56,13 +60,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   and is the *only* place that writes resources, through `Effect` values
   (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Projection`, `ViewAxis`,
   `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
-  `SaveSettings`, `Exit`). The resources it writes are grouped in the `CommandTargets`
-  `SystemParam`, so the write sites stay in one auditable place.
-  Consequences to preserve:
+  `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`, `LoadSettings(Option<PathBuf>)`, `Exit`).
+  The resources it writes are grouped in the `CommandTargets` `SystemParam`, so the write sites stay
+  in one auditable place. Consequences to preserve:
   - command handlers are plain functions over
     `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, grid, projection,
-    config_path, registry }` and return
+    settings: SettingsPaths { folder, current, defaults }, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
+  - `Effect` is **not `Copy`** (it carries paths); the test helpers take the single effect out of
+    the vector instead of indexing it;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
   - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_commands()`/
@@ -140,23 +146,40 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   language is one `match` -> `&'static Translations` and a string is a field load - no I/O, no parsing.
   `Language` is persisted; `language <code>` and the `Language` tab switch it. Commands/args/usage/log
   stay English (`.clinerules/50-localization.md`).
-- **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
-  - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`,
-    `navigation`, `gizmo`, `menu`, `grid`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
-    XDG `rfea`; `RFEA_CONFIG` overrides the path); `[grid]` holds the fading distance and the two grid
-    greys only;
-  - `ConfigStore` owns the file, the dirty flag and the write policy (on exit, plus at most once per
-    second, atomic `.tmp` + rename); systems call
-    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_menu/set_grid/set_window`,
-    commands `Effect::SaveSettings`;
-  - read in `AppShellPlugin::build` *before* the window exists, so the platform window applies the
-    saved geometry; `Startup` clamps it (`fit_to_monitors`) and `capture_settings` (`Last`,
-    `NonSendMarker`) samples moves/resizes/maximized;
-  - every reachable struct derives serde with `#[serde(default)]`, so a new field persists itself and
-    an old file keeps defaults; the round-trip test builds its fixture without `..Default::default()`,
-    so a new field breaks its *compilation* until covered. Never `#[serde(skip)]` a user setting;
-  - a newer-rFEA file is never loaded or overwritten; an unparsable one is copied to
-    `settings.toml.bak` - a settings problem never stops the app, it produces one console line.
+- **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**: one folder holds
+  everything (`%APPDATA%\rFEA\user_settings`, `~/Library/Application Support/rFEA/user_settings`, XDG
+  `rfea/user_settings`; `RFEA_CONFIG` replaces the **path of `current.toml`** and its folder holds the
+  rest):
+  - `current.toml` is the **live settings file**: the one `SettingsFile` schema (`version`, `window`,
+    `colors`, `console`, `fonts`, `language`, `navigation`, `gizmo`, `menu`, `grid`; `[grid]` holds the
+    fading distance and the two greys only). Created from the defaults on the first start, and every
+    change is written here - always. There is no pointer/active-profile indirection any more;
+  - `defaults.toml` holds `SettingsFile::default()` of the running build and is rewritten only when its
+    text differs, so it documents the current key set. **Read-only**: `save as` refuses it in the
+    command, in `ConfigStore::save_as` and in the picker. Loading it is the "reset to the defaults"
+    path - the values are applied and written into `current.toml`, which stays the live file;
+  - any other `*.toml` is a **snapshot**: `Effect::SaveSettingsAs(Some(path))` writes a copy of the live
+    settings and never moves the write target; `Effect::LoadSettings(Some(path))` reads one, and
+    `load_from` applies nothing itself - the dispatcher does (`apply_loaded_settings`) - but it *does*
+    rewrite `current.toml` immediately, so a restart restores what was loaded. `None` on either effect
+    opens the picker;
+  - `ConfigStore` owns the folder, the live path, the dirty flag and the write policy (on exit, plus at
+    most once per second, atomic `.tmp` + rename). Systems call
+    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_menu/set_grid/set_window`;
+    the window geometry travels as `ApplyWindow(WindowState)` so the shell applies it in `Last`;
+  - read in `AppShellPlugin::build` *before* the window exists, so the platform window applies the saved
+    geometry; `Startup` clamps it (`fit_to_monitors`) and `capture_settings` (`Last`, `NonSendMarker`)
+    samples moves/resizes/maximized;
+  - **migration** (`open_current` + `legacy_settings`): when `current.toml` is missing, the profile an
+    old pointer (`../settings.toml`) named, then `rfea.toml`, then a single-file `settings.toml` is
+    imported instead of starting from the defaults; the consumed pointer is deleted, the old profile is
+    left in place as a snapshot;
+  - every reachable struct derives serde with `#[serde(default)]`, so a new field persists itself and an
+    old file keeps defaults; the round-trip test builds its fixture without `..Default::default()`, so a
+    new field breaks its *compilation* until covered. Never `#[serde(skip)]` a user setting;
+  - a newer-schema file is never loaded or overwritten; an unparsable settings file is copied next to
+    itself as `.bak` - a settings problem never stops the app, it produces one console line. Paths are
+    compared through `persist::same_file` (lexical, then canonicalized).
 - **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is a root
   `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(..))`) - the bar
   owns the top strip, the console the strip below `app_bar::bar_height(fonts)`. Menus use
@@ -166,18 +189,31 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Context menu`, `Grid`); `DIALOG_WIDTH` (560 pt) is sized for that tab row. **Moving a modal**: an
   `egui::Modal` is anchored `CENTER_CENTER` and cannot be dragged, so the dialog's title row is the
   move handle - it senses only *drags* (so the sliders/pickers below keep their gestures) and sets the
-  grab/grabbing cursor. The drag is **not** an accumulated delta: the handle has a *fixed* id
-  (`drag_handle_id`), `ctx.is_being_dragged(id)` and `pointer.latest_pos()` are read **before** the
+  grab/grabbing cursor. The mechanism is shared by every movable dialog in `src/ui/modal_drag.rs`
+  (`modal_area`, `drag_handle_id`, `drag_title`, `placement`, `follow`), so `ui settings` and the
+  settings file picker behave identically. The drag is **not** an accumulated delta: the handle has a
+  *fixed* id per modal, `ctx.is_being_dragged(id)` and `pointer.latest_pos()` are read **before** the
   modal is laid out, and the placement is `pointer - grab` with `grab` = pointer minus dialog centre at
-  the press (`UiSettingsDialog::placement`). That is what makes the dialog keep up with the cursor in
-  the same frame; accumulating a per-frame drag delta instead places it one frame late and looks
-  rubber-banded on fast drags. After the pass `follow` stores `offset = achieved_centre -
-  content_rect.center()` and re-anchors `grab` on the achieved centre, so egui's constrain-to-window
-  leaves no dead zone at the edges. The offset/grab are widget-owned transients (never persisted,
-  cleared by `open`, so a dialog always reopens centred), a repaint is requested only when the dialog
-  moved or the gesture started/ended (never while the title bar is merely held), and a drag-only widget
-  is marked dragged at the press. Egui hit-tests against the *previous* pass, so headless pointer tests
-  need a warm-up frame.
+  the press. That is what makes the dialog keep up with the cursor in the same frame; accumulating a
+  per-frame drag delta instead places it one frame late and looks rubber-banded on fast drags. After
+  the pass `follow` stores `offset = achieved_centre - content_rect.center()` and re-anchors `grab` on
+  the achieved centre, so egui's constrain-to-window leaves no dead zone at the edges. The offset/grab
+  are widget-owned transients (never persisted, cleared by `open`, so a dialog always reopens centred),
+  a repaint is requested only when the dialog moved or the gesture started/ended (never while the title
+  bar is merely held), and a drag-only widget is marked dragged at the press. Egui hit-tests against
+  the *previous* pass, so headless pointer tests need a warm-up frame.
+- **Settings picker = a picker, not a file manager** (`src/ui/settings_file_dialog.rs`): an
+  `egui::Modal` with a folder row (`Up`), a listing of the sub-folders and the `*.toml` files, a name
+  field (empty on open: a snapshot needs its own name) and `Open`/`Save`/`Cancel`. `settings load` /
+  `settings save as` with no path open it (`Effect::LoadSettings(None)` / `SaveSettingsAs(None)`);
+  accepting only queues `settings load "<file>"` / `settings save as "<file>"`, so the bus does the
+  write. The folder is read once on open/navigation (`std::fs::read_dir` into widget state - never per
+  frame), the read-only defaults file is listed as `defaults.toml (read-only defaults)` and the live
+  file as `current.toml (current)`; `Save` refuses the defaults file, a name without an extension gets
+  `.toml`, and a name containing `"` is refused because it would break the queued line. Its fields are
+  destructured (`&mut *dialog`) so the name field can be edited while the listing is read in the same
+  pass, and its title row is the **move handle** through the shared `modal_drag` helpers - the picker
+  can be carried around exactly like `ui settings` and reopens centred.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).

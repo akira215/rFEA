@@ -5,14 +5,18 @@
 //! of the UI.
 //!
 //! Menu items never change the application themselves; they queue a command, so
-//! `Settings ▸ UI Settings…` and typing `ui settings` do exactly the same thing,
-//! and `View ▸ Perspective mode ▸ Orthographic|Perspective` sends `view projection
+//! `File ▸ Load user settings…` and typing `settings load` do exactly the same
+//! thing, `Settings ▸ UI Settings…` and `ui settings` alike, and
+//! `View ▸ Perspective mode ▸ Orthographic|Perspective` sends `view projection
 //! parallel` / `view projection perspective`.
+
+use std::path::Path;
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
+use crate::app::persist::ConfigStore;
 use crate::app::settings::{ConsoleLayout, FontSettings};
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::{Language, Translations};
@@ -38,13 +42,30 @@ pub(super) fn bar_height(fonts: FontSettings) -> f32 {
     fonts.menu() + BAR_PADDING
 }
 
-/// Draws the application bar with its `View`, `Settings` and `Help` menus.
+/// The command `File ▸ Load user settings…` queues.
+///
+/// The bare form opens the load picker; picking a file in it queues the same
+/// command with the path the user chose.
+const LOAD_SETTINGS_COMMAND: &str = "settings load";
+
+/// The command `File ▸ Save user settings…` queues.
+///
+/// The bare form opens the save picker, whose `Save` makes the chosen file the
+/// active one.
+const SAVE_SETTINGS_COMMAND: &str = "settings save as";
+
+/// Draws the application bar with its `File`, `View`, `Settings` and `Help` menus.
+///
+/// The parameter list is the bar's data flow - the resources it reads and the two
+/// queues it writes - so it is left visible instead of grouped.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn app_bar(
     mut contexts: EguiContexts,
     console: Res<ConsoleLayout>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
     projection: Res<ViewProjection>,
+    store: Res<ConfigStore>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -76,6 +97,46 @@ pub(crate) fn app_bar(
         .exact_size(height)
         .show(&mut root, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button(t.menu_file, |ui| {
+                    // The live file, as context for the two items below: every change
+                    // ends up there. It is a label, not a control.
+                    match store.current_path().and_then(Path::file_name) {
+                        Some(current) => {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(format!(
+                                    "{} {}",
+                                    t.file_current,
+                                    current.to_string_lossy()
+                                )),
+                            );
+                            ui.separator();
+                        }
+                        None => {
+                            ui.add_enabled(false, egui::Button::new(t.file_unavailable));
+                            ui.separator();
+                        }
+                    }
+
+                    // Without a configuration folder there is nothing to browse, so
+                    // the items are shown but disabled; the command would say the
+                    // same thing.
+                    let available = store.folder().is_some();
+                    if ui
+                        .add_enabled(available, egui::Button::new(t.file_load_user_settings))
+                        .clicked()
+                    {
+                        requests.write(CommandRequest::new(LOAD_SETTINGS_COMMAND));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(available, egui::Button::new(t.file_save_user_settings))
+                        .clicked()
+                    {
+                        requests.write(CommandRequest::new(SAVE_SETTINGS_COMMAND));
+                        ui.close();
+                    }
+                });
                 ui.menu_button(t.menu_view, |ui| {
                     // The command toggles the panel, so the checkbox only shows
                     // the state this layout pass started from.
@@ -138,6 +199,19 @@ fn projection_label(t: &Translations, mode: ViewProjection) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_menu_queues_the_settings_file_commands() {
+        let t = Language::English.translations();
+
+        // Both items are labelled in the interface language ...
+        assert_eq!(t.menu_file, "File");
+        assert_ne!(t.file_load_user_settings, t.file_save_user_settings);
+        // ... and queue the bare command forms, which open the picker. The picker
+        // then queues the same verb with the path the user chose.
+        assert_eq!(LOAD_SETTINGS_COMMAND, "settings load");
+        assert_eq!(SAVE_SETTINGS_COMMAND, "settings save as");
+    }
 
     #[test]
     fn the_projection_submenu_offers_both_modes_with_canonical_commands() {

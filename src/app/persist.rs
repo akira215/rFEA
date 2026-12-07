@@ -1,16 +1,31 @@
-//! Per-user settings that survive a restart: one TOML file in the platform's
-//! configuration folder.
+//! Per-user settings that survive a restart: one live settings file, plus the
+//! snapshots and the defaults the user works with.
 //!
 //! ```text
-//! %APPDATA%\rFEA\settings.toml                          (Windows)
-//! ~/Library/Application Support/rFEA/settings.toml      (macOS)
-//! $XDG_CONFIG_HOME/rfea/settings.toml, ~/.config/rfea/… (Linux, BSD)
+//! %APPDATA%\rFEA\user_settings\current.toml          (Windows, the live settings)
+//! %APPDATA%\rFEA\user_settings\defaults.toml         (Windows, read-only defaults)
+//! ~/Library/Application Support/rFEA/…               (macOS)
+//! $XDG_CONFIG_HOME/rfea/…, ~/.config/rfea/…          (Linux, BSD)
 //! ```
 //!
-//! `RFEA_CONFIG` overrides the whole path, which is what a portable install (or
-//! a test) needs. The file is read **before** the window is created, so the
-//! saved size, position and maximized state are applied by the platform window
-//! itself instead of being corrected a frame later.
+//! The layout is one folder with one file the application owns:
+//!
+//! - `current.toml` - **the live settings**: created on the first start and
+//!   rewritten whenever a setting changes. Every change goes here, always;
+//! - `defaults.toml` - every default of this build, written (or refreshed) on
+//!   every start. It can be loaded, but never saved over: it is the reference the
+//!   user compares a snapshot with;
+//! - any other `*.toml` in that folder (or anywhere else the user points at) is a
+//!   **snapshot**: `settings save as` copies the live settings into it and
+//!   `settings load` applies it. The application never writes a snapshot on its
+//!   own, and loading one does not move the live file - what was loaded becomes
+//!   the new content of `current.toml`.
+//!
+//! `RFEA_CONFIG` replaces the whole path of `current.toml`, which is what a
+//! portable install (or a test) needs; `defaults.toml` and the snapshots live in
+//! the folder of that file. The settings are read **before** the window is
+//! created, so the saved size, position and maximized state are applied by the
+//! platform window itself instead of being corrected a frame later.
 //!
 //! # Adding a setting
 //!
@@ -32,9 +47,11 @@
 //!
 //! Nothing here is allowed to stop the application: a missing folder, an
 //! unreadable file or a failed write only produce one console line. An
-//! unreadable file is copied to `settings.toml.bak` before the defaults are used,
-//! a file written by a newer rFEA is left untouched ([`LoadStatus::Newer`]), and
-//! a write replaces the file atomically (`settings.toml.tmp` + rename).
+//! unreadable settings file is copied to `<name>.toml.bak` before the defaults
+//! are used, a file written by a newer rFEA is left untouched
+//! ([`LoadStatus::Newer`]), and a write replaces the file atomically
+//! (`<name>.toml.tmp` + rename). Saving over the read-only defaults file is
+//! refused by [`ConfigStore::save_as`].
 
 use std::ffi::OsString;
 use std::io;
@@ -62,10 +79,31 @@ use crate::i18n::Language;
 /// Version of the settings schema; raised when an old file needs migrating.
 const SETTINGS_VERSION: u32 = 1;
 
-/// File name used inside the per-user configuration folder.
-const SETTINGS_FILE: &str = "settings.toml";
+/// Version of the schema of a pointer file written by rFEA 0.1.x.
+///
+/// Only read to migrate an installation that still has the old pointer/live-file
+/// split; nothing writes such a file any more.
+const LEGACY_POINTER_VERSION: u32 = 2;
 
-/// Environment variable that replaces the whole path of the settings file.
+/// Name of the file the old layout used for its pointer and for its settings.
+const LEGACY_SETTINGS_FILE: &str = "settings.toml";
+
+/// Name of the profile the old layout created on the first start.
+const LEGACY_DEFAULT_PROFILE: &str = "rfea.toml";
+
+/// Folder the settings live in, below the platform's configuration folder.
+const USER_SETTINGS_DIR: &str = "user_settings";
+
+/// The live settings file: every change is written here.
+const CURRENT_FILE: &str = "current.toml";
+
+/// Name of the read-only file holding the defaults of this build.
+const DEFAULTS_FILE: &str = "defaults.toml";
+
+/// Extension every file of the layout keeps, so a picker can filter on it.
+const SETTINGS_EXT: &str = "toml";
+
+/// Environment variable that replaces the whole path of `current.toml`.
 const CONFIG_ENV: &str = "RFEA_CONFIG";
 
 /// Window size used when the file has none yet, in physical pixels.
@@ -77,7 +115,7 @@ const DEFAULT_WINDOW_SIZE: (u32, u32) = (1280, 720);
 /// turns that into a few writes per second instead of sixty.
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Comment the settings file starts with.
+/// Comment a settings file starts with.
 const FILE_HEADER: &str = "# rFEA settings - restored on the next start.\n\
                            # Delete this file to go back to the defaults; unknown keys are ignored.\n\
                            \n";
@@ -116,7 +154,8 @@ impl Os {
     }
 }
 
-/// The settings file of `os`, or `None` when the environment has no home folder.
+/// The live settings file of `os`, or `None` when the environment has no home
+/// folder.
 ///
 /// `env` is a lookup so the whole platform table is testable without touching
 /// the process environment.
@@ -136,12 +175,109 @@ pub(crate) fn config_path(os: Os, env: &dyn Fn(&str) -> Option<String>) -> Optio
             .or_else(|| env("HOME").map(|home| Path::new(&home).join(".config"))),
     }?;
 
-    Some(base.join(os.app_dir()).join(SETTINGS_FILE))
+    Some(
+        base.join(os.app_dir())
+            .join(USER_SETTINGS_DIR)
+            .join(CURRENT_FILE),
+    )
 }
 
-/// The settings file of the current user.
+/// The live settings file of the current user.
 fn default_config_path() -> Option<PathBuf> {
     config_path(OS, &|name| std::env::var(name).ok())
+}
+
+/// Folder of `path` (`""` for a bare file name).
+fn base_folder(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new(""))
+}
+
+/// The folder the settings of `current` live in.
+///
+/// `current.toml`, `defaults.toml` and the snapshots sit next to each other, so
+/// the folder of the live file is the folder of the whole layout.
+pub(crate) fn settings_folder(current: &Path) -> PathBuf {
+    base_folder(current).to_path_buf()
+}
+
+/// The read-only file holding the defaults of this build, inside `folder`.
+pub(crate) fn defaults_file(folder: &Path) -> PathBuf {
+    folder.join(DEFAULTS_FILE)
+}
+
+/// The settings file a name typed in the console refers to.
+///
+/// A bare name (or a relative path) lives inside `folder`, and the extension of
+/// the layout is appended when the name has none, so `settings save as ada`
+/// writes `user_settings/ada.toml`. An absolute path is used as typed.
+pub(crate) fn user_path(folder: &Path, text: &str) -> PathBuf {
+    let typed = Path::new(text.trim());
+    let path = if typed.is_absolute() {
+        typed.to_path_buf()
+    } else {
+        folder.join(typed)
+    };
+    if path.extension().is_some() {
+        path
+    } else {
+        path.with_extension(SETTINGS_EXT)
+    }
+}
+
+/// Whether two paths name the same file.
+///
+/// The lexical comparison covers a path that was just built and does not exist
+/// yet; the canonical one catches the same file spelled another way (`./`, an
+/// absolute path to a file the layout also addresses relatively).
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// Whether `path` is the read-only defaults file of `folder`.
+///
+/// The defaults file exists as soon as the application has started once, so the
+/// comparison is by file identity; the lexical check also covers a path that was
+/// just built and does not exist yet.
+pub(crate) fn is_defaults_file(folder: &Path, path: &Path) -> bool {
+    same_file(path, &defaults_file(folder))
+}
+
+/// Resolves a path recorded by an old pointer file.
+fn recorded_path(base: &Path, stored: &str) -> PathBuf {
+    let stored = Path::new(stored);
+    if stored.is_absolute() {
+        stored.to_path_buf()
+    } else {
+        base.join(stored)
+    }
+}
+
+/// A pointer file written by rFEA 0.1.x, read only to migrate.
+///
+/// The old layout kept the settings in a named profile and recorded which one was
+/// active here. Nothing writes this document any more: `current.toml` is the live
+/// file and there is no indirection left to record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct LegacyPointer {
+    /// Schema version the old build wrote.
+    version: u32,
+    /// The file the old layout kept its settings in.
+    user_settings: LegacyActiveFile,
+}
+
+/// The file the old pointer named.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct LegacyActiveFile {
+    /// Path of the old active file, relative to the pointer's folder when it lived
+    /// below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<String>,
 }
 
 /// Geometry and maximized state of the main window, in physical pixels.
@@ -278,15 +414,25 @@ pub(crate) fn fit_to_monitors(state: WindowState, monitors: &[MonitorRect]) -> W
     }
 }
 
-/// What reading the settings file found.
+/// What reading the settings files found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LoadStatus {
-    /// The file was read and is the state the app runs with.
+    /// The live settings file was read and is the state the app runs with.
     Loaded,
-    /// There is no file yet; the defaults are in use.
+    /// The live settings file does not exist (yet); the defaults are in use and a
+    /// save creates it.
     Missing,
     /// No configuration folder could be resolved; nothing is read or written.
     Disabled,
+    /// There was no settings file yet: `current.toml` was created from the
+    /// defaults.
+    Created,
+    /// A file of an older layout held the settings, so they were imported into
+    /// `current.toml`.
+    Migrated {
+        /// The file the settings were read from.
+        source: PathBuf,
+    },
     /// The file could not be read or parsed.
     Unreadable {
         /// Why the file was rejected, on one line.
@@ -298,6 +444,11 @@ pub(crate) enum LoadStatus {
     Newer {
         /// Schema version of the file.
         version: u32,
+    },
+    /// A file of the layout could not be created or written.
+    Unwritable {
+        /// Why the write failed, on one line.
+        error: String,
     },
 }
 
@@ -318,9 +469,23 @@ impl LoadStatus {
                 LogKind::Info,
                 "settings not persisted: this platform has no configuration folder".to_owned(),
             )),
+            Self::Created => Some(LogLine::new(
+                LogKind::Info,
+                format!("settings: created {shown}"),
+            )),
+            Self::Migrated { source } => {
+                let from = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| source.display().to_string());
+                Some(LogLine::new(
+                    LogKind::Info,
+                    format!("settings: imported {from} into {shown}"),
+                ))
+            }
             Self::Unreadable { error, backup } => {
                 let kept = if *backup {
-                    " - the previous file was kept as settings.toml.bak"
+                    " - the previous file was kept next to it as .bak"
                 } else {
                     ""
                 };
@@ -336,11 +501,15 @@ impl LoadStatus {
                      {SETTINGS_VERSION}) - not loaded and not overwritten ({shown})"
                 ),
             )),
+            Self::Unwritable { error } => Some(LogLine::new(
+                LogKind::Error,
+                format!("settings not saved: {error}"),
+            )),
         }
     }
 }
 
-/// Everything `settings.toml` holds.
+/// Everything a user settings file holds.
 ///
 /// This is the schema: a setting that is not reachable from here is not
 /// persisted (see the module documentation).
@@ -450,23 +619,26 @@ impl SettingsFile {
     }
 }
 
-/// The per-user settings file: where it lives, what it holds and whether that is
+/// The settings of this user: the live file, what it holds and whether that is
 /// already on disk.
 ///
-/// The resource is the single place that writes `settings.toml`; systems and
-/// commands describe the change (`set_*`, `Effect::SaveSettings`) and the saving
-/// policy lives here.
+/// The resource is the single place that writes the layout - `current.toml` and
+/// the read-only `defaults.toml`; systems and commands describe the change
+/// (`set_*`, `Effect::SaveSettings`) and the saving policy lives here. Snapshots
+/// are written here too, but never become the file the application keeps updating.
 #[derive(Resource, Debug)]
 pub(crate) struct ConfigStore {
-    /// Where the file is read from and written to; `None` when no folder exists.
-    path: Option<PathBuf>,
+    /// The `user_settings/` folder, `None` when nothing can be written.
+    folder: Option<PathBuf>,
+    /// The live settings file (`current.toml`).
+    current: Option<PathBuf>,
     /// The settings as they will be written on the next save.
     file: SettingsFile,
     /// Whether `file` holds something the file on disk does not.
     dirty: bool,
     /// When `file` was last written, used to throttle the saves.
     written: Instant,
-    /// What reading the file found, reported once in the console.
+    /// What reading the files found, reported once in the console.
     status: LoadStatus,
 }
 
@@ -476,14 +648,15 @@ impl ConfigStore {
         Self::open(default_config_path(), Instant::now())
     }
 
-    /// Reads the settings file at `path`, reporting what was found.
+    /// Opens the layout of `current`, reporting what it found.
     ///
     /// `now` is the reference point of the save throttle, so the tests can drive
     /// [`Self::save_if_due`] without waiting.
-    fn open(path: Option<PathBuf>, now: Instant) -> Self {
-        let Some(path) = path else {
+    fn open(current: Option<PathBuf>, now: Instant) -> Self {
+        let Some(current) = current else {
             return Self {
-                path: None,
+                folder: None,
+                current: None,
                 file: SettingsFile::default(),
                 dirty: false,
                 written: now,
@@ -491,9 +664,20 @@ impl ConfigStore {
             };
         };
 
-        let (file, status) = read_settings(&path);
+        let folder = settings_folder(&current);
+        let (file, status) = open_current(&current, &folder);
+        // The defaults file is a reference: it documents every key of this build,
+        // so it is (re)written whenever it does not match the defaults.
+        let status = match write_defaults_file(&folder) {
+            Ok(()) => status,
+            Err(error) => LoadStatus::Unwritable {
+                error: one_line(&format!("{error:#}")),
+            },
+        };
+
         Self {
-            path: Some(path),
+            folder: Some(folder),
+            current: Some(current),
             file,
             dirty: false,
             written: now,
@@ -506,12 +690,22 @@ impl ConfigStore {
         &self.file
     }
 
-    /// Where the settings file lives, `None` when nothing can be written.
-    pub(crate) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// The live settings file every change is written to.
+    pub(crate) fn current_path(&self) -> Option<&Path> {
+        self.current.as_deref()
     }
 
-    /// What reading the file found.
+    /// The folder every settings file lives in.
+    pub(crate) fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// The read-only file holding the defaults of this build.
+    pub(crate) fn defaults_path(&self) -> Option<PathBuf> {
+        self.folder.as_deref().map(defaults_file)
+    }
+
+    /// What reading the files found.
     pub(crate) fn status(&self) -> &LoadStatus {
         &self.status
     }
@@ -625,24 +819,97 @@ impl ConfigStore {
         self.save(now)
     }
 
-    /// Serializes `file` over the settings file and clears the dirty flag.
-    fn save(&mut self, now: Instant) -> Result<PathBuf> {
-        let Some(path) = self.path.clone() else {
+    /// Reads `path` and makes its values the live settings.
+    ///
+    /// The values are handed to the caller through [`Self::settings`] - applying
+    /// them is the dispatcher's job, because it is the single writer of the owned
+    /// resources - and `current.toml` is rewritten straight away, so a restart
+    /// restores what was just loaded and every later change keeps landing in the
+    /// same live file. Loading the read-only defaults file only changes the
+    /// content, never which file the application writes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no configuration folder, when `path` does not exist or
+    /// cannot be read, when it was written by a newer rFEA, or when the live file
+    /// cannot be written.
+    pub(crate) fn load_from(&mut self, path: PathBuf, now: Instant) -> Result<LoadedSettings> {
+        let folder = self.folder.clone().ok_or_else(no_folder)?;
+        let defaults = is_defaults_file(&folder, &path);
+        let (file, status) = read_settings(&path);
+        match status {
+            LoadStatus::Newer { version } => {
+                return Err(anyhow!(
+                    "the user settings file is from a newer rFEA (version {version}) and is left \
+                     untouched"
+                ));
+            }
+            LoadStatus::Unreadable { error, .. } => return Err(anyhow!("{error}")),
+            LoadStatus::Missing => {
+                return Err(anyhow!("no such settings file: {}", path.display()));
+            }
+            _ => {}
+        }
+
+        self.file = file;
+        self.status = LoadStatus::Loaded;
+        self.written = now;
+        self.dirty = true;
+        self.save(now)?;
+        Ok(LoadedSettings {
+            source: path,
+            defaults,
+        })
+    }
+
+    /// Writes a snapshot of the live settings to `path`.
+    ///
+    /// A snapshot is a copy: it never becomes the file every change is written to
+    /// (that is always `current.toml`) and the application never rewrites it
+    /// again. Saving over the read-only defaults file is refused.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no configuration folder, when `path` is the defaults
+    /// file, or when the file cannot be written.
+    pub(crate) fn save_as(&mut self, path: PathBuf) -> Result<PathBuf> {
+        let folder = self.folder.clone().ok_or_else(no_folder)?;
+        if is_defaults_file(&folder, &path) {
             return Err(anyhow!(
-                "settings are not available: this platform has no configuration folder"
-            ));
-        };
-        if let LoadStatus::Newer { version } = self.status {
-            return Err(anyhow!(
-                "the settings file is from a newer rFEA (version {version}) and is left untouched"
+                "{DEFAULTS_FILE} holds the defaults of this build and is read-only - save under \
+                 another name"
             ));
         }
 
         write_settings(&path, &self.file)?;
-        self.dirty = false;
-        self.written = now;
         Ok(path)
     }
+
+    /// Serializes `file` over the live settings file and clears the flag.
+    fn save(&mut self, now: Instant) -> Result<PathBuf> {
+        let Some(current) = self.current.clone() else {
+            return Err(no_folder());
+        };
+        if let LoadStatus::Newer { version } = self.status {
+            return Err(anyhow!(
+                "the user settings file is from a newer rFEA (version {version}) and is left untouched"
+            ));
+        }
+
+        write_settings(&current, &self.file)?;
+        self.dirty = false;
+        self.written = now;
+        Ok(current)
+    }
+}
+
+/// What a load did: which file the values came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedSettings {
+    /// The file the values were read from.
+    pub(crate) source: PathBuf,
+    /// Whether that file was the read-only defaults file, i.e. a reset.
+    pub(crate) defaults: bool,
 }
 
 /// Reads and validates `path`, keeping an unreadable file next to itself.
@@ -706,24 +973,127 @@ fn keep_backup(path: &Path) -> bool {
     }
 }
 
+/// The text of a user settings file: the human-readable header and the settings.
+fn settings_text(file: &SettingsFile) -> Result<String> {
+    let body = toml::to_string_pretty(file)
+        .map_err(|error| anyhow!("serializing the settings: {error}"))?;
+    Ok(format!("{FILE_HEADER}{body}"))
+}
+
 /// Writes `file` to `path`, replacing the file atomically.
 ///
 /// The new content goes to `path.tmp` first and is renamed over the target, so an
 /// interrupted write leaves either the old or the new file, never a truncated one.
 fn write_settings(path: &Path, file: &SettingsFile) -> Result<()> {
-    let body = toml::to_string_pretty(file)
-        .map_err(|error| anyhow!("serializing the settings: {error}"))?;
+    write_text(path, &settings_text(file)?)
+}
+
+/// Writes `text` to `path` atomically, creating the folder it lives in.
+fn write_text(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| anyhow!("creating {}: {error}", parent.display()))?;
     }
 
     let temporary = sibling(path, ".tmp");
-    std::fs::write(&temporary, format!("{FILE_HEADER}{body}"))
+    std::fs::write(&temporary, text)
         .map_err(|error| anyhow!("writing {}: {error}", temporary.display()))?;
     std::fs::rename(&temporary, path)
         .map_err(|error| anyhow!("replacing {}: {error}", path.display()))?;
     Ok(())
+}
+
+/// Writes the read-only defaults file of `folder` when it is not current.
+///
+/// The file is the reference a user compares a profile with, so it follows the
+/// defaults of the running build rather than a profile: a build that adds a
+/// setting documents the new key on the next start.
+fn write_defaults_file(folder: &Path) -> Result<()> {
+    let path = defaults_file(folder);
+    let text = settings_text(&SettingsFile::default())?;
+    if std::fs::read_to_string(&path).is_ok_and(|current| current == text) {
+        return Ok(());
+    }
+    write_text(&path, &text)
+}
+
+/// Reads the live settings file of `folder`, creating it on the first run.
+///
+/// Returns the settings and what was found. When `current.toml` does not exist yet
+/// the settings of an older layout are imported instead of starting from the
+/// defaults - see [`legacy_settings`].
+fn open_current(current: &Path, folder: &Path) -> (SettingsFile, LoadStatus) {
+    let (file, status) = read_settings(current);
+    if status != LoadStatus::Missing {
+        return (file, status);
+    }
+
+    let (file, status) = match legacy_settings(folder) {
+        Some((file, source)) => (file, LoadStatus::Migrated { source }),
+        None => (SettingsFile::default(), LoadStatus::Created),
+    };
+    match write_settings(current, &file) {
+        Ok(()) => (file, status),
+        Err(error) => (
+            file,
+            LoadStatus::Unwritable {
+                error: one_line(&format!("{error:#}")),
+            },
+        ),
+    }
+}
+
+/// The settings an older layout left behind, with the file they came from.
+///
+/// Tried in order: the profile the old pointer named, the profile the old build
+/// created on its first start, and a single-file `settings.toml`. The pointer is
+/// removed once it has been consumed - it held nothing but bookkeeping, and the
+/// live settings are `current.toml` now.
+fn legacy_settings(folder: &Path) -> Option<(SettingsFile, PathBuf)> {
+    let pointer = base_folder(folder).join(LEGACY_SETTINGS_FILE);
+    if let Ok(text) = std::fs::read_to_string(&pointer)
+        && let Ok(parsed) = toml::from_str::<LegacyPointer>(&text)
+        && parsed.version <= LEGACY_POINTER_VERSION
+    {
+        if let Some(stored) = parsed.user_settings.active {
+            let named = recorded_path(base_folder(&pointer), &stored);
+            let (file, status) = read_settings(&named);
+            if status == LoadStatus::Loaded {
+                remove_pointer(&pointer);
+                return Some((file, named));
+            }
+        } else if let Ok(file) = toml::from_str::<SettingsFile>(&text)
+            && file.version <= SETTINGS_VERSION
+            && file.clamped() != SettingsFile::default()
+        {
+            // The single-file layout kept the settings themselves in that file.
+            let file = file.clamped();
+            remove_pointer(&pointer);
+            return Some((file, pointer));
+        }
+        // Whatever it pointed at is gone, or it holds nothing usable: it is dead
+        // bookkeeping of the old layout, so it goes.
+        remove_pointer(&pointer);
+    }
+
+    let profile = folder.join(LEGACY_DEFAULT_PROFILE);
+    let (file, status) = read_settings(&profile);
+    (status == LoadStatus::Loaded).then_some((file, profile))
+}
+
+/// Removes a pointer file of the old layout.
+fn remove_pointer(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        warn!(
+            "could not remove the old pointer {}: {error}",
+            path.display()
+        );
+    }
+}
+
+/// Error used when the platform gave no configuration folder.
+fn no_folder() -> anyhow::Error {
+    anyhow!("settings are not available: this platform has no configuration folder")
 }
 
 /// `path` with `suffix` appended to the file name (`settings.toml.tmp`).
@@ -739,23 +1109,56 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Ask the shell to apply the window geometry of a just-loaded settings file.
+///
+/// A message rather than a direct write: the window belongs to the shell, and the
+/// command bus must not reach into ECS components. The profile carries the
+/// geometry, so loading one moves the window the same way the next start would.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct ApplyWindow(pub(crate) WindowState);
+
 /// Composes persistence: restore once at startup, then capture and save changes.
 pub struct PersistPlugin;
 
 impl Plugin for PersistPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, (apply_saved_window, report_settings))
+        app.add_message::<ApplyWindow>()
+            .add_systems(Startup, (apply_saved_window, report_settings))
             // `Last` runs after `PostUpdate`, so an edit made by an egui panel is
             // captured in the same frame it happened, next to the exit check.
-            .add_systems(Last, (capture_settings, save_settings).chain());
+            .add_systems(
+                Last,
+                (apply_loaded_window, capture_settings, save_settings).chain(),
+            );
     }
 }
 
-/// Tells the console what reading the settings file found.
+/// Tells the console what reading the settings files found.
 fn report_settings(store: Res<ConfigStore>, mut log: ResMut<CommandLog>) {
-    if let Some(line) = store.status().line(store.path()) {
+    if let Some(line) = store.status().line(store.current_path()) {
         log.push(line);
     }
+}
+
+/// Applies the window geometry of a settings file loaded while the app runs.
+fn apply_loaded_window(
+    mut requests: MessageReader<ApplyWindow>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    // Only the last request of the frame matters: two loads in one frame end on the
+    // geometry of the file that ended up active.
+    let Some(ApplyWindow(state)) = requests.read().last().copied() else {
+        return;
+    };
+    let Ok(mut window) = windows.single_mut() else {
+        return;
+    };
+
+    window
+        .resolution
+        .set_physical_resolution(state.width, state.height);
+    window.position = state.position();
+    window.set_maximized(state.maximized);
 }
 
 /// Applies the saved geometry once the window and the monitors exist.
@@ -884,7 +1287,7 @@ fn capture_settings(
     store.set_window(state);
 }
 
-/// Writes the settings file: on exit, and every [`SAVE_INTERVAL`] while running.
+/// Writes the live settings file: on exit, and every [`SAVE_INTERVAL`] while running.
 fn save_settings(
     mut store: ResMut<ConfigStore>,
     mut exits: MessageReader<AppExit>,
@@ -944,18 +1347,47 @@ mod tests {
 
     impl TempDir {
         /// Creates an empty folder whose name is unique to this process and call.
+        ///
+        /// The `user_settings/` folder is created too: it exists as soon as the
+        /// application has started once.
         fn new(name: &str) -> Self {
             static COUNTER: AtomicU32 = AtomicU32::new(0);
             let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("rfea-{name}-{}-{unique}", std::process::id()));
-            std::fs::create_dir_all(&path).expect("the temporary directory is writable");
+            std::fs::create_dir_all(path.join(USER_SETTINGS_DIR))
+                .expect("the temporary directory is writable");
             Self { path }
         }
 
-        /// Path of the settings file inside the folder.
-        fn file(&self) -> PathBuf {
-            self.path.join(SETTINGS_FILE)
+        /// Path of the live settings file of the layout.
+        fn current(&self) -> PathBuf {
+            self.path.join(USER_SETTINGS_DIR).join(CURRENT_FILE)
+        }
+
+        /// The settings folder of the layout.
+        fn folder(&self) -> PathBuf {
+            settings_folder(&self.current())
+        }
+
+        /// The read-only defaults file of the layout.
+        fn defaults(&self) -> PathBuf {
+            defaults_file(&self.folder())
+        }
+
+        /// A snapshot next to the live file.
+        fn snapshot(&self, name: &str) -> PathBuf {
+            self.folder().join(name)
+        }
+
+        /// The pointer file the old layout kept next to `user_settings/`.
+        fn legacy_pointer(&self) -> PathBuf {
+            self.path.join(LEGACY_SETTINGS_FILE)
+        }
+
+        /// The profile the old layout created on its first start.
+        fn legacy_profile(&self) -> PathBuf {
+            self.folder().join(LEGACY_DEFAULT_PROFILE)
         }
     }
 
@@ -1038,7 +1470,8 @@ mod tests {
             Some(
                 PathBuf::from(r"C:\Users\ada\AppData\Roaming")
                     .join("rFEA")
-                    .join(SETTINGS_FILE)
+                    .join(USER_SETTINGS_DIR)
+                    .join(CURRENT_FILE)
             )
         );
     }
@@ -1051,7 +1484,8 @@ mod tests {
             Some(
                 PathBuf::from("/Users/ada/Library/Application Support")
                     .join("rFEA")
-                    .join(SETTINGS_FILE)
+                    .join(USER_SETTINGS_DIR)
+                    .join(CURRENT_FILE)
             )
         );
     }
@@ -1067,7 +1501,8 @@ mod tests {
             Some(
                 PathBuf::from("/home/ada/.config")
                     .join("rfea")
-                    .join(SETTINGS_FILE)
+                    .join(USER_SETTINGS_DIR)
+                    .join(CURRENT_FILE)
             )
         );
     }
@@ -1080,7 +1515,8 @@ mod tests {
             Some(
                 PathBuf::from("/home/ada/.config")
                     .join("rfea")
-                    .join(SETTINGS_FILE)
+                    .join(USER_SETTINGS_DIR)
+                    .join(CURRENT_FILE)
             )
         );
         // An empty `XDG_CONFIG_HOME` means "not set", not "the root folder".
@@ -1090,7 +1526,8 @@ mod tests {
             Some(
                 PathBuf::from("/home/ada/.config")
                     .join("rfea")
-                    .join(SETTINGS_FILE)
+                    .join(USER_SETTINGS_DIR)
+                    .join(CURRENT_FILE)
             )
         );
     }
@@ -1098,12 +1535,12 @@ mod tests {
     #[test]
     fn the_environment_can_override_the_whole_path() {
         let env = environment(&[
-            (CONFIG_ENV, "/portable/rfea.toml"),
+            (CONFIG_ENV, "/portable/user_settings/current.toml"),
             ("APPDATA", r"C:\Users\ada\AppData\Roaming"),
         ]);
         assert_eq!(
             config_path(Os::Windows, &env),
-            Some(PathBuf::from("/portable/rfea.toml"))
+            Some(PathBuf::from("/portable/user_settings/current.toml"))
         );
     }
 
@@ -1118,7 +1555,7 @@ mod tests {
     #[test]
     fn every_setting_round_trips_through_the_file() {
         let dir = TempDir::new("round-trip");
-        let path = dir.file();
+        let path = dir.current();
         let file = non_default_settings();
 
         write_settings(&path, &file).expect("the settings file is writable");
@@ -1171,7 +1608,7 @@ mod tests {
     fn a_missing_file_yields_the_defaults() {
         let dir = TempDir::new("missing");
         assert_eq!(
-            read_settings(&dir.file()),
+            read_settings(&dir.current()),
             (SettingsFile::default(), LoadStatus::Missing)
         );
     }
@@ -1179,7 +1616,7 @@ mod tests {
     #[test]
     fn a_broken_file_is_kept_as_a_backup_and_the_defaults_apply() {
         let dir = TempDir::new("broken");
-        let path = dir.file();
+        let path = dir.current();
         let broken = "version = 1\n[window\nwidth = oops\n";
         std::fs::write(&path, broken).unwrap();
 
@@ -1200,7 +1637,7 @@ mod tests {
     #[test]
     fn a_file_from_a_newer_rfea_is_neither_loaded_nor_overwritten() {
         let dir = TempDir::new("newer");
-        let path = dir.file();
+        let path = dir.current();
         let newer = "version = 99\n[console]\nsize = 400.0\n";
         std::fs::write(&path, newer).unwrap();
 
@@ -1225,7 +1662,7 @@ mod tests {
     #[test]
     fn a_hand_edited_file_only_replaces_the_keys_it_names() {
         let dir = TempDir::new("partial");
-        let path = dir.file();
+        let path = dir.current();
         std::fs::write(&path, "version = 1\n[console]\nsize = 300.0\n").unwrap();
 
         let (file, status) = read_settings(&path);
@@ -1249,7 +1686,7 @@ mod tests {
     #[test]
     fn an_out_of_range_font_size_is_clamped_when_read() {
         let dir = TempDir::new("font-clamp");
-        let path = dir.file();
+        let path = dir.current();
         std::fs::write(
             &path,
             "version = 1\n[fonts]\nmenu = 400.0\nconsole = -3.0\n",
@@ -1363,7 +1800,7 @@ mod tests {
     fn changes_are_written_at_most_once_per_interval() {
         let dir = TempDir::new("throttle");
         let start = Instant::now();
-        let mut store = ConfigStore::open(Some(dir.file()), start);
+        let mut store = ConfigStore::open(Some(dir.current()), start);
 
         assert!(store.save_if_due(start).is_none(), "nothing changed yet");
 
@@ -1381,7 +1818,7 @@ mod tests {
         let written = store
             .save_if_due(start + SAVE_INTERVAL + Duration::from_millis(1))
             .expect("dirty settings are written after the interval");
-        assert_eq!(written.unwrap(), dir.file());
+        assert_eq!(written.unwrap(), dir.current());
         assert!(
             store.save_if_due(start + SAVE_INTERVAL * 2).is_none(),
             "a written file is not written again"
@@ -1415,14 +1852,114 @@ mod tests {
         });
         assert_eq!(unreadable.kind, LogKind::Error);
         assert!(unreadable.text.contains("expected a value"));
-        assert!(unreadable.text.contains("settings.toml.bak"));
+        assert!(unreadable.text.contains(".bak"));
 
         let newer = line(LoadStatus::Newer { version: 7 });
         assert_eq!(newer.kind, LogKind::Error);
         assert!(newer.text.contains("newer rFEA"));
         assert!(newer.text.contains('7'));
 
+        let migrated = line(LoadStatus::Migrated {
+            source: PathBuf::from("/home/ada/.config/rfea/user_settings/rfea.toml"),
+        });
+        assert_eq!(migrated.kind, LogKind::Info);
+        assert!(
+            migrated.text.contains("imported rfea.toml into"),
+            "{}",
+            migrated.text
+        );
+
         assert!(LoadStatus::Disabled.line(None).is_some());
+    }
+
+    #[test]
+    fn the_first_start_creates_the_live_file_and_the_defaults() {
+        let dir = TempDir::new("first-run");
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+
+        assert_eq!(store.status(), &LoadStatus::Created);
+        assert_eq!(store.current_path(), Some(dir.current().as_path()));
+        assert_eq!(store.folder(), Some(dir.folder().as_path()));
+        assert_eq!(store.settings(), &SettingsFile::default());
+
+        // The live file holds the defaults under the settings header ...
+        let live = std::fs::read_to_string(dir.current()).unwrap();
+        assert!(live.starts_with("# rFEA settings"), "{live}");
+        // ... the defaults file documents the same values ...
+        assert_eq!(
+            std::fs::read_to_string(dir.defaults()).unwrap(),
+            settings_text(&SettingsFile::default()).unwrap()
+        );
+        // ... and no pointer file of the old layout is created any more.
+        assert!(!dir.legacy_pointer().exists());
+    }
+
+    #[test]
+    fn every_change_is_written_to_the_live_file() {
+        let dir = TempDir::new("live-file");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_fonts(FontSettings {
+            menu: 22.0,
+            console: 16.0,
+        });
+
+        assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
+        assert_eq!(read_settings(&dir.current()).0.fonts().menu(), 22.0);
+    }
+
+    #[test]
+    fn a_snapshot_does_not_change_the_file_the_app_writes() {
+        let dir = TempDir::new("snapshot");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_fonts(FontSettings {
+            menu: 20.0,
+            console: 15.0,
+        });
+        store.save_now(now).unwrap();
+
+        let snapshot = dir.snapshot("wide.toml");
+        assert_eq!(store.save_as(snapshot.clone()).unwrap(), snapshot);
+        assert_eq!(read_settings(&snapshot).0.fonts().menu(), 20.0);
+
+        // The copy never becomes the live file: later changes still land there, and
+        // the snapshot keeps the values it was taken with.
+        assert_eq!(store.current_path(), Some(dir.current().as_path()));
+        store.set_fonts(FontSettings {
+            menu: 21.0,
+            console: 15.0,
+        });
+        assert_eq!(store.save_now(now).unwrap(), dir.current());
+        assert_eq!(read_settings(&snapshot).0.fonts().menu(), 20.0);
+        assert_eq!(read_settings(&dir.current()).0.fonts().menu(), 21.0);
+    }
+
+    #[test]
+    fn the_defaults_file_is_refreshed_but_not_rewritten_when_it_is_current() {
+        let dir = TempDir::new("defaults-refresh");
+        let folder = dir.folder();
+        write_defaults_file(&folder).unwrap();
+        std::fs::write(dir.defaults(), "version = 0\n").unwrap();
+
+        write_defaults_file(&folder).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.defaults()).unwrap(),
+            settings_text(&SettingsFile::default()).unwrap()
+        );
+        // A current file is left alone: no rewrite, no churn on every start.
+        let modified = std::fs::metadata(dir.defaults())
+            .unwrap()
+            .modified()
+            .unwrap();
+        write_defaults_file(&folder).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.defaults())
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
     }
 
     #[test]
@@ -1430,5 +1967,198 @@ mod tests {
         let collapsed = one_line("expected a value\n  --> line 3\n   |\n 3 | width = oops");
         assert!(!collapsed.contains('\n'));
         assert!(collapsed.starts_with("expected a value"));
+    }
+
+    #[test]
+    fn loading_a_snapshot_restores_it_into_the_live_file() {
+        let dir = TempDir::new("load");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+
+        let snapshot = dir.snapshot("maya.toml");
+        let file = SettingsFile {
+            navigation: NavigationStyle::Maya,
+            fonts: FontSettings {
+                menu: 18.0,
+                console: 12.0,
+            },
+            ..SettingsFile::default()
+        };
+        write_settings(&snapshot, &file).unwrap();
+
+        let loaded = store.load_from(snapshot.clone(), now).unwrap();
+        assert_eq!(loaded.source, snapshot);
+        assert!(!loaded.defaults);
+        assert_eq!(store.settings(), &file);
+        // The loaded values are the live settings now, so a restart restores them.
+        assert_eq!(store.current_path(), Some(dir.current().as_path()));
+        assert_eq!(read_settings(&dir.current()), (file, LoadStatus::Loaded));
+    }
+
+    #[test]
+    fn loading_the_defaults_resets_the_live_file() {
+        let dir = TempDir::new("reset");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_fonts(FontSettings {
+            menu: 20.0,
+            console: 15.0,
+        });
+        store.save_now(now).unwrap();
+
+        let loaded = store.load_from(dir.defaults(), now).unwrap();
+        assert!(loaded.defaults);
+        assert_eq!(store.settings(), &SettingsFile::default());
+        assert_eq!(read_settings(&dir.current()).0, SettingsFile::default());
+    }
+
+    #[test]
+    fn the_defaults_file_can_never_be_written_by_a_snapshot() {
+        let dir = TempDir::new("read-only-defaults");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        let before = std::fs::read_to_string(dir.defaults()).unwrap();
+        store.set_fonts(FontSettings {
+            menu: 30.0,
+            console: 20.0,
+        });
+
+        let error = store.save_as(dir.defaults()).unwrap_err();
+        assert!(error.to_string().contains("read-only"), "{error}");
+        assert_eq!(std::fs::read_to_string(dir.defaults()).unwrap(), before);
+    }
+
+    #[test]
+    fn the_old_pointer_is_imported_and_removed() {
+        let dir = TempDir::new("migrate-pointer");
+        std::fs::create_dir_all(dir.folder()).unwrap();
+        let legacy = non_default_settings();
+        let profile = dir.snapshot("wide.toml");
+        write_settings(&profile, &legacy).unwrap();
+        // A pointer of the old layout, naming the profile the way it wrote it.
+        let pointer = "version = 2\n\n[user-settings]\nactive = \"user_settings/wide.toml\"\n";
+        std::fs::write(dir.legacy_pointer(), pointer).unwrap();
+
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+        assert_eq!(
+            store.status(),
+            &LoadStatus::Migrated {
+                source: profile.clone()
+            }
+        );
+        assert_eq!(store.settings(), &legacy);
+        // The live file holds those settings now, and the pointer is gone.
+        assert_eq!(read_settings(&dir.current()), (legacy, LoadStatus::Loaded));
+        assert!(!dir.legacy_pointer().exists());
+        assert!(profile.exists(), "the old profile stays as a snapshot");
+    }
+
+    #[test]
+    fn the_old_pointer_may_record_an_absolute_profile() {
+        let dir = TempDir::new("migrate-absolute");
+        std::fs::create_dir_all(dir.folder()).unwrap();
+        let elsewhere = dir.path.join("outside.toml");
+        let legacy = non_default_settings();
+        write_settings(&elsewhere, &legacy).unwrap();
+        let pointer = format!(
+            "version = 2\n\n[user-settings]\nactive = \"{}\"\n",
+            elsewhere.display().to_string().replace('\\', "/")
+        );
+        std::fs::write(dir.legacy_pointer(), pointer).unwrap();
+
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+        assert_eq!(store.status(), &LoadStatus::Migrated { source: elsewhere });
+        assert_eq!(store.settings(), &legacy);
+    }
+
+    #[test]
+    fn the_old_default_profile_is_imported_when_nothing_else_is_there() {
+        let dir = TempDir::new("migrate-profile");
+        std::fs::create_dir_all(dir.folder()).unwrap();
+        let legacy = non_default_settings();
+        write_settings(&dir.legacy_profile(), &legacy).unwrap();
+
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+        assert_eq!(
+            store.status(),
+            &LoadStatus::Migrated {
+                source: dir.legacy_profile()
+            }
+        );
+        assert_eq!(read_settings(&dir.current()).0, legacy);
+        assert!(dir.legacy_profile().exists());
+    }
+
+    #[test]
+    fn a_single_file_layout_is_imported_instead_of_being_lost() {
+        let dir = TempDir::new("migrate-single");
+        let legacy = non_default_settings();
+        write_settings(&dir.legacy_pointer(), &legacy).unwrap();
+        let text = std::fs::read_to_string(dir.legacy_pointer()).unwrap();
+        assert!(!text.contains("[user-settings]"), "{text}");
+
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+        assert_eq!(
+            store.status(),
+            &LoadStatus::Migrated {
+                source: dir.legacy_pointer()
+            }
+        );
+        assert_eq!(store.settings(), &legacy);
+        assert_eq!(read_settings(&dir.current()).0, legacy);
+        assert!(!dir.legacy_pointer().exists());
+    }
+
+    #[test]
+    fn a_pointer_that_names_a_missing_profile_is_dropped() {
+        let dir = TempDir::new("stale-pointer");
+        let pointer = "version = 2\n\n[user-settings]\nactive = \"user_settings/gone.toml\"\n";
+        std::fs::write(dir.legacy_pointer(), pointer).unwrap();
+
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+        assert_eq!(store.status(), &LoadStatus::Created);
+        assert_eq!(store.settings(), &SettingsFile::default());
+        assert!(
+            !dir.legacy_pointer().exists(),
+            "the dead pointer is removed"
+        );
+    }
+
+    #[test]
+    fn a_bare_name_keeps_the_extension_and_lives_in_the_user_settings_folder() {
+        let dir = TempDir::new("resolve");
+        let folder = dir.folder();
+
+        assert_eq!(user_path(&folder, "ada"), folder.join("ada.toml"));
+        assert_eq!(user_path(&folder, " ada "), folder.join("ada.toml"));
+        assert_eq!(user_path(&folder, "ada.toml"), folder.join("ada.toml"));
+        assert_eq!(
+            user_path(&folder, "shots/one"),
+            folder.join("shots").join("one.toml")
+        );
+
+        let absolute = if cfg!(windows) {
+            r"C:\tmp\ada.toml"
+        } else {
+            "/tmp/ada.toml"
+        };
+        assert_eq!(user_path(&folder, absolute), PathBuf::from(absolute));
+    }
+
+    #[test]
+    fn only_the_defaults_file_of_the_folder_is_read_only() {
+        let dir = TempDir::new("read-only");
+        let folder = dir.folder();
+        std::fs::create_dir_all(&folder).unwrap();
+        write_defaults_file(&folder).unwrap();
+
+        assert!(is_defaults_file(&folder, &defaults_file(&folder)));
+        // The same file spelled another way is still the defaults file.
+        assert!(is_defaults_file(
+            &folder,
+            &folder.join(".").join(DEFAULTS_FILE)
+        ));
+        assert!(!is_defaults_file(&folder, &folder.join(CURRENT_FILE)));
+        assert!(!is_defaults_file(&folder, &folder.join("ada.toml")));
     }
 }

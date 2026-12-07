@@ -4,8 +4,10 @@
 //! [`CommandContext`] snapshot: nothing here touches a Bevy resource, which keeps
 //! the whole command set unit-testable.
 
+use std::path::{Path, PathBuf};
+
 use super::parser::parse_color;
-use super::registry::{CommandContext, CommandOutcome, CommandSpec};
+use super::registry::{CommandContext, CommandOutcome, CommandSpec, SettingsPaths};
 use super::{CommandError, Effect};
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GizmoCorner,
@@ -35,7 +37,7 @@ const MENU_USAGE: &str = "menu [background <#rrggbb> <opacity 0…1> | text <#rr
 const LANGUAGE_USAGE: &str = "language [en|fr]";
 
 /// Usage line of the `settings` command.
-const SETTINGS_USAGE: &str = "settings [path|save]";
+const SETTINGS_USAGE: &str = "settings [path | save | save as [<file>] | load [<file>]]";
 
 /// Usage line of the `view` command.
 const VIEW_USAGE: &str = "view [reset | navigation [blender|autocad|maya|viewer] | \
@@ -128,7 +130,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "settings",
             usage: SETTINGS_USAGE,
-            summary: "Show where the settings file is, or save it now.",
+            summary: "Show the settings files, save the active one, or switch to another.",
             run: settings,
         },
         CommandSpec {
@@ -795,26 +797,76 @@ fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Ok(CommandOutcome::text("closing").effect(Effect::Exit))
 }
 
-/// `settings [path|save]`: prints where the file is, or writes it now.
+/// `settings [path | save | save as [<file>] | load [<file>]]`: prints the layout,
+/// writes the live file, saves a snapshot, loads one - or opens the file dialog.
 ///
-/// The command only describes the write: whether the file could actually be
-/// replaced is reported by the dispatcher, next to the write itself.
+/// The command resolves the name the user typed and refuses the read-only defaults
+/// file before the store sees it; whether the disk cooperates is reported by the
+/// dispatcher, next to the write itself.
 fn settings(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let paths = context.settings;
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(usage(SETTINGS_USAGE));
     };
-    no_more_args(&args[1..], SETTINGS_USAGE)?;
-    if !matches!(subcommand, "path" | "save") {
-        return Err(usage(SETTINGS_USAGE));
+    let rest = &args[1..];
+    if !paths.available() {
+        return Err(CommandError::Unavailable(
+            "settings are not available: this platform has no configuration folder",
+        ));
     }
 
-    let path = context.config_path.ok_or(CommandError::Unavailable(
-        "settings are not available: this platform has no configuration folder",
-    ))?;
     match subcommand {
-        "path" => Ok(CommandOutcome::text(path.display().to_string())),
-        _ => Ok(CommandOutcome::default().effect(Effect::SaveSettings)),
+        "path" => {
+            no_more_args(rest, SETTINGS_USAGE)?;
+            let shown = |path: Option<&Path>| match path {
+                Some(path) => path.display().to_string(),
+                None => "(none)".to_owned(),
+            };
+            Ok(CommandOutcome::default()
+                .line(format!("settings folder: {}", shown(paths.folder)))
+                .line(format!("settings current: {}", shown(paths.current)))
+                .line(format!("settings defaults: {}", shown(paths.defaults))))
+        }
+        "save" => match rest {
+            // `save` writes the active file now.
+            [] => Ok(CommandOutcome::default().effect(Effect::SaveSettings)),
+            // `save as` without a file opens the save dialog.
+            [command] if command == "as" => {
+                Ok(CommandOutcome::default().effect(Effect::SaveSettingsAs(None)))
+            }
+            [command, file] if command == "as" => {
+                let path = settings_target(paths, file)?;
+                if paths.is_defaults(&path) {
+                    return Err(CommandError::InvalidValue {
+                        value: file.clone(),
+                        expected: "a name other than the read-only defaults file",
+                    });
+                }
+                Ok(CommandOutcome::default().effect(Effect::SaveSettingsAs(Some(path))))
+            }
+            _ => Err(usage(SETTINGS_USAGE)),
+        },
+        "load" => match rest {
+            // `load` without a file opens the load dialog.
+            [] => Ok(CommandOutcome::default().effect(Effect::LoadSettings(None))),
+            [file] => {
+                let path = settings_target(paths, file)?;
+                Ok(CommandOutcome::default().effect(Effect::LoadSettings(Some(path))))
+            }
+            _ => Err(usage(SETTINGS_USAGE)),
+        },
+        _ => Err(usage(SETTINGS_USAGE)),
     }
+}
+
+/// Resolves the settings file a command names, or reports the empty layout.
+fn settings_target(paths: SettingsPaths<'_>, text: &str) -> Result<PathBuf, CommandError> {
+    if text.trim().is_empty() {
+        return Err(usage(SETTINGS_USAGE));
+    }
+    paths.resolve(text).ok_or(CommandError::Unavailable(
+        "settings are not available: this platform has no configuration folder",
+    ))
 }
 
 #[cfg(test)]
@@ -831,9 +883,22 @@ mod tests {
     use crate::command::registry::CommandRegistry;
     use bevy_egui::egui::Color32;
 
+    /// The settings layout a test user has, in the shape the store builds.
+    fn test_paths() -> SettingsPaths<'static> {
+        SettingsPaths {
+            folder: Some(Path::new("/home/ada/.config/rfea/user_settings")),
+            current: Some(Path::new(
+                "/home/ada/.config/rfea/user_settings/current.toml",
+            )),
+            defaults: Some(Path::new(
+                "/home/ada/.config/rfea/user_settings/defaults.toml",
+            )),
+        }
+    }
+
     /// Runs the command `name` with `args` against the default app state.
     fn run(name: &str, args: &[&str]) -> Result<CommandOutcome, CommandError> {
-        run_with_settings(name, args, None)
+        run_with_settings(name, args, SettingsPaths::default())
     }
 
     /// Snapshot of the default app state, borrowing `registry`.
@@ -848,20 +913,20 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             projection: ViewProjection::default(),
-            config_path: None,
+            settings: SettingsPaths::default(),
             registry,
         }
     }
 
-    /// Runs the command `name` against a snapshot that also knows the settings file.
+    /// Runs the command `name` against a snapshot that knows the settings layout.
     fn run_with_settings(
         name: &str,
         args: &[&str],
-        config_path: Option<&Path>,
+        settings: SettingsPaths<'_>,
     ) -> Result<CommandOutcome, CommandError> {
         let registry = CommandRegistry::default();
         let context = CommandContext {
-            config_path,
+            settings,
             ..context_of(&registry)
         };
         let spec = registry.find(name).expect("command is registered");
@@ -869,9 +934,19 @@ mod tests {
         (spec.run)(&context, &args)
     }
 
+    /// The single effect an outcome applies.
+    ///
+    /// `Effect` carries a path, so it is not `Copy`; taking it out of the vector
+    /// here keeps the helpers below readable.
+    fn only_effect(outcome: CommandOutcome) -> Effect {
+        let mut effects = outcome.effects;
+        assert_eq!(effects.len(), 1, "expected one effect, got {effects:?}");
+        effects.remove(0)
+    }
+
     /// The layout an outcome changes the console to.
     fn layout(outcome: CommandOutcome) -> ConsoleLayout {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Console(layout) => layout,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -879,7 +954,7 @@ mod tests {
 
     /// The colors an outcome applies.
     fn colors(outcome: CommandOutcome) -> GuiColors {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Colors(colors) => colors,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -887,7 +962,7 @@ mod tests {
 
     /// The font size an outcome applies.
     fn fonts(outcome: CommandOutcome) -> FontSettings {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Fonts(fonts) => fonts,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -895,7 +970,7 @@ mod tests {
 
     /// The language an outcome applies.
     fn language_of(outcome: CommandOutcome) -> Language {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Language(language) => language,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -903,7 +978,7 @@ mod tests {
 
     /// The navigation style an outcome applies.
     fn navigation_of(outcome: CommandOutcome) -> NavigationStyle {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Navigation(style) => style,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -911,7 +986,7 @@ mod tests {
 
     /// The gizmo placement an outcome applies.
     fn gizmo_of(outcome: CommandOutcome) -> GizmoSettings {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Gizmo(settings) => settings,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -919,7 +994,7 @@ mod tests {
 
     /// The grid settings an outcome applies.
     fn grid_of(outcome: CommandOutcome) -> GridSettings {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Grid(settings) => settings,
             other => panic!("unexpected effect {other:?}"),
         }
@@ -1316,22 +1391,95 @@ mod tests {
     }
 
     #[test]
-    fn settings_prints_the_file_and_asks_for_a_save() {
-        let path = Path::new("/home/ada/.config/rfea/settings.toml");
+    fn settings_prints_the_whole_layout_and_asks_for_a_save() {
+        let paths = test_paths();
 
-        let printed = run_with_settings("settings", &["path"], Some(path)).unwrap();
-        assert_eq!(printed.lines, [path.display().to_string()]);
+        let printed = run_with_settings("settings", &["path"], paths).unwrap();
+        assert_eq!(
+            printed.lines,
+            [
+                format!("settings folder: {}", paths.folder.unwrap().display()),
+                format!("settings current: {}", paths.current.unwrap().display()),
+                format!("settings defaults: {}", paths.defaults.unwrap().display()),
+            ]
+        );
         assert!(printed.effects.is_empty());
 
-        let saved = run_with_settings("settings", &["save"], Some(path)).unwrap();
+        let saved = run_with_settings("settings", &["save"], paths).unwrap();
         assert_eq!(saved.effects, [Effect::SaveSettings]);
         // Whether the file was written is the dispatcher's line, not the command's.
         assert!(saved.lines.is_empty());
     }
 
     #[test]
+    fn settings_save_as_writes_a_snapshot_and_refuses_the_defaults() {
+        let paths = test_paths();
+        let folder = paths.folder.unwrap();
+
+        let saved = run_with_settings("settings", &["save", "as", "ada"], paths).unwrap();
+        assert_eq!(
+            saved.effects,
+            [Effect::SaveSettingsAs(Some(folder.join("ada.toml")))]
+        );
+        assert!(saved.lines.is_empty());
+
+        // Without a file the save dialog is opened instead.
+        let dialog = run_with_settings("settings", &["save", "as"], paths).unwrap();
+        assert_eq!(dialog.effects, [Effect::SaveSettingsAs(None)]);
+
+        // The read-only defaults file is refused before the store sees it.
+        for name in ["defaults", "defaults.toml"] {
+            let error = run_with_settings("settings", &["save", "as", name], paths).unwrap_err();
+            assert!(error.to_string().contains("read-only"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn settings_load_names_a_file_or_opens_the_dialog() {
+        let paths = test_paths();
+        let folder = paths.folder.unwrap();
+
+        let loaded = run_with_settings("settings", &["load", "ada"], paths).unwrap();
+        assert_eq!(
+            loaded.effects,
+            [Effect::LoadSettings(Some(folder.join("ada.toml")))]
+        );
+
+        let dialog = run_with_settings("settings", &["load"], paths).unwrap();
+        assert_eq!(dialog.effects, [Effect::LoadSettings(None)]);
+
+        // The defaults file may be loaded: that is the "back to the defaults" path.
+        let defaults = run_with_settings("settings", &["load", "defaults"], paths).unwrap();
+        assert_eq!(
+            defaults.effects,
+            [Effect::LoadSettings(Some(
+                paths.defaults.unwrap().to_path_buf()
+            ))]
+        );
+
+        // An absolute path is used as typed.
+        let absolute = if cfg!(windows) {
+            r"C:\profiles\ada.toml"
+        } else {
+            "/profiles/ada.toml"
+        };
+        let loaded = run_with_settings("settings", &["load", absolute], paths).unwrap();
+        assert_eq!(
+            loaded.effects,
+            [Effect::LoadSettings(Some(PathBuf::from(absolute)))]
+        );
+    }
+
+    #[test]
     fn settings_is_unavailable_without_a_configuration_folder() {
-        for args in [&["path"][..], &["save"][..]] {
+        for args in [
+            &["path"][..],
+            &["save"][..],
+            &["save", "as"][..],
+            &["save", "as", "ada"][..],
+            &["load"][..],
+            &["load", "ada"][..],
+        ] {
             let error = run("settings", args).unwrap_err();
             assert!(
                 error.to_string().contains("not available"),
@@ -1342,16 +1490,18 @@ mod tests {
 
     #[test]
     fn settings_rejects_bad_arguments() {
-        let path = Path::new("settings.toml");
         for args in [
             vec![],
             vec!["nonsense"],
             vec!["path", "now"],
             vec!["save", "now"],
+            vec!["save", "as", "a", "b"],
+            vec!["load", "a", "b"],
+            vec!["load", "   "],
             vec!["reset"],
         ] {
             assert!(
-                run_with_settings("settings", &args, Some(path)).is_err(),
+                run_with_settings("settings", &args, test_paths()).is_err(),
                 "accepted {args:?}"
             );
         }
@@ -1646,7 +1796,7 @@ mod tests {
 
     /// The contextual menu appearance an outcome applies.
     fn menu_of(outcome: CommandOutcome) -> MenuSettings {
-        match outcome.effects[0] {
+        match only_effect(outcome) {
             Effect::Menu(settings) => settings,
             other => panic!("unexpected effect {other:?}"),
         }

@@ -37,6 +37,8 @@ use crate::command::{
 };
 use crate::i18n::{Language, Translations};
 
+use super::modal_drag;
+
 /// Width of the dialog contents in egui points.
 ///
 /// Wide enough for the four-column navigation table of the `View control` tab and
@@ -224,12 +226,7 @@ impl UiSettingsDialog {
     /// out, so the dialog is drawn there in this very frame. That is what makes the
     /// move keep up with the pointer like a desktop window instead of trailing it.
     fn placement(&self, pointer: Option<egui::Pos2>, view_centre: egui::Pos2) -> egui::Vec2 {
-        match (self.grab, pointer) {
-            (Some(grab), Some(pointer)) => pointer.to_vec2() - grab - view_centre.to_vec2(),
-            // No drag running (or the pointer position is unknown): stay where the
-            // dialog was left.
-            _ => self.offset,
-        }
+        modal_drag::placement(self.offset, self.grab, pointer, view_centre)
     }
 
     /// Records where the frame actually put the dialog, and re-anchors a running
@@ -241,8 +238,13 @@ impl UiSettingsDialog {
     /// the clamp allowed, pushing the title bar past the edge leaves no dead zone to
     /// drag back through.
     fn follow(&mut self, centre: egui::Pos2, view_centre: egui::Pos2, pointer: Option<egui::Pos2>) {
-        self.offset = centre - view_centre;
-        self.grab = pointer.map(|pointer| pointer - centre);
+        modal_drag::follow(
+            &mut self.offset,
+            &mut self.grab,
+            centre,
+            view_centre,
+            pointer,
+        );
     }
 }
 
@@ -253,7 +255,7 @@ impl UiSettingsDialog {
 /// opens. Egui still constrains the area to the window, so the dialog cannot be
 /// dragged out of sight.
 fn dialog_area(offset: egui::Vec2) -> egui::Area {
-    egui::Modal::default_area(MODAL_ID.into()).anchor(egui::Align2::CENTER_CENTER, offset)
+    modal_drag::modal_area(egui::Id::new(MODAL_ID), offset)
 }
 
 /// Id of the title-bar move handle of the dialog.
@@ -262,7 +264,7 @@ fn dialog_area(offset: egui::Vec2) -> egui::Area {
 /// running drag is read back *before* the modal is laid out - that is what lets
 /// the dialog be placed from the pointer in the same frame it moves.
 fn drag_handle_id() -> egui::Id {
-    egui::Id::new((MODAL_ID, "title_drag"))
+    modal_drag::drag_handle_id(egui::Id::new(MODAL_ID))
 }
 
 /// Draws the title row of the dialog and makes it the move handle.
@@ -271,23 +273,7 @@ fn drag_handle_id() -> egui::Id {
 /// so the controls below keep their own gestures. The cursor turns into a grab
 /// hand while the pointer is over it, so the handle is discoverable.
 fn drag_title(ui: &mut egui::Ui, title: &str) {
-    let width = ui.available_width();
-    let row = ui
-        .horizontal(|ui| {
-            // Span the dialog, so the handle is as wide as its title bar.
-            ui.set_width(width);
-            ui.heading(title);
-        })
-        .response;
-    // The row itself senses nothing; the drag is registered on top of the labels it
-    // contains, which only sense hovers.
-    let handle = ui.interact(row.rect, drag_handle_id(), egui::Sense::drag());
-
-    if handle.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if handle.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
+    modal_drag::drag_title(ui, drag_handle_id(), title);
 }
 
 /// Draws the UI settings dialog and previews the drafts while the user edits them.

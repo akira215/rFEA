@@ -9,6 +9,7 @@
 # Command names, arguments, usage lines and console log output are NOT here on
 # purpose: commands are always English (see `.clinerules/50-localization.md`).
 
+menu_file = "File"
 menu_view = "View"
 menu_settings = "Settings"
 menu_help = "Help"
@@ -16,6 +17,23 @@ command_line = "Command Line"
 projection_mode = "Perspective mode"
 ui_settings_item = "UI Settings…"
 command_reference = "Command Reference"
+file_current = "Current:"
+file_unavailable = "Settings are not saved on this platform"
+file_load_user_settings = "Load user settings…"
+file_save_user_settings = "Save user settings…"
+
+settings_file_load_title = "Load user settings"
+settings_file_save_title = "Save user settings"
+settings_file_filter = "Settings files (*.toml); pick a file or type a name."
+settings_file_read_only = "read-only defaults"
+settings_file_current = "current"
+settings_file_read_only_note = "defaults.toml holds the defaults of this build and cannot be overwritten - choose another name"
+settings_file_name_required = "Type a file name first"
+settings_file_invalid_name = "The file name cannot contain a quote"
+label_file_name = "File name:"
+button_up = "Up"
+button_open = "Open"
+button_save = "Save"
 
 ui_settings_title = "UI Settings"
 tab_colors = "Colors"

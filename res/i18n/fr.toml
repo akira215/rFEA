@@ -4,6 +4,7 @@
 # extra key fails the build. See `en.toml` for the format and the rule that
 # commands themselves stay in English.
 
+menu_file = "Fichier"
 menu_view = "Affichage"
 menu_settings = "Paramètres"
 menu_help = "Aide"
@@ -11,6 +12,23 @@ command_line = "Ligne de commande"
 projection_mode = "Mode de projection"
 ui_settings_item = "Paramètres de l'interface…"
 command_reference = "Référence des commandes"
+file_current = "En cours :"
+file_unavailable = "Les paramètres ne sont pas enregistrés sur cette plateforme"
+file_load_user_settings = "Charger les paramètres utilisateur…"
+file_save_user_settings = "Enregistrer les paramètres utilisateur…"
+
+settings_file_load_title = "Charger les paramètres utilisateur"
+settings_file_save_title = "Enregistrer les paramètres utilisateur"
+settings_file_filter = "Fichiers de paramètres (*.toml) ; choisissez un fichier ou saisissez un nom."
+settings_file_read_only = "valeurs par défaut, en lecture seule"
+settings_file_current = "en cours"
+settings_file_read_only_note = "defaults.toml contient les valeurs par défaut de cette version et ne peut pas être écrasé - choisissez un autre nom"
+settings_file_name_required = "Saisissez d'abord un nom de fichier"
+settings_file_invalid_name = "Le nom de fichier ne peut pas contenir de guillemet"
+label_file_name = "Nom du fichier :"
+button_up = "Parent"
+button_open = "Ouvrir"
+button_save = "Enregistrer"
 
 ui_settings_title = "Paramètres de l'interface"
 tab_colors = "Couleurs"

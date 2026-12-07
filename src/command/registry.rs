@@ -1,10 +1,11 @@
 //! Command table: the static list of verbs, their usage text and their handlers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 
 use super::{CommandError, Effect};
+use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridSettings, GuiColors, MenuSettings,
     NavigationStyle,
@@ -27,6 +28,40 @@ pub(crate) struct CommandSpec {
     pub(crate) summary: &'static str,
     /// The implementation.
     pub(crate) run: CommandFn,
+}
+
+/// Where the settings files live, as a command sees them.
+///
+/// Paths rather than the store itself: a handler never touches the disk, it only
+/// resolves and validates the name the user typed. Every path is `None` when the
+/// platform gave no configuration folder, which is what `settings` reports as
+/// unavailable.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SettingsPaths<'a> {
+    /// The folder every settings file lives in.
+    pub(crate) folder: Option<&'a Path>,
+    /// The live settings file every change is written to (`current.toml`).
+    pub(crate) current: Option<&'a Path>,
+    /// The read-only file holding the defaults of this build.
+    pub(crate) defaults: Option<&'a Path>,
+}
+
+impl SettingsPaths<'_> {
+    /// Whether the layout exists at all.
+    pub(crate) fn available(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    /// The file a name typed on the command line refers to.
+    pub(crate) fn resolve(&self, text: &str) -> Option<PathBuf> {
+        self.folder.map(|folder| user_path(folder, text))
+    }
+
+    /// Whether `path` is the read-only defaults file.
+    pub(crate) fn is_defaults(&self, path: &Path) -> bool {
+        self.folder
+            .is_some_and(|folder| is_defaults_file(folder, path))
+    }
 }
 
 /// Read-only view of the application state a command may inspect while it runs.
@@ -53,8 +88,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) grid: GridSettings,
     /// Projection of the 3D view currently applied.
     pub(crate) projection: ViewProjection,
-    /// Where the settings file lives, `None` when nothing can be persisted.
-    pub(crate) config_path: Option<&'a Path>,
+    /// Where the user settings files live.
+    pub(crate) settings: SettingsPaths<'a>,
     /// Every registered command, so `help` can list them.
     pub(crate) registry: &'a CommandRegistry,
 }

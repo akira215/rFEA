@@ -41,12 +41,14 @@ Everything listed here can be typed into the command-line console panel
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
-| Settings file | `settings.toml` in the per-user configuration folder (see [Persistence](#persistence)) |
+| Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
 
 ## GUI bindings
 
 | GUI control | Command |
 |---|---|
+| `File ▸ Load user settings…` | `settings load` (opens the load picker; the picker then sends `settings load "<file>"`) |
+| `File ▸ Save user settings…` | `settings save as` (opens the save picker; the picker then sends `settings save as "<file>"`) |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ UI Settings…` | `ui settings` |
@@ -62,38 +64,60 @@ Everything listed here can be typed into the command-line console panel
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
 | console prompt `Enter` | the typed line, verbatim |
 | console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
-| window move / resize / maximize | written to `settings.toml` directly (gesture), restored on the next start |
+| settings file picker, `Open`/`Save` | `settings load "<file>"` / `settings save as "<file>"` - the picker only queues the command |
+| settings file picker, drag its title bar | moves the dialog (gesture, the same title-bar move as `ui settings`) and never changes a setting |
+| window move / resize / maximize | written to `current.toml` directly (gesture), restored on the next start |
 
 ## Persistence
 
-Every user-facing setting is stored in one file per user, so the next start looks like the last session.
+The settings live in one folder. `current.toml` is the **live** file the application owns and always
+writes; `defaults.toml` is the read-only reference; every other `*.toml` there (or anywhere else the
+user points the picker at) is a **snapshot** taken with `settings save as`.
 
-| Platform | File |
+| File | Role |
 |---|---|
-| Windows | `%APPDATA%\rFEA\settings.toml` |
-| macOS | `~/Library/Application Support/rFEA/settings.toml` |
-| Linux/BSD | `$XDG_CONFIG_HOME/rfea/settings.toml`, else `~/.config/rfea/settings.toml` |
+| `user_settings/current.toml` | **Live settings**: created on the first start and rewritten whenever a setting changes. Every change goes here, always. |
+| `user_settings/defaults.toml` | **Defaults of this build**, rewritten when it is out of date. It documents every key, can be loaded (`settings load defaults`) and is **never** written by a snapshot. |
+| any other `*.toml` | **Snapshot** of the live settings, written by `settings save as <file>` and read back by `settings load <file>`. The application never writes it again. |
 
-- `RFEA_CONFIG` replaces the whole path, which is what a portable install uses; `settings path` prints
-  the one in effect.
-- Stored today: GUI and console colors, the menu and command-line font sizes, the interface language,
-  the 3D navigation style, the console's visibility, dock and size, the orientation gizmo's corner and
-  size, the contextual menus' background colour, opacity, text colour and text size, the ground grid's
-  fading distance and two grey levels, the window size and position and whether it is maximized. The
-  camera pose, the projection and the console history are **not** stored.
+| Platform | Folder |
+|---|---|
+| Windows | `%APPDATA%\rFEA\user_settings` |
+| macOS | `~/Library/Application Support/rFEA/user_settings` |
+| Linux/BSD | `$XDG_CONFIG_HOME/rfea/user_settings`, else `~/.config/rfea/user_settings` |
+
+- The path of the live file is the anchor of the layout: `RFEA_CONFIG` replaces `current.toml` itself
+  (`/portable/current.toml`), and `defaults.toml` plus the snapshots live in its folder;
+  `settings path` prints the folder and the two files it owns.
+- The first start creates `current.toml` from the defaults. An installation of the previous version is
+  imported instead of starting over: the profile its pointer named, the profile it created
+  (`rfea.toml`), or its single-file `settings.toml` becomes the content of `current.toml`
+  (`settings: imported … into …`), and the now dead pointer file is deleted.
+- Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
+  interface language, the 3D navigation style, the console's visibility, dock and size, the orientation
+  gizmo's corner and size, the contextual menus' background colour, opacity, text colour and text size,
+  the ground grid's fading distance and two grey levels, the window size and position and whether it is
+  maximized. The camera pose, the projection and the console history are **not** stored.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - they are session state
   until `io/` saves them with the project file (see [`grid`](#grid)).
-- The file is written on exit (window close or `quit`) and at most once per second while the
+- `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
-- A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
-  stop rFEA first, because the running application owns and rewrites it. Deleting the file restores
-  every default.
-- A file that cannot be parsed is copied to `settings.toml.bak` and the defaults are used; a file
+- `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
+  `current.toml`. `load` applies a snapshot's values and rewrites `current.toml` with them, so a
+  restart restores what was loaded and the next change still goes to `current.toml`.
+- A missing key keeps its default and an unknown key is ignored, so `current.toml` can be edited by
+  hand - stop rFEA first, because the running application owns and rewrites it. Deleting it restores
+  every default on the next start.
+- A file that cannot be parsed is copied next to itself as `.bak` and the defaults are used; a file
   written by a newer rFEA is neither loaded nor overwritten.
+- `defaults.toml` is read-only for snapshots: `settings save as defaults` (or picking it in the save
+  picker) is refused with `… holds the defaults of this build and is read-only - save under another
+  name`. Loading it is the "back to the defaults" path: the values are applied and written into
+  `current.toml`, which stays the live file.
 - Window geometry is stored in physical pixels and fitted to the monitors that exist at start, so a
   window saved on a screen that is no longer connected comes back on screen instead of off the
-  desktop.
+  desktop. Loading a snapshot also moves the window to the geometry it records.
 - Extending this: a new setting belongs in `SettingsFile` (`src/app/persist.rs`) or in a struct it
   reaches, with serde defaults. The round-trip test in that module then fails to compile until the
   new field is covered, and its fixture comment says what to do.
@@ -194,7 +218,7 @@ font [menu|console] [size <points>|reset]
 - `<target>` is `menu` (menu bar, dialogs, labels and the command reference) or `console` (the
   command-line log and prompt). The two sizes are independent settings with the same limits and the
   same default, so tuning one never moves the other.
-- Both sizes are stored in the `[fonts]` table of `settings.toml`, as `menu` and `console`. The text
+- Both sizes are stored in the `[fonts]` table of the active user settings file, as `menu` and `console`. The text
   size of a contextual menu is part of [`menu`](#menu), not of `font`.
 
 Effect: `Fonts(FontSettings)`.
@@ -217,7 +241,7 @@ menu [background <#rrggbb> <opacity> | text <#rrggbb> | font size <points> | res
   first item switches the projection, i.e. it sends `view projection parallel` or
   `view projection perspective`.
 - The colours are stored opaque and the transparency separately (`background`, `opacity`, `text` and
-  `font-size` in the `[menu]` table of `settings.toml`), so fading a menu never loses the colour that
+  `font-size` in the `[menu]` table of the active user settings file), so fading a menu never loses the colour that
   was picked and the text colour is never faded along with the frame.
 - The text size lives here rather than in [`font`](#font) because a menu is the only surface it sizes.
 - The `Context menu` tab of `ui settings` edits all four values and previews them on a checkerboard.
@@ -269,7 +293,7 @@ the values captured when the dialog opened.
 
 The dialog opens centred on the view and can be moved out of the way by dragging its title bar (the
 pointer shows a grab hand there). The position is not a setting: it is never written to
-`settings.toml`, and the dialog opens centred again the next time.
+the active user settings file, and the dialog opens centred again the next time.
 
 Effect: `OpenUiSettingsDialog`.
 
@@ -295,7 +319,7 @@ straight down with `+Y` up and `+X` to the right, and `view axis -y` is the clas
   echoed as the line it applied. Every other view setting prints the command that reproduces it.
 - An axis view is the same action as clicking a ball of the [orientation gizmo](#gizmo); a running flight
   is cancelled by any manual orbit, pan or zoom, so the mouse always wins.
-- The `projection` mode is session state, not a setting: it is not written to `settings.toml`, and
+- The `projection` mode is session state, not a setting: it is not written to the active user settings file, and
   `view reset` puts it back to `perspective`. The `View ▸ Perspective mode` submenu lists both modes as
   radio items and fills the one in use, so the menu, the orientation gizmo's contextual menu and the
   console always agree.
@@ -315,7 +339,7 @@ The four navigation styles, i.e. the table the `View control` tab of `UI setting
 - The bindings are one function in `src/viewport/orbit.rs`, which is what the `View control` table
   describes, so the text and the behaviour cannot drift apart.
 - `autocad` is the AutoCAD bindings: the middle drag pans and `Shift` + middle drag orbits.
-- The style is stored as `navigation = "blender" | "autocad" | "maya" | "viewer"` in `settings.toml`
+- The style is stored as `navigation = "blender" | "autocad" | "maya" | "viewer"` in the active user settings file
   and restored on the next start; the camera pose itself is not persisted.
 - Panning, orbiting and zooming only move the camera.
 
@@ -343,7 +367,7 @@ gizmo [corner <top-right|top-left|bottom-right|bottom-left> | size <points>]
   the view (a gesture, so nothing is logged). Clicking a ball is the same as `view axis <name>`.
 - The gizmo is drawn inside the free part of the 3D view - below the menu bar, clear of a docked console
   - so the corner it names is the corner the user actually sees.
-- The placement is stored in the `[gizmo]` table of `settings.toml` as `corner` and `size`; the `Gizmo`
+- The placement is stored in the `[gizmo]` table of the active user settings file as `corner` and `size`; the `Gizmo`
   tab of `ui settings` edits the same two values and sends these commands on `OK`.
 
 Effect: `Gizmo(GizmoSettings)`.
@@ -379,7 +403,7 @@ grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
 - The fading distance is measured along the view: in a perspective view it is the distance to the ground
   point, so a bigger value reaches closer to the horizon; a top or parallel view looks at the plane from
   a constant depth, so nothing fades there and the grid stays sharp across the whole view.
-- The fading distance and the two greys are user settings (the `[grid]` table of `settings.toml`). The
+- The fading distance and the two greys are user settings (the `[grid]` table of the active user settings file). The
   visibility, the cell size and the subdivision count describe the ground plane of the model, so they
   belong to the **project** - they are session state for now and will be saved with the project file
   rather than per user, and they start at their defaults on every launch.
@@ -396,24 +420,43 @@ Effect: `Grid(GridSettings)`.
 ### `settings`
 
 ```
-settings [path|save]
+settings [path | save | save as [<file>] | load [<file>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `settings path` | Prints where `settings.toml` lives, including a `RFEA_CONFIG` override. |
-| `settings save` | Writes the file now; the log reports the path it was written to. |
+| `settings path` | Prints the three paths in effect: the settings folder, the live file (`current.toml`, `RFEA_CONFIG` included) and the read-only defaults file. |
+| `settings save` | Writes the **live** file now; the log reports the path it was written to. |
+| `settings save as <file>` | Writes a **snapshot** of the live settings to `<file>`. The live file stays `current.toml`, so later changes never touch the snapshot. |
+| `settings save as` | Opens the **save picker**; its `Save` sends the same command with the chosen path. |
+| `settings load <file>` | Applies every setting of `<file>` and rewrites `current.toml` with them, so the next start restores them and later changes keep going to `current.toml`. Loading `defaults.toml` is the reset path. |
+| `settings load` | Opens the **load picker**; its `Open` sends the same command with the chosen path. |
 
-- Everything the application remembers lives in that one file (see [Persistence](#persistence)); it is
-  written on exit anyway, so `save` is for writing it while rFEA is still running - before editing it
-  by hand, for example.
-- `settings save` has **no GUI control**: it is typed into the console. (It used to be the
+- `<file>` is used as typed when it is an absolute path; a bare name (or a relative path) is resolved
+  inside the `user_settings/` folder, and `.toml` is appended when the name has no extension:
+  `settings save as ada` writes `user_settings/ada.toml`.
+- A path with spaces is quoted, like any other argument: `settings save as "C:\my profiles\ada.toml"`.
+- `<file>` may not be the read-only defaults file: `settings save as defaults` fails with
+  `invalid value "defaults" - expected a name other than the read-only defaults file`, and picking
+  `defaults.toml` in the save picker is refused with its own message. The picker lists it marked as
+  `(read-only defaults)` so it can be loaded, and marks the live file `(current)`.
+- Everything the application remembers lives in `current.toml` (see [Persistence](#persistence)); it is
+  written on exit anyway, so `save` is for writing it while rFEA is still running - before taking a
+  snapshot or editing it by hand, for example.
+- The two pickers are the GUI controls (`File ▸ Load user settings…` / `File ▸ Save user settings…`);
+  `settings save` has none and is typed into the console. (It used to be the
   `Settings ▸ Save Settings Now` menu item, which was removed.)
-- Without a settings file (no `%APPDATA%`/`$HOME`, and no `RFEA_CONFIG`) both forms fail with
-  `settings are not available: this platform has no configuration folder`.
-- A file written by a newer rFEA is never overwritten, and `save` says so instead of pretending.
+- Both pickers can be carried out of the way by dragging their title bar, exactly like `ui settings`:
+  the dialog follows the pointer in the same frame, egui keeps it inside the window, and it opens
+  centred again the next time (where a dialog was left is not a setting).
+- Without a configuration folder (no `%APPDATA%`/`$HOME`, and no `RFEA_CONFIG`) every form fails with
+  `settings are not available: this platform has no configuration folder`; the `File` menu items are
+  disabled in that case.
+- A file written by a newer rFEA is never overwritten, and `save` / `save as` say so instead of
+  pretending; `load` refuses it too.
 
-Effect: `SaveSettings` (`save` only).
+Effects: `SaveSettings` (`save`), `SaveSettingsAs(Option<PathBuf>)` (`save as`; `None` opens the
+picker), `LoadSettings(Option<PathBuf>)` (`load`; `None` opens the picker).
 
 ### `quit`
 
