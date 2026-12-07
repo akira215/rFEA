@@ -39,6 +39,7 @@ Everything listed here can be typed into the command-line console panel
 | Camera | Z-up view: focus `(0, 0, 0.9)`, radius `9`, yaw `0.7 rad` measured from `+X`, pitch `0.35 rad` above the ground plane |
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
+| Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings file | `settings.toml` in the per-user configuration folder (see [Persistence](#persistence)) |
 
@@ -55,6 +56,7 @@ Everything listed here can be typed into the command-line console panel
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
 | UI Settings ▸ `Context menu` tab | `menu background <#rrggbb> <opacity>` + `menu text <#rrggbb>` + `menu font size <points>` on `OK`; previews the appearance and the text size live while the dialog is open |
+| UI Settings ▸ `Grid` tab | `grid show`/`grid hide` + `grid scale <units>` + `grid subdivision <cells>` + `grid fade <units>` + the two `grid color …` lines on `OK`; previews the grid live while the dialog is open, and its `Reset to defaults` button puts every control of the tab back to the `grid reset` values (applied on `OK`) |
 | orientation gizmo, click a ball | `view axis <x\|-x\|y\|-y\|z\|-z>` |
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
@@ -76,9 +78,12 @@ Every user-facing setting is stored in one file per user, so the next start look
   the one in effect.
 - Stored today: GUI and console colors, the menu and command-line font sizes, the interface language,
   the 3D navigation style, the console's visibility, dock and size, the orientation gizmo's corner and
-  size, the contextual menus' background colour, opacity, text colour and text size, the window size and
-  position and whether it is maximized. The camera pose, the projection and the console history are
-  **not** stored.
+  size, the contextual menus' background colour, opacity, text colour and text size, the ground grid's
+  fading distance and two grey levels, the window size and position and whether it is maximized. The
+  camera pose, the projection and the console history are **not** stored.
+- Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
+  plane of the model, so they belong to the project rather than to the user - they are session state
+  until `io/` saves them with the project file (see [`grid`](#grid)).
 - The file is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - A missing key keeps its default and an unknown key is ignored, so the file can be edited by hand -
@@ -245,19 +250,22 @@ ui settings
 ```
 
 Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab, a
-`View control` tab, a `Gizmo` tab and a `Context menu` tab. The `Fonts` tab holds one slider per text
-size (menu and command line); the `View control` tab holds the `3D navigation` listbox plus a table of
-the `Orbit`/`Pan`/`Zoom` chords of each style (see [`view`](#view)) - the row of the style in use is
-bold and framed by two light rules, so the chords that actually apply stand out while the other styles
-stay comparable; the `Gizmo` tab holds a live preview of the view with the gizmo in place, a 2x2 corner
-picker laid out like the view itself, and the size slider (see [`gizmo`](#gizmo)); the `Context menu`
-tab holds the background colour, the opacity, the text colour, the text size and a preview of a menu
-item over a checkerboard, so the transparency is visible (see [`menu`](#menu)). Edits are previewed live
-and, on `OK`, the dialog sends the canonical `colors set …` lines, the canonical `font menu size …` and
-`font console size …` lines, the canonical `language …` line, the canonical `view navigation …` line,
-the canonical `gizmo corner …` / `gizmo size …` lines and the canonical `menu background …` /
-`menu text …` / `menu font size …` lines (so the log records the accepted settings). `Cancel`, `Esc` and
-a backdrop click restore the values captured when the dialog opened.
+`View control` tab, a `Gizmo` tab, a `Context menu` tab and a `Grid` tab. The `Fonts` tab holds one
+slider per text size (menu and command line); the `View control` tab holds the `3D navigation` listbox
+plus a table of the `Orbit`/`Pan`/`Zoom` chords of each style (see [`view`](#view)) - the row of the
+style in use is bold and framed by two light rules, so the chords that actually apply stand out while
+the other styles stay comparable; the `Gizmo` tab holds a live preview of the view with the gizmo in
+place, a 2x2 corner picker laid out like the view itself, and the size slider (see [`gizmo`](#gizmo));
+the `Context menu` tab holds the background colour, the opacity, the text colour, the text size and a
+preview of a menu item over a checkerboard, so the transparency is visible (see [`menu`](#menu)); the
+`Grid` tab holds the `Show grid` switch, the cell size, the subdivision count, the fading distance, the
+two line colours and a `Reset to defaults` button (see
+[`grid`](#grid)). Edits are previewed live and, on `OK`, the dialog sends the canonical `colors set …`
+lines, the canonical `font menu size …` and `font console size …` lines, the canonical `language …`
+line, the canonical `view navigation …` line, the canonical `gizmo corner …` / `gizmo size …` lines,
+the canonical `menu background …` / `menu text …` / `menu font size …` lines and the canonical
+`grid …` lines (so the log records the accepted settings). `Cancel`, `Esc` and a backdrop click restore
+the values captured when the dialog opened.
 
 Effect: `OpenUiSettingsDialog`.
 
@@ -335,6 +343,51 @@ gizmo [corner <top-right|top-left|bottom-right|bottom-left> | size <points>]
   tab of `ui settings` edits the same two values and sends these commands on `OK`.
 
 Effect: `Gizmo(GizmoSettings)`.
+
+### `grid`
+
+```
+grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
+      color <minor|major> <#rrggbb> | reset]
+```
+
+| Form | Behaviour |
+|---|---|
+| `grid` | Prints the six canonical commands that reproduce the current grid. |
+| `grid show` \| `hide` \| `toggle` | Draws or hides the ground grid on the `z = 0` plane. |
+| `grid scale <units>` | Size of one minor cell in world units; clamped to `0.001 … 1000`. |
+| `grid subdivision <cells>` | Minor cells between two major lines; clamped to `1 … 100`; `1` draws a single-level grid. |
+| `grid fade <units>` | Fading distance in world units; clamped to `5 … 5000`. The grid starts to fade at half of it and is gone at the distance. |
+| `grid color <target> <color>` | Repaints one grey level. `<target>` is `minor` or `major` (case-insensitive). |
+| `grid reset` | Visibility, cell size, subdivision count, fading distance and the two greys back to their defaults. |
+
+- The grid is the Blender-style ground grid: a thin grey line one cell apart, a line every subdivision,
+  a **red** line along the `X` axis (`y = 0`) and a **green** line along the `Y` axis (`x = 0`), all
+  through the origin.
+- **The axis colours are fixed**: `X` is always red and `Y` always green, in every theme and language.
+  They are the orientation cue of the ground plane, not a preference, so neither this command nor the
+  `Grid` tab offers them - only the two grey levels are editable.
+- It is one infinite plane shaded in the fragment shader: the lines stay about one pixel wide at any
+  zoom. **Every level fades with the same curve**: the screen-space density of the minor cells dissolves
+  the whole grid where its cells drop below a pixel (which keeps a grazing view from aliasing), and the
+  fading distance cuts it at the same place along the view, so the major lines never linger past the
+  minor ones.
+- The fading distance is measured along the view: in a perspective view it is the distance to the ground
+  point, so a bigger value reaches closer to the horizon; a top or parallel view looks at the plane from
+  a constant depth, so nothing fades there and the grid stays sharp across the whole view.
+- The fading distance and the two greys are user settings (the `[grid]` table of `settings.toml`). The
+  visibility, the cell size and the subdivision count describe the ground plane of the model, so they
+  belong to the **project** - they are session state for now and will be saved with the project file
+  rather than per user, and they start at their defaults on every launch.
+- The opacity of each level is a fixed style constant (minor lines faintest, then the major ones, the
+  axes strongest); the stored greys are opaque, like every other colour the commands print.
+- Each level **replaces** the fainter one: a major line is drawn in the major colour instead of a blend
+  with the minor line under it, and an axis line hides both greys. What you set is what you see.
+- No menu item: the `Grid` tab of `ui settings` is the GUI control, and it sends these commands on `OK`.
+  Its `Reset to defaults` button (and the dialog's own `Reset` while the tab is visible) only puts the
+  draft back to these defaults - `OK` then records the six lines, so the console stays the truth.
+
+Effect: `Grid(GridSettings)`.
 
 ### `settings`
 

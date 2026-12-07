@@ -1,18 +1,19 @@
 //! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language`,
-//! `View control`, `Gizmo` and `Context menu` tabs.
+//! `View control`, `Gizmo`, `Context menu` and `Grid` tabs.
 //!
 //! Edits are previewed live: the drafts are copied into [`GuiColors`],
-//! [`FontSettings`], [`Language`], [`NavigationStyle`], [`GizmoSettings`] and
-//! [`MenuSettings`] on every change, so the viewport background, the frame clear
-//! color, the console, the size of the menu text, the language, the mouse bindings
-//! of the 3D view, the corner and size of the orientation gizmo and the appearance
-//! of the contextual menus follow the controls while the dialog is open. Cancel -
-//! or `Esc`, or a click on the backdrop - puts back the values that were applied
-//! when the dialog opened.
+//! [`FontSettings`], [`Language`], [`NavigationStyle`], [`GizmoSettings`],
+//! [`MenuSettings`] and [`GridSettings`] on every change, so the viewport
+//! background, the frame clear color, the console, the size of the menu text, the
+//! language, the mouse bindings of the 3D view, the corner and size of the
+//! orientation gizmo, the appearance of the contextual menus and the ground grid
+//! follow the controls while the dialog is open. Cancel - or `Esc`, or a click on
+//! the backdrop - puts back the values that were applied when the dialog opened.
 //!
 //! `OK` does not write anything itself: it sends the accepted colors, font sizes,
-//! language, navigation style, gizmo placement and context menu appearance to the
-//! command bus, so the console log contains the exact lines that reproduce them.
+//! language, navigation style, gizmo placement, context menu appearance and grid
+//! settings to the command bus, so the console log contains the exact lines that
+//! reproduce them.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -21,20 +22,21 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
     BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN,
-    GizmoCorner, GizmoSettings, GradientDirection, GuiColors, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
-    MenuSettings, NavigationStyle,
+    GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_MAX, GRID_SCALE_MIN, GRID_SUBDIVISION_MAX,
+    GRID_SUBDIVISION_MIN, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget,
+    GridSettings, GuiColors, MENU_OPACITY_MAX, MENU_OPACITY_MIN, MenuSettings, NavigationStyle,
 };
 use crate::command::{
-    CommandRequest, color_commands, font_commands, gizmo_commands, language_command, menu_commands,
-    navigation_command,
+    CommandRequest, color_commands, font_commands, gizmo_commands, grid_commands, language_command,
+    menu_commands, navigation_command,
 };
 use crate::i18n::{Language, Translations};
 
 /// Width of the dialog contents in egui points.
 ///
 /// Wide enough for the four-column navigation table of the `View control` tab and
-/// for the six tab labels on one row.
-const DIALOG_WIDTH: f32 = 520.0;
+/// for the seven tab labels on one row.
+const DIALOG_WIDTH: f32 = 560.0;
 
 /// Id of the modal, used by egui to key the dialog area.
 const MODAL_ID: &str = "rfea_ui_settings_modal";
@@ -50,6 +52,9 @@ const NAVIGATION_TABLE_ID: &str = "rfea_navigation_table";
 
 /// Id of the 2x2 gizmo corner picker.
 const CORNER_GRID_ID: &str = "rfea_gizmo_corner_grid";
+
+/// Id of the ground-grid colour table.
+const GRID_COLORS_ID: &str = "rfea_grid_colors";
 
 /// Tab selected in the dialog.
 ///
@@ -70,6 +75,8 @@ enum SettingsTab {
     Gizmo,
     /// Background colour and opacity of the contextual menus.
     ContextMenu,
+    /// Visibility, cell size, subdivisions and colours of the ground grid.
+    Grid,
 }
 
 /// Open state plus the pending edit of the UI settings dialog.
@@ -104,6 +111,10 @@ pub(crate) struct UiSettingsDialog {
     /// Contextual menu appearance as applied when the dialog opened, restored on
     /// cancel.
     applied_menu: MenuSettings,
+    /// Ground grid being edited, previewed live into [`GridSettings`].
+    draft_grid: GridSettings,
+    /// Ground grid as applied when the dialog opened, restored on cancel.
+    applied_grid: GridSettings,
 }
 
 impl UiSettingsDialog {
@@ -117,6 +128,7 @@ impl UiSettingsDialog {
         navigation: NavigationStyle,
         gizmo: GizmoSettings,
         menu: MenuSettings,
+        grid: GridSettings,
     ) {
         self.open = true;
         self.draft = colors;
@@ -131,11 +143,31 @@ impl UiSettingsDialog {
         self.applied_gizmo = gizmo;
         self.draft_menu = menu;
         self.applied_menu = menu;
+        self.draft_grid = grid;
+        self.applied_grid = grid;
     }
 
     /// Closes the dialog and keeps the edited values.
     fn accept(&mut self) {
         self.open = false;
+    }
+
+    /// Puts the draft of the visible tab back to the defaults.
+    ///
+    /// Only the visible tab is touched, so a reset cannot silently discard an edit
+    /// the user is still working on in another tab. Nothing is applied here: the
+    /// dialog only edits drafts, and `OK` sends the canonical commands that make the
+    /// values take effect.
+    fn reset_draft(&mut self) {
+        match self.tab {
+            SettingsTab::Colors => self.draft = GuiColors::default(),
+            SettingsTab::Fonts => self.draft_fonts = FontSettings::default(),
+            SettingsTab::Language => self.draft_language = Language::default(),
+            SettingsTab::ViewControl => self.draft_navigation = NavigationStyle::default(),
+            SettingsTab::Gizmo => self.draft_gizmo = GizmoSettings::default(),
+            SettingsTab::ContextMenu => self.draft_menu = MenuSettings::default(),
+            SettingsTab::Grid => self.draft_grid = GridSettings::default(),
+        }
     }
 
     /// Closes the dialog and puts the values back to what they were on open.
@@ -148,6 +180,7 @@ impl UiSettingsDialog {
         navigation: &mut NavigationStyle,
         gizmo: &mut GizmoSettings,
         menu: &mut MenuSettings,
+        grid: &mut GridSettings,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
@@ -155,6 +188,7 @@ impl UiSettingsDialog {
         *navigation = self.applied_navigation;
         *gizmo = self.applied_gizmo;
         *menu = self.applied_menu;
+        *grid = self.applied_grid;
         self.open = false;
     }
 }
@@ -170,6 +204,7 @@ pub(crate) fn ui_settings_dialog(
     mut navigation: ResMut<NavigationStyle>,
     mut gizmo: ResMut<GizmoSettings>,
     mut menu: ResMut<MenuSettings>,
+    mut grid: ResMut<GridSettings>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -208,6 +243,7 @@ pub(crate) fn ui_settings_dialog(
                 SettingsTab::ContextMenu,
                 t.tab_context_menu,
             );
+            ui.selectable_value(&mut dialog.tab, SettingsTab::Grid, t.tab_grid);
         });
         ui.separator();
 
@@ -222,6 +258,7 @@ pub(crate) fn ui_settings_dialog(
             }
             SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
             SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
+            SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
         }
 
         ui.separator();
@@ -238,14 +275,7 @@ pub(crate) fn ui_settings_dialog(
     if reset {
         // Reset only what the visible tab edits, so a font reset cannot silently
         // discard a color edit the user is still working on.
-        match dialog.tab {
-            SettingsTab::Colors => dialog.draft = GuiColors::default(),
-            SettingsTab::Fonts => dialog.draft_fonts = FontSettings::default(),
-            SettingsTab::Language => dialog.draft_language = Language::default(),
-            SettingsTab::ViewControl => dialog.draft_navigation = NavigationStyle::default(),
-            SettingsTab::Gizmo => dialog.draft_gizmo = GizmoSettings::default(),
-            SettingsTab::ContextMenu => dialog.draft_menu = MenuSettings::default(),
-        }
+        dialog.reset_draft();
     }
     // `Esc` and a click on the backdrop both close the modal.
     if modal.should_close() {
@@ -283,6 +313,12 @@ pub(crate) fn ui_settings_dialog(
         *menu = dialog.draft_menu.clamped();
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_grid != *grid {
+        // The grid is drawn from the resource, so every control of the tab
+        // previews itself in the 3D view; `Cancel` puts the previous grid back.
+        *grid = dialog.draft_grid.clamped();
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -303,6 +339,9 @@ pub(crate) fn ui_settings_dialog(
         for command in menu_commands(dialog.draft_menu) {
             requests.write(CommandRequest::new(command));
         }
+        for command in grid_commands(dialog.draft_grid) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
         dialog.cancel(
@@ -312,6 +351,7 @@ pub(crate) fn ui_settings_dialog(
             &mut navigation,
             &mut gizmo,
             &mut menu,
+            &mut grid,
         );
         redraw.write(RequestRedraw);
     }
@@ -681,6 +721,76 @@ fn paint_context_menu_preview(ui: &egui::Ui, rect: egui::Rect, menu: MenuSetting
     );
 }
 
+/// Draws the `Grid` tab: the visibility switch, the cell size, the subdivision
+/// count and the two greys of the ground grid.
+///
+/// The axis lines are not part of the tab: they keep the fixed red/green that makes
+/// the ground plane readable. The tab is its own preview: every control edits the
+/// draft that is copied into the resource the viewport draws from, so the grid
+/// behind the dialog follows while the values are being set.
+fn grid_tab(ui: &mut egui::Ui, grid: &mut GridSettings, t: &Translations) {
+    ui.label(t.grid_description);
+    ui.add_space(4.0);
+
+    ui.checkbox(&mut grid.visible, t.label_grid_visible);
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(t.label_grid_scale);
+        ui.add(
+            egui::Slider::new(&mut grid.scale, GRID_SCALE_MIN..=GRID_SCALE_MAX)
+                .logarithmic(true)
+                .fixed_decimals(3),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.label_grid_subdivision);
+        ui.add(egui::Slider::new(
+            &mut grid.subdivision,
+            GRID_SUBDIVISION_MIN..=GRID_SUBDIVISION_MAX,
+        ));
+    });
+    ui.horizontal(|ui| {
+        ui.label(t.label_grid_fade);
+        ui.add(
+            egui::Slider::new(&mut grid.fade, GRID_FADE_MIN..=GRID_FADE_MAX)
+                .logarithmic(true)
+                .fixed_decimals(0),
+        );
+    });
+
+    ui.separator();
+
+    egui::Grid::new(GRID_COLORS_ID)
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            // Only the two greys are editable: the axis lines keep their fixed
+            // red/green, which is what makes the orientation readable.
+            for (target, label) in [
+                (GridColorTarget::Minor, t.label_grid_minor),
+                (GridColorTarget::Major, t.label_grid_major),
+            ] {
+                ui.label(label);
+                let mut color = grid.colors.get(target);
+                if color_edit_button_srgba(ui, &mut color, Alpha::Opaque).changed() {
+                    grid.colors.set(target, color);
+                }
+                ui.end_row();
+            }
+        });
+
+    ui.separator();
+
+    // Resetting the draft is the same thing the dialog's own `Reset` does for the
+    // visible tab: nothing is applied here, `OK` records the `grid …` lines that
+    // put these defaults into effect, so the console stays the truth.
+    if ui.button(t.button_grid_reset).clicked() {
+        *grid = GridSettings::default();
+    }
+    ui.label(t.grid_project_note);
+}
+
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
 fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
     let rect = response.rect;
@@ -696,7 +806,9 @@ fn emphasised(text: &'static str, emphasised: bool) -> egui::RichText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::settings::{BackgroundTheme, ConsolePalette, Gradient};
+    use crate::app::settings::{
+        BackgroundTheme, ConsolePalette, GRID_FADE_DEFAULT, Gradient, GridColors,
+    };
 
     /// Colors that differ from the defaults in every field.
     fn sample_colors() -> GuiColors {
@@ -752,6 +864,20 @@ mod tests {
         }
     }
 
+    /// Ground grid settings that differ from the default.
+    fn sample_grid() -> GridSettings {
+        GridSettings {
+            visible: false,
+            scale: 2.5,
+            subdivision: 4,
+            fade: 120.0,
+            colors: GridColors {
+                minor: egui::Color32::from_rgb(0x11, 0x22, 0x33),
+                ..GridColors::default()
+            },
+        }
+    }
+
     #[test]
     fn open_starts_from_the_applied_values() {
         let mut dialog = UiSettingsDialog::default();
@@ -761,8 +887,9 @@ mod tests {
         let navigation = sample_navigation();
         let gizmo = sample_gizmo();
         let menu = sample_menu();
+        let grid = sample_grid();
 
-        dialog.open(colors, fonts, language, navigation, gizmo, menu);
+        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
 
         assert!(dialog.open);
         assert_eq!(dialog.draft, colors);
@@ -777,6 +904,8 @@ mod tests {
         assert_eq!(dialog.applied_gizmo, gizmo);
         assert_eq!(dialog.draft_menu, menu);
         assert_eq!(dialog.applied_menu, menu);
+        assert_eq!(dialog.draft_grid, grid);
+        assert_eq!(dialog.applied_grid, grid);
         // The dialog opens on the first tab.
         assert_eq!(dialog.tab, SettingsTab::Colors);
     }
@@ -790,7 +919,8 @@ mod tests {
         let mut navigation = NavigationStyle::default();
         let mut gizmo = GizmoSettings::default();
         let mut menu = MenuSettings::default();
-        dialog.open(colors, fonts, language, navigation, gizmo, menu);
+        let mut grid = GridSettings::default();
+        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
 
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
@@ -798,12 +928,14 @@ mod tests {
         dialog.draft_navigation = sample_navigation();
         dialog.draft_gizmo = sample_gizmo();
         dialog.draft_menu = sample_menu();
+        dialog.draft_grid = sample_grid();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
         gizmo = dialog.draft_gizmo;
         menu = dialog.draft_menu;
+        grid = dialog.draft_grid;
         dialog.accept();
 
         assert!(!dialog.open);
@@ -813,6 +945,7 @@ mod tests {
         assert_eq!(navigation, sample_navigation());
         assert_eq!(gizmo, sample_gizmo());
         assert_eq!(menu, sample_menu());
+        assert_eq!(grid, sample_grid());
     }
 
     #[test]
@@ -823,6 +956,7 @@ mod tests {
         let original_navigation = NavigationStyle::default();
         let original_gizmo = GizmoSettings::default();
         let original_menu = MenuSettings::default();
+        let original_grid = GridSettings::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
@@ -830,7 +964,8 @@ mod tests {
         let mut navigation = original_navigation;
         let mut gizmo = original_gizmo;
         let mut menu = original_menu;
-        dialog.open(colors, fonts, language, navigation, gizmo, menu);
+        let mut grid = original_grid;
+        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
 
         // Simulate a live preview of edits that the user then abandons.
         dialog.draft = sample_colors();
@@ -839,12 +974,14 @@ mod tests {
         dialog.draft_navigation = sample_navigation();
         dialog.draft_gizmo = sample_gizmo();
         dialog.draft_menu = sample_menu();
+        dialog.draft_grid = sample_grid();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
         navigation = dialog.draft_navigation;
         gizmo = dialog.draft_gizmo;
         menu = dialog.draft_menu;
+        grid = dialog.draft_grid;
         dialog.cancel(
             &mut colors,
             &mut fonts,
@@ -852,6 +989,7 @@ mod tests {
             &mut navigation,
             &mut gizmo,
             &mut menu,
+            &mut grid,
         );
 
         assert!(!dialog.open);
@@ -861,6 +999,60 @@ mod tests {
         assert_eq!(navigation, original_navigation);
         assert_eq!(gizmo, original_gizmo);
         assert_eq!(menu, original_menu);
+        assert_eq!(grid, original_grid);
+    }
+
+    #[test]
+    fn resetting_a_tab_puts_only_that_tab_back_to_the_defaults() {
+        let mut dialog = UiSettingsDialog::default();
+        dialog.open(
+            sample_colors(),
+            sample_fonts(),
+            sample_language(),
+            sample_navigation(),
+            sample_gizmo(),
+            sample_menu(),
+            sample_grid(),
+        );
+
+        // The `Grid` tab's `Reset to defaults` button (and the dialog's own `Reset`
+        // while that tab is visible) goes through this: the grid draft is back to
+        // every default value, the other tabs are untouched.
+        dialog.tab = SettingsTab::Grid;
+        dialog.reset_draft();
+        assert_eq!(dialog.draft_grid, GridSettings::default());
+        assert_eq!(dialog.draft_grid.fade(), GRID_FADE_DEFAULT);
+        assert!(dialog.draft_grid.visible);
+        assert_eq!(dialog.draft_grid.scale(), 1.0);
+        assert_eq!(dialog.draft_grid.subdivision(), 10);
+        assert_eq!(dialog.draft_grid.colors, GridColors::default());
+        assert_eq!(dialog.draft, sample_colors());
+        assert_eq!(dialog.draft_fonts, sample_fonts());
+        assert_eq!(dialog.draft_language, sample_language());
+        assert_eq!(dialog.draft_navigation, sample_navigation());
+        assert_eq!(dialog.draft_gizmo, sample_gizmo());
+        assert_eq!(dialog.draft_menu, sample_menu());
+
+        // Every tab resets, and only its own draft.
+        for tab in [
+            SettingsTab::Colors,
+            SettingsTab::Fonts,
+            SettingsTab::Language,
+            SettingsTab::ViewControl,
+            SettingsTab::Gizmo,
+            SettingsTab::ContextMenu,
+        ] {
+            dialog.tab = tab;
+            dialog.reset_draft();
+        }
+        assert_eq!(dialog.draft, GuiColors::default());
+        assert_eq!(dialog.draft_fonts, FontSettings::default());
+        assert_eq!(dialog.draft_language, Language::default());
+        assert_eq!(dialog.draft_navigation, NavigationStyle::default());
+        assert_eq!(dialog.draft_gizmo, GizmoSettings::default());
+        assert_eq!(dialog.draft_menu, MenuSettings::default());
+        // ... leaving the already-reset grid draft alone.
+        assert_eq!(dialog.draft_grid, GridSettings::default());
     }
 
     #[test]
@@ -873,6 +1065,7 @@ mod tests {
             NavigationStyle::Blender,
             GizmoSettings::default(),
             MenuSettings::default(),
+            GridSettings::default(),
         );
         dialog.tab = SettingsTab::ViewControl;
 
@@ -886,6 +1079,7 @@ mod tests {
             NavigationStyle::Blender,
             GizmoSettings::default(),
             MenuSettings::default(),
+            GridSettings::default(),
         );
         assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
         assert_eq!(dialog.tab, SettingsTab::ViewControl);
@@ -901,6 +1095,7 @@ mod tests {
             NavigationStyle::default(),
             GizmoSettings::default(),
             MenuSettings::default(),
+            GridSettings::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -912,6 +1107,7 @@ mod tests {
             NavigationStyle::default(),
             GizmoSettings::default(),
             MenuSettings::default(),
+            GridSettings::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
     }
@@ -1012,6 +1208,38 @@ mod tests {
             output.textures_delta.clear();
             // Laying the tab out never changes the values it shows.
             assert_eq!(menu, shown);
+        }
+    }
+
+    #[test]
+    fn the_grid_tab_lays_out_and_keeps_its_draft() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        for visible in [true, false] {
+            for subdivision in [GRID_SUBDIVISION_MIN, 10, GRID_SUBDIVISION_MAX] {
+                let mut grid = GridSettings {
+                    visible,
+                    scale: 2.0,
+                    subdivision,
+                    fade: 150.0,
+                    colors: crate::app::settings::GridColors::default(),
+                };
+                let shown = grid;
+                // A `Grid` discards its first pass while it measures the columns.
+                for pass in 0..2 {
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        grid_tab(ui, &mut grid, t);
+                    });
+                    assert!(
+                        !output.shapes.is_empty(),
+                        "pass {pass} of {shown:?} drew nothing"
+                    );
+                    output.textures_delta.clear();
+                }
+                // Laying the tab out never changes the settings it shows.
+                assert_eq!(grid, shown, "the tab changed the grid it shows");
+            }
         }
     }
 }

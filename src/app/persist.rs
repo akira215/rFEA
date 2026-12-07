@@ -54,7 +54,8 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
-    ConsoleLayout, FontSettings, GizmoSettings, GuiColors, MenuSettings, NavigationStyle,
+    ConsoleLayout, FontSettings, GizmoSettings, GridLook, GridSettings, GuiColors, MenuSettings,
+    NavigationStyle,
 };
 use crate::i18n::Language;
 
@@ -364,6 +365,13 @@ pub(crate) struct SettingsFile {
     gizmo: GizmoSettings,
     /// Background colour and opacity of the contextual menus.
     menu: MenuSettings,
+    /// The grid's user settings: fading distance and the two line greys.
+    ///
+    /// The grid's visibility, cell size and subdivision count are **not** here:
+    /// they describe the ground plane of the model, so they belong to the project
+    /// and will be saved with the project file - not per user. The axis lines are
+    /// not here either: the `X` axis is always red and the `Y` axis always green.
+    grid: GridLook,
 }
 
 impl Default for SettingsFile {
@@ -379,6 +387,7 @@ impl Default for SettingsFile {
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
+            grid: GridLook::default(),
         }
     }
 }
@@ -422,6 +431,11 @@ impl SettingsFile {
     /// Background colour and opacity of the contextual menus.
     pub(crate) fn menu(&self) -> MenuSettings {
         self.menu
+    }
+
+    /// The grid's user settings: fading distance and the two line greys.
+    pub(crate) fn grid(&self) -> GridLook {
+        self.grid
     }
 
     /// The file with every value pulled back into its allowed range.
@@ -559,6 +573,23 @@ impl ConfigStore {
         let menu = menu.clamped();
         if self.file.menu != menu {
             self.file.menu = menu;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the ground grid's user settings, marking the file dirty when they
+    /// differ.
+    ///
+    /// Only the fading distance and the two greys are user settings: the grid's
+    /// visibility, cell size and subdivision count belong to the project, so
+    /// changing them never touches this file.
+    pub(crate) fn set_grid(&mut self, grid: GridLook) {
+        let grid = GridLook {
+            fade: grid.fade(),
+            colors: grid.colors,
+        };
+        if self.file.grid != grid {
+            self.file.grid = grid;
             self.dirty = true;
         }
     }
@@ -780,6 +811,7 @@ fn capture_settings(
     navigation: Res<NavigationStyle>,
     gizmo: Res<GizmoSettings>,
     menu: Res<MenuSettings>,
+    grid: Res<GridSettings>,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -805,6 +837,12 @@ fn capture_settings(
     }
     if menu.is_changed() {
         store.set_menu(*menu);
+    }
+    if grid.is_changed() {
+        // Only the fading distance and the greys are persisted; a cell size, a
+        // subdivision or a visibility change is project state and leaves the file
+        // untouched.
+        store.set_grid(grid.look());
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -886,7 +924,7 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection,
+        GizmoCorner, Gradient, GradientDirection, GridColors,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -978,6 +1016,16 @@ mod tests {
                 opacity: 0.6,
                 text: Color32::from_rgb(0xF0, 0xE0, 0xD0),
                 font_size: 15.0,
+            },
+            // Only the fading distance and the two greys are a user setting; the
+            // grid's visibility, cell size and subdivision count belong to the
+            // project, and the axis lines stay red and green.
+            grid: GridLook {
+                fade: 120.0,
+                colors: GridColors {
+                    minor: Color32::from_rgb(0x70, 0x70, 0x70),
+                    major: Color32::from_rgb(0xA0, 0xA0, 0xA0),
+                },
             },
         }
     }

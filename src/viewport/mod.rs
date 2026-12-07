@@ -6,22 +6,24 @@
 //! shows.
 
 mod background;
+mod grid;
 pub(crate) mod orbit;
 
 use bevy::prelude::*;
 
 use background::BackgroundPlugin;
+use grid::GridPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
-/// Registers the viewport background, the placeholder scene, its lighting and
-/// the camera controls.
+/// Registers the viewport background, the ground grid, the placeholder scene, its
+/// lighting and the camera controls.
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(BackgroundPlugin)
+        app.add_plugins((BackgroundPlugin, GridPlugin))
             .init_resource::<ViewProjection>()
             .init_resource::<ViewTransition>()
             .add_systems(Startup, spawn_scene)
@@ -67,19 +69,10 @@ fn spawn_scene(
         Transform::from_xyz(4.0, 8.0, 6.0).looking_at(Vec3::new(0.0, 0.0, 0.9), Vec3::Z),
     ));
 
-    // Ground slab: a thin plate lying in the XY plane, under everything.
-    commands.spawn((
-        Name::new("Ground"),
-        Mesh3d(meshes.add(Cuboid::new(24.0, 24.0, 0.2))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.19, 0.21),
-            perceptual_roughness: 0.9,
-            ..default()
-        })),
-        Transform::from_xyz(0.0, 0.0, -0.1),
-    ));
+    // The `z = 0` plane stays an implied reference only: there is no ground slab,
+    // so the placeholder meshes float over the background.
 
-    // Diffuse block, standing on the ground.
+    // Diffuse block, resting on the implied `z = 0` plane.
     commands.spawn((
         Name::new("Block"),
         Mesh3d(meshes.add(Cuboid::new(1.6, 1.6, 1.6))),

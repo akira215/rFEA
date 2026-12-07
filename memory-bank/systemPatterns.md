@@ -30,19 +30,20 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Projection`, `ViewAxis`, `Console`,
-  `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Projection`, `ViewAxis`,
+  `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
   `SaveSettings`, `Exit`). The resources it writes are grouped in the `CommandTargets`
   `SystemParam`, so the write sites stay in one auditable place.
   Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, projection, config_path,
-    registry }` and return
+    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, grid, projection,
+    config_path, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
     as log lines, never as panics;
   - GUI widgets emit the same strings the user can type, and `color_commands()`/`font_commands()`/
-    `language_command()`/`navigation_command()`/`gizmo_commands()`/`menu_commands()`/`projection_command()` produce the
+    `language_command()`/`navigation_command()`/`gizmo_commands()`/`menu_commands()`/`grid_commands()`/
+    `projection_command()` produce the
     canonical lines that both the log and the UI settings dialog use;
   - the visible `CommandLog` is therefore an honest record; keep it that way when adding verbs.
 - **Command-first workflow (STRICT, `.clinerules/40-command-first.md`)**: implement the action as a
@@ -105,8 +106,9 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   `GizmoSettings` owns the gizmo corner and size the same way: the overlay draws itself from it and the
   `Gizmo` tab edits it. `MenuSettings` owns everything a contextual menu is painted with - background
   colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
-  projection (not persisted). The dialog keeps a `draft` (previewed live) plus an `applied` snapshot it
-  restores on cancel, per tab.
+  projection (not persisted). `GridSettings` owns the ground grid the viewport draws, with the split
+  described above (colours persisted, geometry project-level). The dialog keeps a `draft` (previewed
+  live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
   `Translations` struct of `&'static str` + one `static` per language + `all()`), which `src/i18n/mod.rs`
@@ -116,11 +118,12 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   stay English (`.clinerules/50-localization.md`).
 - **Persisted settings (`src/app/persist.rs`) - the convention for every new setting**:
   - one `SettingsFile` schema (`version`, `window`, `colors`, `console`, `fonts`, `language`,
-    `navigation`, `gizmo`, `menu`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
-    XDG `rfea`; `RFEA_CONFIG` overrides the path);
+    `navigation`, `gizmo`, `menu`, `grid`) in the per-user `settings.toml` (`%APPDATA%\rFEA`, `~/Library/Application Support/rFEA`,
+    XDG `rfea`; `RFEA_CONFIG` overrides the path); `[grid]` holds the fading distance and the two grid
+    greys only;
   - `ConfigStore` owns the file, the dirty flag and the write policy (on exit, plus at most once per
     second, atomic `.tmp` + rename); systems call
-    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_menu/set_window`,
+    `set_colors/set_console/set_fonts/set_language/set_navigation/set_gizmo/set_menu/set_grid/set_window`,
     commands `Effect::SaveSettings`;
   - read in `AppShellPlugin::build` *before* the window exists, so the platform window applies the
     saved geometry; `Startup` clamps it (`fit_to_monitors`) and `capture_settings` (`Last`,
@@ -135,13 +138,39 @@ docs/     *    user-facing reference: commands.md is the authoritative command l
   owns the top strip, the console the strip below `app_bar::bar_height(fonts)`. Menus use
   `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs `egui::Modal` (`Order::Foreground`). The chain ends
   with the orientation gizmo, drawn last on the background layer. Every UI system returns early when its
-  panel is closed.
+  panel is closed. `ui settings` has seven tabs (`Colors`, `Fonts`, `Language`, `View control`, `Gizmo`,
+  `Context menu`, `Grid`); `DIALOG_WIDTH` (560 pt) is sized for that tab row.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.
+- **Infinite ground grid** (`src/viewport/grid.rs`, same fullscreen-triangle pattern): the fragment
+  stage unprojects its own pixel with the *inverse* clip-from-world matrix, intersects the `z = 0`
+  plane and shades the grid in world space, writing the plane's real `@builtin(frag_depth)` so opaque
+  geometry occludes it correctly. Do not replace it with a big quad: a finite plane shows its edge and
+  the fade must be per pixel. A parallel camera starts its rays on its own plane (only the x/y offset
+  comes from the unprojection), because the depth an unprojected point lands at depends on the
+  projection's near/far convention. Line width and the level fade are driven by `fwidth` of the cell
+  coordinate - one pixel in cell units - so lines stay ~1 px and a level dissolves only where its cells
+  do; that is why a top/parallel view is crisp to the screen edge while a grazing view fades at the
+  horizon. All derivatives are taken before the "missed the plane" case is turned into a transparent
+  fragment (never `discard` before a `fwidth`). **Each level replaces the fainter one** (`replaces()` in
+  the shader): a major line hides the minor line it sits on and an axis line hides both greys, so the
+  colour the user picked for a level is the colour actually drawn instead of a blend with the level
+  below. **One fade drives every level**: `screen_fade()` uses the density of the *minor* cells (so the
+  major lines dissolve with them, not later) and the uniform's `cells.z` is the user's fading distance,
+  measured along the view (`hit.w`), so a top view has a constant depth and never fades while a grazing
+  view dissolves at the configured distance. `GridUniform`'s field order is mirrored by the WGSL
+  struct and compared by a unit test, like the background's bind-group check.
+- **Grid settings are split by owner**: `GridSettings` (`visible`, `scale`, `subdivision`, `fade`,
+  `colors`) is the one resource the renderer draws from, but only `fade` and `colors` (`GridLook`: the
+  fading distance and the two greys) are *user* settings in `[grid]`; the visibility, cell size and
+  subdivision count describe the model's ground plane, so they are **project** state - session-only
+  today, to be written by `io/` with the project file. Never move them into `settings.toml`. The axis
+  lines are not settings at all: `X` stays red and `Y` stays green (constants in `viewport::grid`), so
+  no command or tab exposes them.
 - **Error strategy**: subsystem/lib code returns `Result<T, E>` with `thiserror` enums and
   `?`; only the binary/application boundary uses `anyhow`. No `.unwrap()`/`.expect()`
   outside tests.

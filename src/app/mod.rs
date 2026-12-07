@@ -26,6 +26,7 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
+use settings::GridSettings;
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -60,6 +61,14 @@ impl Plugin for AppShellPlugin {
         let navigation = store.settings().navigation();
         let gizmo = store.settings().gizmo();
         let menu = store.settings().menu();
+        // Only the fading distance and the greys are stored per user; the rest of
+        // the grid is project state and starts from its defaults.
+        let grid_look = store.settings().grid();
+        let grid = GridSettings {
+            fade: grid_look.fade(),
+            colors: grid_look.colors,
+            ..GridSettings::default()
+        };
 
         // A blank string in a translation file is a development mistake; catch it
         // once at startup instead of leaving a label empty in the UI.
@@ -83,6 +92,9 @@ impl Plugin for AppShellPlugin {
             .insert_resource(gizmo)
             // Background colour and opacity of the contextual menus.
             .insert_resource(menu)
+            // Ground grid: colours (per user) plus the project-level cell size,
+            // subdivision count and visibility the viewport draws with.
+            .insert_resource(grid)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

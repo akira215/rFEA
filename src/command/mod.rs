@@ -24,8 +24,8 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
 use crate::app::settings::{
-    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GuiColors, MenuSettings,
-    NavigationStyle,
+    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
+    GuiColors, MenuSettings, NavigationStyle,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
@@ -193,6 +193,8 @@ pub(crate) enum Effect {
     Gizmo(GizmoSettings),
     /// Replace the background colour and opacity of the contextual menus.
     Menu(MenuSettings),
+    /// Replace the ground grid: visibility, cell size, subdivisions, colours.
+    Grid(GridSettings),
     /// Replace the projection of the 3D view.
     Projection(ViewProjection),
     /// Glide the camera onto an axis.
@@ -349,6 +351,34 @@ pub(crate) fn projection_command(mode: ViewProjection) -> String {
     format!("view projection {}", mode.name())
 }
 
+/// The commands that would restore the ground grid, visibility first.
+///
+/// Like [`gizmo_commands`], these are the lines the console prints and the lines
+/// the `Grid` tab sends on `OK`, so the log always contains the exact commands
+/// that reproduce the grid: whether it is drawn, the size of one cell, how many
+/// cells a major line spans, how far it reaches and the two greys it is painted
+/// with. The axis lines are not configurable, so they have no line.
+pub(crate) fn grid_commands(grid: GridSettings) -> [String; 6] {
+    let grid = grid.clamped();
+    let colors = grid.colors;
+    [
+        format!("grid {}", if grid.visible { "show" } else { "hide" }),
+        format!("grid scale {}", grid.scale),
+        format!("grid subdivision {}", grid.subdivision),
+        format!("grid fade {}", grid.fade),
+        format!(
+            "grid color {} {}",
+            GridColorTarget::Minor.name(),
+            format_color(colors.minor)
+        ),
+        format!(
+            "grid color {} {}",
+            GridColorTarget::Major.name(),
+            format_color(colors.major)
+        ),
+    ]
+}
+
 /// Every resource a command effect can replace.
 ///
 /// Bundled into one [`SystemParam`] because a system only has so many parameters
@@ -368,6 +398,8 @@ pub(crate) struct CommandTargets<'w> {
     gizmo: ResMut<'w, GizmoSettings>,
     /// Background colour and opacity of the contextual menus.
     menu: ResMut<'w, MenuSettings>,
+    /// Ground grid: visibility, cell size, subdivisions and colours.
+    grid: ResMut<'w, GridSettings>,
     /// Projection of the 3D view.
     projection: ResMut<'w, ViewProjection>,
     /// Where the console sits and how thick it is.
@@ -410,6 +442,7 @@ pub(crate) fn dispatch_commands(
             navigation: *targets.navigation,
             gizmo: *targets.gizmo,
             menu: *targets.menu,
+            grid: *targets.grid,
             projection: *targets.projection,
             config_path: targets.store.path(),
             registry: &registry,
@@ -424,6 +457,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Navigation(next) => *targets.navigation = next,
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
+                Effect::Grid(next) => *targets.grid = next.clamped(),
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
                     aligns.write(AlignCamera(axis));
@@ -443,6 +477,7 @@ pub(crate) fn dispatch_commands(
                     *targets.navigation,
                     *targets.gizmo,
                     *targets.menu,
+                    *targets.grid,
                 ),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::FocusConsole => panel.request_focus(),
@@ -541,6 +576,7 @@ mod tests {
             navigation: NavigationStyle::default(),
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
+            grid: GridSettings::default(),
             projection: ViewProjection::default(),
             config_path: None,
             registry,
@@ -801,6 +837,63 @@ mod tests {
             effects.as_slice(),
             [Effect::Gizmo(settings)] if settings.size() == 120.0
         ));
+    }
+
+    #[test]
+    fn grid_commands_reproduce_the_current_settings() {
+        assert_eq!(
+            grid_commands(GridSettings::default()),
+            [
+                "grid show",
+                "grid scale 1",
+                "grid subdivision 10",
+                "grid fade 200",
+                "grid color minor #646464",
+                "grid color major #5A5A5A",
+            ]
+        );
+
+        // The axis lines are fixed red/green: no command can recolour them.
+        for line in grid_commands(GridSettings::default()) {
+            assert!(
+                !line.contains("axis"),
+                "`{line}` offers an axis colour, which must stay fixed"
+            );
+        }
+
+        // A hidden grid is echoed as `grid hide`, and out-of-range numbers are
+        // clamped, like `font` and `gizmo` do.
+        let hidden = GridSettings {
+            visible: false,
+            scale: 0.0,
+            subdivision: 1000,
+            fade: 0.0,
+            ..GridSettings::default()
+        };
+        let lines = grid_commands(hidden);
+        assert_eq!(lines[0], "grid hide");
+        assert_eq!(lines[1], "grid scale 0.001");
+        assert_eq!(lines[2], "grid subdivision 100");
+        assert_eq!(lines[3], "grid fade 5");
+
+        // ... and running every line again applies the same grid.
+        let registry = CommandRegistry::default();
+        for line in grid_commands(GridSettings {
+            visible: true,
+            scale: 2.5,
+            subdivision: 4,
+            fade: 60.0,
+            colors: crate::app::settings::GridColors {
+                minor: bevy_egui::egui::Color32::from_rgb(1, 2, 3),
+                ..crate::app::settings::GridColors::default()
+            },
+        }) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Grid(_)]),
+                "`{line}` did not set the grid"
+            );
+        }
     }
 
     #[test]

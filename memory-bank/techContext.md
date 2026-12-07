@@ -150,6 +150,15 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - Bevy 0.20 shaders ship as WESL (`.wesl`). Plain `.wgsl` still loads through the asset server, but
   the `#{MATERIAL_BIND_GROUP}` substitution only happens for WESL, so custom materials must bind
   `@group(3)` (`bevy::pbr::MATERIAL_BIND_GROUP_INDEX`) explicitly.
+- `AlphaMode` lives in `bevy_material`: `bevy::material::AlphaMode` is the public path, while
+  `bevy::pbr::AlphaMode` is a *private* re-export (an `use` of it fails with "enum is private").
+- `Projection` implements neither `PartialEq` nor `CameraProjection`: to obtain its matrix, `match` on
+  `Projection::{Perspective, Orthographic, Custom}` and call
+  `CameraProjection::{update, get_clip_from_view}` on a clone. `Projection::update` **panics** on a
+  0×0 viewport (a minimized window), so guard the size first.
+- A material fragment shader may write `@builtin(frag_depth)` (the grid does, to sit at the plane's real
+  depth); with `AlphaMode::Blend` Bevy disables depth *writes* and keeps the depth *test*, which is what
+  a transparent full-screen effect wants. Remember `NoFrustumCulling` for clip-space geometry.
 - `ClearColor` does not implement `PartialEq`; compare its `.0` (`Color`) in tests.
 - Running the built exe directly does **not** find `res/` (the asset root is the exe directory);
   set `BEVY_ASSET_ROOT` (or start it through `cargo run`, which sets `CARGO_MANIFEST_DIR`).

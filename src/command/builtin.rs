@@ -9,8 +9,9 @@ use super::registry::{CommandContext, CommandOutcome, CommandSpec};
 use super::{CommandError, Effect};
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GizmoCorner,
-    GizmoSettings, GradientDirection, GuiColors, MenuSettings, NavigationStyle, clamp_font_size,
-    clamp_gizmo_size, clamp_menu_opacity,
+    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, MenuSettings,
+    NavigationStyle, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
+    clamp_grid_subdivision, clamp_menu_opacity,
 };
 use crate::i18n::Language;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -43,6 +44,10 @@ const VIEW_USAGE: &str = "view [reset | navigation [blender|autocad|maya|viewer]
 /// Usage line of the `gizmo` command.
 const GIZMO_USAGE: &str = "gizmo [corner <top-right|top-left|bottom-right|bottom-left> | \
                            size <points>]";
+
+/// Usage line of the `grid` command.
+const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <cells> | \
+                          fade <units> | color <minor|major> <#rrggbb> | reset]";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -113,6 +118,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: GIZMO_USAGE,
             summary: "Print or change where the orientation gizmo sits and how big it is.",
             run: gizmo,
+        },
+        CommandSpec {
+            name: "grid",
+            usage: GRID_USAGE,
+            summary: "Print or change the ground grid: visibility, cell size, subdivisions, colours.",
+            run: grid,
         },
         CommandSpec {
             name: "settings",
@@ -672,6 +683,112 @@ fn parse_gizmo_size(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// `grid [show|hide|toggle | scale <units> | subdivision <cells> |
+/// color <target> <#rrggbb> | reset]`: prints or changes the ground grid.
+///
+/// The cell size and the subdivision count describe the ground plane of the
+/// model, so they are project state; the colours are the part stored per user in
+/// `settings.toml`. The command itself is the only way both are changed, and it
+/// prints the lines that reproduce whatever it just applied.
+fn grid(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_grid(context.grid));
+    };
+    let rest = &args[1..];
+    let mut settings = context.grid.clamped();
+
+    match subcommand {
+        "show" | "hide" | "toggle" => {
+            no_more_args(rest, GRID_USAGE)?;
+            settings.visible = match subcommand {
+                "show" => true,
+                "hide" => false,
+                _ => !settings.visible,
+            };
+        }
+        "scale" => {
+            let [units] = rest else {
+                return Err(usage(GRID_USAGE));
+            };
+            settings.scale = parse_grid_scale(units)?;
+        }
+        "subdivision" => {
+            let [cells] = rest else {
+                return Err(usage(GRID_USAGE));
+            };
+            settings.subdivision = parse_grid_subdivision(cells)?;
+        }
+        "fade" => {
+            let [units] = rest else {
+                return Err(usage(GRID_USAGE));
+            };
+            settings.fade = parse_grid_fade(units)?;
+        }
+        "color" => {
+            let [name, color] = rest else {
+                return Err(usage(GRID_USAGE));
+            };
+            let target =
+                GridColorTarget::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: GridColorTarget::EXPECTED_NAMES,
+                })?;
+            settings.colors.set(target, parse_color(color)?);
+        }
+        "reset" => {
+            no_more_args(rest, GRID_USAGE)?;
+            settings = GridSettings::default();
+        }
+        _ => return Err(usage(GRID_USAGE)),
+    }
+
+    Ok(describe_grid(settings).effect(Effect::Grid(settings)))
+}
+
+/// Prints `settings` as the commands that would set the grid again.
+fn describe_grid(settings: GridSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::grid_commands(settings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses a minor cell size in world units, clamped into the allowed range.
+fn parse_grid_scale(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a cell size in units",
+    };
+    match text.parse::<f32>() {
+        Ok(units) if units.is_finite() => Ok(clamp_grid_scale(units)),
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses a subdivision count, clamped into the allowed range.
+fn parse_grid_subdivision(text: &str) -> Result<u32, CommandError> {
+    match text.parse::<u32>() {
+        Ok(cells) => Ok(clamp_grid_subdivision(cells)),
+        Err(_) => Err(CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "a number of cells",
+        }),
+    }
+}
+
+/// Parses a fading distance in world units, clamped into the allowed range.
+fn parse_grid_fade(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a fading distance in units",
+    };
+    match text.parse::<f32>() {
+        Ok(units) if units.is_finite() => Ok(clamp_grid_fade(units)),
+        _ => Err(invalid()),
+    }
+}
+
 /// `quit`: closes the application.
 fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, "quit")?;
@@ -707,7 +824,9 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
-        GIZMO_SIZE_MIN, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
+        GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_DEFAULT, GRID_SCALE_MAX,
+        GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
+        MENU_OPACITY_MIN,
     };
     use crate::command::registry::CommandRegistry;
     use bevy_egui::egui::Color32;
@@ -715,6 +834,23 @@ mod tests {
     /// Runs the command `name` with `args` against the default app state.
     fn run(name: &str, args: &[&str]) -> Result<CommandOutcome, CommandError> {
         run_with_settings(name, args, None)
+    }
+
+    /// Snapshot of the default app state, borrowing `registry`.
+    fn context_of(registry: &CommandRegistry) -> CommandContext<'_> {
+        CommandContext {
+            colors: GuiColors::default(),
+            console: ConsoleLayout::default(),
+            fonts: FontSettings::default(),
+            language: Language::default(),
+            navigation: NavigationStyle::default(),
+            gizmo: GizmoSettings::default(),
+            menu: MenuSettings::default(),
+            grid: GridSettings::default(),
+            projection: ViewProjection::default(),
+            config_path: None,
+            registry,
+        }
     }
 
     /// Runs the command `name` against a snapshot that also knows the settings file.
@@ -725,16 +861,8 @@ mod tests {
     ) -> Result<CommandOutcome, CommandError> {
         let registry = CommandRegistry::default();
         let context = CommandContext {
-            colors: GuiColors::default(),
-            console: ConsoleLayout::default(),
-            fonts: FontSettings::default(),
-            language: Language::default(),
-            navigation: NavigationStyle::default(),
-            gizmo: GizmoSettings::default(),
-            menu: MenuSettings::default(),
-            projection: ViewProjection::default(),
             config_path,
-            registry: &registry,
+            ..context_of(&registry)
         };
         let spec = registry.find(name).expect("command is registered");
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -789,21 +917,18 @@ mod tests {
         }
     }
 
+    /// The grid settings an outcome applies.
+    fn grid_of(outcome: CommandOutcome) -> GridSettings {
+        match outcome.effects[0] {
+            Effect::Grid(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
-        let context = CommandContext {
-            colors: GuiColors::default(),
-            console: ConsoleLayout::default(),
-            fonts: FontSettings::default(),
-            language: Language::default(),
-            navigation: NavigationStyle::default(),
-            gizmo: GizmoSettings::default(),
-            menu: MenuSettings::default(),
-            projection: ViewProjection::default(),
-            config_path: None,
-            registry: &registry,
-        };
+        let context = context_of(&registry);
         let outcome = help(&context, &[]).unwrap();
 
         assert_eq!(outcome.effects, [Effect::OpenHelpDialog]);
@@ -1338,6 +1463,185 @@ mod tests {
         // An unknown corner names the corners that are accepted.
         let error = run("gizmo", &["corner", "middle"]).unwrap_err();
         assert!(error.to_string().contains("top-right"), "{error}");
+    }
+
+    #[test]
+    fn grid_prints_its_current_settings() {
+        let outcome = run("grid", &[]).unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "grid show",
+                "grid scale 1",
+                "grid subdivision 10",
+                "grid fade 200",
+                "grid color minor #646464",
+                "grid color major #5A5A5A",
+            ]
+        );
+        assert!(outcome.effects.is_empty(), "printing must change nothing");
+    }
+
+    #[test]
+    fn grid_shows_hides_and_toggles_itself() {
+        assert!(!grid_of(run("grid", &["hide"]).unwrap()).visible);
+        assert!(grid_of(run("grid", &["show"]).unwrap()).visible);
+        // The default grid is visible, so a toggle hides it.
+        assert!(!grid_of(run("grid", &["toggle"]).unwrap()).visible);
+
+        // A change prints the state it applied, so the log is the truth.
+        let hidden = run("grid", &["hide"]).unwrap();
+        assert_eq!(hidden.lines[0], "grid hide");
+    }
+
+    #[test]
+    fn grid_sets_the_cell_size_and_the_subdivisions() {
+        let scaled = run("grid", &["scale", "2.5"]).unwrap();
+        assert_eq!(scaled.lines[1], "grid scale 2.5");
+        assert_eq!(grid_of(scaled).scale(), 2.5);
+
+        // Out-of-range numbers are pulled into the allowed range.
+        assert_eq!(
+            grid_of(run("grid", &["scale", "0"]).unwrap()).scale(),
+            GRID_SCALE_MIN
+        );
+        assert_eq!(
+            grid_of(run("grid", &["scale", "9999"]).unwrap()).scale(),
+            GRID_SCALE_MAX
+        );
+        assert_eq!(
+            grid_of(run("grid", &["subdivision", "0"]).unwrap()).subdivision(),
+            GRID_SUBDIVISION_MIN
+        );
+        assert_eq!(
+            grid_of(run("grid", &["subdivision", "1000"]).unwrap()).subdivision(),
+            GRID_SUBDIVISION_MAX
+        );
+        // Changing one number leaves the others alone.
+        let subdivisions = grid_of(run("grid", &["subdivision", "4"]).unwrap());
+        assert_eq!(subdivisions.subdivision(), 4);
+        assert_eq!(subdivisions.scale(), GRID_SCALE_DEFAULT);
+    }
+
+    #[test]
+    fn grid_sets_the_fading_distance() {
+        let faded = run("grid", &["fade", "80"]).unwrap();
+        assert_eq!(faded.lines[3], "grid fade 80");
+        assert_eq!(grid_of(faded).fade(), 80.0);
+
+        // Out-of-range distances are pulled into the allowed range, and the other
+        // numbers are untouched.
+        let too_small = grid_of(run("grid", &["fade", "0"]).unwrap());
+        assert_eq!(too_small.fade(), GRID_FADE_MIN);
+        assert_eq!(too_small.scale(), GRID_SCALE_DEFAULT);
+        assert_eq!(
+            grid_of(run("grid", &["fade", "100000"]).unwrap()).fade(),
+            GRID_FADE_MAX
+        );
+    }
+
+    #[test]
+    fn grid_sets_each_colour_by_name() {
+        for target in GridColorTarget::ALL {
+            let outcome = run("grid", &["color", target.name(), "#102030"]).unwrap();
+            let applied = grid_of(outcome);
+            assert_eq!(
+                applied.colors.get(target),
+                Color32::from_rgb(0x10, 0x20, 0x30),
+                "{target:?}"
+            );
+            // The other grey is untouched.
+            for other in GridColorTarget::ALL {
+                if other != target {
+                    assert_eq!(
+                        applied.colors.get(other),
+                        GridColors::default().get(other),
+                        "{other:?} moved with {target:?}"
+                    );
+                }
+            }
+        }
+
+        // The colour names are case-insensitive on the command line.
+        let upper = grid_of(run("grid", &["color", "MINOR", "ff0000"]).unwrap());
+        assert_eq!(upper.colors.minor, Color32::from_rgb(0xFF, 0x00, 0x00));
+    }
+
+    #[test]
+    fn grid_refuses_to_recolour_the_axis_lines() {
+        // The red `X` and green `Y` axes are the orientation cue: the command has
+        // no target for them, in any spelling.
+        for name in ["axis-x", "axis-y", "x", "y", "axis", "axes"] {
+            let error = run("grid", &["color", name, "#00FF00"]).unwrap_err();
+            assert!(
+                error.to_string().contains("minor or major"),
+                "`{name}` was not rejected as an axis colour: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn grid_reset_puts_every_field_back() {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            grid: GridSettings {
+                visible: false,
+                scale: 4.0,
+                subdivision: 3,
+                fade: 30.0,
+                colors: GridColors {
+                    minor: Color32::from_rgb(1, 2, 3),
+                    ..GridColors::default()
+                },
+            },
+            ..context_of(&registry)
+        };
+        let outcome = grid(&context, &["reset".to_owned()]).unwrap();
+
+        let applied = grid_of(outcome);
+        assert_eq!(applied, GridSettings::default());
+        assert_eq!(applied.colors.minor, GridColors::default().minor);
+    }
+
+    #[test]
+    fn grid_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["scale"],
+            vec!["scale", "big"],
+            vec!["scale", "nan"],
+            vec!["scale", "2", "extra"],
+            vec!["subdivision"],
+            vec!["subdivision", "-2"],
+            vec!["subdivision", "2.5"],
+            vec!["fade"],
+            vec!["fade", "far"],
+            vec!["fade", "nan"],
+            vec!["fade", "80", "extra"],
+            vec!["color"],
+            vec!["color", "minor"],
+            vec!["color", "outline", "#102030"],
+            vec!["color", "minor", "not-a-colour"],
+            vec!["show", "now"],
+            vec!["reset", "now"],
+        ] {
+            assert!(run("grid", &args).is_err(), "accepted {args:?}");
+        }
+
+        // An unknown colour names the ones that are accepted...
+        let error = run("grid", &["color", "outline", "#102030"]).unwrap_err();
+        assert!(error.to_string().contains("minor or major"), "{error}");
+        // ... and a bad number says what it expected.
+        let error = run("grid", &["scale", "big"]).unwrap_err();
+        assert!(
+            error.to_string().contains("a cell size in units"),
+            "{error}"
+        );
+        let error = run("grid", &["fade", "far"]).unwrap_err();
+        assert!(
+            error.to_string().contains("a fading distance in units"),
+            "{error}"
+        );
     }
 
     /// The contextual menu appearance an outcome applies.

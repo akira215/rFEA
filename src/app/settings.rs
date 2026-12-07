@@ -31,12 +31,19 @@
 //! egui overlay draws itself from it and the `Gizmo` tab edits it, so the corner
 //! and size have a single owner.
 //!
-//! The structs are serialized as the `[colors]`, `[console]`, `[fonts]`, `[menu]`
-//! and `[gizmo]` tables of the per-user `settings.toml`, and [`NavigationStyle`] as
-//! its top-level `navigation` key (see [`super::persist`]), so a new field on any of
-//! them is persisted automatically. A brand-new settings struct only has to be
-//! reachable from [`super::persist::SettingsFile`] and appear in that module's
-//! round-trip test.
+//! [`GridSettings`] owns the ground grid: visibility, cell size, subdivision count
+//! and the two greys its lines are drawn with. Only [`GridSettings::colors`] is a
+//! user setting - the rest describes the model's ground plane, so it belongs to the
+//! project and is kept in the session until `io/` saves it with the project file.
+//! The axis lines are not part of it at all: the `X` axis is always red and the
+//! `Y` axis always green, because that pair is the orientation cue.
+//!
+//! The structs are serialized as the `[colors]`, `[console]`, `[fonts]`, `[menu]`,
+//! `[gizmo]` and `[grid]` tables of the per-user `settings.toml`, and
+//! [`NavigationStyle`] as its top-level `navigation` key (see [`super::persist`]),
+//! so a new field on any of them is persisted automatically. A brand-new settings
+//! struct only has to be reachable from [`super::persist::SettingsFile`] and appear
+//! in that module's round-trip test. `[grid]` holds the colours only, on purpose.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
@@ -697,6 +704,273 @@ pub(crate) fn clamp_gizmo_size(size: f32) -> f32 {
     }
 }
 
+/// Smallest cell size the ground grid can be set to, in world units.
+pub(crate) const GRID_SCALE_MIN: f32 = 0.001;
+
+/// Largest cell size the ground grid can be set to, in world units.
+pub(crate) const GRID_SCALE_MAX: f32 = 1000.0;
+
+/// Cell size the ground grid starts with: one model unit.
+pub(crate) const GRID_SCALE_DEFAULT: f32 = 1.0;
+
+/// Fewest subdivisions the ground grid can be set to: a single-level grid.
+pub(crate) const GRID_SUBDIVISION_MIN: u32 = 1;
+
+/// Most subdivisions the ground grid can be set to.
+pub(crate) const GRID_SUBDIVISION_MAX: u32 = 100;
+
+/// Subdivisions the ground grid starts with: a major line every ten cells.
+pub(crate) const GRID_SUBDIVISION_DEFAULT: u32 = 10;
+
+/// Shortest fading distance the ground grid can be set to, in world units.
+pub(crate) const GRID_FADE_MIN: f32 = 5.0;
+
+/// Longest fading distance the ground grid can be set to, in world units.
+pub(crate) const GRID_FADE_MAX: f32 = 5000.0;
+
+/// Fading distance the ground grid starts with, in world units.
+///
+/// The grid is fully gone this far along the view and starts to fade at half of
+/// it, so a default scene keeps a readable ground plane out to the horizon.
+pub(crate) const GRID_FADE_DEFAULT: f32 = 200.0;
+
+/// Default colour of the thin, one-per-cell grid lines: RGB(100, 100, 100).
+const DEFAULT_GRID_MINOR: Color32 = Color32::from_rgb(100, 100, 100);
+
+/// Default colour of the major lines, drawn every subdivision: RGB(90, 90, 90).
+const DEFAULT_GRID_MAJOR: Color32 = Color32::from_rgb(90, 90, 90);
+
+/// One of the two greys the ground grid lines are drawn with.
+///
+/// The axis lines are deliberately *not* here: the `X` axis is always red and the
+/// `Y` axis always green, at every time and in every language, because that pair is
+/// what tells the user which way the ground plane runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GridColorTarget {
+    /// Thin lines, one every cell.
+    Minor,
+    /// Lines every [`GridSettings::subdivision`] cells.
+    Major,
+}
+
+impl GridColorTarget {
+    /// Every colour, in the order `grid` prints them.
+    pub(crate) const ALL: [Self; 2] = [Self::Minor, Self::Major];
+
+    /// The accepted names, as an `invalid value` error lists them.
+    ///
+    /// `CommandError::InvalidValue` holds a `&'static str`, so the list is a
+    /// constant; a unit test rebuilds it from [`Self::ALL`] so it cannot drift.
+    pub(crate) const EXPECTED_NAMES: &str = "minor or major";
+
+    /// Name used on the command line, e.g. `major`.
+    ///
+    /// The same spelling is the key `settings.toml` stores the colour under.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Minor => "minor",
+            Self::Major => "major",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|target| target.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// The two greys the ground grid lines are drawn with.
+///
+/// This is the only part of [`GridSettings`] that is a user setting: it lives in
+/// the `[grid]` table of `settings.toml`. The lines are drawn with a fixed
+/// opacity per level (see `viewport::grid`), so the colours themselves are stored
+/// opaque like every other colour the commands print. The `X` and `Y` axis lines
+/// are not configurable - they stay red and green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct GridColors {
+    /// Thin lines, one every cell.
+    #[serde(with = "hex_color")]
+    pub(crate) minor: Color32,
+    /// Lines every [`GridSettings::subdivision`] cells.
+    #[serde(with = "hex_color")]
+    pub(crate) major: Color32,
+}
+
+impl GridColors {
+    /// The colour selected by `target`.
+    pub(crate) fn get(self, target: GridColorTarget) -> Color32 {
+        match target {
+            GridColorTarget::Minor => self.minor,
+            GridColorTarget::Major => self.major,
+        }
+    }
+
+    /// Replaces the colour selected by `target`.
+    pub(crate) fn set(&mut self, target: GridColorTarget, color: Color32) {
+        match target {
+            GridColorTarget::Minor => self.minor = color,
+            GridColorTarget::Major => self.major = color,
+        }
+    }
+}
+
+impl Default for GridColors {
+    /// Two grey levels, so the grid structure reads without competing with the
+    /// scene.
+    fn default() -> Self {
+        Self {
+            minor: DEFAULT_GRID_MINOR,
+            major: DEFAULT_GRID_MAJOR,
+        }
+    }
+}
+
+/// The parts of the ground grid that are user settings.
+///
+/// Stored in the `[grid]` table of `settings.toml`: the fading distance and the two
+/// greys of the lines, flattened so the table stays hand-editable
+/// (`fade`, `minor`, `major`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct GridLook {
+    /// Distance along the view at which the grid has completely faded, in world
+    /// units, inside [`GRID_FADE_MIN`]..=[`GRID_FADE_MAX`].
+    pub(crate) fade: f32,
+    /// The two greys of the lines.
+    #[serde(flatten)]
+    pub(crate) colors: GridColors,
+}
+
+impl GridLook {
+    /// The fading distance floored and capped into the allowed range.
+    pub(crate) fn fade(self) -> f32 {
+        clamp_grid_fade(self.fade)
+    }
+}
+
+impl Default for GridLook {
+    /// The default greys and fading distance of a fresh install.
+    fn default() -> Self {
+        Self {
+            fade: GRID_FADE_DEFAULT,
+            colors: GridColors::default(),
+        }
+    }
+}
+
+/// What the ground grid looks like and how it is laid out.
+///
+/// [`Self::colors`] and [`Self::fade`] are user settings (the `[grid]` table of
+/// `settings.toml`). The visibility, the cell size and the subdivision count
+/// describe the ground plane of the *model*, so they belong to the project: they
+/// live in the session and will be written by `io/` with the project file instead
+/// of being stored per user.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct GridSettings {
+    /// Whether the grid is drawn at all.
+    pub(crate) visible: bool,
+    /// Size of one minor cell in world units, inside
+    /// [`GRID_SCALE_MIN`]..=[`GRID_SCALE_MAX`].
+    pub(crate) scale: f32,
+    /// Number of minor cells between two major lines, inside
+    /// [`GRID_SUBDIVISION_MIN`]..=[`GRID_SUBDIVISION_MAX`].
+    pub(crate) subdivision: u32,
+    /// Distance along the view at which the grid has completely faded, in world
+    /// units, inside [`GRID_FADE_MIN`]..=[`GRID_FADE_MAX`].
+    pub(crate) fade: f32,
+    /// Colours of the minor and the major lines.
+    pub(crate) colors: GridColors,
+}
+
+impl GridSettings {
+    /// Every number pulled back into its allowed range.
+    ///
+    /// A hand-edited file can hold a cell size of `0.0` or `nan`, so the values
+    /// are clamped whenever they are read, set or applied; the shader divides by
+    /// the cell size, which must never be zero.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            visible: self.visible,
+            scale: clamp_grid_scale(self.scale),
+            subdivision: clamp_grid_subdivision(self.subdivision),
+            fade: clamp_grid_fade(self.fade),
+            colors: self.colors,
+        }
+    }
+
+    /// Size of one minor cell in world units, inside the allowed range.
+    pub(crate) fn scale(self) -> f32 {
+        self.clamped().scale
+    }
+
+    /// Number of minor cells between two major lines, inside the allowed range.
+    pub(crate) fn subdivision(self) -> u32 {
+        self.clamped().subdivision
+    }
+
+    /// Distance along the view at which the grid has completely faded, in world
+    /// units, inside the allowed range.
+    pub(crate) fn fade(self) -> f32 {
+        self.clamped().fade
+    }
+
+    /// The user-settable part of this grid: the fading distance and the greys.
+    pub(crate) fn look(self) -> GridLook {
+        GridLook {
+            fade: self.fade(),
+            colors: self.colors,
+        }
+    }
+}
+
+impl Default for GridSettings {
+    /// A visible grid with one-unit cells, a major line every ten cells, the
+    /// default fading distance and the default colours.
+    fn default() -> Self {
+        Self {
+            visible: true,
+            scale: GRID_SCALE_DEFAULT,
+            subdivision: GRID_SUBDIVISION_DEFAULT,
+            fade: GRID_FADE_DEFAULT,
+            colors: GridColors::default(),
+        }
+    }
+}
+
+/// `scale` floored and capped into [`GRID_SCALE_MIN`]..=[`GRID_SCALE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`GRID_SCALE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_grid_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(GRID_SCALE_MIN, GRID_SCALE_MAX)
+    } else {
+        GRID_SCALE_DEFAULT
+    }
+}
+
+/// `subdivision` floored and capped into
+/// [`GRID_SUBDIVISION_MIN`]..=[`GRID_SUBDIVISION_MAX`].
+pub(crate) fn clamp_grid_subdivision(subdivision: u32) -> u32 {
+    subdivision.clamp(GRID_SUBDIVISION_MIN, GRID_SUBDIVISION_MAX)
+}
+
+/// `fade` floored and capped into [`GRID_FADE_MIN`]..=[`GRID_FADE_MAX`].
+///
+/// A non-finite value falls back to [`GRID_FADE_DEFAULT`], like the other grid
+/// numbers.
+pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
+    if fade.is_finite() {
+        fade.clamp(GRID_FADE_MIN, GRID_FADE_MAX)
+    } else {
+        GRID_FADE_DEFAULT
+    }
+}
+
 /// Converts an 8-bit sRGB color into a Bevy [`Color`].
 pub(crate) fn to_color(color: Color32) -> Color {
     Color::srgba_u8(color.r(), color.g(), color.b(), color.a())
@@ -1231,6 +1505,126 @@ mod tests {
             size: 10_000.0,
         };
         assert_eq!(cornered.clamped().corner, GizmoCorner::BottomLeft);
+    }
+
+    #[test]
+    fn grid_color_targets_round_trip_and_are_unique() {
+        for target in GridColorTarget::ALL {
+            assert_eq!(GridColorTarget::from_name(target.name()), Some(target));
+        }
+        assert_eq!(
+            GridColorTarget::from_name("MAJOR"),
+            Some(GridColorTarget::Major)
+        );
+        assert_eq!(GridColorTarget::from_name("majorx"), None);
+        assert_eq!(GridColorTarget::from_name(""), None);
+
+        // The axis lines are fixed red/green, so they are not colour targets.
+        assert_eq!(GridColorTarget::from_name("axis-x"), None);
+        assert_eq!(GridColorTarget::from_name("x"), None);
+
+        // One name per colour, so `grid color <name>` can never be ambiguous.
+        for target in GridColorTarget::ALL {
+            let duplicates = GridColorTarget::ALL
+                .iter()
+                .filter(|other| other.name() == target.name())
+                .count();
+            assert_eq!(duplicates, 1, "name {:?} is not unique", target);
+        }
+
+        // The error text lists exactly the names, in the same order.
+        let names = GridColorTarget::ALL.map(GridColorTarget::name);
+        let (last, first) = names.split_last().expect("there is at least one colour");
+        assert_eq!(
+            GridColorTarget::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+    }
+
+    #[test]
+    fn grid_colors_start_with_two_distinct_greys() {
+        let colors = GridColors::default();
+        // The two grey levels are told apart, so the structure reads.
+        assert_eq!(colors.minor, Color32::from_rgb(100, 100, 100));
+        assert_eq!(colors.major, Color32::from_rgb(90, 90, 90));
+        assert_ne!(colors.minor, colors.major);
+        for target in GridColorTarget::ALL {
+            let color = colors.get(target);
+            let duplicates = GridColorTarget::ALL
+                .iter()
+                .filter(|other| colors.get(**other) == color)
+                .count();
+            assert_eq!(duplicates, 1, "{target:?} shares its colour with another");
+        }
+
+        // Reading and writing go through the same two names.
+        let mut edited = colors;
+        for target in GridColorTarget::ALL {
+            edited.set(target, Color32::from_rgb(1, 2, 3));
+            assert_eq!(edited.get(target), Color32::from_rgb(1, 2, 3));
+        }
+    }
+
+    #[test]
+    fn grid_settings_default_to_one_unit_and_ten_subdivisions() {
+        let default = GridSettings::default();
+        assert!(default.visible);
+        assert_eq!(default.scale(), GRID_SCALE_DEFAULT);
+        assert_eq!(default.scale(), 1.0, "one cell is one model unit");
+        assert_eq!(default.subdivision(), GRID_SUBDIVISION_DEFAULT);
+        assert_eq!(default.subdivision(), 10);
+        assert_eq!(default.fade(), GRID_FADE_DEFAULT);
+        assert_eq!(default.fade(), 200.0);
+        assert_eq!(default.colors, GridColors::default());
+        // The user settings round-trip through `GridLook`.
+        assert_eq!(
+            default.look(),
+            GridLook {
+                fade: GRID_FADE_DEFAULT,
+                colors: GridColors::default()
+            }
+        );
+
+        // Out-of-range numbers are pulled back into their range, field by field.
+        let tiny = GridSettings {
+            scale: 0.0,
+            subdivision: 0,
+            fade: 0.0,
+            ..default
+        };
+        assert_eq!(tiny.scale(), GRID_SCALE_MIN);
+        assert_eq!(tiny.subdivision(), GRID_SUBDIVISION_MIN);
+        assert_eq!(tiny.fade(), GRID_FADE_MIN);
+
+        let huge = GridSettings {
+            scale: 1.0e9,
+            subdivision: 10_000,
+            fade: 1.0e9,
+            ..default
+        };
+        assert_eq!(huge.scale(), GRID_SCALE_MAX);
+        assert_eq!(huge.subdivision(), GRID_SUBDIVISION_MAX);
+        assert_eq!(huge.fade(), GRID_FADE_MAX);
+
+        // A non-finite cell size or fading distance falls back to the defaults;
+        // the colours and the visibility survive the clamp.
+        let broken = GridSettings {
+            visible: false,
+            scale: f32::NAN,
+            subdivision: 4,
+            fade: f32::NAN,
+            colors: GridColors {
+                minor: Color32::from_rgb(9, 9, 9),
+                ..GridColors::default()
+            },
+        };
+        assert_eq!(broken.clamped().scale, GRID_SCALE_DEFAULT);
+        assert_eq!(broken.clamped().subdivision, 4);
+        assert_eq!(broken.clamped().fade, GRID_FADE_DEFAULT);
+        assert_eq!(broken.clamped().colors.minor, Color32::from_rgb(9, 9, 9));
+        assert!(!broken.clamped().visible);
+        assert_eq!(clamp_grid_scale(f32::INFINITY), GRID_SCALE_DEFAULT);
+        assert_eq!(clamp_grid_fade(f32::INFINITY), GRID_FADE_DEFAULT);
     }
 
     #[test]

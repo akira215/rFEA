@@ -327,6 +327,23 @@ impl OrbitCamera {
         transform.look_at(self.focus, self.up());
     }
 
+    /// World position of the camera.
+    pub(crate) fn position(&self) -> Vec3 {
+        self.focus + self.offset()
+    }
+
+    /// The world-to-view matrix of this pose.
+    ///
+    /// Derived from the very same `look_at` call [`Self::write_transform`] makes,
+    /// so a screen-space effect (the ground grid) can build its rays from the pose
+    /// without waiting for the transform to be propagated - the layout it shades
+    /// then matches the frame being rendered, not the previous one.
+    pub(crate) fn view_from_world(&self) -> Mat4 {
+        let mut transform = Transform::default();
+        self.write_transform(&mut transform);
+        transform.to_matrix().inverse()
+    }
+
     /// Writes the chosen `mode` into the camera projection, keeping the framing.
     ///
     /// The parallel projection is sized to the world height the perspective one
@@ -740,6 +757,42 @@ mod tests {
             assert!((transform.up().as_vec3() - up).length() < 1e-4, "{axis:?}");
             assert!(
                 (transform.forward().as_vec3() - forward).length() < 1e-4,
+                "{axis:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn view_from_world_matches_the_written_transform() {
+        // The grid builds its rays from `view_from_world`; the renderer uses the
+        // transform. They must describe the same camera, poles included.
+        for axis in [
+            None,
+            Some(ViewAxis::NegY),
+            Some(ViewAxis::PosZ),
+            Some(ViewAxis::NegZ),
+        ] {
+            let mut orbit = OrbitCamera::new(Vec3::new(1.0, -2.0, 0.5), 7.0, 0.9, 0.4);
+            if let Some(axis) = axis {
+                orbit = orbit.with_view_axis(axis);
+            }
+
+            let mut transform = Transform::default();
+            orbit.write_transform(&mut transform);
+            let product = orbit.view_from_world() * transform.to_matrix();
+
+            for (value, identity) in product
+                .to_cols_array()
+                .iter()
+                .zip(Mat4::IDENTITY.to_cols_array())
+            {
+                assert!(
+                    (value - identity).abs() < 1e-5,
+                    "{axis:?}: view_from_world is not the inverse of the transform"
+                );
+            }
+            assert!(
+                (orbit.position() - transform.translation).length() < 1e-4,
                 "{axis:?}"
             );
         }
