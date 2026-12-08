@@ -12,7 +12,8 @@ renaming, moving or deleting a file updates this block in the same change.
 ```
 src/main.rs                thin entrypoint: build App, compose AppShellPlugin, dev-linking guard
 src/bin/gen_app_icons.rs   dev tool: res/icons/app/png/*.png -> rfea.ico / rfea.icns
-src/app/mod.rs             AppShellPlugin: window, WinitSettings, ASSET_ROOT, plugin composition
+src/app/mod.rs             AppShellPlugin: window (present mode + frame latency), WinitSettings +
+                           keep_awake_while_the_pointer_is_down, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers);
                            UnitSettings = project display units (session-only, not persisted)
@@ -25,11 +26,11 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
-src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture
+src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
 src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
-                           drag_handle_id, drag_title)
+                           drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset)
@@ -95,7 +96,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
   (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus
   `bevy_egui::input::EguiWantsInput::wants_pointer_input()` (covers the resize band, which
-  straddles the panel edge). New panels must publish their rect the same way.
+  straddles the panel edge). New panels must publish their rect the same way; the modals do it
+  through `capture_modal_pointer` (`src/ui/mod.rs`), which captures while any dialog is open, so
+  the camera also ignores the frame a dialog appears.
 - **Domain model is the single source of truth**: the model lives in one resource; the render scene is
   *derived* from it. Never treat ECS transforms as authoritative geometry - rebuild the derived scene
   on model-change events.
@@ -127,6 +130,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `PartialEq`, so it is written from change ticks only.
 - **Reactive scheduling**: `UpdateMode::reactive_low_power(60s)` for both focus states; any system
   mutating camera, materials, geometry or UI writes `RequestRedraw`. Never redraw while idle.
+  **The one exception is a running gesture**: a held mouse button (`ButtonInput::any_pressed([Left,
+  Right, Middle])`) or `EguiWantsInput::is_using_pointer()` switches `focused_mode` to
+  `UpdateMode::Continuous` for the duration of the drag and the release restores the low-power mode
+  (`keep_awake_while_the_pointer_is_down`, `src/app/mod.rs`). That is what stops a dragged dialog or
+  camera from being folded behind the pending present; `wants_pointer_input()` must not be used for
+  it (it is false while a button is down off an area). The window itself runs `AutoVsync` with
+  `desired_maximum_frame_latency: Some(1)`: the defaults (`Fifo`, latency 2) queue every frame two to
+  three vsyncs deep, which is the bulk of the lag a dialog shows while being carried.
 - **Thin egui systems**: UI closures only compute layout and emit commands/state flags.
   No solver steps, mesh generation or disk I/O inside a UI closure.
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
@@ -194,8 +205,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `egui::Modal` is anchored `CENTER_CENTER` and cannot be dragged, so the dialog's title row is the
   move handle - it senses only *drags* (so the sliders/pickers below keep their gestures) and sets the
   grab/grabbing cursor. The mechanism is shared by every movable dialog in `src/ui/modal_drag.rs`
-  (`modal_area`, `drag_handle_id`, `drag_title`, `placement`, `follow`), so `ui settings` and the
-  settings file picker behave identically. The drag is **not** an accumulated delta: the handle has a
+  (`modal_area`, `drag_handle_id`, `drag_title`, `placement`, `follow`, `modal_frame`), so `ui settings`
+  and the settings file picker behave identically. Every modal is drawn with `modal_frame(ctx)` - the
+  popup frame (same fill, stroke, rounding, margins) with a shallow `MODAL_SHADOW` instead of egui's
+  default `[6, 10]`/blur-8 halo, because the shadow is re-tessellated around the whole dialog on every
+  pass; the dark backdrop stays, it is what makes a modal read as modal. The drag is **not** an accumulated delta: the handle has a
   *fixed* id per modal, `ctx.is_being_dragged(id)` and `pointer.latest_pos()` are read **before** the
   modal is laid out, and the placement is `pointer - grab` with `grab` = pointer minus dialog centre at
   the press. That is what makes the dialog keep up with the cursor in the same frame; accumulating a

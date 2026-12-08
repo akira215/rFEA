@@ -117,7 +117,31 @@ cargo add <crate>                                  # add deps; never hand-edit v
   24 pt bar) so it grows with the chosen menu size.
 - `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.
 - Legacy event APIs are gone: use `MessageWriter<RequestRedraw>` (`write`), `MessageReader`.
-  `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`.
+  `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`. **A frame is only
+  presented when one is written**: egui's `request_repaint()` reaches the loop as
+  `WinitUserEvent::WakeUp` (`bevy_egui-0.43.1/src/input.rs`), which wakes the app without putting a
+  frame on screen - so `ctx.request_repaint()` is not a repaint.
+- Swapchain latency: `Window::default()` is `PresentMode::Fifo` (a ~3-frame queue) with
+  `desired_maximum_frame_latency: None`, and `bevy_render` substitutes `2`
+  (`DEFAULT_DESIRED_MAXIMUM_FRAME_LATENCY`) - that is 2-3 vsyncs of lag on every frame. `AppShellPlugin`
+  sets `present_mode: PresentMode::AutoVsync` (FifoRelaxed -> Fifo, paced, no tearing) and
+  `desired_maximum_frame_latency: Some(NonZero::<u32>::MIN)` (= 1, no `.unwrap()`); `persist`'s window
+  systems only touch position/resolution/maximized, so those two fields survive a load.
+- `UpdateMode` (bevy_winit): `reactive_low_power(wait)` is `Reactive { react_to_device_events: false, .. }`
+  and `UpdateMode` derives `PartialEq`, so a system may compare and swap it. The runner only updates
+  once the previous redraw was processed (`ran_update_since_last_redraw`), which is the coalescing a
+  drag feels; the shell switches `focused_mode` to `Continuous` while a pointer button is held
+  (`ButtonInput::any_pressed([Left, Right, Middle])` - it takes an explicit list in 0.20) or
+  `EguiWantsInput::is_using_pointer()` is true, and restores the low-power mode on release.
+- `EguiWantsInput`: `wants_pointer_input()` is `is_using_pointer() || (pointer over egui && !any_down)`,
+  so it is **false** while a button is down away from an egui area - use `is_using_pointer()` (a widget
+  is being dragged) for gesture detection, `wants_pointer_input()` for "the camera must ignore the
+  pointer". It is written in `PostUpdate`, so `Update` reads the previous frame's value; the
+  `enable_absorb_bevy_input_system` (which clears Bevy's `ButtonInput` under egui) is **off** by default
+  and stays off, so `ButtonInput<MouseButton>` is still valid inside a dialog.
+- `egui::Modal` defaults: `backdrop_color` is `black_alpha(100)` over the whole viewport and the frame is
+  `Frame::popup` (`popup_shadow` = offset `[6, 10]`, blur 8, alpha 96). `Modal::frame(..)` replaces it, so
+  every dialog is drawn with `ui::modal_drag::modal_frame(ctx)` (shallow shadow, everything else kept).
 - `Msaa`/`Cascades` are auto-inserted required components - do not spawn them by hand.
 - Primitives convert into meshes directly (`impl From<Cuboid> for Mesh`) or via
   `.mesh()` builders; both `Cuboid` and `Sphere` live in `bevy_shape`.

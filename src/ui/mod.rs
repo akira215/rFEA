@@ -64,6 +64,7 @@ impl Plugin for UiPlugin {
                     units_dialog,
                     help_dialog,
                     settings_file_dialog,
+                    capture_modal_pointer,
                     orientation_gizmo,
                 )
                     .chain(),
@@ -74,4 +75,46 @@ impl Plugin for UiPlugin {
 /// Drops the pointer capture the panels published last frame.
 fn reset_pointer_capture(mut capture: ResMut<UiPointerCapture>) {
     capture.reset();
+}
+
+/// A modal owns the whole viewport: the camera must not orbit, pan or zoom behind
+/// it.
+///
+/// The dialogs draw an egui backdrop over the 3D view, but they are not panels, so
+/// they have to publish the panels' hit test themselves - like the bar, the console
+/// and the gizmo do - for the viewport to ignore the pointer on the very frame a
+/// dialog opens instead of one frame later.
+fn capture_modal_pointer(
+    settings: Res<UiSettingsDialog>,
+    units: Res<UnitsDialog>,
+    picker: Res<SettingsFileDialog>,
+    help: Res<HelpDialog>,
+    mut capture: ResMut<UiPointerCapture>,
+) {
+    capture.capture(settings.is_open() || units.is_open() || picker.is_open() || help.is_open());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_modal_captures_the_pointer() {
+        let mut app = App::new();
+        app.init_resource::<UiSettingsDialog>()
+            .init_resource::<UnitsDialog>()
+            .init_resource::<SettingsFileDialog>()
+            .init_resource::<HelpDialog>()
+            .init_resource::<UiPointerCapture>()
+            .add_systems(Update, capture_modal_pointer);
+
+        // No dialog: the viewport keeps the pointer.
+        app.update();
+        assert!(!app.world().resource::<UiPointerCapture>().over_ui());
+
+        // `help` is the modal with no arguments to open it.
+        app.world_mut().resource_mut::<HelpDialog>().open();
+        app.update();
+        assert!(app.world().resource::<UiPointerCapture>().over_ui());
+    }
 }

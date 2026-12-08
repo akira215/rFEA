@@ -140,6 +140,11 @@ pub(crate) struct UiSettingsDialog {
 }
 
 impl UiSettingsDialog {
+    /// Whether the dialog is currently shown.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Opens the dialog on a copy of the currently applied settings.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
@@ -327,6 +332,7 @@ pub(crate) fn ui_settings_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into())
         .area(dialog_area(placement))
+        .frame(modal_drag::modal_frame(ctx))
         .show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
             drag_title(ui, t.ui_settings_title);

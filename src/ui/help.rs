@@ -17,6 +17,8 @@ use crate::app::settings::FontSettings;
 use crate::command::COMMAND_REFERENCE;
 use crate::i18n::Language;
 
+use super::modal_drag;
+
 /// Preferred width of the dialog contents, in egui points.
 const DIALOG_WIDTH: f32 = 720.0;
 
@@ -93,32 +95,34 @@ pub(crate) fn help_dialog(
     // the resource is only mutated once the egui pass is over.
     let mut close = false;
 
-    let modal = egui::Modal::new(MODAL_ID.into()).show(ctx, |ui| {
-        ui.set_width(width);
-        ui.heading(t.command_reference);
-        ui.separator();
+    let modal = egui::Modal::new(MODAL_ID.into())
+        .frame(modal_drag::modal_frame(ctx))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading(t.command_reference);
+            ui.separator();
 
-        egui::ScrollArea::vertical()
-            .id_salt(SCROLL_ID)
-            .auto_shrink([false, false])
-            .max_height(height)
-            .show(ui, |ui| {
-                // The document is Markdown, but a plain monospace view needs no
-                // renderer and keeps every table and code block readable.
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(COMMAND_REFERENCE)
-                            .font(egui::FontId::monospace(font_size)),
-                    )
-                    .wrap(),
-                );
+            egui::ScrollArea::vertical()
+                .id_salt(SCROLL_ID)
+                .auto_shrink([false, false])
+                .max_height(height)
+                .show(ui, |ui| {
+                    // The document is Markdown, but a plain monospace view needs no
+                    // renderer and keeps every table and code block readable.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(COMMAND_REFERENCE)
+                                .font(egui::FontId::monospace(font_size)),
+                        )
+                        .wrap(),
+                    );
+                });
+
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.button(t.button_close).clicked();
             });
-
-        ui.separator();
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            close = ui.button(t.button_close).clicked();
         });
-    });
 
     // `Esc` and a click on the backdrop both close the modal.
     if modal.should_close() {

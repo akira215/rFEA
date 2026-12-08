@@ -8,11 +8,14 @@
 //! class/app id (used by desktop shells to match the icon) and the window icon
 //! itself, which lives in the [`icon`] submodule.
 
+use std::num::NonZero;
 use std::time::Duration;
 
 use bevy::asset::AssetPlugin;
 use bevy::prelude::*;
+use bevy::window::PresentMode;
 use bevy::winit::{UpdateMode, WinitSettings};
+use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
 use crate::ui::UiPlugin;
@@ -102,11 +105,15 @@ impl Plugin for AppShellPlugin {
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
-            // screen actually needs to be redrawn.
+            // screen actually needs to be redrawn. A running gesture is the one
+            // exception - see `keep_awake_while_the_pointer_is_down`.
             .insert_resource(WinitSettings {
                 focused_mode: UpdateMode::reactive_low_power(IDLE_SLEEP),
                 unfocused_mode: UpdateMode::reactive_low_power(IDLE_SLEEP),
             })
+            // A held pointer must not be folded into the next update: that is what
+            // makes a dialog being dragged trail the cursor.
+            .add_systems(Update, keep_awake_while_the_pointer_is_down)
             .add_plugins(
                 DefaultPlugins
                     // Single `res/` tree for every runtime resource.
@@ -120,6 +127,13 @@ impl Plugin for AppShellPlugin {
                             name: Some(WINDOW_APP_ID.to_string()),
                             position: window.position(),
                             resolution: window.resolution(),
+                            // `Fifo` (the default) plus the default maximum frame
+                            // latency of two queues every frame two to three vsyncs
+                            // deep - the reason a dragged dialog visibly trails the
+                            // cursor. Adaptive vsync keeps the pacing (no tearing)
+                            // with the shallowest queue the driver offers.
+                            present_mode: PresentMode::AutoVsync,
+                            desired_maximum_frame_latency: Some(NonZero::<u32>::MIN),
                             ..default()
                         }),
                         ..default()
@@ -135,5 +149,95 @@ impl Plugin for AppShellPlugin {
             // After the plugins, so `PersistPlugin` finds the console log the
             // status line is reported through.
             .insert_resource(store);
+    }
+}
+
+/// Runs the event loop flat out while the pointer is doing something.
+///
+/// `reactive_low_power` is what keeps an idle window at ~0% CPU/GPU, but between
+/// events it also pulls the next update behind the pending present (the runner
+/// only updates once the previous redraw has been processed), so mouse moves
+/// arrive coalesced and a dragged dialog or an orbiting camera stutters. A held
+/// button therefore switches the focused mode to [`UpdateMode::Continuous`] - one
+/// update and one present per refresh - and the release puts the low-power mode
+/// back, so the application still sleeps the moment the gesture ends.
+fn keep_awake_while_the_pointer_is_down(
+    buttons: Res<ButtonInput<MouseButton>>,
+    egui_wants: Res<EguiWantsInput>,
+    mut settings: ResMut<WinitSettings>,
+) {
+    // `ButtonInput` covers the gestures the viewport owns (camera orbit/pan, the
+    // console's resize band); `is_using_pointer` covers the ones egui owns while a
+    // widget is dragged (a dialog title bar, a slider, a track). `wants_pointer_input`
+    // is deliberately not used: it is false whenever a button is down off an area.
+    let gesture = buttons.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle])
+        || egui_wants.is_using_pointer();
+    let wanted = update_mode_for_pointer(gesture);
+    if settings.focused_mode != wanted {
+        settings.focused_mode = wanted;
+    }
+}
+
+/// The scheduling mode that belongs to a pointer gesture.
+///
+/// Split out so the resting mode stays a one-line, testable rule.
+fn update_mode_for_pointer(gesture: bool) -> UpdateMode {
+    if gesture {
+        UpdateMode::Continuous
+    } else {
+        UpdateMode::reactive_low_power(IDLE_SLEEP)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_loop_sleeps_between_gestures_and_runs_flat_out_during_one() {
+        assert_eq!(
+            update_mode_for_pointer(false),
+            UpdateMode::reactive_low_power(IDLE_SLEEP)
+        );
+        assert_eq!(update_mode_for_pointer(true), UpdateMode::Continuous);
+    }
+
+    #[test]
+    fn a_held_button_switches_the_focused_mode_and_its_release_restores_it() {
+        let mut app = App::new();
+        app.insert_resource(WinitSettings {
+            focused_mode: update_mode_for_pointer(false),
+            unfocused_mode: update_mode_for_pointer(false),
+        })
+        .init_resource::<ButtonInput<MouseButton>>()
+        .init_resource::<EguiWantsInput>()
+        .add_systems(Update, keep_awake_while_the_pointer_is_down);
+
+        // Nothing held: the app sleeps between events.
+        app.update();
+        assert_eq!(focused_mode(&app), update_mode_for_pointer(false));
+
+        // Press: the gesture runs the loop flat out.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert_eq!(focused_mode(&app), UpdateMode::Continuous);
+
+        // Release: back to the low-power resting mode, unfocused state untouched.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        assert_eq!(focused_mode(&app), update_mode_for_pointer(false));
+        assert_eq!(
+            app.world().resource::<WinitSettings>().unfocused_mode,
+            update_mode_for_pointer(false)
+        );
+    }
+
+    /// The focused mode the shell currently runs with.
+    fn focused_mode(app: &App) -> UpdateMode {
+        app.world().resource::<WinitSettings>().focused_mode
     }
 }

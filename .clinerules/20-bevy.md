@@ -31,7 +31,19 @@
 
 - **Thin UI Systems:** Keep `egui` closures strictly focused on layout and mutating lightweight state. Never run heavy mesh generation, FEA solver steps, or synchronous disk I/O inside a UI closure.
 
+- **Modal cost & input:** draw every dialog with `ui::modal_drag::modal_frame(ctx)` (the popup look with a
+  shallow shadow) instead of `egui::Modal`'s default halo, and publish `UiPointerCapture` while a modal is
+  open (`capture_modal_pointer` in `src/ui/mod.rs`) so the camera never orbits or zooms behind it.
+
 ## Reactive Desktop Power Efficiency & Build Speed
-- **Strict Idle Sleep (`0%` CPU/GPU):** Preserve `UpdateMode::reactive_low_power(Duration::from_secs(60))` for both `focused_mode` and `unfocused_mode` in `WinitSettings`.
+- **Strict Idle Sleep (`0%` CPU/GPU):** `UpdateMode::reactive_low_power(Duration::from_secs(60))` is the
+  **resting** mode for both `focused_mode` and `unfocused_mode`. The single exception is a live pointer
+  gesture: a held mouse button (or `EguiWantsInput::is_using_pointer()`) switches `focused_mode` to
+  `UpdateMode::Continuous`, so a dragged dialog or camera is not coalesced behind the pending present, and
+  the release restores the low-power mode (`keep_awake_while_the_pointer_is_down` in `src/app/mod.rs`).
+  **Never** leave `Continuous` on while idle.
+- **Shallow swapchain:** the primary window keeps `present_mode: PresentMode::AutoVsync` (adaptive vsync,
+  no tearing) and `desired_maximum_frame_latency: Some(1)`. The defaults (`Fifo` + latency 2) queue every
+  frame two to three vsyncs deep, which is what makes a dialog being dragged trail the cursor (~33-50 ms).
 - **Explicit Redraws (`RequestRedraw`):** Whenever a system mutates camera transforms, materials, scene geometry, or UI state that affects visuals, emit `redraw_writer.write(RequestRedraw)`. Never trigger continuous redraws while idle.
 - **Fast Dev Compilation:** Dynamic linking is the *default* feature `dev-dynamic-linking` (-> `bevy/dynamic_linking`), so plain `cargo run` / `cargo check --all-targets` / `cargo test` / `cargo clippy` already use it. **Never** pass `--features bevy/dynamic_linking` by hand and never mix flagged and unflagged commands: each switch recompiles `bevy`, `bevy_internal`, `bevy_diagnostic` and relinks the 83 MB `bevy_dylib.dll` (~850 MB PDB). Release builds use `cargo build --release --no-default-features` (guarded by a `compile_error!` in `src/main.rs`).

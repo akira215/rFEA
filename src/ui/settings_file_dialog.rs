@@ -278,6 +278,7 @@ pub(crate) fn settings_file_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into())
         .area(modal_drag::modal_area(egui::Id::new(MODAL_ID), placement))
+        .frame(modal_drag::modal_frame(ctx))
         .show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
             modal_drag::drag_title(ui, handle_id, mode.title(t));

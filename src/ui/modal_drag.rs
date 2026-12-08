@@ -95,6 +95,28 @@ pub(crate) fn drag_title(ui: &mut egui::Ui, handle_id: egui::Id, title: &str) {
     }
 }
 
+/// Shadow the modals are drawn with: one point down and barely blurred - the flat
+/// shadow of a desktop dialog instead of egui's deep popup halo.
+///
+/// egui re-tessellates the shadow around the whole dialog on every pass, so its
+/// width is added translucent overdraw wherever a dialog is on screen - most
+/// visible on a high-DPI viewport while a large dialog is being carried around.
+const MODAL_SHADOW: egui::Shadow = egui::Shadow {
+    offset: [0, 2],
+    blur: 4,
+    spread: 0,
+    color: egui::Color32::from_black_alpha(64),
+};
+
+/// The frame a modal is drawn with.
+///
+/// It keeps the whole popup look - fill, stroke, corner radius, margins - and only
+/// replaces the shadow, so every dialog still reads as the same surface while the
+/// band of alpha blending around it stays narrow.
+pub(crate) fn modal_frame(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style()).shadow(MODAL_SHADOW)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +200,27 @@ mod tests {
             drag_handle_id(egui::Id::new("one")),
             drag_handle_id(egui::Id::new("two"))
         );
+    }
+
+    #[test]
+    fn the_modal_frame_keeps_the_popup_look_with_a_shallow_shadow() {
+        let ctx = egui::Context::default();
+        let frame = modal_frame(&ctx);
+        let popup = egui::Frame::popup(&ctx.global_style());
+
+        // Only the shadow changes: a dialog is still the same surface it was.
+        assert_eq!(frame.fill, popup.fill);
+        assert_eq!(frame.stroke, popup.stroke);
+        assert_eq!(frame.corner_radius, popup.corner_radius);
+        assert_eq!(frame.inner_margin, popup.inner_margin);
+        // ... and less of the screen is blended on every pass.
+        assert!(
+            frame.shadow.blur < popup.shadow.blur,
+            "blur {} is not shallower than {}",
+            frame.shadow.blur,
+            popup.shadow.blur
+        );
+        assert!(frame.shadow.spread <= popup.shadow.spread);
+        assert!(frame.shadow.color.a() <= popup.shadow.color.a());
     }
 }
