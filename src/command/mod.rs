@@ -26,13 +26,14 @@ use bevy::window::RequestRedraw;
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle,
+    GuiColors, MenuSettings, NavigationStyle, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::ui_settings::UiSettingsDialog;
+use crate::ui::units_dialog::UnitsDialog;
 use crate::viewport::{ViewAxis, ViewProjection};
 
 mod builtin;
@@ -197,6 +198,8 @@ pub(crate) enum Effect {
     Menu(MenuSettings),
     /// Replace the ground grid: visibility, cell size, subdivisions, colours.
     Grid(GridSettings),
+    /// Replace the display units of the project (length, angle, force).
+    Units(UnitSettings),
     /// Replace the projection of the 3D view.
     Projection(ViewProjection),
     /// Glide the camera onto an axis.
@@ -205,6 +208,8 @@ pub(crate) enum Effect {
     Console(ConsoleLayout),
     /// Open the `UI Settings…` dialog.
     OpenUiSettingsDialog,
+    /// Open the `Units` dialog.
+    OpenUnitsDialog,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -386,6 +391,20 @@ pub(crate) fn grid_commands(grid: GridSettings) -> [String; 6] {
     ]
 }
 
+/// The commands that would restore the project's display `units`, length first.
+///
+/// Like [`grid_commands`], these are the lines the console prints and the lines
+/// the `Units` dialog sends on `OK`, so the log always contains the exact commands
+/// that reproduce the units. Units are project state, so these lines change the
+/// session only - nothing is written to the user settings file.
+pub(crate) fn unit_commands(units: UnitSettings) -> [String; 3] {
+    [
+        format!("units length {}", units.length.name()),
+        format!("units angle {}", units.angle.name()),
+        format!("units force {}", units.force.name()),
+    ]
+}
+
 /// Every resource a command effect can replace.
 ///
 /// Bundled into one [`SystemParam`] because a system only has so many parameters
@@ -407,6 +426,8 @@ pub(crate) struct CommandTargets<'w> {
     menu: ResMut<'w, MenuSettings>,
     /// Ground grid: visibility, cell size, subdivisions and colours.
     grid: ResMut<'w, GridSettings>,
+    /// Display units of the project (length, angle, force).
+    units: ResMut<'w, UnitSettings>,
     /// Projection of the 3D view.
     projection: ResMut<'w, ViewProjection>,
     /// Where the console sits and how thick it is.
@@ -431,6 +452,7 @@ pub(crate) fn dispatch_commands(
     mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
     mut files: ResMut<SettingsFileDialog>,
+    mut units_dialog: ResMut<UnitsDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
     mut aligns: MessageWriter<AlignCamera>,
@@ -457,6 +479,7 @@ pub(crate) fn dispatch_commands(
             gizmo: *targets.gizmo,
             menu: *targets.menu,
             grid: *targets.grid,
+            units: *targets.units,
             projection: *targets.projection,
             settings: SettingsPaths {
                 folder: folder.as_deref(),
@@ -476,6 +499,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Grid(next) => *targets.grid = next.clamped(),
+                Effect::Units(next) => *targets.units = next,
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
                     aligns.write(AlignCamera(axis));
@@ -498,6 +522,7 @@ pub(crate) fn dispatch_commands(
                     *targets.grid,
                 ),
                 Effect::OpenHelpDialog => help.open(),
+                Effect::OpenUnitsDialog => units_dialog.open(*targets.units),
                 Effect::FocusConsole => panel.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
@@ -706,6 +731,7 @@ mod tests {
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
+            units: UnitSettings::default(),
             projection: ViewProjection::default(),
             settings: SettingsPaths::default(),
             registry,
@@ -1102,6 +1128,29 @@ mod tests {
             assert!(
                 matches!(effects.as_slice(), [Effect::Grid(_)]),
                 "`{line}` did not set the grid"
+            );
+        }
+    }
+
+    #[test]
+    fn unit_commands_reproduce_the_current_units() {
+        assert_eq!(
+            unit_commands(UnitSettings::default()),
+            ["units length m", "units angle rad", "units force kN",]
+        );
+
+        // ... and running every line again applies the same units.
+        let registry = CommandRegistry::default();
+        let units = UnitSettings {
+            length: crate::app::settings::LengthUnit::Millimeter,
+            angle: crate::app::settings::AngleUnit::Degree,
+            force: crate::app::settings::ForceUnit::DecaNewton,
+        };
+        for line in unit_commands(units) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Units(_)]),
+                "`{line}` did not set the units"
             );
         }
     }

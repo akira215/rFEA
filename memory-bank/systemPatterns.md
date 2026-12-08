@@ -14,7 +14,8 @@ src/main.rs                thin entrypoint: build App, compose AppShellPlugin, d
 src/bin/gen_app_icons.rs   dev tool: res/icons/app/png/*.png -> rfea.ico / rfea.icns
 src/app/mod.rs             AppShellPlugin: window, WinitSettings, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
-                           NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers)
+                           NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers);
+                           UnitSettings = project display units (session-only, not persisted)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
@@ -32,6 +33,8 @@ src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/fo
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset)
+src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
+                           draggable via modal_drag; OK queues the `units …` lines)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
 src/ui/gizmo.rs            orientation gizmo overlay + context-menu style
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
@@ -58,14 +61,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Projection`, `ViewAxis`,
-  `Console`, `OpenUiSettingsDialog`, `OpenHelpDialog`, `FocusConsole`, `ClearLog`, `ResetCamera`,
-  `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`, `LoadSettings(Option<PathBuf>)`, `Exit`).
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Units`, `Projection`,
+  `ViewAxis`, `Console`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`, `FocusConsole`,
+  `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
+  `LoadSettings(Option<PathBuf>)`, `Exit`).
   The resources it writes are grouped in the `CommandTargets` `SystemParam`, so the write sites stay
   in one auditable place. Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, grid, projection,
-    settings: SettingsPaths { folder, current, defaults }, registry }` and return
+    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, grid, units,
+    projection, settings: SettingsPaths { folder, current, defaults }, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - `Effect` is **not `Copy`** (it carries paths); the test helpers take the single effect out of
     the vector instead of indexing it;
@@ -245,6 +249,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   today, to be written by `io/` with the project file. Never move them into `settings.toml`. The axis
   lines are not settings at all: `X` stays red and `Y` stays green (constants in `viewport::grid`), so
   no command or tab exposes them.
+- **Units are project state, not user settings** (`UnitSettings` in `src/app/settings.rs`): it owns the
+  model's length (`m`/`cm`/`mm`), angle (`deg`/`rad`) and force (`N`/`daN`/`kN`) display units, defaulting
+  to `m`/`rad`/`kN`. Like the grid's project fields it is **session-only** and never written to
+  `current.toml` - `io/` will persist it with the project file. The `units` command edits it (bare form
+  prints the three canonical lines; `units length|angle|force <unit>` sets one family; `units dialog`
+  opens the dialog) and the `Settings ▸ Units…` dialog (`src/ui/units_dialog.rs`, draggable via
+  `modal_drag`) queues those same lines on `OK`. The SI symbols are the command tokens, so they are
+  **not** translated (only the dialog's field labels are).
 - **Error strategy**: subsystem/lib code returns `Result<T, E>` with `thiserror` enums and
   `?`; only the binary/application boundary uses `anyhow`. No `.unwrap()`/`.expect()`
   outside tests.

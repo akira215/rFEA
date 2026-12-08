@@ -54,6 +54,12 @@ const LOAD_SETTINGS_COMMAND: &str = "settings load";
 /// active one.
 const SAVE_SETTINGS_COMMAND: &str = "settings save as";
 
+/// The command `Settings ▸ Units…` queues.
+///
+/// The `dialog` form opens the Units dialog; its `OK` then sends the three
+/// `units …` lines. Units are project state, not a user setting.
+const UNITS_COMMAND: &str = "units dialog";
+
 /// Draws the application bar with its `File`, `View`, `Settings` and `Help` menus.
 ///
 /// The parameter list is the bar's data flow - the resources it reads and the two
@@ -159,6 +165,10 @@ pub(crate) fn app_bar(
                     });
                 });
                 ui.menu_button(t.menu_settings, |ui| {
+                    if ui.button(t.units_item).clicked() {
+                        requests.write(CommandRequest::new(UNITS_COMMAND));
+                        ui.close();
+                    }
                     if ui.button(t.ui_settings_item).clicked() {
                         requests.write(CommandRequest::new("ui settings"));
                         ui.close();
@@ -211,6 +221,17 @@ mod tests {
         // then queues the same verb with the path the user chose.
         assert_eq!(LOAD_SETTINGS_COMMAND, "settings load");
         assert_eq!(SAVE_SETTINGS_COMMAND, "settings save as");
+    }
+
+    #[test]
+    fn the_settings_menu_opens_the_units_dialog() {
+        let t = Language::English.translations();
+
+        // The entry is translated, and it queues the dialog-opening command.
+        assert_eq!(t.units_item, "Units…");
+        assert_eq!(UNITS_COMMAND, "units dialog");
+        // Units and UI Settings are distinct entries.
+        assert_ne!(t.units_item, t.ui_settings_item);
     }
 
     #[test]

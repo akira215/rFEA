@@ -40,6 +40,7 @@ Everything listed here can be typed into the command-line console panel
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
+| Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
 
@@ -51,7 +52,9 @@ Everything listed here can be typed into the command-line console panel
 | `File ▸ Save user settings…` | `settings save as` (opens the save picker; the picker then sends `settings save as "<file>"`) |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
+| `Settings ▸ Units…` | `units dialog` |
 | `Settings ▸ UI Settings…` | `ui settings` |
+| Units dialog `OK` | three lines, one per family: `units length …` + `units angle …` + `units force …` (the lines `units` prints) |
 | `Help ▸ Command Reference` | `help` |
 | UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
@@ -101,6 +104,9 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - they are session state
   until `io/` saves them with the project file (see [`grid`](#grid)).
+- Also **not** stored: the project's display units (length, angle, force). They describe the model, so
+  they belong to the project rather than to the user - they are session state until `io/` saves them
+  with the project file (see [`units`](#units)).
 - `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
@@ -416,6 +422,33 @@ grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
   draft back to these defaults - `OK` then records the six lines, so the console stays the truth.
 
 Effect: `Grid(GridSettings)`.
+
+### `units`
+
+```
+units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
+```
+
+| Form | Behaviour |
+|---|---|
+| `units` | Prints the three canonical commands that reproduce the current units. |
+| `units length <m\|cm\|mm>` | Sets the length unit of the project. |
+| `units angle <deg\|rad>` | Sets the angle unit of the project. |
+| `units force <N\|daN\|kN>` | Sets the force unit of the project. |
+| `units dialog` | Opens the **Units** dialog (the `Settings ▸ Units…` item); its `OK` sends the three `units …` lines. |
+
+- Units are **project** state, not user settings: they are **not** written to the live
+  settings file and start at their defaults (`m`, `rad`, `kN`) on every launch until
+  `io/` saves them with the project file - the same split as the [grid](#grid)'s
+  visibility, cell size and subdivision count.
+- The symbols are SI and identical in every language, so they are not translated; the
+  argument is matched case-insensitively (`units force KN` = `units force kN`).
+- There is no `reset` form: the defaults are what the model starts from, so selecting
+  them is just another `units …` line.
+- Units are edited in their own `Settings ▸ Units…` dialog rather than in a tab of
+  [`ui settings`](#ui), because they describe the model, not the user.
+
+Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`dialog`).
 
 ### `settings`
 

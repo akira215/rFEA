@@ -22,6 +22,7 @@ pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod ui_settings;
+pub(crate) mod units_dialog;
 
 use app_bar::app_bar;
 use console::{ConsolePanel, console_panel};
@@ -30,6 +31,7 @@ use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
+use units_dialog::{UnitsDialog, units_dialog};
 
 /// Composes the egui user interface.
 pub struct UiPlugin;
@@ -40,6 +42,7 @@ impl Plugin for UiPlugin {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<SettingsFileDialog>()
+            .init_resource::<UnitsDialog>()
             .init_resource::<ConsolePanel>()
             .init_resource::<ViewportGizmo>()
             // The menu font size is applied first, so every panel below is laid
@@ -58,6 +61,7 @@ impl Plugin for UiPlugin {
                     app_bar,
                     console_panel,
                     ui_settings_dialog,
+                    units_dialog,
                     help_dialog,
                     settings_file_dialog,
                     orientation_gizmo,

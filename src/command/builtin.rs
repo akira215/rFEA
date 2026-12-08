@@ -10,10 +10,11 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, SettingsPaths};
 use super::{CommandError, Effect};
 use crate::app::settings::{
-    BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings, GizmoCorner,
-    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
-    clamp_grid_subdivision, clamp_menu_opacity,
+    AngleUnit, BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings,
+    ForceUnit, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings,
+    GuiColors, LengthUnit, MenuSettings, NavigationStyle, UnitSettings, clamp_font_size,
+    clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    clamp_menu_opacity,
 };
 use crate::i18n::Language;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -50,6 +51,9 @@ const GIZMO_USAGE: &str = "gizmo [corner <top-right|top-left|bottom-right|bottom
 /// Usage line of the `grid` command.
 const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <cells> | \
                           fade <units> | color <minor|major> <#rrggbb> | reset]";
+
+/// Usage line of the `units` command.
+const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -126,6 +130,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: GRID_USAGE,
             summary: "Print or change the ground grid: visibility, cell size, subdivisions, colours.",
             run: grid,
+        },
+        CommandSpec {
+            name: "units",
+            usage: UNITS_USAGE,
+            summary: "Print or change the display units of the project, or open the Units dialog.",
+            run: units,
         },
         CommandSpec {
             name: "settings",
@@ -791,6 +801,70 @@ fn parse_grid_fade(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// `units [length <unit> | angle <unit> | force <unit> | dialog]`: prints or
+/// changes the display units of the project, or opens the Units dialog.
+///
+/// Units are project state, not user settings: this command changes the session
+/// only, and `io/` will save them with the project file. The SI symbols are the
+/// argument tokens, so they stay the same in every language.
+fn units(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_units(context.units));
+    };
+    let rest = &args[1..];
+
+    if subcommand.eq_ignore_ascii_case("dialog") {
+        no_more_args(rest, UNITS_USAGE)?;
+        return Ok(CommandOutcome::text("opened the Units dialog").effect(Effect::OpenUnitsDialog));
+    }
+
+    let mut settings = context.units;
+    match subcommand {
+        "length" => {
+            let [name] = rest else {
+                return Err(usage(UNITS_USAGE));
+            };
+            settings.length =
+                LengthUnit::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: LengthUnit::EXPECTED_NAMES,
+                })?;
+        }
+        "angle" => {
+            let [name] = rest else {
+                return Err(usage(UNITS_USAGE));
+            };
+            settings.angle =
+                AngleUnit::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: AngleUnit::EXPECTED_NAMES,
+                })?;
+        }
+        "force" => {
+            let [name] = rest else {
+                return Err(usage(UNITS_USAGE));
+            };
+            settings.force =
+                ForceUnit::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: ForceUnit::EXPECTED_NAMES,
+                })?;
+        }
+        _ => return Err(usage(UNITS_USAGE)),
+    }
+
+    Ok(describe_units(settings).effect(Effect::Units(settings)))
+}
+
+/// Prints `settings` as the commands that would set the units again, length first.
+fn describe_units(settings: UnitSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::unit_commands(settings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
 /// `quit`: closes the application.
 fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, "quit")?;
@@ -912,6 +986,7 @@ mod tests {
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
+            units: UnitSettings::default(),
             projection: ViewProjection::default(),
             settings: SettingsPaths::default(),
             registry,
@@ -996,6 +1071,14 @@ mod tests {
     fn grid_of(outcome: CommandOutcome) -> GridSettings {
         match only_effect(outcome) {
             Effect::Grid(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// The unit settings an outcome applies.
+    fn units_of(outcome: CommandOutcome) -> UnitSettings {
+        match only_effect(outcome) {
+            Effect::Units(settings) => settings,
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -1909,5 +1992,61 @@ mod tests {
         // A bad opacity says which range it expects.
         let error = run("menu", &["background", "#102030", "half"]).unwrap_err();
         assert!(error.to_string().contains("opacity"), "{error}");
+    }
+
+    #[test]
+    fn units_prints_the_current_display_units() {
+        let outcome = run("units", &[]).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["units length m", "units angle rad", "units force kN"]
+        );
+        // The print form changes nothing.
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn units_sets_each_family_and_prints_the_result() {
+        let length = units_of(run("units", &["length", "MM"]).unwrap());
+        assert_eq!(length.length, LengthUnit::Millimeter);
+        assert_eq!(length.angle, AngleUnit::Radian);
+        assert_eq!(length.force, ForceUnit::KiloNewton);
+
+        let angle = units_of(run("units", &["angle", "deg"]).unwrap());
+        assert_eq!(angle.angle, AngleUnit::Degree);
+        assert_eq!(angle.length, LengthUnit::Meter);
+
+        let force = units_of(run("units", &["force", "daN"]).unwrap());
+        assert_eq!(force.force, ForceUnit::DecaNewton);
+        assert_eq!(force.angle, AngleUnit::Radian);
+
+        // The accepted result prints all three canonical lines.
+        let outcome = run("units", &["force", "N"]).unwrap();
+        assert_eq!(outcome.lines.len(), 3);
+        assert_eq!(outcome.lines[2], "units force N");
+    }
+
+    #[test]
+    fn units_opens_the_dialog() {
+        let outcome = run("units", &["dialog"]).unwrap();
+        assert_eq!(only_effect(outcome), Effect::OpenUnitsDialog);
+    }
+
+    #[test]
+    fn units_rejects_bad_arguments() {
+        for args in [
+            vec!["length"],
+            vec!["length", "km"],
+            vec!["length", "m", "cm"],
+            vec!["angle", "grad"],
+            vec!["force", "lbf"],
+            vec!["dialog", "now"],
+            vec!["nonsense"],
+        ] {
+            assert!(run("units", &args).is_err(), "accepted {args:?}");
+        }
+        // A bad unit names the accepted symbols.
+        let error = run("units", &["length", "km"]).unwrap_err();
+        assert!(error.to_string().contains("m, cm or mm"), "{error}");
     }
 }

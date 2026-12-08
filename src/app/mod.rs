@@ -26,7 +26,7 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
-use settings::GridSettings;
+use settings::{GridSettings, UnitSettings};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -95,6 +95,10 @@ impl Plugin for AppShellPlugin {
             // Ground grid: colours (per user) plus the project-level cell size,
             // subdivision count and visibility the viewport draws with.
             .insert_resource(grid)
+            // Display units of the project (length, angle, force). Project state,
+            // so they start from their defaults and are never read from the user
+            // settings file; `io/` will save them with the project.
+            .insert_resource(UnitSettings::default())
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

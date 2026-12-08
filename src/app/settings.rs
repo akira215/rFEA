@@ -971,6 +971,140 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
     }
 }
 
+/// Length unit the model is displayed and edited in.
+///
+/// This is **project** state, not a user setting: the unit chosen for a model
+/// belongs to that model, so it lives in the session (starting at [`Self::Meter`])
+/// and will be written by `io/` with the project file rather than to
+/// `current.toml`. The `name` is the SI symbol, identical in every language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LengthUnit {
+    /// Metre, the default (`m`).
+    #[default]
+    Meter,
+    /// Centimetre (`cm`).
+    Centimeter,
+    /// Millimetre (`mm`).
+    Millimeter,
+}
+
+impl LengthUnit {
+    /// Every length unit, in the order the dialog lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::Meter, Self::Centimeter, Self::Millimeter];
+
+    /// The accepted units, as an `invalid value` error lists them.
+    pub(crate) const EXPECTED_NAMES: &str = "m, cm or mm";
+
+    /// SI symbol used on the command line and in the dialog, e.g. `cm`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Meter => "m",
+            Self::Centimeter => "cm",
+            Self::Millimeter => "mm",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|unit| unit.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Angle unit the model is displayed and edited in.
+///
+/// Project state like [`LengthUnit`]: it starts at [`Self::Radian`] and is saved
+/// with the project file, never in `current.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AngleUnit {
+    /// Degrees (`deg`).
+    Degree,
+    /// Radians, the default (`rad`).
+    #[default]
+    Radian,
+}
+
+impl AngleUnit {
+    /// Every angle unit, in the order the dialog lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::Degree, Self::Radian];
+
+    /// The accepted units, as an `invalid value` error lists them.
+    pub(crate) const EXPECTED_NAMES: &str = "deg or rad";
+
+    /// SI-style symbol used on the command line and in the dialog, e.g. `deg`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Degree => "deg",
+            Self::Radian => "rad",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|unit| unit.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Force unit the model is displayed and edited in.
+///
+/// Project state like [`LengthUnit`]: it starts at [`Self::KiloNewton`] and is
+/// saved with the project file, never in `current.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ForceUnit {
+    /// Newton (`N`).
+    Newton,
+    /// Decanewton (`daN`).
+    DecaNewton,
+    /// Kilonewton, the default (`kN`).
+    #[default]
+    KiloNewton,
+}
+
+impl ForceUnit {
+    /// Every force unit, in the order the dialog lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::Newton, Self::DecaNewton, Self::KiloNewton];
+
+    /// The accepted units, as an `invalid value` error lists them.
+    pub(crate) const EXPECTED_NAMES: &str = "N, daN or kN";
+
+    /// SI symbol used on the command line and in the dialog, e.g. `daN`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Newton => "N",
+            Self::DecaNewton => "daN",
+            Self::KiloNewton => "kN",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|unit| unit.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Display units of the project.
+///
+/// This is the single owner of the model's units, and it is **project** state,
+/// not a user setting: it is not reachable from [`super::persist::SettingsFile`]
+/// and is never written to `current.toml`. It starts at the defaults on every
+/// launch until `io/` saves it with the project file (the same split
+/// [`GridSettings`] uses for its project-level fields). Units are SI internally;
+/// these values only choose the display unit at the IO/UI boundaries.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct UnitSettings {
+    /// Length unit of the model.
+    pub(crate) length: LengthUnit,
+    /// Angle unit of the model.
+    pub(crate) angle: AngleUnit,
+    /// Force unit of the model.
+    pub(crate) force: ForceUnit,
+}
+
 /// Converts an 8-bit sRGB color into a Bevy [`Color`].
 pub(crate) fn to_color(color: Color32) -> Color {
     Color::srgba_u8(color.r(), color.g(), color.b(), color.a())
@@ -1637,5 +1771,79 @@ mod tests {
         for text in ["#12345", "#1234567", "#GGGGGG", "#12 456", "blue", ""] {
             assert_eq!(parse_hex(text), None, "{text} was accepted");
         }
+    }
+
+    #[test]
+    fn length_units_round_trip_and_reject_junk() {
+        for unit in LengthUnit::ALL {
+            assert_eq!(LengthUnit::from_name(unit.name()), Some(unit));
+        }
+        assert_eq!(LengthUnit::from_name("CM"), Some(LengthUnit::Centimeter));
+        assert_eq!(LengthUnit::from_name("metre"), None);
+        assert_eq!(LengthUnit::from_name(""), None);
+
+        // Unique symbols, so `units length <name>` is never ambiguous.
+        for unit in LengthUnit::ALL {
+            let duplicates = LengthUnit::ALL
+                .iter()
+                .filter(|other| other.name() == unit.name())
+                .count();
+            assert_eq!(duplicates, 1, "symbol {:?} is not unique", unit);
+        }
+        // The error text lists exactly the symbols, in order.
+        let names = LengthUnit::ALL.map(LengthUnit::name);
+        let (last, first) = names.split_last().expect("there is at least one unit");
+        assert_eq!(
+            LengthUnit::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+
+        assert_eq!(LengthUnit::default(), LengthUnit::Meter);
+    }
+
+    #[test]
+    fn angle_units_round_trip_and_reject_junk() {
+        for unit in AngleUnit::ALL {
+            assert_eq!(AngleUnit::from_name(unit.name()), Some(unit));
+        }
+        assert_eq!(AngleUnit::from_name("DEG"), Some(AngleUnit::Degree));
+        assert_eq!(AngleUnit::from_name("radians"), None);
+
+        let names = AngleUnit::ALL.map(AngleUnit::name);
+        let (last, first) = names.split_last().expect("there is at least one unit");
+        assert_eq!(
+            AngleUnit::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+
+        assert_eq!(AngleUnit::default(), AngleUnit::Radian);
+    }
+
+    #[test]
+    fn force_units_round_trip_and_reject_junk() {
+        for unit in ForceUnit::ALL {
+            assert_eq!(ForceUnit::from_name(unit.name()), Some(unit));
+        }
+        // The SI spelling is kept, and the match ignores case.
+        assert_eq!(ForceUnit::from_name("dan"), Some(ForceUnit::DecaNewton));
+        assert_eq!(ForceUnit::from_name("KN"), Some(ForceUnit::KiloNewton));
+        assert_eq!(ForceUnit::from_name("newton"), None);
+
+        let names = ForceUnit::ALL.map(ForceUnit::name);
+        let (last, first) = names.split_last().expect("there is at least one unit");
+        assert_eq!(
+            ForceUnit::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+
+        assert_eq!(ForceUnit::default(), ForceUnit::KiloNewton);
+    }
+
+    #[test]
+    fn unit_settings_default_to_m_rad_and_kn() {
+        let units = UnitSettings::default();
+        assert_eq!(units.length, LengthUnit::Meter);
+        assert_eq!(units.angle, AngleUnit::Radian);
+        assert_eq!(units.force, ForceUnit::KiloNewton);
     }
 }
