@@ -57,6 +57,7 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
+| tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
@@ -224,8 +225,15 @@ sidebar [show|hide|toggle | dock <left|right> | tab <tab> | width <points>]
   the pane) and, for the resize edge under the pointer or being dragged, `#CCCCCC`.
 - The side, the tab, the width and the visibility are stored in the `[sidebar]` table of the
   active user settings file, so the bar reopens where it was left.
-- The content pane shows the tab's title and nothing else - the chrome never carries explanatory text -
-  and it is where the domain editors land (`model/`).
+- The content pane shows the tab's title and, once the tab has one, that tab's editor - the chrome never
+  carries explanatory text - and it is where the domain editors land (`model/`). The `geometry` pane is
+  the first one with an editor: it stacks four collapsible frames - `Nodes`, `Beams`, `Helpers` and
+  `Settings` - on the **background top level** surface, each headed by an open chevron on its left
+  (`>` while the frame is closed, the same chevron turned a quarter turn - `v` - while it is open), the
+  frames sitting flush against each other. The whole header row - not just the words - opens and closes
+  the frame. Which frames are open is view state of the panel: it has no command and is not written to
+  `current.toml`, so a restart shows all four open. Their bodies are empty until the `model/` editors
+  fill them.
 
 Effect: `Sidebar(SidebarLayout)`.
 
@@ -251,7 +259,7 @@ colors [set background solid <#rrggbb>
 | `set background gradient <start> <end> [direction]` | Two-color background. `direction` ∈ `vertical`, `horizontal`, `diagonal-down`, `diagonal-up`; omitted keeps the current direction. |
 | `set frame <color>` | **Background frame color** (default `#181818`): the surface of the application bar, the tool sidedock strip, the dialog frames and the tabs of a dialog that are not open. |
 | `set dialog <color>` | **Background dialog color** (default `#303030`): the raised surface of the open tab and of the content beside/below it (the tool sidedock pane and every dialog body). |
-| `set top <color>` | **Background top level color** (default `#242424`): the fill of every section inside a dialog body (`chrome::section`), e.g. the three groups of the `Colors` tab - one step darker than the body, so a section reads as cut into it. |
+| `set top <color>` | **Background top level color** (default `#242424`): the fill of every section inside a dialog body (`chrome::section`) and of every collapsible frame of a tool pane (`chrome::collapsible`), e.g. the three groups of the `Colors` tab and the four frames of the `geometry` pane - one step darker than the body, so a section reads as cut into it. |
 | `set intermediate <color>` | **Background intermediate color** (default `#363636`): the recessed area inside a section, e.g. the text preview of the `Fonts` tab. |
 | `set highlighted <color>` | **Background highlighted color** (default `#656565`): the background of a chosen line, e.g. the row of the style in use in the `View control` table. |
 | `set edge <color>` | **Drag edge color** (default `#CCCCCC`): the highlight of **every edge the user can drag** - the console panel edge and the tool sidedock edge - while it is hovered or being dragged. |

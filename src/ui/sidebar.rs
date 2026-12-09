@@ -65,6 +65,19 @@ const CONTENT_TOP_SPACE: f32 = 8.0;
 /// selected tab can run into the pane.
 const PANE_MARGIN: i8 = 8;
 
+/// Space between the tab title and the first frame of the `geometry` pane, in egui
+/// points.
+const FRAMES_TOP_GAP: f32 = 6.0;
+
+/// Space between two frames of the `geometry` pane, in egui points.
+///
+/// None: the frames are one flush column, kept apart by their own 1 pt border instead of
+/// by a gutter.
+const FRAME_GAP: f32 = 0.0;
+
+/// Id of the scroll area that holds the frames of the `geometry` pane.
+const FRAMES_AREA_ID: &str = "rfea_sidebar_geometry_frames";
+
 /// Side of one icon box for `fonts`, in egui points.
 ///
 /// The strip scales with the menu font size, like the application bar: a user who
@@ -81,8 +94,62 @@ pub(super) fn strip_width(fonts: FontSettings) -> f32 {
     icon_size(fonts) + 2.0 * STRIP_PADDING
 }
 
-/// Transient widget state of the bar: the width a command asked for, and the
-/// rectangle the last layout pass reported.
+/// One collapsible frame of the `geometry` pane.
+///
+/// The frames group the editor of the tab - the nodes of the model, its members, the
+/// drawing helpers and the settings of the tab - and each one is opened and closed on
+/// its own. [`Self::ALL`] is the order the pane stacks them in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum GeometryFrame {
+    /// The nodes of the model.
+    Nodes = 0,
+    /// The members of the model.
+    Beams = 1,
+    /// Drawing helpers of the tab.
+    Helpers = 2,
+    /// Settings of the tab.
+    Settings = 3,
+}
+
+impl GeometryFrame {
+    /// Every frame, in the order the pane stacks them.
+    pub(crate) const ALL: [Self; 4] = [Self::Nodes, Self::Beams, Self::Helpers, Self::Settings];
+}
+
+/// Which frames of the `geometry` pane are open, in [`GeometryFrame::ALL`] order.
+///
+/// Widget-owned transient state: the frames of a tool pane are view state of the
+/// panel itself, so no command sets them and they are not written to `current.toml`
+/// (`.clinerules/40-command-first.md`, *allowed direct writes*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GeometryFrames([bool; GeometryFrame::ALL.len()]);
+
+impl GeometryFrames {
+    /// Every frame open: the pane starts with the whole tab expanded.
+    fn all_open() -> Self {
+        Self([true; GeometryFrame::ALL.len()])
+    }
+
+    /// Whether `frame` is open.
+    pub(crate) fn is_open(self, frame: GeometryFrame) -> bool {
+        self.0[frame as usize]
+    }
+
+    /// Closes `frame` if it is open and opens it if it is closed.
+    pub(crate) fn toggle(&mut self, frame: GeometryFrame) {
+        let open = &mut self.0[frame as usize];
+        *open = !*open;
+    }
+}
+
+impl Default for GeometryFrames {
+    fn default() -> Self {
+        Self::all_open()
+    }
+}
+
+/// Transient widget state of the bar: the width a command asked for, the rectangle
+/// the last layout pass reported and which frames of the `geometry` pane are open.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SidebarPanel {
     /// Width the bar should enforce on the next layout pass.
@@ -90,6 +157,8 @@ pub(crate) struct SidebarPanel {
     /// Outer rectangle the bar occupied in the last layout pass, `None` while it
     /// is hidden. The console and the orientation gizmo stay clear of it.
     rect: Option<egui::Rect>,
+    /// Frames of the `geometry` pane, open or closed.
+    frames: GeometryFrames,
 }
 
 impl SidebarPanel {
@@ -218,6 +287,10 @@ pub(crate) fn sidebar_panel(
     // Filled inside the closure; sent once the egui pass is over, so the bar only
     // ever queues the command the user could have typed.
     let mut clicked: Option<SidebarTab> = None;
+    // A frame of the pane is view state of the panel, so the click is applied to
+    // `SidebarPanel` below instead of queueing a command.
+    let mut toggled: Option<GeometryFrame> = None;
+    let frames = panel.frames;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
         // content is narrower than the panel reports a smaller rect than it
@@ -252,7 +325,9 @@ pub(crate) fn sidebar_panel(
                 |ui| {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(PANE_MARGIN, 0))
-                        .show(ui, |ui| tab_content(ui, active, t, *fonts, chrome_colors));
+                        .show(ui, |ui| {
+                            toggled = tab_content(ui, active, frames, t, *fonts, chrome_colors);
+                        });
                 },
             );
         });
@@ -260,6 +335,13 @@ pub(crate) fn sidebar_panel(
 
     if let Some(tab) = clicked {
         requests.write(CommandRequest::new(sidebar_tab_command(tab)));
+    }
+
+    // Opening or closing a frame is a widget-owned transient: the panel writes it
+    // itself and asks for the redraw that shows it, one frame later at most.
+    if let Some(frame) = toggled {
+        panel.frames.toggle(frame);
+        redraw.write(RequestRedraw);
     }
 
     // Mirror the width the user dragged back into the layout, so a later
@@ -347,24 +429,61 @@ fn icon_strip(
     clicked
 }
 
-/// Draws the content pane of the highlighted tab.
+/// Draws the content pane of the highlighted tab and reports the frame whose header
+/// was clicked.
 ///
-/// Only the tab's own title is drawn - no explanation, no placeholder prose: the
-/// chrome names the control and nothing else (`.clinerules/20-bevy.md`). The pane
-/// is where the `model/` editors land; until then it stays otherwise empty.
+/// Only the tab's own title and its controls are drawn - no explanation, no
+/// placeholder prose: the chrome names the control and nothing else
+/// (`.clinerules/20-bevy.md`). The `geometry` tab is the one that has an editor
+/// today: its pane is a column of collapsible frames.
 fn tab_content(
     ui: &mut egui::Ui,
     tab: SidebarTab,
+    frames: GeometryFrames,
     t: &Translations,
     fonts: FontSettings,
     colors: GuiColors,
-) {
+) -> Option<GeometryFrame> {
     ui.add_space(CONTENT_TOP_SPACE);
     ui.add(egui::Label::new(
         egui::RichText::new(t.sidebar_tab(tab))
             .font(egui::FontId::proportional(fonts.menu() * TITLE_SCALE))
             .color(chrome::foregrounds(colors.background_dialog).strong),
     ));
+
+    match tab {
+        SidebarTab::Geometry => geometry_frames(ui, frames, t, colors),
+        _ => None,
+    }
+}
+
+/// Draws the four collapsible frames of the `geometry` pane and returns the frame
+/// whose header was clicked.
+///
+/// The frames scroll when the bar is shorter than they are. Their bodies are empty on
+/// purpose: they are the room the `model/` editors will fill, and nothing is written
+/// there before that editor exists.
+fn geometry_frames(
+    ui: &mut egui::Ui,
+    frames: GeometryFrames,
+    t: &Translations,
+    colors: GuiColors,
+) -> Option<GeometryFrame> {
+    let mut toggled = None;
+    egui::ScrollArea::vertical()
+        .id_salt(FRAMES_AREA_ID)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(FRAMES_TOP_GAP);
+            for frame in GeometryFrame::ALL {
+                let title = t.geometry_frame(frame);
+                if chrome::collapsible(ui, colors, frames.is_open(frame), title, |_body| {}) {
+                    toggled = Some(frame);
+                }
+                ui.add_space(FRAME_GAP);
+            }
+        });
+    toggled
 }
 
 /// Paints the icon of `tab` inside `glyph`, in `color`.
@@ -740,6 +859,86 @@ mod tests {
         // A hidden bar - or one that has not been drawn yet - takes nothing.
         assert_eq!(clear_of(SidebarSide::Left, false, Some(band), area), area);
         assert_eq!(clear_of(SidebarSide::Left, true, None, area), area);
+    }
+
+    /// The captions the content pane paints for `tab`, headlessly.
+    fn pane_captions(tab: SidebarTab, frames: GeometryFrames) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let t = Language::default().translations();
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_min_width(272.0);
+            let _ = tab_content(
+                ui,
+                tab,
+                frames,
+                t,
+                FontSettings::default(),
+                GuiColors::default(),
+            );
+        });
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_geometry_pane_draws_its_four_frames_and_the_other_tabs_do_not() {
+        let t = Language::default().translations();
+        let captions = pane_captions(SidebarTab::Geometry, GeometryFrames::default());
+        for frame in GeometryFrame::ALL {
+            assert!(
+                captions.iter().any(|text| text == t.geometry_frame(frame)),
+                "{frame:?} has no caption in {captions:?}"
+            );
+        }
+        // The tab's own title plus the four frames, and nothing else: no frame
+        // carries prose (`.clinerules/20-bevy.md`).
+        assert_eq!(captions.len(), 5, "{captions:?}");
+
+        // Every other tab keeps its title alone.
+        for tab in SidebarTab::ALL
+            .into_iter()
+            .filter(|tab| *tab != SidebarTab::Geometry)
+        {
+            assert_eq!(
+                pane_captions(tab, GeometryFrames::default()),
+                [t.sidebar_tab(tab).to_owned()],
+                "{tab:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_frame_starts_open_and_toggles_on_its_own() {
+        let mut frames = GeometryFrames::default();
+        for frame in GeometryFrame::ALL {
+            assert!(frames.is_open(frame), "{frame:?} does not start open");
+        }
+
+        frames.toggle(GeometryFrame::Helpers);
+        assert!(!frames.is_open(GeometryFrame::Helpers));
+        for frame in [
+            GeometryFrame::Nodes,
+            GeometryFrame::Beams,
+            GeometryFrame::Settings,
+        ] {
+            assert!(frames.is_open(frame), "closing one frame closed {frame:?}");
+        }
+
+        frames.toggle(GeometryFrame::Helpers);
+        assert!(frames.is_open(GeometryFrame::Helpers));
     }
 
     #[test]

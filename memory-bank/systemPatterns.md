@@ -28,12 +28,15 @@ src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_c
 src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
-                           section/section_frame (titled group on the top-level surface) and
-                           intermediate (recessed well inside a section)
+                           section/section_frame (titled group on the top-level surface),
+                           intermediate (recessed well inside a section) and collapsible (a frame of a
+                           tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
-                           clear_of (the band the console and the gizmo stay clear of)
+                           GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
+                           pane, widget-owned), clear_of (the band the console and the gizmo stay
+                           clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
@@ -161,7 +164,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (the tool sidedock pane, every dialog body via `chrome::body`). An open tab is square on the side that
   touches its content, so it runs into it; the others stay flat on the frame colour. Inside a body the
   **section** surface (`background_top`, `colors set top`, default `#242424`) fills a titled group
-  (`chrome::section`), the **intermediate** surface (`background_intermediate`, `colors set intermediate`,
+  (`chrome::section`) and every collapsible frame of a tool pane (`chrome::collapsible`), the
+  **intermediate** surface (`background_intermediate`, `colors set intermediate`,
   default `#363636`) a recessed well inside it (`chrome::intermediate`, the `Fonts` preview) and the
   **highlighted** surface (`background_highlighted`, `colors set highlighted`, default `#656565`) a chosen
   line (the `View control` row, through `egui::Grid::with_row_color` so it sits *behind* the text).
@@ -294,6 +298,20 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`ui.set_min_size(ui.available_size())`): `Frame::show` reports the *content* rect, so without it the
   bar measured 160 pt (its minimum) while it was visibly 300, and every edge drag shrank it instead of
   resizing it - the drag test in the module pins the grow/shrink/release behaviour headlessly.
+  **The `geometry` pane is a column of collapsible frames** (`chrome::collapsible`): `Nodes`, `Beams`,
+  `Helpers`, `Settings`, a vertical scroll area around them, each frame on the top-level surface with an
+  **open chevron** painted on its left as a stroked polyline (`Shape::line`, no fill) and the *whole
+  header row* as the click target. A frame is deliberately **tighter than a dialog section** - it builds
+  its box through `surface_frame(colors, margin)` with `COLLAPSIBLE_MARGIN_X/Y` (6/3) while
+  `section_frame` keeps `SECTION_MARGIN` (8) - because a tool pane stacks several of them (`FRAME_GAP = 0`
+  between frames, `FRAMES_TOP_GAP = 6` under the title). The chevron lives in a **square slot** and its box
+  is squashed to `CHEVRON_WIDTH` across the *opening* (`0.62s x s` for `>`, `s x 0.62s` for `v`), so
+  turning the frame a quarter turn keeps the angle identical; squashing the vertical one the other way is
+  what makes a `v` look pinched. Which frames are open is **widget-owned transient state**
+  (`SidebarPanel::frames`, `.clinerules/40-command-first.md` → *allowed direct writes*): there is no
+  command for it and it is not persisted, unlike the tab and the width. The frame helper only reports the
+  click; the panel toggles its own flag and writes `RequestRedraw`. Bodies are empty until the `model/`
+  editors land, and an open body reserves a minimum height so an empty frame still reads as open.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

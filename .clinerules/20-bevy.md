@@ -75,8 +75,9 @@ chrome. **No widget may hard-code a chrome surface colour** - read them from `Gu
   makes a tab look like the tab of its content, as in `UI Settings`.
 - **Background top level color** (`background_top`, `colors set top <#rrggbb>`, default `#242424`): the
   fill of a **titled section inside a dialog body** - every `chrome::section` call, e.g. the three groups
-  of the `Colors` tab, the two of `Fonts`, the three of `Context menu` and `Grid`. It is one step darker
-  than the body, so a section reads as cut into it rather than raised.
+  of the `Colors` tab, the two of `Fonts`, the three of `Context menu` and `Grid` - and of every
+  **collapsible frame of a tool pane** (`chrome::collapsible`, the four frames of the `geometry` tab). It
+  is one step darker than the body, so a section reads as cut into it rather than raised.
 - **Background intermediate color** (`background_intermediate`, `colors set intermediate <#rrggbb>`,
   default `#363636`): the **recessed area inside a section** - `chrome::intermediate`, e.g. the text
   preview of the `Fonts` tab.

@@ -15,6 +15,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle, SidebarTab};
+use crate::ui::sidebar::GeometryFrame;
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
 
@@ -126,6 +127,19 @@ impl Translations {
             SidebarTab::Joints => self.sidebar_tab_joints,
             SidebarTab::Supports => self.sidebar_tab_supports,
             SidebarTab::Loads => self.sidebar_tab_loads,
+        }
+    }
+
+    /// Display name of a collapsible frame of the `geometry` pane, translated.
+    ///
+    /// The pane draws it as the caption of the frame; the frames themselves have no
+    /// command, because opening one is view state of the panel.
+    pub(crate) fn geometry_frame(&self, frame: GeometryFrame) -> &'static str {
+        match frame {
+            GeometryFrame::Nodes => self.sidebar_frame_nodes,
+            GeometryFrame::Beams => self.sidebar_frame_beams,
+            GeometryFrame::Helpers => self.sidebar_frame_helpers,
+            GeometryFrame::Settings => self.sidebar_frame_settings,
         }
     }
 

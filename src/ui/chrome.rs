@@ -122,12 +122,12 @@ const SECTION_ROUNDING: u8 = 4;
 /// Margin inside a section, in egui points.
 const SECTION_MARGIN: i8 = 8;
 
-/// The frame a titled section is drawn on: the top-level surface, so a group of
-/// controls reads as a card on the dialog body it sits in.
+/// The frame a section or a collapsible frame is drawn on: the top-level surface,
+/// a border derived from it and the given inner margin.
 ///
 /// The border is derived from that surface (never a literal), and stays subtle, so it
 /// also separates the two when the user picks the same colour for both.
-pub(crate) fn section_frame(colors: crate::app::settings::GuiColors) -> egui::Frame {
+fn surface_frame(colors: crate::app::settings::GuiColors, margin: egui::Margin) -> egui::Frame {
     let surface = colors.background_top;
     egui::Frame::NONE
         .fill(surface)
@@ -136,7 +136,13 @@ pub(crate) fn section_frame(colors: crate::app::settings::GuiColors) -> egui::Fr
             foregrounds(surface).idle.gamma_multiply(0.5),
         ))
         .corner_radius(egui::CornerRadius::same(SECTION_ROUNDING))
-        .inner_margin(egui::Margin::same(SECTION_MARGIN))
+        .inner_margin(margin)
+}
+
+/// The frame a titled section of a dialog body is drawn on: the top-level surface, so
+/// a group of controls reads as a card on the dialog body it sits in.
+pub(crate) fn section_frame(colors: crate::app::settings::GuiColors) -> egui::Frame {
+    surface_frame(colors, egui::Margin::same(SECTION_MARGIN))
 }
 
 /// Draws `add_contents` as a titled section of a dialog body.
@@ -184,6 +190,156 @@ pub(crate) fn intermediate<R>(
             add_contents(ui)
         })
         .inner
+}
+
+/// Padding above and below the title of a collapsible frame, in egui points.
+///
+/// Small on purpose: a tool pane stacks several frames, so each one is a compact row
+/// rather than the card a dialog section is.
+const HEADER_PADDING: f32 = 1.0;
+
+/// Horizontal inner margin of a collapsible frame, in egui points.
+///
+/// Tighter than [`SECTION_MARGIN`], because the pane already keeps its own margin
+/// between the frames and the edges of the bar.
+const COLLAPSIBLE_MARGIN_X: i8 = 6;
+
+/// Vertical inner margin of a collapsible frame, in egui points.
+const COLLAPSIBLE_MARGIN_Y: i8 = 3;
+
+/// Space between the header of a collapsible frame and its body, in egui points.
+const BODY_GAP: f32 = 2.0;
+
+/// Smallest height of the body of an open collapsible frame, in egui points.
+///
+/// The frames of a tool pane are filled by editors that are still being written, so
+/// the body reserves the room one will take: an open frame never looks closed.
+const BODY_MIN_HEIGHT: f32 = 6.0;
+
+/// Side of the disclosure chevron, as a fraction of the line height of the header.
+const CHEVRON_FRACTION: f32 = 0.55;
+
+/// Smallest side of the disclosure chevron, in egui points.
+const CHEVRON_MIN: f32 = 7.0;
+
+/// Width of the chevron, as a fraction of its length.
+///
+/// The box is squashed *across* the opening - the narrow side faces out - so the ratio
+/// is what fixes the angle, and the same ratio gives the same angle whichever way the
+/// chevron points.
+const CHEVRON_WIDTH: f32 = 0.62;
+
+/// Stroke width of the disclosure chevron, in egui points.
+const CHEVRON_STROKE: f32 = 1.4;
+
+/// Space between the disclosure chevron and the title, in egui points.
+const CHEVRON_GAP: f32 = 6.0;
+
+/// Draws `add_body` as a collapsible frame of a tool pane, headed by a disclosure
+/// chevron and `title`.
+///
+/// The frame is the top-level surface, like [`section`], and its header - the whole
+/// row, not just the words - is the click target. The chevron is an open `>` while the
+/// frame is closed and an open `v` while it is open, the way VS Code and Blender draw a
+/// disclosure.
+///
+/// Returns whether the header was clicked and leaves the state alone: the flag
+/// belongs to the panel that owns the frame.
+pub(crate) fn collapsible(
+    ui: &mut egui::Ui,
+    colors: crate::app::settings::GuiColors,
+    open: bool,
+    title: &str,
+    add_body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let surface = colors.background_top;
+    let foregrounds = foregrounds(surface);
+    let mut clicked = false;
+
+    let margin = egui::Margin::symmetric(COLLAPSIBLE_MARGIN_X, COLLAPSIBLE_MARGIN_Y);
+    surface_frame(colors, margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.visuals_mut().override_text_color = Some(foregrounds.strong);
+
+        let font_id = egui::TextStyle::Body.resolve(ui.style());
+        let text_height = ui.text_style_height(&egui::TextStyle::Body);
+        let (header, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), text_height + 2.0 * HEADER_PADDING),
+            egui::Sense::click(),
+        );
+        clicked = response.clicked();
+
+        let color = if response.hovered() {
+            // The header lifts under the pointer in a shade derived from the
+            // surface, so the frame keeps the top-level fill.
+            ui.painter().rect_filled(
+                header,
+                egui::CornerRadius::same(2),
+                foregrounds.idle.gamma_multiply(0.12),
+            );
+            foregrounds.hovered
+        } else {
+            foregrounds.strong
+        };
+
+        let side = (text_height * CHEVRON_FRACTION).max(CHEVRON_MIN);
+        // A square slot the chevron is laid out in, so turning it a quarter turn does
+        // not move the title beside it.
+        let slot = egui::Rect::from_min_size(
+            egui::pos2(header.min.x, header.center().y - side * 0.5),
+            egui::Vec2::splat(side),
+        );
+        paint_chevron(ui.painter(), slot, open, color);
+        ui.painter().text(
+            egui::pos2(slot.max.x + CHEVRON_GAP, header.center().y),
+            egui::Align2::LEFT_CENTER,
+            title,
+            font_id,
+            color,
+        );
+
+        if open {
+            // Measuring the body is what makes the reserved room a minimum: once an
+            // editor fills it, the reservation disappears.
+            let start = ui.cursor().top();
+            ui.add_space(BODY_GAP);
+            add_body(ui);
+            let taken = ui.cursor().top() - start;
+            if taken < BODY_MIN_HEIGHT {
+                ui.add_space(BODY_MIN_HEIGHT - taken);
+            }
+        }
+    });
+
+    clicked
+}
+
+/// Paints the disclosure chevron of a collapsible frame: an open `>` while the frame is
+/// closed and the very same chevron a quarter turn later - an open `v` - while it is
+/// open.
+///
+/// Both states live in the same square `slot`: the box is squashed to [`CHEVRON_WIDTH`]
+/// *across* its opening and centred in the slot, so the two angles are identical and
+/// only the direction changes (a wider box would close the down angle up). Two stroked
+/// segments, no fill and no texture: the chevron stays crisp at any DPI and at any menu
+/// font size, and follows the foregrounds of the surface.
+fn paint_chevron(painter: &egui::Painter, slot: egui::Rect, open: bool, color: Color32) {
+    let size = if open {
+        egui::vec2(slot.width(), slot.height() * CHEVRON_WIDTH)
+    } else {
+        egui::vec2(slot.width() * CHEVRON_WIDTH, slot.height())
+    };
+    let box_ = egui::Rect::from_center_size(slot.center(), size);
+    let (min, max, center) = (box_.min, box_.max, box_.center());
+    let points = if open {
+        vec![min, egui::pos2(center.x, max.y), egui::pos2(max.x, min.y)]
+    } else {
+        vec![min, egui::pos2(max.x, center.y), egui::pos2(min.x, max.y)]
+    };
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(CHEVRON_STROKE, color),
+    ));
 }
 
 #[cfg(test)]
@@ -280,6 +436,191 @@ mod tests {
             Some(foregrounds(colors.background_intermediate).strong)
         );
         output.textures_delta.clear();
+    }
+
+    /// A primary-button event at `pos`.
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// The points of the disclosure chevron of one collapsible frame, and whether its
+    /// body ran.
+    fn collapsible_frame(open: bool) -> (Vec<egui::Pos2>, bool) {
+        let ctx = egui::Context::default();
+        let mut ran = false;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            collapsible(
+                ui,
+                crate::app::settings::GuiColors::default(),
+                open,
+                "Frame",
+                |_| ran = true,
+            );
+        });
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+
+        let mut points = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Path(path) = &clipped.shape {
+                points.extend_from_slice(&path.points);
+            }
+        }
+        assert_eq!(points.len(), 3, "the frame painted no chevron: {points:?}");
+        (points, ran)
+    }
+
+    /// How many of `points` share `value` on the axis read by `edge`.
+    ///
+    /// A chevron has two of its three points on one edge of its box.
+    fn corners_at(points: &[egui::Pos2], edge: fn(&egui::Pos2) -> f32, value: f32) -> usize {
+        points
+            .iter()
+            .filter(|point| (edge(point) - value).abs() < 0.01)
+            .count()
+    }
+
+    #[test]
+    fn a_collapsible_frame_is_the_top_level_surface() {
+        let colors = crate::app::settings::GuiColors::default();
+        let ctx = egui::Context::default();
+        let mut ran = false;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let clicked = collapsible(ui, colors, false, "Frame", |_| ran = true);
+            assert!(!clicked, "an untouched frame reports a click");
+        });
+
+        assert!(
+            output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == colors.background_top,
+                _ => false,
+            }),
+            "the frame is not drawn on the top-level surface"
+        );
+        assert!(!ran, "the body of a closed frame ran");
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_chevron_points_right_while_closed_and_down_once_open() {
+        let (closed, closed_body) = collapsible_frame(false);
+        let shut = egui::Rect::from_points(&closed);
+        // Two points on the left edge and the apex on the right edge, half way up:
+        // an open `>`.
+        assert_eq!(corners_at(&closed, |point| point.x, shut.min.x), 2);
+        assert_eq!(corners_at(&closed, |point| point.x, shut.max.x), 1);
+        let apex = closed
+            .iter()
+            .find(|point| (point.x - shut.max.x).abs() < 0.01)
+            .copied()
+            .expect("the closed chevron has no apex");
+        assert!((apex.y - shut.center().y).abs() < 0.01);
+        assert!(!closed_body, "the body of a closed frame ran");
+
+        let (open, open_body) = collapsible_frame(true);
+        let spread = egui::Rect::from_points(&open);
+        // The same chevron a quarter turn later: the box of the `v` is the box of the
+        // `>` with its sides swapped, which is exactly what keeps the two angles equal.
+        assert!(
+            (spread.width() - shut.height()).abs() < 0.01
+                && (spread.height() - shut.width()).abs() < 0.01,
+            "the open chevron {spread:?} is not the closed one {shut:?} turned"
+        );
+        assert_eq!(corners_at(&open, |point| point.y, spread.min.y), 2);
+        assert_eq!(corners_at(&open, |point| point.y, spread.max.y), 1);
+        let apex = open
+            .iter()
+            .find(|point| (point.y - spread.max.y).abs() < 0.01)
+            .copied()
+            .expect("the open chevron has no apex");
+        assert!((apex.x - spread.center().x).abs() < 0.01);
+        assert!(open_body, "the body of an open frame never ran");
+    }
+
+    /// Height of the top-level surface rect one of the frame helpers paints.
+    fn surface_height(draw: impl FnMut(&mut egui::Ui)) -> f32 {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), draw);
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == crate::app::settings::GuiColors::default().background_top =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("the helper painted no surface");
+        rect.height()
+    }
+
+    #[test]
+    fn a_collapsible_frame_packs_tighter_than_a_dialog_section() {
+        let colors = crate::app::settings::GuiColors::default();
+        let dialog = surface_height(|ui| {
+            section(ui, colors, "Frame", |_| {});
+        });
+        let closed = surface_height(|ui| {
+            collapsible(ui, colors, false, "Frame", |_| {});
+        });
+        let open = surface_height(|ui| {
+            collapsible(ui, colors, true, "Frame", |_| {});
+        });
+
+        // A tool pane stacks several frames, so each one is a compact row: it has to
+        // stay clearly shorter than the card a dialog section is, and opening it adds
+        // only the reserved body.
+        assert!(
+            closed < dialog - 4.0,
+            "a closed frame ({closed}) is not clearly shorter than a dialog section ({dialog})"
+        );
+        assert!(
+            open < dialog - 1.0,
+            "an open frame ({open}) is not shorter than a dialog section ({dialog})"
+        );
+        assert!(open > closed, "opening a frame did not add its body");
+    }
+
+    #[test]
+    fn clicking_the_header_reports_the_click() {
+        let ctx = egui::Context::default();
+        let colors = crate::app::settings::GuiColors::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0));
+        // Inside the header row of a frame drawn at the top of the view.
+        let pos = egui::pos2(60.0, 18.0);
+
+        let pass = |events: Vec<egui::Event>| -> bool {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                clicked = collapsible(ui, colors, true, "Frame", |_| {});
+            });
+            output.textures_delta.clear();
+            clicked
+        };
+
+        // egui hit-tests against the previous pass, so the pointer path needs a
+        // warm-up frame before the press can land.
+        assert!(!pass(Vec::new()));
+        assert!(!pass(vec![egui::Event::PointerMoved(pos)]));
+        assert!(!pass(vec![button(pos, true)]));
+        assert!(
+            pass(vec![button(pos, false)]),
+            "the header click was not reported"
+        );
     }
 
     #[test]

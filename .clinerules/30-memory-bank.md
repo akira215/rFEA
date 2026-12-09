@@ -26,11 +26,11 @@ To keep token usage low and responses fast as the codebase grows, I MUST enforce
 The Memory Bank consists of core files and optional context files, all in Markdown format. Files build upon each other in a clear hierarchy:
 
 ### Core Files (Required - Keep Lean)
-1. `projectbrief.md` (~50–150 lines)
+1. `projectbrief.md` (~50–200 lines)
    - Foundation document that shapes all other files
    - Defines core requirements, goals, and project scope
 
-2. `productContext.md` (~50–150 lines)
+2. `productContext.md` (~50–200 lines)
    - Why this project exists and problems it solves
    - How it should work and user experience goals
 
@@ -45,7 +45,7 @@ The Memory Bank consists of core files and optional context files, all in Markdo
    - Key technical decisions and design patterns
    - Critical implementation paths
 
-5. `techContext.md` (~50–150 lines)
+5. `techContext.md` (~50–300 lines)
    - Technologies used, dependencies, and development setup
    - Technical constraints and tool usage patterns
 
