@@ -12,9 +12,9 @@ use super::{CommandError, Effect};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings,
     ForceUnit, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings,
-    GuiColors, LengthUnit, MenuSettings, NavigationStyle, UnitSettings, clamp_font_size,
-    clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
-    clamp_menu_opacity,
+    GuiColors, LengthUnit, MenuSettings, NavigationStyle, SidebarLayout, SidebarSide, SidebarTab,
+    UnitSettings, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
+    clamp_grid_subdivision, clamp_menu_opacity, clamp_sidebar_width,
 };
 use crate::i18n::Language;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -22,10 +22,16 @@ use crate::viewport::{ViewAxis, ViewProjection};
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
                             set background gradient <#start> <#end> [<direction>] | \
+                            set frame <#rrggbb> | set dialog <#rrggbb> | set edge <#rrggbb> | \
                             set console <#background> <#text> | reset]";
 
 /// Usage line of the `console` command.
 const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>|focus>";
+
+/// Usage line of the `sidebar` command.
+const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
+                             tab <geometry|transform|materials|sections|joints|supports|loads> | \
+                             width <points>]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -81,6 +87,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: CONSOLE_USAGE,
             summary: "Show, hide, dock, resize or focus the console.",
             run: console,
+        },
+        CommandSpec {
+            name: "sidebar",
+            usage: SIDEBAR_USAGE,
+            summary: "Show, hide, dock or resize the tool bar, or switch its tab.",
+            run: sidebar,
         },
         CommandSpec {
             name: "colors",
@@ -276,6 +288,81 @@ fn console(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
     }
 }
 
+/// `sidebar <show|hide|toggle|dock <side>|tab <tab>|width <points>>`: prints or
+/// changes the docked tool bar.
+///
+/// Selecting a tab or docking the bar also shows it: a command that arranges a
+/// hidden panel without revealing it would look like it did nothing.
+fn sidebar(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_sidebar(context.sidebar));
+    };
+    let rest = &args[1..];
+    let mut layout = context.sidebar.clamped();
+
+    match subcommand {
+        "show" | "hide" | "toggle" => {
+            no_more_args(rest, SIDEBAR_USAGE)?;
+            layout.visible = match subcommand {
+                "show" => true,
+                "hide" => false,
+                _ => !layout.visible,
+            };
+        }
+        "dock" => {
+            let [side] = rest else {
+                return Err(usage(SIDEBAR_USAGE));
+            };
+            layout.side =
+                SidebarSide::from_name(side).ok_or_else(|| CommandError::InvalidValue {
+                    value: side.clone(),
+                    expected: SidebarSide::EXPECTED_NAMES,
+                })?;
+            layout.visible = true;
+        }
+        "tab" => {
+            let [name] = rest else {
+                return Err(usage(SIDEBAR_USAGE));
+            };
+            layout.tab = SidebarTab::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                value: name.clone(),
+                expected: SidebarTab::EXPECTED_NAMES,
+            })?;
+            layout.visible = true;
+        }
+        "width" => {
+            let [width] = rest else {
+                return Err(usage(SIDEBAR_USAGE));
+            };
+            layout.width = parse_sidebar_width(width)?;
+        }
+        _ => return Err(usage(SIDEBAR_USAGE)),
+    }
+
+    Ok(describe_sidebar(layout).effect(Effect::Sidebar(layout)))
+}
+
+/// Prints `layout` as the commands that would set it again, visibility first.
+fn describe_sidebar(layout: SidebarLayout) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::sidebar_commands(layout) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses a tool bar width in egui points, clamped into the allowed range.
+fn parse_sidebar_width(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a width in points",
+    };
+    match text.parse::<f32>() {
+        Ok(points) if points.is_finite() => Ok(clamp_sidebar_width(points)),
+        _ => Err(invalid()),
+    }
+}
+
 /// `colors [set …|reset]`: prints or changes the GUI and console colors.
 fn colors(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -301,6 +388,24 @@ fn colors(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
 
     match target.as_str() {
         "background" => set_background(&mut colors.background, rest)?,
+        "frame" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.background_frame = parse_color(color)?;
+        }
+        "dialog" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.background_dialog = parse_color(color)?;
+        }
+        "edge" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.drag_edge = parse_color(color)?;
+        }
         "console" => {
             let [background, text] = rest else {
                 return Err(usage(COLORS_USAGE));
@@ -980,6 +1085,7 @@ mod tests {
         CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            sidebar: SidebarLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -1071,6 +1177,14 @@ mod tests {
     fn grid_of(outcome: CommandOutcome) -> GridSettings {
         match only_effect(outcome) {
             Effect::Grid(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// The tool bar layout an outcome applies.
+    fn sidebar_of(outcome: CommandOutcome) -> SidebarLayout {
+        match only_effect(outcome) {
+            Effect::Sidebar(layout) => layout,
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -1187,9 +1301,12 @@ mod tests {
     #[test]
     fn colors_prints_the_current_palette_as_commands() {
         let outcome = run("colors", &[]).unwrap();
-        assert_eq!(outcome.lines.len(), 2);
+        assert_eq!(outcome.lines.len(), 5);
         assert!(outcome.lines[0].starts_with("colors set background gradient"));
-        assert!(outcome.lines[1].starts_with("colors set console"));
+        assert!(outcome.lines[1].starts_with("colors set frame"));
+        assert!(outcome.lines[2].starts_with("colors set dialog"));
+        assert!(outcome.lines[3].starts_with("colors set edge"));
+        assert!(outcome.lines[4].starts_with("colors set console"));
         assert!(outcome.effects.is_empty());
     }
 
@@ -1248,6 +1365,61 @@ mod tests {
     }
 
     #[test]
+    fn colors_set_frame_and_dialog_replace_the_chrome_surfaces() {
+        let outcome = run("colors", &["set", "frame", "#182028"]).unwrap();
+        // Every canonical line is printed, and the frame colour took the value.
+        assert_eq!(outcome.lines[1], "colors set frame #182028");
+        let palette = colors(outcome);
+        assert_eq!(
+            palette.background_frame,
+            Color32::from_rgb(0x18, 0x20, 0x28)
+        );
+        // A frame change touches neither the raised surface nor the viewport.
+        assert_eq!(
+            palette.background_dialog,
+            GuiColors::default().background_dialog
+        );
+        assert_eq!(palette.background, GuiColors::default().background);
+
+        let outcome = run("colors", &["set", "dialog", "#303840"]).unwrap();
+        assert_eq!(outcome.lines[2], "colors set dialog #303840");
+        let palette = colors(outcome);
+        assert_eq!(
+            palette.background_dialog,
+            Color32::from_rgb(0x30, 0x38, 0x40)
+        );
+        assert_eq!(
+            palette.background_frame,
+            GuiColors::default().background_frame
+        );
+
+        // The `#` is optional on input and the echo is canonical.
+        let outcome = run("colors", &["set", "frame", "181818"]).unwrap();
+        assert_eq!(outcome.lines[1], "colors set frame #181818");
+        assert_eq!(
+            colors(outcome).background_frame,
+            Color32::from_rgb(0x18, 0x18, 0x18)
+        );
+    }
+
+    #[test]
+    fn colors_set_edge_replaces_the_drag_edge_colour() {
+        let outcome = run("colors", &["set", "edge", "#9E9E9E"]).unwrap();
+        assert_eq!(outcome.lines[3], "colors set edge #9E9E9E");
+        let palette = colors(outcome);
+        assert_eq!(palette.drag_edge, Color32::from_rgb(0x9E, 0x9E, 0x9E));
+        // The surfaces are untouched by an edge change.
+        assert_eq!(
+            palette.background_frame,
+            GuiColors::default().background_frame
+        );
+        assert_eq!(
+            palette.background_dialog,
+            GuiColors::default().background_dialog
+        );
+    }
+
+    #[test]
     fn colors_reset_restores_the_defaults() {
         let outcome = run("colors", &["reset"]).unwrap();
         assert_eq!(outcome.effects, [Effect::Colors(GuiColors::default())]);
@@ -1285,6 +1457,15 @@ mod tests {
             ],
             vec!["set", "console", "#000000"],
             vec!["set", "console", "#000000", "#FFFFFF", "extra"],
+            vec!["set", "frame"],
+            vec!["set", "frame", "#12"],
+            vec!["set", "frame", "#181818", "extra"],
+            vec!["set", "dialog"],
+            vec!["set", "dialog", "#nope"],
+            vec!["set", "dialog", "#303030", "extra"],
+            vec!["set", "edge"],
+            vec!["set", "edge", "#12"],
+            vec!["set", "edge", "#9E9E9E", "extra"],
             vec!["set", "nonsense"],
             vec!["reset", "now"],
             vec!["nonsense"],
@@ -1456,6 +1637,111 @@ mod tests {
                 .contains("blender, autocad, maya or viewer"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sidebar_prints_the_whole_bar() {
+        let outcome = run("sidebar", &[]).unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "sidebar show",
+                "sidebar dock right",
+                "sidebar tab geometry",
+                "sidebar width 280",
+            ]
+        );
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn sidebar_shows_hides_and_toggles_the_bar() {
+        let hidden = run("sidebar", &["hide"]).unwrap();
+        assert_eq!(hidden.lines[0], "sidebar hide");
+        let layout = sidebar_of(hidden);
+        assert!(!layout.visible);
+        // The rest of the bar is untouched.
+        assert_eq!(layout.side, SidebarSide::Right);
+        assert_eq!(layout.tab, SidebarTab::Geometry);
+
+        assert!(sidebar_of(run("sidebar", &["show"]).unwrap()).visible);
+        // `toggle` flips whatever is applied; the command sees a visible bar.
+        assert!(!sidebar_of(run("sidebar", &["toggle"]).unwrap()).visible);
+    }
+
+    #[test]
+    fn sidebar_docks_to_a_vertical_edge_and_shows_itself() {
+        let docked = run("sidebar", &["dock", "right"]).unwrap();
+        assert_eq!(docked.lines[1], "sidebar dock right");
+        let layout = sidebar_of(docked);
+        assert_eq!(layout.side, SidebarSide::Right);
+        // Docking a hidden bar reveals it, like `console dock` does.
+        assert!(layout.visible);
+
+        // Parsing ignores case; the top and bottom edges are not sides of a column.
+        assert_eq!(
+            sidebar_of(run("sidebar", &["dock", "LEFT"]).unwrap()).side,
+            SidebarSide::Left
+        );
+        let error = run("sidebar", &["dock", "bottom"]).unwrap_err();
+        assert!(error.to_string().contains("left or right"), "{error}");
+    }
+
+    #[test]
+    fn sidebar_selects_a_tab_and_shows_the_bar() {
+        let selected = run("sidebar", &["tab", "sections"]).unwrap();
+        assert_eq!(selected.lines[2], "sidebar tab sections");
+        let layout = sidebar_of(selected);
+        assert_eq!(layout.tab, SidebarTab::Sections);
+        assert!(layout.visible);
+
+        // Every tab is reachable by name, case-insensitively.
+        for tab in SidebarTab::ALL {
+            let name = tab.name().to_uppercase();
+            assert_eq!(
+                sidebar_of(run("sidebar", &["tab", &name]).unwrap()).tab,
+                tab
+            );
+        }
+
+        // An unknown tab names the accepted ones.
+        let error = run("sidebar", &["tab", "mesh"]).unwrap_err();
+        assert!(
+            error.to_string().contains(SidebarTab::EXPECTED_NAMES),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sidebar_sets_a_clamped_width() {
+        let wide = run("sidebar", &["width", "320"]).unwrap();
+        assert_eq!(wide.lines[3], "sidebar width 320");
+        assert_eq!(sidebar_of(wide).width, 320.0);
+
+        // Out-of-range widths are pulled back into the range and echoed clamped.
+        let tiny = run("sidebar", &["width", "1"]).unwrap();
+        assert_eq!(tiny.lines[3], "sidebar width 160");
+        assert_eq!(sidebar_of(tiny).width, 160.0);
+
+        // A width that is not a number keeps the bar as it is.
+        let error = run("sidebar", &["width", "wide"]).unwrap_err();
+        assert!(error.to_string().contains("a width in points"), "{error}");
+    }
+
+    #[test]
+    fn sidebar_rejects_bad_arguments() {
+        for args in [
+            &["nonsense"][..],
+            &["dock"][..],
+            &["dock", "left", "now"][..],
+            &["tab"][..],
+            &["tab", "loads", "now"][..],
+            &["width"][..],
+            &["width", "280", "now"][..],
+            &["show", "now"][..],
+        ] {
+            assert!(run("sidebar", args).is_err(), "sidebar accepted {args:?}");
+        }
     }
 
     #[test]

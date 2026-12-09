@@ -11,9 +11,11 @@ use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
+use super::sidebar::{self, SidebarPanel};
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings, GuiColors,
+    SidebarLayout,
 };
 use crate::command::{CommandLog, CommandRequest, LogKind};
 use crate::i18n::Language;
@@ -164,6 +166,8 @@ pub(crate) fn console_panel(
     language: Res<Language>,
     mut layout: ResMut<ConsoleLayout>,
     mut panel: ResMut<ConsolePanel>,
+    sidebar_layout: Res<SidebarLayout>,
+    sidebar: Res<SidebarPanel>,
     log: Res<CommandLog>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -185,11 +189,19 @@ pub(crate) fn console_panel(
     // stay English.
     let t = language.translations();
 
-    // The bar owns the top strip; the console is built in the rest of the window.
+    // The bar owns the top strip; the console is built in the rest of the window,
+    // minus the column the docked tool bar takes. The tool bar is drawn before
+    // this system, so the rectangle it reports is this frame's.
     let viewport = ctx.viewport_rect();
     let strip = egui::Rect::from_min_max(
         egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
         viewport.max,
+    );
+    let strip = sidebar::clear_of(
+        sidebar_layout.side,
+        sidebar_layout.visible,
+        sidebar.rect(),
+        strip,
     );
     let dock = layout.dock;
     // A window too small to hold the minimum panel is left to the 3D viewport
@@ -215,8 +227,14 @@ pub(crate) fn console_panel(
     );
     // Thin outline, thick grab band: the handle covers the whole band around the
     // outline, which is where the pointer aims anyway. The style is cloned only
-    // for this root ui, so no other egui surface inherits it.
-    root.style_mut().interaction.resize_grab_radius_side = GRAB_WIDTH;
+    // for this root ui, so no other egui surface inherits it. The edge lights up to
+    // the drag edge colour while it is hovered or dragged - the same colour the tool
+    // sidedock edge uses.
+    let edge = egui::Stroke::new(EDGE_WIDTH, colors.drag_edge);
+    let style = root.style_mut();
+    style.interaction.resize_grab_radius_side = GRAB_WIDTH;
+    style.visuals.widgets.hovered.fg_stroke = edge;
+    style.visuals.widgets.active.fg_stroke = edge;
 
     let mut builder = match dock {
         DockSide::Bottom => egui::Panel::bottom(panel_id),

@@ -14,10 +14,11 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
-use crate::app::settings::{AngleUnit, ForceUnit, LengthUnit, UnitSettings};
+use crate::app::settings::{AngleUnit, ForceUnit, GuiColors, LengthUnit, UnitSettings};
 use crate::command::{CommandRequest, unit_commands};
 use crate::i18n::Language;
 
+use super::chrome;
 use super::modal_drag;
 
 /// Width of the dialog contents, in egui points.
@@ -91,6 +92,7 @@ pub(crate) fn units_dialog(
     mut contexts: EguiContexts,
     mut dialog: ResMut<UnitsDialog>,
     language: Res<Language>,
+    colors: Res<GuiColors>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -122,43 +124,48 @@ pub(crate) fn units_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into())
         .area(modal_drag::modal_area(egui::Id::new(MODAL_ID), placement))
-        .frame(modal_drag::modal_frame(ctx))
+        .frame(modal_drag::modal_frame(ctx, *colors))
         .show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
+            ui.visuals_mut().override_text_color =
+                Some(chrome::foregrounds(colors.background_frame).strong);
             modal_drag::drag_title(ui, handle_id, t.units_title);
             ui.separator();
 
-            ui.label(t.units_description);
-            ui.add_space(4.0);
+            // The form is the body of the dialog: the raised surface.
+            chrome::body(ui, *colors, |ui| {
+                ui.label(t.units_description);
+                ui.add_space(4.0);
 
-            // One radio row per family: the symbols are SI, so they are the same in
-            // every language and are drawn straight from the enum.
-            ui.horizontal(|ui| {
-                ui.label(t.label_units_length);
-                for unit in LengthUnit::ALL {
-                    ui.radio_value(&mut dialog.draft.length, unit, unit.name());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(t.label_units_angle);
-                for unit in AngleUnit::ALL {
-                    ui.radio_value(&mut dialog.draft.angle, unit, unit.name());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(t.label_units_force);
-                for unit in ForceUnit::ALL {
-                    ui.radio_value(&mut dialog.draft.force, unit, unit.name());
-                }
-            });
+                // One radio row per family: the symbols are SI, so they are the same
+                // in every language and are drawn straight from the enum.
+                ui.horizontal(|ui| {
+                    ui.label(t.label_units_length);
+                    for unit in LengthUnit::ALL {
+                        ui.radio_value(&mut dialog.draft.length, unit, unit.name());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.label_units_angle);
+                    for unit in AngleUnit::ALL {
+                        ui.radio_value(&mut dialog.draft.angle, unit, unit.name());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t.label_units_force);
+                    for unit in ForceUnit::ALL {
+                        ui.radio_value(&mut dialog.draft.force, unit, unit.name());
+                    }
+                });
 
-            ui.separator();
-            ui.label(t.units_project_note);
-            ui.separator();
+                ui.separator();
+                ui.label(t.units_project_note);
+                ui.separator();
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                accept = ui.button(t.button_ok).clicked();
-                cancel = ui.button(t.button_cancel).clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    accept = ui.button(t.button_ok).clicked();
+                    cancel = ui.button(t.button_cancel).clicked();
+                });
             });
         });
 

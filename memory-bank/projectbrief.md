@@ -16,6 +16,16 @@
 - **Localization (STRICT):** the interface chrome is translated (English, French) from compile-time
   `res/i18n/*.toml`; **commands, arguments, usage lines and all console output stay English** in every
   language (see `.clinerules/50-localization.md`).
+- **No explanatory text in the GUI (STRICT):** a control shows its own name/value and nothing else -
+  no helper sentences, no description lines, no placeholder prose. Explanations live in `docs/`, the
+  console log and `CommandError`; interface prose is added only on explicit request (see
+  `.clinerules/20-bevy.md` → *UI Copy*).
+- **Two chrome colours (STRICT):** `background frame color` (`#181818`) is what every bar, strip, dialog
+  frame and inactive tab is drawn on; `background dialog color` (`#303030`) is the surface of the open tab
+  and the content it opens, so an open tab runs into its content like a real tab. Both are user settings
+  (`colors set frame|dialog`), never hard-coded (see `.clinerules/20-bevy.md` → *Colour scheme*).
+- **One drag edge colour (STRICT):** `drag edge color` (`#CCCCCC`, `colors set edge`) is the highlight of
+  **every** edge the user can drag (console panel, tool sidedock); a new draggable edge reuses it.
 - Project architecture should be divided by subsystem with separated folder to be able to isolate the subsystem during the development to get focus on the current items
 - Plugin interface to run scripts (python), and develop at a later stage modules. Interface shall be documented with example and boilerplate so that the community could developp their own modules
 

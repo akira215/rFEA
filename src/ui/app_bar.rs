@@ -17,10 +17,12 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::persist::ConfigStore;
-use crate::app::settings::{ConsoleLayout, FontSettings};
+use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors, SidebarLayout};
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::{Language, Translations};
 use crate::viewport::ViewProjection;
+
+use super::chrome;
 
 /// Id of the root [`egui::Ui`] the bar is drawn in.
 const ROOT_UI_ID: &str = "rfea_app_bar_root";
@@ -60,6 +62,12 @@ const SAVE_SETTINGS_COMMAND: &str = "settings save as";
 /// `units …` lines. Units are project state, not a user setting.
 const UNITS_COMMAND: &str = "units dialog";
 
+/// The command `View ▸ Tool bar` queues.
+///
+/// The checkbox only shows the state the pass started from: the command is what
+/// flips it, so the menu item and the console prompt are the same action.
+const SIDEBAR_TOGGLE_COMMAND: &str = "sidebar toggle";
+
 /// Draws the application bar with its `File`, `View`, `Settings` and `Help` menus.
 ///
 /// The parameter list is the bar's data flow - the resources it reads and the two
@@ -68,6 +76,8 @@ const UNITS_COMMAND: &str = "units dialog";
 pub(crate) fn app_bar(
     mut contexts: EguiContexts,
     console: Res<ConsoleLayout>,
+    sidebar_layout: Res<SidebarLayout>,
+    colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
     projection: Res<ViewProjection>,
@@ -101,7 +111,12 @@ pub(crate) fn app_bar(
 
     let response = egui::Panel::top(PANEL_ID)
         .exact_size(height)
+        // The bar is the chrome frame surface, like the tool sidedock strip and the
+        // dialog frames; only the fill changes, the panel keeps its margins.
+        .frame(egui::Frame::side_top_panel(&ctx.global_style()).fill(colors.background_frame))
         .show(&mut root, |ui| {
+            ui.visuals_mut().override_text_color =
+                Some(chrome::foregrounds(colors.background_frame).strong);
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(t.menu_file, |ui| {
                     // The live file, as context for the two items below: every change
@@ -149,6 +164,10 @@ pub(crate) fn app_bar(
                     let mut visible = console.visible;
                     if ui.checkbox(&mut visible, t.command_line).changed() {
                         requests.write(CommandRequest::new("console toggle"));
+                    }
+                    let mut tool_sidedock = sidebar_layout.visible;
+                    if ui.checkbox(&mut tool_sidedock, t.tool_sidedock).changed() {
+                        requests.write(CommandRequest::new(SIDEBAR_TOGGLE_COMMAND));
                     }
                     ui.separator();
                     // A submenu of radio items, one per projection mode: the filled
@@ -209,6 +228,17 @@ fn projection_label(t: &Translations, mode: ViewProjection) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_menu_toggles_the_tool_sidedock_through_the_command() {
+        let t = Language::English.translations();
+
+        // The item is translated ...
+        assert_eq!(t.tool_sidedock, "Tool sidedock");
+        assert_ne!(t.tool_sidedock, t.command_line);
+        // ... and queues the command, not a direct write.
+        assert_eq!(SIDEBAR_TOGGLE_COMMAND, "sidebar toggle");
+    }
 
     #[test]
     fn the_file_menu_queues_the_settings_file_commands() {

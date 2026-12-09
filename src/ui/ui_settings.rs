@@ -37,6 +37,7 @@ use crate::command::{
 };
 use crate::i18n::{Language, Translations};
 
+use super::chrome;
 use super::modal_drag;
 
 /// Width of the dialog contents in egui points.
@@ -84,6 +85,32 @@ enum SettingsTab {
     ContextMenu,
     /// Visibility, cell size, subdivisions and colours of the ground grid.
     Grid,
+}
+
+impl SettingsTab {
+    /// Every tab, in the order the tab row lists them.
+    const ALL: [Self; 7] = [
+        Self::Colors,
+        Self::Fonts,
+        Self::Language,
+        Self::ViewControl,
+        Self::Gizmo,
+        Self::ContextMenu,
+        Self::Grid,
+    ];
+
+    /// Translated label of the tab.
+    fn label(self, t: &Translations) -> &'static str {
+        match self {
+            Self::Colors => t.tab_colors,
+            Self::Fonts => t.tab_fonts,
+            Self::Language => t.tab_language,
+            Self::ViewControl => t.tab_view_control,
+            Self::Gizmo => t.tab_gizmo,
+            Self::ContextMenu => t.tab_context_menu,
+            Self::Grid => t.tab_grid,
+        }
+    }
 }
 
 /// Open state plus the pending edit of the UI settings dialog.
@@ -332,54 +359,48 @@ pub(crate) fn ui_settings_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into())
         .area(dialog_area(placement))
-        .frame(modal_drag::modal_frame(ctx))
+        .frame(modal_drag::modal_frame(ctx, *colors))
         .show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
+            // The title and the tab row sit on the chrome frame surface ...
+            ui.visuals_mut().override_text_color =
+                Some(chrome::foregrounds(colors.background_frame).strong);
             drag_title(ui, t.ui_settings_title);
             ui.separator();
 
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut dialog.tab, SettingsTab::Colors, t.tab_colors);
-                ui.selectable_value(&mut dialog.tab, SettingsTab::Fonts, t.tab_fonts);
-                ui.selectable_value(&mut dialog.tab, SettingsTab::Language, t.tab_language);
-                ui.selectable_value(
-                    &mut dialog.tab,
-                    SettingsTab::ViewControl,
-                    t.tab_view_control,
-                );
-                ui.selectable_value(&mut dialog.tab, SettingsTab::Gizmo, t.tab_gizmo);
-                ui.selectable_value(
-                    &mut dialog.tab,
-                    SettingsTab::ContextMenu,
-                    t.tab_context_menu,
-                );
-                ui.selectable_value(&mut dialog.tab, SettingsTab::Grid, t.tab_grid);
-            });
-            ui.separator();
+            // ... and the open tab is joined to the body below it, which is the one
+            // raised surface: no gap between the two, so the tab looks like the tab
+            // of that body.
+            let spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            tab_row(ui, &mut dialog.tab, *colors, t);
 
             // Read once, so the panes never borrow the field the tab row mutated.
             let tab = dialog.tab;
-            match tab {
-                SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
-                SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
-                SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
-                SettingsTab::ViewControl => {
-                    view_control_tab(ui, &mut dialog.draft_navigation, t);
+            chrome::body(ui, *colors, |ui| {
+                match tab {
+                    SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
+                    SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
+                    SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
+                    SettingsTab::ViewControl => {
+                        view_control_tab(ui, &mut dialog.draft_navigation, t);
+                    }
+                    SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
+                    SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
+                    SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
                 }
-                SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
-                SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
-                SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
-            }
 
-            ui.separator();
+                ui.separator();
 
-            ui.horizontal(|ui| {
-                reset = ui.button(t.button_reset).clicked();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    accept = ui.button(t.button_ok).clicked();
-                    cancel = ui.button(t.button_cancel).clicked();
+                ui.horizontal(|ui| {
+                    reset = ui.button(t.button_reset).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        accept = ui.button(t.button_ok).clicked();
+                        cancel = ui.button(t.button_cancel).clicked();
+                    });
                 });
             });
+            ui.spacing_mut().item_spacing.y = spacing.y;
         });
 
     if reset {
@@ -481,6 +502,62 @@ pub(crate) fn ui_settings_dialog(
     }
 }
 
+/// Corner radius of a dialog tab, in egui points.
+const TAB_ROUNDING: u8 = 3;
+
+/// Draws the tab row of the dialog.
+///
+/// The open tab is filled with the dialog surface and its bottom corners are square,
+/// so it runs into the body below it; the other tabs stay flat on the dialog frame
+/// and only take the raised fill under the pointer. The row needs no separator: the
+/// open tab is what separates itself from the chrome.
+fn tab_row(ui: &mut egui::Ui, tab: &mut SettingsTab, colors: GuiColors, t: &Translations) {
+    let on_frame = chrome::foregrounds(colors.background_frame);
+    let on_tab = chrome::foregrounds(colors.background_dialog);
+
+    ui.scope(|ui| {
+        // The row is painted from the scheme, not from the theme: an inactive tab is
+        // the frame it sits on, and a hovered one is the raised surface. The dialog's
+        // frame foreground (set for the title) would flatten every label, so the row
+        // drops it and colours each state itself.
+        ui.visuals_mut().override_text_color = None;
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = colors.background_frame;
+        widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        widgets.inactive.fg_stroke.color = on_frame.idle;
+        widgets.hovered.weak_bg_fill = colors.background_dialog;
+        widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        widgets.hovered.fg_stroke.color = on_frame.hovered;
+        widgets.active.weak_bg_fill = colors.background_dialog;
+        widgets.active.bg_stroke = egui::Stroke::NONE;
+        widgets.active.fg_stroke.color = on_frame.hovered;
+
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            for choice in SettingsTab::ALL {
+                let selected = *tab == choice;
+                let label = if selected {
+                    // The open tab reads on the raised surface, at every state.
+                    egui::RichText::new(choice.label(t)).color(on_tab.strong)
+                } else {
+                    egui::RichText::new(choice.label(t))
+                };
+                let mut button = egui::Button::new(label)
+                    .corner_radius(chrome::tab_rounding(selected, TAB_ROUNDING));
+                if selected {
+                    button = button
+                        .fill(colors.background_dialog)
+                        .stroke(egui::Stroke::NONE);
+                }
+                let response = ui.add(button);
+                if response.clicked() {
+                    *tab = choice;
+                }
+            }
+        });
+    });
+}
+
 /// Draws the `Colors` tab, editing `colors` in place.
 fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
     let background = &mut colors.background;
@@ -527,6 +604,23 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
                 });
         });
     }
+
+    ui.separator();
+
+    // The two chrome surfaces: every bar and dialog frame is drawn on the first,
+    // the open tab and the content area beside it on the second.
+    ui.horizontal(|ui| {
+        ui.label(t.label_background_frame);
+        color_edit_button_srgba(ui, &mut colors.background_frame, Alpha::Opaque);
+        ui.label(t.label_background_dialog);
+        color_edit_button_srgba(ui, &mut colors.background_dialog, Alpha::Opaque);
+    });
+    // Every edge the user can drag (the console panel, the tool sidedock) lights up
+    // with this colour while it is hovered or dragged.
+    ui.horizontal(|ui| {
+        ui.label(t.label_drag_edge);
+        color_edit_button_srgba(ui, &mut colors.drag_edge, Alpha::Opaque);
+    });
 
     ui.separator();
 
@@ -945,6 +1039,9 @@ mod tests {
                     direction: GradientDirection::DiagonalUp,
                 },
             },
+            background_frame: egui::Color32::from_rgb(20, 30, 40),
+            background_dialog: egui::Color32::from_rgb(50, 60, 70),
+            drag_edge: egui::Color32::from_rgb(90, 100, 110),
             console: ConsolePalette {
                 background: egui::Color32::from_rgb(5, 6, 7),
                 text: egui::Color32::from_rgb(120, 130, 140),
@@ -1333,6 +1430,44 @@ mod tests {
             // Laying the tab out never changes the values it shows.
             assert_eq!(menu, shown);
         }
+    }
+
+    #[test]
+    fn every_settings_tab_has_a_distinct_label_in_row_order() {
+        let t = Language::English.translations();
+        let labels = SettingsTab::ALL.map(|tab| tab.label(t));
+        assert_eq!(labels.len(), 7);
+        for (index, label) in labels.iter().enumerate() {
+            assert!(!label.is_empty(), "tab {index} has an empty label");
+            let duplicates = labels.iter().filter(|other| *other == label).count();
+            assert_eq!(duplicates, 1, "tab {index} label {label:?} is not unique");
+        }
+        // The dialog opens on the first tab of the row.
+        assert_eq!(SettingsTab::ALL[0], SettingsTab::Colors);
+        assert_eq!(SettingsTab::default(), SettingsTab::Colors);
+    }
+
+    #[test]
+    fn the_tab_row_and_the_body_lay_out_on_the_two_surfaces() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let colors = sample_colors();
+        let mut tab = SettingsTab::Fonts;
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            tab_row(ui, &mut tab, colors, t);
+            // The body is drawn on the dialog surface, edge to edge.
+            chrome::body(ui, colors, |ui| {
+                ui.label(t.label_color);
+            });
+        });
+        assert!(
+            !output.shapes.is_empty(),
+            "the row and the body drew nothing"
+        );
+        output.textures_delta.clear();
+        // Laying the row out never changes the open tab on its own.
+        assert_eq!(tab, SettingsTab::Fonts);
     }
 
     #[test]

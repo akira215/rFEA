@@ -18,7 +18,8 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings,
+    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings, SidebarLayout,
+    SidebarSide,
 };
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::Language;
@@ -26,6 +27,7 @@ use crate::viewport::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
 use super::app_bar::bar_height;
 use super::console::ConsolePanel;
+use super::sidebar::SidebarPanel;
 
 /// Id of the egui area the gizmo is drawn in.
 const GIZMO_ID: &str = "rfea_orientation_gizmo";
@@ -284,18 +286,28 @@ fn corner_anchor(area: egui::Rect, corner: GizmoCorner, size: f32) -> egui::Pos2
 
 /// The part of the window the 3D view really shows.
 ///
-/// The gizmo anchors inside it, so a docked console or the menu bar never ends up
-/// underneath: it starts below the bar and stops at the console's edge.
+/// The gizmo anchors inside it, so a docked console, the docked tool bar or the
+/// menu bar never ends up underneath: it starts below the bar and stops at the
+/// edge of whichever panel is closest. `sidebar` is the tool bar's dock side
+/// together with the rectangle it reported this pass, or `None` while it is
+/// hidden.
 fn view_area(
     viewport: egui::Rect,
     fonts: FontSettings,
     layout: ConsoleLayout,
     console: Option<egui::Rect>,
+    sidebar: Option<(SidebarSide, egui::Rect)>,
 ) -> egui::Rect {
-    let mut area = egui::Rect::from_min_max(
+    let area = egui::Rect::from_min_max(
         egui::pos2(viewport.min.x, viewport.min.y + bar_height(fonts)),
         viewport.max,
     );
+    // The tool bar is the outermost panel - it is the column of tabs - so it is
+    // cleared first and the console only ever takes the room that is left.
+    let mut area = match sidebar {
+        Some((side, band)) => super::sidebar::clear_of(side, true, Some(band), area),
+        None => area,
+    };
     let Some(console) = console.filter(|_| layout.visible) else {
         return area;
     };
@@ -459,6 +471,8 @@ pub(crate) fn orientation_gizmo(
     fonts: Res<FontSettings>,
     menu: Res<MenuSettings>,
     layout: Res<ConsoleLayout>,
+    sidebar_layout: Res<SidebarLayout>,
+    sidebar: Res<SidebarPanel>,
     panel: Res<ConsolePanel>,
     language: Res<Language>,
     projection: Res<ViewProjection>,
@@ -475,7 +489,12 @@ pub(crate) fn orientation_gizmo(
     let t = language.translations();
 
     // The gizmo lives in the free part of the 3D view, and never grows past it.
-    let area = view_area(ctx.viewport_rect(), *fonts, *layout, panel.rect());
+    // Both docked panels are excluded: the tool bar's column and the console.
+    let band = sidebar
+        .rect()
+        .filter(|_| sidebar_layout.visible)
+        .map(|rect| (sidebar_layout.side, rect));
+    let area = view_area(ctx.viewport_rect(), *fonts, *layout, panel.rect(), band);
     let size = settings.size().min(area.width()).min(area.height());
     if size < MIN_DRAW_SIZE {
         return;
@@ -877,7 +896,7 @@ mod tests {
             size: 120.0,
         };
 
-        let area = view_area(viewport, fonts, layout, Some(console));
+        let area = view_area(viewport, fonts, layout, Some(console), None);
         assert!((area.min.y - bar_height(fonts)).abs() < f32::EPSILON);
         assert!((area.max.y - 480.0).abs() < f32::EPSILON);
 
@@ -890,6 +909,7 @@ mod tests {
                 ..layout
             },
             Some(console),
+            None,
         );
         assert!((hidden.max.y - 600.0).abs() < f32::EPSILON);
 
@@ -905,9 +925,65 @@ mod tests {
                 egui::pos2(0.0, 24.0),
                 egui::pos2(200.0, 600.0),
             )),
+            None,
         );
         assert!((left.min.x - 200.0).abs() < f32::EPSILON);
         assert!((left.max.y - 600.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn the_view_area_leaves_room_for_the_docked_tool_bar() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+        let fonts = FontSettings::default();
+        // Nothing docked but the tool bar: a 280-point column on the left.
+        let layout = ConsoleLayout {
+            visible: false,
+            ..ConsoleLayout::default()
+        };
+        let band = egui::Rect::from_min_max(egui::pos2(0.0, 24.0), egui::pos2(280.0, 600.0));
+
+        let area = view_area(
+            viewport,
+            fonts,
+            layout,
+            None,
+            Some((SidebarSide::Left, band)),
+        );
+        assert!((area.min.x - 280.0).abs() < f32::EPSILON, "{area:?}");
+        assert!((area.max.x - 800.0).abs() < f32::EPSILON, "{area:?}");
+        // The bar does not reach into the top strip the menu bar owns.
+        assert!(
+            (area.min.y - bar_height(fonts)).abs() < f32::EPSILON,
+            "{area:?}"
+        );
+
+        // The same column docked right cuts the other edge.
+        let right_band =
+            egui::Rect::from_min_max(egui::pos2(520.0, 24.0), egui::pos2(800.0, 600.0));
+        let area = view_area(
+            viewport,
+            fonts,
+            layout,
+            None,
+            Some((SidebarSide::Right, right_band)),
+        );
+        assert!((area.max.x - 520.0).abs() < f32::EPSILON, "{area:?}");
+
+        // A console docked to the same edge only gets the room the bar leaves, so
+        // the gizmo never sits under either of them.
+        let console = egui::Rect::from_min_max(egui::pos2(280.0, 24.0), egui::pos2(480.0, 600.0));
+        let area = view_area(
+            viewport,
+            fonts,
+            ConsoleLayout {
+                visible: true,
+                dock: DockSide::Left,
+                size: 200.0,
+            },
+            Some(console),
+            Some((SidebarSide::Left, band)),
+        );
+        assert!((area.min.x - 480.0).abs() < f32::EPSILON, "{area:?}");
     }
 
     #[test]

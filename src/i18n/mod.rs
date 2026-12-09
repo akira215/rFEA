@@ -14,7 +14,7 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle};
+use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle, SidebarTab};
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
 
@@ -109,6 +109,23 @@ impl Translations {
             GizmoCorner::TopLeft => self.gizmo_corner_top_left,
             GizmoCorner::BottomRight => self.gizmo_corner_bottom_right,
             GizmoCorner::BottomLeft => self.gizmo_corner_bottom_left,
+        }
+    }
+
+    /// Display name of a tab of the tool bar, translated.
+    ///
+    /// The icon strip draws its labels from this (as the hover text) and the pane
+    /// shows it as the tab's title; the tab names on the command line
+    /// (`sidebar tab materials`) stay English.
+    pub(crate) fn sidebar_tab(&self, tab: SidebarTab) -> &'static str {
+        match tab {
+            SidebarTab::Geometry => self.sidebar_tab_geometry,
+            SidebarTab::Transform => self.sidebar_tab_transform,
+            SidebarTab::Materials => self.sidebar_tab_materials,
+            SidebarTab::Sections => self.sidebar_tab_sections,
+            SidebarTab::Joints => self.sidebar_tab_joints,
+            SidebarTab::Supports => self.sidebar_tab_supports,
+            SidebarTab::Loads => self.sidebar_tab_loads,
         }
     }
 
@@ -265,6 +282,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tool_bar_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = SidebarTab::ALL.map(|tab| table.sidebar_tab(tab));
+            for label in labels {
+                assert!(!label.is_empty(), "{language:?} has an empty tab label");
+            }
+            // Seven icon-only tabs: the label is the only thing that names one, so
+            // no two tabs may share it.
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} tab {index} label {label:?} is not unique"
+                );
+            }
+        }
+
+        // A spot check pins the table: the labels are translated, not copied.
+        assert_eq!(
+            Language::English
+                .translations()
+                .sidebar_tab(SidebarTab::Loads),
+            "Loads"
+        );
+        assert_eq!(
+            Language::French
+                .translations()
+                .sidebar_tab(SidebarTab::Loads),
+            "Charges"
+        );
     }
 
     #[test]

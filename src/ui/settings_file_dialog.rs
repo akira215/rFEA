@@ -17,9 +17,11 @@ use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::persist::same_file;
+use crate::app::settings::GuiColors;
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
 
+use super::chrome;
 use super::modal_drag;
 
 /// Preferred width of the dialog contents, in egui points.
@@ -221,6 +223,7 @@ fn list_entries(folder: &Path) -> Result<(Vec<String>, Vec<String>), String> {
 pub(crate) fn settings_file_dialog(
     mut contexts: EguiContexts,
     language: Res<Language>,
+    colors: Res<GuiColors>,
     mut dialog: ResMut<SettingsFileDialog>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -278,73 +281,81 @@ pub(crate) fn settings_file_dialog(
 
     let modal = egui::Modal::new(MODAL_ID.into())
         .area(modal_drag::modal_area(egui::Id::new(MODAL_ID), placement))
-        .frame(modal_drag::modal_frame(ctx))
+        .frame(modal_drag::modal_frame(ctx, *colors))
         .show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
+            ui.visuals_mut().override_text_color =
+                Some(chrome::foregrounds(colors.background_frame).strong);
             modal_drag::drag_title(ui, handle_id, mode.title(t));
             ui.separator();
 
-            ui.horizontal(|ui| {
-                if ui.button(t.button_up).clicked() {
-                    up = true;
-                }
-                ui.add(
-                    egui::Label::new(egui::RichText::new(folder.display().to_string()).monospace())
-                        .truncate(),
-                );
-            });
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .id_salt(LIST_ID)
-                .auto_shrink([false, false])
-                .max_height(LIST_HEIGHT)
-                .show(ui, |ui| {
-                    for entry in folders.iter() {
-                        if ui.selectable_label(false, format!("[{entry}]")).clicked() {
-                            open_folder = Some(folder.join(entry));
-                        }
+            // The listing and the name field are the body of the picker.
+            chrome::body(ui, *colors, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button(t.button_up).clicked() {
+                        up = true;
                     }
-                    for entry in files.iter() {
-                        // The live file and the read-only defaults are listed as what
-                        // they are, so neither is mistaken for just another snapshot.
-                        let is_defaults = defaults.as_deref() == Some(entry.as_str());
-                        let is_current = current.as_deref() == Some(entry.as_str());
-                        let label = if is_defaults {
-                            format!("{entry} ({})", t.settings_file_read_only)
-                        } else if is_current {
-                            format!("{entry} ({})", t.settings_file_current)
-                        } else {
-                            entry.clone()
-                        };
-                        let selected = name.trim() == entry;
-                        if ui.selectable_label(selected, label).clicked() {
-                            *name = entry.clone();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(folder.display().to_string()).monospace(),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt(LIST_ID)
+                    .auto_shrink([false, false])
+                    .max_height(LIST_HEIGHT)
+                    .show(ui, |ui| {
+                        for entry in folders.iter() {
+                            if ui.selectable_label(false, format!("[{entry}]")).clicked() {
+                                open_folder = Some(folder.join(entry));
+                            }
                         }
+                        for entry in files.iter() {
+                            // The live file and the read-only defaults are listed as
+                            // what they are, so neither is mistaken for just another
+                            // snapshot.
+                            let is_defaults = defaults.as_deref() == Some(entry.as_str());
+                            let is_current = current.as_deref() == Some(entry.as_str());
+                            let label = if is_defaults {
+                                format!("{entry} ({})", t.settings_file_read_only)
+                            } else if is_current {
+                                format!("{entry} ({})", t.settings_file_current)
+                            } else {
+                                entry.clone()
+                            };
+                            let selected = name.trim() == entry;
+                            if ui.selectable_label(selected, label).clicked() {
+                                *name = entry.clone();
+                            }
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    ui.label(t.label_file_name);
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                });
+                match error.as_deref() {
+                    Some(message) => {
+                        ui.label(egui::RichText::new(message).color(egui::Color32::LIGHT_RED));
+                    }
+                    None => {
+                        ui.label(egui::RichText::new(t.settings_file_filter).weak());
+                    }
+                }
+
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(mode.accept_label(t)).clicked() {
+                        accept = true;
+                    }
+                    if ui.button(t.button_cancel).clicked() {
+                        cancel = true;
                     }
                 });
-
-            ui.horizontal(|ui| {
-                ui.label(t.label_file_name);
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-            });
-            match error.as_deref() {
-                Some(message) => {
-                    ui.label(egui::RichText::new(message).color(egui::Color32::LIGHT_RED));
-                }
-                None => {
-                    ui.label(egui::RichText::new(t.settings_file_filter).weak());
-                }
-            }
-
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(mode.accept_label(t)).clicked() {
-                    accept = true;
-                }
-                if ui.button(t.button_cancel).clicked() {
-                    cancel = true;
-                }
             });
         });
 

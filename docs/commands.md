@@ -30,6 +30,10 @@ Everything listed here can be typed into the command-line console panel
 | Setting | Default |
 |---|---|
 | Console panel | visible, docked `bottom`, `220` points thick |
+| Tool sidedock | visible, docked `right`, `280` points wide, showing the `geometry` tab |
+| Background frame color | `#181818`: application bar, tool sidedock strip, dialog frames, inactive dialog tabs (see [`colors`](#colors)) |
+| Background dialog color | `#303030`: open tab and the content beside/below it - the tool sidedock pane and every dialog body |
+| Drag edge color | `#CCCCCC`: highlight of every edge the user can drag (console panel, tool sidedock) while hovered or dragged |
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
 | Console colors | background `#121214`, text `#7FEB80` (outline = 50/50 blend of both) |
 | UI font | menus `13` points, command line `13` points; both in the range `8 … 32`, set separately |
@@ -51,12 +55,16 @@ Everything listed here can be typed into the command-line console panel
 | `File ▸ Load user settings…` | `settings load` (opens the load picker; the picker then sends `settings load "<file>"`) |
 | `File ▸ Save user settings…` | `settings save as` (opens the save picker; the picker then sends `settings save as "<file>"`) |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
+| `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
+| tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
+| tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
 | `Settings ▸ UI Settings…` | `ui settings` |
 | Units dialog `OK` | three lines, one per family: `units length …` + `units angle …` + `units force …` (the lines `units` prints) |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
+| UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
@@ -66,7 +74,7 @@ Everything listed here can be typed into the command-line console panel
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
 | console prompt `Enter` | the typed line, verbatim |
-| console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes |
+| console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes; the edge is drawn in the **drag edge color** while hovered or dragged |
 | settings file picker, `Open`/`Save` | `settings load "<file>"` / `settings save as "<file>"` - the picker only queues the command |
 | settings file picker, drag its title bar | moves the dialog (gesture, the same title-bar move as `ui settings`) and never changes a setting |
 | window move / resize / maximize | written to `current.toml` directly (gesture), restored on the next start |
@@ -97,10 +105,11 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   (`rfea.toml`), or its single-file `settings.toml` becomes the content of `current.toml`
   (`settings: imported … into …`), and the now dead pointer file is deleted.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
-  interface language, the 3D navigation style, the console's visibility, dock and size, the orientation
-  gizmo's corner and size, the contextual menus' background colour, opacity, text colour and text size,
-  the ground grid's fading distance and two grey levels, the window size and position and whether it is
-  maximized. The camera pose, the projection and the console history are **not** stored.
+  interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
+  visibility, dock, tab and width, the orientation gizmo's corner and size, the contextual menus'
+  background colour, opacity, text colour and text size, the ground grid's fading distance and two grey
+  levels, the window size and position and whether it is maximized. The camera pose, the projection and
+  the console history are **not** stored.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - they are session state
   until `io/` saves them with the project file (see [`grid`](#grid)).
@@ -189,24 +198,67 @@ console <show|hide|toggle|dock <side>|size <points>|focus>
 
 Effects: `Console(ConsoleLayout)` and/or `FocusConsole`.
 
+### `sidebar`
+
+```
+sidebar [show|hide|toggle | dock <left|right> | tab <tab> | width <points>]
+```
+
+| Sub-command | Arguments | Behaviour |
+|---|---|---|
+| `show` | - | Shows the docked tool sidedock. |
+| `hide` | - | Hides the bar. |
+| `toggle` | - | Flips visibility. |
+| `dock` | `left` \| `right` (case-insensitive) | Docks the bar to that vertical edge **and shows it**. |
+| `tab` | `geometry` \| `transform` \| `materials` \| `sections` \| `joints` \| `supports` \| `loads` (case-insensitive) | Selects the tab whose icon is highlighted and whose pane is shown, **and shows the bar**. |
+| `width` | positive number of egui points | Width of the whole bar - the icon strip plus the content pane; clamped to `160 … 640`. Applies to a hidden bar when it is shown again. |
+
+- The bar is a column of icon-only tabs on one vertical edge of the 3D view, with the icon strip on
+  the viewport side and the content pane out to the window edge. The tabs, in the order the icons are
+  stacked: `geometry` (nodes and members), `transform` (move, rotate and copy), `materials`, `sections`,
+  `joints`, `supports`, `loads`. A tab is identified by its glyph alone; its translated name is the
+  tooltip, and the token above is what the command line - and the click - uses.
+- The open tab is drawn as part of its pane: it takes the pane fill and runs into it, while the other
+  icons stay dimmed, so the strip reads as tabs rather than as a row of buttons.
+- The chrome colours are fixed: icon strip `#181818`, tab and pane `#303030` (the open tab merges with
+  the pane) and, for the resize edge under the pointer or being dragged, `#CCCCCC`.
+- The side, the tab, the width and the visibility are stored in the `[sidebar]` table of the
+  active user settings file, so the bar reopens where it was left.
+- The content pane shows the tab's title and nothing else - the chrome never carries explanatory text -
+  and it is where the domain editors land (`model/`).
+
+Effect: `Sidebar(SidebarLayout)`.
+
 ### `colors`
 
 ```
 colors [set background solid <#rrggbb>
       | set background gradient <#start> <#end> [<direction>]
+      | set frame <#rrggbb>
+      | set dialog <#rrggbb>
+      | set edge <#rrggbb>
       | set console <#background> <#text>
       | reset]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `colors` | Prints the two canonical commands that reproduce the current colors. |
+| `colors` | Prints the five canonical commands that reproduce the current colors. |
 | `set background solid <color>` | Flat viewport background (also the frame clear color). |
 | `set background gradient <start> <end> [direction]` | Two-color background. `direction` ∈ `vertical`, `horizontal`, `diagonal-down`, `diagonal-up`; omitted keeps the current direction. |
+| `set frame <color>` | **Background frame color** (default `#181818`): the surface of the application bar, the tool sidedock strip, the dialog frames and the tabs of a dialog that are not open. |
+| `set dialog <color>` | **Background dialog color** (default `#303030`): the raised surface of the open tab and of the content beside/below it (the tool sidedock pane and every dialog body). |
+| `set edge <color>` | **Drag edge color** (default `#CCCCCC`): the highlight of **every edge the user can drag** - the console panel edge and the tool sidedock edge - while it is hovered or being dragged. |
 | `set console <background> <text>` | Console panel fill and text/hint color; the outline is a 50/50 blend of both. |
-| `reset` | Every GUI color (background **and** console) back to the defaults. |
+| `reset` | Every GUI color (background, the two chrome surfaces, the drag edge **and** console) back to the defaults. |
 
 Effect: `Colors(GuiColors)`.
+
+A tab is drawn as the tab of its content: the open one takes the **dialog** colour and runs into what
+it opens, the others stay flat on the **frame** colour. Foregrounds (icons, tab labels, dialog text) are
+derived from the surface they sit on, so a light frame colour stays readable. Any edge that can be dragged
+uses the **drag edge** colour for its hover/drag highlight - a new draggable edge takes the same colour,
+never one of its own.
 
 ### `font`
 
@@ -280,7 +332,9 @@ ui settings
 ```
 
 Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab, a
-`View control` tab, a `Gizmo` tab, a `Context menu` tab and a `Grid` tab. The `Fonts` tab holds one
+`View control` tab, a `Gizmo` tab, a `Context menu` tab and a `Grid` tab. The `Colors` tab holds the
+viewport background, the two chrome surfaces (`Background frame` and `Background dialog`, see
+[`colors`](#colors)) and the console palette; the `Fonts` tab holds one
 slider per text size (menu and command line); the `View control` tab holds the `3D navigation` listbox
 plus a table of the `Orbit`/`Pan`/`Zoom` chords of each style (see [`view`](#view)) - the row of the
 style in use is bold and framed by two light rules, so the chords that actually apply stand out while

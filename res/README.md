@@ -52,6 +52,11 @@ Which icon each OS actually shows:
 `icons/gui/*.png` are runtime assets loaded through the asset server, e.g.
 `asset_server.load("icons/gui/mesh.png")` from the future `src/ui/` subsystem.
 
+The docked tool sidedock (`src/ui/sidebar.rs`) does **not** use them: its seven tab glyphs are painted with
+egui primitives, because a ~30 pt icon-only strip needs small monochrome shapes that stay crisp at any
+DPI and follow the theme colour. The PNG set is reserved for a wide ribbon toolbar, where the
+illustrations read at their natural size.
+
 File names are the command/tool names they illustrate: `new_project`,
 `open_project`, `save`, `undo`, `redo`, `import`, `export`, `model`, `mesh`,
 `materials`, `supports`, `loads`, `boundary_conditions`, `displacement`,

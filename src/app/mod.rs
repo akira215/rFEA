@@ -59,6 +59,8 @@ impl Plugin for AppShellPlugin {
         let window = store.settings().window();
         let colors = store.settings().colors();
         let console = store.settings().console();
+        // The tool bar's side, tab and width are user settings, like the console's.
+        let sidebar = store.settings().sidebar();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
@@ -85,6 +87,8 @@ impl Plugin for AppShellPlugin {
             // The console sits where the user left it; the pointer capture is
             // filled in by the egui panels every frame.
             .insert_resource(console)
+            // The tool bar reopens on the edge and tab the user left it on.
+            .insert_resource(sidebar)
             // The UI text size the egui layer derives its styles from.
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.

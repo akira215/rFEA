@@ -26,12 +26,13 @@ use bevy::window::RequestRedraw;
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, UnitSettings,
+    GuiColors, MenuSettings, NavigationStyle, SidebarLayout, SidebarTab, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
+use crate::ui::sidebar::SidebarPanel;
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -206,6 +207,8 @@ pub(crate) enum Effect {
     ViewAxis(ViewAxis),
     /// Show, hide, dock or resize the console.
     Console(ConsoleLayout),
+    /// Show, hide, dock, resize or switch the tab of the tool bar.
+    Sidebar(SidebarLayout),
     /// Open the `UI Settings…` dialog.
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
@@ -269,11 +272,13 @@ impl Plugin for CommandPlugin {
     }
 }
 
-/// The commands that would restore `colors`, background first.
+/// The commands that would restore `colors`, viewport background first.
 ///
 /// The console prints them, and the color dialog sends them on `OK`, so the log
-/// always contains the exact lines that reproduce the current colors.
-pub(crate) fn color_commands(colors: GuiColors) -> [String; 2] {
+/// always contains the exact lines that reproduce the current colors - including
+/// the two chrome surfaces (`colors set frame`, `colors set dialog`) that the tabs,
+/// the tool sidedock and every dialog are drawn from, and the drag edge colour.
+pub(crate) fn color_commands(colors: GuiColors) -> [String; 5] {
     let background = &colors.background;
     let background = match background.mode {
         BackgroundMode::Solid => format!(
@@ -289,6 +294,12 @@ pub(crate) fn color_commands(colors: GuiColors) -> [String; 2] {
     };
     [
         background,
+        format!("colors set frame {}", format_color(colors.background_frame)),
+        format!(
+            "colors set dialog {}",
+            format_color(colors.background_dialog)
+        ),
+        format!("colors set edge {}", format_color(colors.drag_edge)),
         format!(
             "colors set console {} {}",
             format_color(colors.console.background),
@@ -363,6 +374,30 @@ pub(crate) fn projection_command(mode: ViewProjection) -> String {
     format!("view projection {}", mode.name())
 }
 
+/// The commands that would restore `layout`, visibility first.
+///
+/// Like [`grid_commands`], these are the lines the console prints and the lines
+/// the tool bar's icons stand for, so the log always contains the exact commands
+/// that reproduce the bar: whether it is shown, the edge it is docked to, the tab
+/// it shows and how wide it is.
+pub(crate) fn sidebar_commands(layout: SidebarLayout) -> [String; 4] {
+    let layout = layout.clamped();
+    [
+        format!("sidebar {}", if layout.visible { "show" } else { "hide" }),
+        format!("sidebar dock {}", layout.side.name()),
+        sidebar_tab_command(layout.tab),
+        format!("sidebar width {}", layout.width),
+    ]
+}
+
+/// The command that selects `tab` in the tool bar.
+///
+/// Also what an icon of the strip queues, so clicking a tab and typing the line
+/// are the same action and the log records both the same way.
+pub(crate) fn sidebar_tab_command(tab: SidebarTab) -> String {
+    format!("sidebar tab {}", tab.name())
+}
+
 /// The commands that would restore the ground grid, visibility first.
 ///
 /// Like [`gizmo_commands`], these are the lines the console prints and the lines
@@ -432,6 +467,8 @@ pub(crate) struct CommandTargets<'w> {
     projection: ResMut<'w, ViewProjection>,
     /// Where the console sits and how thick it is.
     layout: ResMut<'w, ConsoleLayout>,
+    /// Where the tool bar sits, which tab it shows and how wide it is.
+    sidebar: ResMut<'w, SidebarLayout>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
     /// The console log.
@@ -449,6 +486,7 @@ pub(crate) fn dispatch_commands(
     registry: Res<CommandRegistry>,
     mut targets: CommandTargets,
     mut panel: ResMut<ConsolePanel>,
+    mut tool_bar: ResMut<SidebarPanel>,
     mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
     mut files: ResMut<SettingsFileDialog>,
@@ -473,6 +511,7 @@ pub(crate) fn dispatch_commands(
         let context = CommandContext {
             colors: *targets.colors,
             console: *targets.layout,
+            sidebar: *targets.sidebar,
             fonts: *targets.fonts,
             language: *targets.language,
             navigation: *targets.navigation,
@@ -511,6 +550,15 @@ pub(crate) fn dispatch_commands(
                         panel.request_size(next.size);
                     }
                     *targets.layout = next;
+                }
+                Effect::Sidebar(next) => {
+                    let next = next.clamped();
+                    if (next.width - targets.sidebar.width()).abs() > f32::EPSILON {
+                        // Like the console: only the panel knows how wide the bar
+                        // really is, so a width change travels through it.
+                        tool_bar.request_width(next.width);
+                    }
+                    *targets.sidebar = next;
                 }
                 Effect::OpenUiSettingsDialog => dialog.open(
                     *targets.colors,
@@ -561,7 +609,12 @@ pub(crate) fn dispatch_commands(
                 Effect::LoadSettings(path) => match path {
                     Some(path) => match targets.store.load_from(path, Instant::now()) {
                         Ok(loaded) => {
-                            apply_loaded_settings(&mut targets, &mut panel, &mut windows);
+                            apply_loaded_settings(
+                                &mut targets,
+                                &mut panel,
+                                &mut tool_bar,
+                                &mut windows,
+                            );
                             lines.push(loaded_line(&loaded, targets.store.current_path()));
                         }
                         Err(error) => lines.push(LogLine::new(
@@ -619,6 +672,7 @@ fn open_settings_dialog(
 fn apply_loaded_settings(
     targets: &mut CommandTargets<'_>,
     panel: &mut ConsolePanel,
+    tool_bar: &mut SidebarPanel,
     windows: &mut MessageWriter<ApplyWindow>,
 ) {
     let file = *targets.store.settings();
@@ -643,6 +697,14 @@ fn apply_loaded_settings(
         panel.request_size(console.size);
     }
     *targets.layout = console;
+
+    // The tool bar is restored the same way: side, tab and width are settings, so
+    // a loaded snapshot puts the bar where the file says.
+    let sidebar = file.sidebar();
+    if (sidebar.width() - targets.sidebar.width()).abs() > f32::EPSILON {
+        tool_bar.request_width(sidebar.width());
+    }
+    *targets.sidebar = sidebar;
 
     // The window belongs to the shell, which applies the geometry in `Last`.
     windows.write(ApplyWindow(file.window()));
@@ -719,12 +781,14 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::app::settings::SidebarSide;
 
     /// Snapshot a command sees while the tests run.
     fn context(registry: &CommandRegistry) -> CommandContext<'_> {
         CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            sidebar: SidebarLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -921,19 +985,25 @@ mod tests {
 
     #[test]
     fn color_commands_reproduce_the_current_colors() {
-        let [background, console] = color_commands(GuiColors::default());
+        let [background, frame, dialog, edge, console] = color_commands(GuiColors::default());
         assert_eq!(
             background,
             "colors set background gradient #5B9EE8 #999B9F vertical"
         );
+        assert_eq!(frame, "colors set frame #181818");
+        assert_eq!(dialog, "colors set dialog #303030");
+        assert_eq!(edge, "colors set edge #CCCCCC");
         assert_eq!(console, "colors set console #121214 #7FEB80");
 
         // ... and running them again reproduces the same colors.
         let registry = CommandRegistry::default();
-        let (_, effects) = run_line(&registry, &background, &context(&registry));
-        assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
-        let (_, effects) = run_line(&registry, &console, &context(&registry));
-        assert!(matches!(effects.as_slice(), [Effect::Colors(_)]));
+        for line in color_commands(GuiColors::default()) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Colors(_)]),
+                "`{line}` did not set a color"
+            );
+        }
     }
 
     #[test]
@@ -1128,6 +1198,69 @@ mod tests {
             assert!(
                 matches!(effects.as_slice(), [Effect::Grid(_)]),
                 "`{line}` did not set the grid"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_commands_reproduce_the_current_bar() {
+        assert_eq!(
+            sidebar_commands(SidebarLayout::default()),
+            [
+                "sidebar show",
+                "sidebar dock right",
+                "sidebar tab geometry",
+                "sidebar width 280",
+            ]
+        );
+
+        // A hidden bar on the other edge, showing another tab, with an
+        // out-of-range width: echoed clamped, like `grid` does.
+        assert_eq!(
+            sidebar_commands(SidebarLayout {
+                visible: false,
+                side: SidebarSide::Right,
+                tab: SidebarTab::Loads,
+                width: 5000.0,
+            }),
+            [
+                "sidebar hide",
+                "sidebar dock right",
+                "sidebar tab loads",
+                "sidebar width 640",
+            ]
+        );
+
+        // ... and running every line again applies the same bar.
+        let registry = CommandRegistry::default();
+        for line in sidebar_commands(SidebarLayout {
+            visible: true,
+            side: SidebarSide::Right,
+            tab: SidebarTab::Supports,
+            width: 320.0,
+        }) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Sidebar(_)]),
+                "`{line}` did not set the tool bar"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_icon_queues_the_line_the_user_could_type() {
+        for tab in SidebarTab::ALL {
+            let line = sidebar_tab_command(tab);
+            assert_eq!(line, format!("sidebar tab {}", tab.name()));
+            // The line really selects that tab through the registry.
+            let registry = CommandRegistry::default();
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [Effect::Sidebar(layout)] if layout.tab == tab && layout.visible
+                ),
+                "`{line}` did not select {tab:?}"
             );
         }
     }

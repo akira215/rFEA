@@ -13,10 +13,11 @@ use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
-use crate::app::settings::FontSettings;
+use crate::app::settings::{FontSettings, GuiColors};
 use crate::command::COMMAND_REFERENCE;
 use crate::i18n::Language;
 
+use super::chrome;
 use super::modal_drag;
 
 /// Preferred width of the dialog contents, in egui points.
@@ -71,6 +72,7 @@ pub(crate) fn help_dialog(
     mut contexts: EguiContexts,
     fonts: Res<FontSettings>,
     language: Res<Language>,
+    colors: Res<GuiColors>,
     mut dialog: ResMut<HelpDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -96,31 +98,36 @@ pub(crate) fn help_dialog(
     let mut close = false;
 
     let modal = egui::Modal::new(MODAL_ID.into())
-        .frame(modal_drag::modal_frame(ctx))
+        .frame(modal_drag::modal_frame(ctx, *colors))
         .show(ctx, |ui| {
             ui.set_width(width);
+            ui.visuals_mut().override_text_color =
+                Some(chrome::foregrounds(colors.background_frame).strong);
             ui.heading(t.command_reference);
             ui.separator();
 
-            egui::ScrollArea::vertical()
-                .id_salt(SCROLL_ID)
-                .auto_shrink([false, false])
-                .max_height(height)
-                .show(ui, |ui| {
-                    // The document is Markdown, but a plain monospace view needs no
-                    // renderer and keeps every table and code block readable.
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(COMMAND_REFERENCE)
-                                .font(egui::FontId::monospace(font_size)),
-                        )
-                        .wrap(),
-                    );
-                });
+            // The reference is the body of the dialog: the raised surface.
+            chrome::body(ui, *colors, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(SCROLL_ID)
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        // The document is Markdown, but a plain monospace view needs
+                        // no renderer and keeps every table and code block readable.
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(COMMAND_REFERENCE)
+                                    .font(egui::FontId::monospace(font_size)),
+                            )
+                            .wrap(),
+                        );
+                    });
 
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.button(t.button_close).clicked();
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button(t.button_close).clicked();
+                });
             });
         });
 

@@ -72,7 +72,7 @@ use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridLook, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle,
+    NavigationStyle, SidebarLayout,
 };
 use crate::i18n::Language;
 
@@ -524,6 +524,8 @@ pub(crate) struct SettingsFile {
     colors: GuiColors,
     /// Where the command-line console is docked and how thick it is.
     console: ConsoleLayout,
+    /// Where the tool bar is docked, which tab it shows and how wide it is.
+    sidebar: SidebarLayout,
     /// Size of the UI text.
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
@@ -551,6 +553,7 @@ impl Default for SettingsFile {
             window: WindowState::default(),
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
+            sidebar: SidebarLayout::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -575,6 +578,11 @@ impl SettingsFile {
     /// Where the console is docked and how thick it is.
     pub(crate) fn console(&self) -> ConsoleLayout {
         self.console
+    }
+
+    /// Where the tool bar is docked, which tab it shows and how wide it is.
+    pub(crate) fn sidebar(&self) -> SidebarLayout {
+        self.sidebar
     }
 
     /// Size of the UI text.
@@ -615,6 +623,7 @@ impl SettingsFile {
         self.fonts = self.fonts.clamped();
         self.gizmo = self.gizmo.clamped();
         self.menu = self.menu.clamped();
+        self.sidebar = self.sidebar.clamped();
         self
     }
 }
@@ -722,6 +731,15 @@ impl ConfigStore {
     pub(crate) fn set_console(&mut self, console: ConsoleLayout) {
         if self.file.console != console {
             self.file.console = console;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the tool bar layout, marking the file dirty when it differs.
+    pub(crate) fn set_sidebar(&mut self, sidebar: SidebarLayout) {
+        let sidebar = sidebar.clamped();
+        if self.file.sidebar != sidebar {
+            self.file.sidebar = sidebar;
             self.dirty = true;
         }
     }
@@ -1209,6 +1227,7 @@ fn capture_settings(
     mut store: ResMut<ConfigStore>,
     colors: Res<GuiColors>,
     console: Res<ConsoleLayout>,
+    sidebar: Res<SidebarLayout>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
     navigation: Res<NavigationStyle>,
@@ -1225,6 +1244,9 @@ fn capture_settings(
     }
     if console.is_changed() {
         store.set_console(*console);
+    }
+    if sidebar.is_changed() {
+        store.set_sidebar(*sidebar);
     }
     if fonts.is_changed() {
         store.set_fonts(*fonts);
@@ -1327,7 +1349,7 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection, GridColors,
+        GizmoCorner, Gradient, GradientDirection, GridColors, SidebarSide, SidebarTab,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -1421,6 +1443,11 @@ mod tests {
                         direction: GradientDirection::DiagonalUp,
                     },
                 },
+                // The two chrome surfaces are settings too, so the fixture moves
+                // them away from their defaults as well.
+                background_frame: Color32::from_rgb(0x12, 0x14, 0x16),
+                background_dialog: Color32::from_rgb(0x22, 0x24, 0x26),
+                drag_edge: Color32::from_rgb(0xA0, 0xB0, 0xC0),
                 console: ConsolePalette {
                     background: Color32::from_rgb(1, 2, 3),
                     text: Color32::from_rgb(4, 5, 6),
@@ -1430,6 +1457,13 @@ mod tests {
                 visible: false,
                 dock: DockSide::Left,
                 size: 512.0,
+            },
+            // The tool bar round-trips as a whole: visibility, edge, tab and width.
+            sidebar: SidebarLayout {
+                visible: false,
+                side: SidebarSide::Right,
+                tab: SidebarTab::Loads,
+                width: 360.0,
             },
             fonts: FontSettings {
                 menu: 22.0,

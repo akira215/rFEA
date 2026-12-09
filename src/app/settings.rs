@@ -22,6 +22,11 @@
 //! is; the panel draws itself from it and writes the dragged size back, so a
 //! `console size` command and a drag on the panel edge share one value.
 //!
+//! [`SidebarLayout`] owns the docked tool bar the same way: its side, the tab it
+//! shows, its width and whether it is visible. The tab is persisted so the bar
+//! reopens on the tool the user was last using, and the icon strip only ever
+//! queues the `sidebar tab …` command that selects one.
+//!
 //! [`NavigationStyle`] owns which mouse chords orbit, pan and zoom the 3D view. It
 //! is the only description of that mapping the interface has: the camera controller
 //! reads the resource and the `View control` tab prints the table of the same
@@ -38,12 +43,13 @@
 //! The axis lines are not part of it at all: the `X` axis is always red and the
 //! `Y` axis always green, because that pair is the orientation cue.
 //!
-//! The structs are serialized as the `[colors]`, `[console]`, `[fonts]`, `[menu]`,
-//! `[gizmo]` and `[grid]` tables of the per-user `settings.toml`, and
-//! [`NavigationStyle`] as its top-level `navigation` key (see [`super::persist`]),
-//! so a new field on any of them is persisted automatically. A brand-new settings
-//! struct only has to be reachable from [`super::persist::SettingsFile`] and appear
-//! in that module's round-trip test. `[grid]` holds the colours only, on purpose.
+//! The structs are serialized as the `[colors]`, `[console]`, `[sidebar]`,
+//! `[fonts]`, `[menu]`, `[gizmo]` and `[grid]` tables of the per-user
+//! `settings.toml`, and [`NavigationStyle`] as its top-level `navigation` key (see
+//! [`super::persist`]), so a new field on any of them is persisted automatically. A
+//! brand-new settings struct only has to be reachable from
+//! [`super::persist::SettingsFile`] and appear in that module's round-trip test.
+//! `[grid]` holds the colours only, on purpose.
 
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
@@ -190,14 +196,58 @@ impl Default for BackgroundTheme {
     }
 }
 
+/// Default chrome background: near black, so the application bar, the tool sidedock
+/// strip and the dialog frames read as one shell.
+const DEFAULT_BACKGROUND_FRAME: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+
+/// Default raised surface (the open tab and the content area): one step lighter than
+/// the chrome, so a tab that uses it merges with the content beside it.
+const DEFAULT_BACKGROUND_DIALOG: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
+
+/// Default colour of a drag edge: the line a panel shows while its edge is hovered or
+/// being dragged.
+const DEFAULT_DRAG_EDGE: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
+
 /// Editable GUI colors, owned by the app shell and edited by the settings dialog.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// Two of them are the whole colour scheme of the chrome: `background_frame` is the
+/// surface every frame is drawn on (the application bar, the tool sidedock strip,
+/// the dialog frames and the tabs of a dialog that are not open) and
+/// `background_dialog` is the raised surface that the open tab and the content area
+/// share, which is what makes a tab look like the tab of its pane. Both are user
+/// settings: no widget may hard-code a chrome surface colour.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct GuiColors {
     /// How the 3D viewport background is painted.
     pub(crate) background: BackgroundTheme,
+    /// Chrome surface: application bar, tool sidedock strip, dialog frames and
+    /// inactive dialog tabs.
+    #[serde(with = "hex_color")]
+    pub(crate) background_frame: Color32,
+    /// Raised surface: the open tab and the content area beside/below it (the tool
+    /// sidedock pane and every dialog body).
+    #[serde(with = "hex_color")]
+    pub(crate) background_dialog: Color32,
+    /// Colour of every edge the user can drag (console panel, tool sidedock) while it
+    /// is hovered or being dragged.
+    #[serde(with = "hex_color")]
+    pub(crate) drag_edge: Color32,
     /// Colors the command-line console is painted with.
     pub(crate) console: ConsolePalette,
+}
+
+impl Default for GuiColors {
+    /// The default scheme: near-black chrome with one step lighter content surfaces.
+    fn default() -> Self {
+        Self {
+            background: BackgroundTheme::default(),
+            background_frame: DEFAULT_BACKGROUND_FRAME,
+            background_dialog: DEFAULT_BACKGROUND_DIALOG,
+            drag_edge: DEFAULT_DRAG_EDGE,
+            console: ConsolePalette::default(),
+        }
+    }
 }
 
 impl GuiColors {
@@ -331,6 +381,189 @@ impl Default for ConsoleLayout {
             dock: DockSide::default(),
             size: CONSOLE_DEFAULT_SIZE,
         }
+    }
+}
+
+/// Edge of the window the tool bar is docked to.
+///
+/// Only the two vertical edges exist: the bar is a column of tab icons with a
+/// content pane beside it, so a top or bottom dock would have nothing to lay out
+/// along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SidebarSide {
+    /// Along the left edge.
+    Left,
+    /// Along the right edge, the default.
+    #[default]
+    Right,
+}
+
+impl SidebarSide {
+    /// Every side, in the order `help` lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::Left, Self::Right];
+
+    /// The accepted sides, as an `invalid value` error lists them.
+    ///
+    /// `CommandError::InvalidValue` holds a `&'static str`, so the list is a
+    /// constant; a unit test rebuilds it from [`Self::ALL`] so it cannot drift.
+    pub(crate) const EXPECTED_NAMES: &str = "left or right";
+
+    /// Name used on the command line, also used to salt the egui panel id.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|side| side.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// One tab of the docked tool bar.
+///
+/// The order of [`Self::ALL`] is the order the icons are stacked in, top to
+/// bottom, and the order the `sidebar` reference lists them. Each tab is drawn
+/// as an icon only; its translated label is the tooltip and [`Self::name`] is the
+/// command token, so the tab stays typeable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SidebarTab {
+    /// Nodes and members of the frame.
+    #[default]
+    Geometry,
+    /// Move, rotate and copy geometry.
+    Transform,
+    /// Materials assigned to the members.
+    Materials,
+    /// Cross-sections of the members.
+    Sections,
+    /// Joints between members.
+    Joints,
+    /// Supports and restraints.
+    Supports,
+    /// Loads and load cases.
+    Loads,
+}
+
+impl SidebarTab {
+    /// Every tab, in the order the icons are stacked.
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Geometry,
+        Self::Transform,
+        Self::Materials,
+        Self::Sections,
+        Self::Joints,
+        Self::Supports,
+        Self::Loads,
+    ];
+
+    /// The accepted tabs, as an `invalid value` error lists them.
+    ///
+    /// `CommandError::InvalidValue` holds a `&'static str`, so the list is a
+    /// constant; a unit test rebuilds it from [`Self::ALL`] so it cannot drift.
+    pub(crate) const EXPECTED_NAMES: &str =
+        "geometry, transform, materials, sections, joints, supports or loads";
+
+    /// Name used on the command line and stored in `settings.toml`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Geometry => "geometry",
+            Self::Transform => "transform",
+            Self::Materials => "materials",
+            Self::Sections => "sections",
+            Self::Joints => "joints",
+            Self::Supports => "supports",
+            Self::Loads => "loads",
+        }
+    }
+
+    /// Parses a [`Self::name`], ignoring case.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|tab| tab.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Smallest width the tool bar can be dragged to, in egui points.
+///
+/// Wide enough for the icon strip plus a readable content pane.
+pub(crate) const SIDEBAR_WIDTH_MIN: f32 = 160.0;
+
+/// Largest width the tool bar can be dragged to, in egui points.
+pub(crate) const SIDEBAR_WIDTH_MAX: f32 = 640.0;
+
+/// Width a freshly shown tool bar starts with, in egui points.
+pub(crate) const SIDEBAR_WIDTH_DEFAULT: f32 = 280.0;
+
+/// Largest fraction of the viewport the tool bar may take along its axis.
+pub(crate) const SIDEBAR_MAX_FRACTION: f32 = 0.6;
+
+/// Where the tool bar is docked, which tab it shows and how wide it is.
+///
+/// `width` covers the whole bar - the icon strip plus the content pane - and is
+/// written back by the panel whenever the user drags its edge, so a
+/// `sidebar width` command and a drag never disagree about how thick the bar is.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct SidebarLayout {
+    /// Whether the bar is shown.
+    pub(crate) visible: bool,
+    /// Edge of the window the bar is docked to.
+    pub(crate) side: SidebarSide,
+    /// Tab whose icon is highlighted and whose pane is shown.
+    pub(crate) tab: SidebarTab,
+    /// Width of the whole bar, in egui points, kept inside
+    /// [`SIDEBAR_WIDTH_MIN`]..=[`SIDEBAR_WIDTH_MAX`].
+    pub(crate) width: f32,
+}
+
+impl SidebarLayout {
+    /// The width floored and capped into the allowed range.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so
+    /// the value is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            width: clamp_sidebar_width(self.width),
+            ..self
+        }
+    }
+
+    /// Width of the whole bar, in egui points, inside the allowed range.
+    pub(crate) fn width(self) -> f32 {
+        self.clamped().width
+    }
+}
+
+impl Default for SidebarLayout {
+    /// A visible bar docked to the right edge, showing the geometry tab.
+    fn default() -> Self {
+        Self {
+            visible: true,
+            side: SidebarSide::default(),
+            tab: SidebarTab::default(),
+            width: SIDEBAR_WIDTH_DEFAULT,
+        }
+    }
+}
+
+/// `width` floored and capped into
+/// [`SIDEBAR_WIDTH_MIN`]..=[`SIDEBAR_WIDTH_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`SIDEBAR_WIDTH_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_sidebar_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX)
+    } else {
+        SIDEBAR_WIDTH_DEFAULT
     }
 }
 
@@ -1437,6 +1670,113 @@ mod tests {
         assert_eq!(layout.dock, DockSide::Bottom);
         assert_eq!(layout.size, CONSOLE_DEFAULT_SIZE);
         assert!(layout.size >= CONSOLE_MIN_SIZE);
+    }
+
+    #[test]
+    fn the_tool_bar_starts_visible_and_docked_right_on_geometry() {
+        let layout = SidebarLayout::default();
+        assert!(layout.visible);
+        assert_eq!(layout.side, SidebarSide::Right);
+        assert_eq!(layout.tab, SidebarTab::Geometry);
+        assert_eq!(layout.width(), SIDEBAR_WIDTH_DEFAULT);
+        // The default width is a usable one, not just a number.
+        assert!(layout.width() >= SIDEBAR_WIDTH_MIN);
+        assert!(layout.width() <= SIDEBAR_WIDTH_MAX);
+    }
+
+    #[test]
+    fn the_tool_bar_width_is_clamped() {
+        let clamp = |width| {
+            SidebarLayout {
+                width,
+                ..SidebarLayout::default()
+            }
+            .width()
+        };
+        assert_eq!(clamp(1.0), SIDEBAR_WIDTH_MIN);
+        assert_eq!(clamp(10_000.0), SIDEBAR_WIDTH_MAX);
+        assert_eq!(clamp(320.0), 320.0);
+        // A hand-edited `nan` falls back to the default instead of poisoning the
+        // layout (the panel divides by the width).
+        assert_eq!(clamp(f32::NAN), SIDEBAR_WIDTH_DEFAULT);
+        assert_eq!(clamp(f32::INFINITY), SIDEBAR_WIDTH_DEFAULT);
+    }
+
+    #[test]
+    fn sidebar_sides_round_trip_and_are_the_two_vertical_edges() {
+        for side in SidebarSide::ALL {
+            assert_eq!(SidebarSide::from_name(side.name()), Some(side));
+        }
+        assert_eq!(SidebarSide::from_name("RIGHT"), Some(SidebarSide::Right));
+        // The bar is a column, so the horizontal edges are not sides of it.
+        assert_eq!(SidebarSide::from_name("top"), None);
+        assert_eq!(SidebarSide::from_name("bottom"), None);
+
+        // The error text lists exactly the accepted sides, in order.
+        let names = SidebarSide::ALL.map(SidebarSide::name);
+        let (last, first) = names.split_last().expect("there is at least one side");
+        assert_eq!(
+            SidebarSide::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+    }
+
+    #[test]
+    fn sidebar_tabs_round_trip_and_are_listed_in_the_bar_order() {
+        for tab in SidebarTab::ALL {
+            assert_eq!(SidebarTab::from_name(tab.name()), Some(tab));
+        }
+        assert_eq!(
+            SidebarTab::from_name("MATERIALS"),
+            Some(SidebarTab::Materials)
+        );
+        assert_eq!(SidebarTab::from_name("mesh"), None);
+
+        // The order the icons are stacked in is the order the reference lists.
+        assert_eq!(
+            SidebarTab::ALL.map(SidebarTab::name),
+            [
+                "geometry",
+                "transform",
+                "materials",
+                "sections",
+                "joints",
+                "supports",
+                "loads"
+            ]
+        );
+        let names = SidebarTab::ALL.map(SidebarTab::name);
+        let (last, first) = names.split_last().expect("there is at least one tab");
+        assert_eq!(
+            SidebarTab::EXPECTED_NAMES,
+            format!("{} or {last}", first.join(", "))
+        );
+
+        // Every tab has its own name, so a command names exactly one of them.
+        for tab in SidebarTab::ALL {
+            let duplicates = SidebarTab::ALL
+                .iter()
+                .filter(|other| other.name() == tab.name())
+                .count();
+            assert_eq!(duplicates, 1, "name {:?} is not unique", tab);
+        }
+    }
+
+    #[test]
+    fn a_tool_bar_layout_round_trips_through_a_settings_table() {
+        let layout = SidebarLayout {
+            visible: false,
+            side: SidebarSide::Right,
+            tab: SidebarTab::Loads,
+            width: 360.0,
+        };
+        let text = toml::to_string(&layout).expect("a layout is serializable");
+        // The tab and the side are stored by name, like every other setting.
+        assert!(text.contains("side = \"right\""), "{text}");
+        assert!(text.contains("tab = \"loads\""), "{text}");
+
+        let read: SidebarLayout = toml::from_str(&text).expect("the written layout is readable");
+        assert_eq!(read, layout);
     }
 
     #[test]

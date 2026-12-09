@@ -8,7 +8,7 @@ use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, UnitSettings,
+    NavigationStyle, SidebarLayout, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::viewport::ViewProjection;
@@ -74,6 +74,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) colors: GuiColors,
     /// Where the console currently sits.
     pub(crate) console: ConsoleLayout,
+    /// Where the tool bar currently sits, which tab it shows and how wide it is.
+    pub(crate) sidebar: SidebarLayout,
     /// Menu and console font sizes currently applied.
     pub(crate) fonts: FontSettings,
     /// Interface language currently applied (commands themselves stay English).

@@ -108,6 +108,12 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - `Panel::default_size` is laid out ~11 points larger than the rect `show()` reports, so mirroring
   the measured panel size every frame shrinks it by that margin per frame: the console write-back
   only runs while the pointer is down (a drag).
+- **`Frame::show` returns the rect of its *content*, not the panel's**: a docked panel whose content
+  is narrower than the panel reports a smaller rect than it occupies, and a size mirrored back from it
+  collapses the panel to its `size_range` minimum (that is exactly how the tool bar "moved instead of
+  resizing"). Fill the panel first - `ui.set_min_size(ui.available_size())` at the top of the panel
+  closure - so the reported rect is the panel's own; the tool bar's drag test
+  (`dragging_the_inner_edge_resizes_the_panel`) pins it headlessly.
 - UI font size: `Style::text_styles` is a public `BTreeMap<TextStyle, FontId>`; rebuild it from
   `egui::style::default_text_styles()` (Body/Monospace 13, Small 9, Heading 18) scaled by
   `FontSettings::menu_scale()` (the menu size; the console has its own `console` size). `TextStyle`

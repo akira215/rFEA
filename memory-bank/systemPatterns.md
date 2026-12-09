@@ -27,8 +27,11 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
+src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame
 src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
+                           clear_of (the band the console and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
@@ -63,14 +66,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
   (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Units`, `Projection`,
-  `ViewAxis`, `Console`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`, `FocusConsole`,
+  `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
+  `FocusConsole`,
   `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
   `LoadSettings(Option<PathBuf>)`, `Exit`).
   The resources it writes are grouped in the `CommandTargets` `SystemParam`, so the write sites stay
   in one auditable place. Consequences to preserve:
   - command handlers are plain functions over
-    `CommandContext { colors, console, fonts, language, navigation, gizmo, menu, grid, units,
-    projection, settings: SettingsPaths { folder, current, defaults }, registry }` and return
+    `CommandContext { colors, console, sidebar, fonts, language, navigation, gizmo, menu, grid,
+    units, projection, settings: SettingsPaths { folder, current, defaults }, registry }` and return
     `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - `Effect` is **not `Copy`** (it carries paths); the test helpers take the single effect out of
     the vector instead of indexing it;
@@ -140,6 +144,24 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   three vsyncs deep, which is the bulk of the lag a dialog shows while being carried.
 - **Thin egui systems**: UI closures only compute layout and emit commands/state flags.
   No solver steps, mesh generation or disk I/O inside a UI closure.
+- **No explanatory text in GUI controls** (STRICT, `.clinerules/20-bevy.md` → *UI Copy*): a control
+  shows its own name/value/unit and nothing else - no helper sentences, no description lines under a
+  panel title, no placeholder prose in an empty pane. Interface prose is added only when the user asks
+  for that exact text; explanations belong to `docs/`, the console log and `CommandError`. Hover text is
+  a control's *name* at most (an icon-only tab). The tool sidedock's panes follow this: title only.
+- **Two chrome surfaces, both user settings** (STRICT, `.clinerules/20-bevy.md` → *Colour scheme*):
+  `GuiColors::background_frame` (`colors set frame`, default `#181818`) is what everything is drawn *on* -
+  the app bar, the tool sidedock strip, every dialog frame and the inactive tabs; `GuiColors::background_dialog`
+  (`colors set dialog`, default `#303030`) is the raised surface of the **open tab and the content it opens**
+  (the tool sidedock pane, every dialog body via `chrome::body`). An open tab is square on the side that
+  touches its content, so it runs into it; the others stay flat on the frame colour. `src/ui/chrome.rs` owns
+  the helpers (`tab_fill`, `tab_rounding`, `body`, `foregrounds`, `is_dark` - foregrounds are *derived* from
+  the surface, so light chrome stays readable). No widget hard-codes a chrome colour; the viewport
+  background and the console palette are separate concepts. The same section defines the **drag edge color**
+  (`GuiColors::drag_edge`, `colors set edge`, default `#CCCCCC`): **every** user-draggable edge - the console
+  panel edge and the tool sidedock edge - draws its hover/drag highlight with it, by setting
+  `widgets.hovered/active.fg_stroke` on the panel's root `Ui` (the stroke `egui::Panel` paints a resizable
+  edge with). A new draggable edge takes the same colour, never one of its own.
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
   owner of user-editable colors. Everything visual (`ClearColor`, the background material
   uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
@@ -151,7 +173,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `GizmoSettings` owns the gizmo corner and size the same way: the overlay draws itself from it and the
   `Gizmo` tab edits it. `MenuSettings` owns everything a contextual menu is painted with - background
   colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
-  projection (not persisted). `GridSettings` owns the ground grid the viewport draws, with the split
+  projection (not persisted). `SidebarLayout` owns the docked tool bar's side, tab, width and
+  visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
   described above (colours persisted, geometry project-level). The dialog keeps a `draft` (previewed
   live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
@@ -235,6 +258,28 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
+- **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
+  column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
+  console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does
+  `gizmo::view_area`, so nothing ever draws under the bar). The strip sits on the **viewport side** of
+  the bar and the pane runs out to the window edge; the panel frame is `Frame::NONE` filled with
+  `TAB_FILL` and no margin, because the bar paints its own surfaces: **the strip is `STRIP_FILL`
+  (`#181818`), the tabs and the pane are `TAB_FILL` (`#303030`), the selected tab is filled with that same
+  colour and reaches the pane (square corners on that side), the inactive icons are `FOREGROUND_IDLE`
+  (`#868686`) and the resize edge lights up to the **drag edge colour** (`GuiColors::drag_edge`)** - and so
+  the open tab reads as
+  part of the pane instead of as a highlighted button. The glyphs are **egui painter primitives**, not
+  textures: `res/icons/gui/*.png` are
+  large isometric illustrations with a light background and have no `sections`/`joints`/`transform`
+  entry, so a texture strip would need new art *and* an asset pipeline inside the UI pass. Each tab is
+  identified by its glyph; the translated name is the tooltip, `sidebar tab <name>` is the command a
+  click queues, and the pane is the placeholder the `model/` editors will fill. The strip is narrow
+  (`icon_size = max(menu * 1.7, 20)`, width = icon + 2·3), scales with `FontSettings::menu`, the bar width
+  is mirrored back only while the pointer is down (the console's `default_size` gotcha), and `[sidebar]`
+  in `current.toml` stores visible/side/tab/width. **The panel fills itself first**
+  (`ui.set_min_size(ui.available_size())`): `Frame::show` reports the *content* rect, so without it the
+  bar measured 160 pt (its minimum) while it was visibly 300, and every edge drag shrank it instead of
+  resizing it - the drag test in the module pins the grow/shrink/release behaviour headlessly.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

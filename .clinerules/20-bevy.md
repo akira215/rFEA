@@ -47,3 +47,41 @@
   frame two to three vsyncs deep, which is what makes a dialog being dragged trail the cursor (~33-50 ms).
 - **Explicit Redraws (`RequestRedraw`):** Whenever a system mutates camera transforms, materials, scene geometry, or UI state that affects visuals, emit `redraw_writer.write(RequestRedraw)`. Never trigger continuous redraws while idle.
 - **Fast Dev Compilation:** Dynamic linking is the *default* feature `dev-dynamic-linking` (-> `bevy/dynamic_linking`), so plain `cargo run` / `cargo check --all-targets` / `cargo test` / `cargo clippy` already use it. **Never** pass `--features bevy/dynamic_linking` by hand and never mix flagged and unflagged commands: each switch recompiles `bevy`, `bevy_internal`, `bevy_diagnostic` and relinks the 83 MB `bevy_dylib.dll` (~850 MB PDB). Release builds use `cargo build --release --no-default-features` (guarded by a `compile_error!` in `src/main.rs`).
+
+## UI Copy (STRICT)
+- **No explanatory text in GUI controls.** A control shows its own name, value and unit - nothing
+  else: no helper sentence, no description line under a panel title, no "this panel will show…" or
+  "coming soon" placeholder, no prose in an empty pane, no legend inside a widget.
+- **Add interface prose only when the user asks for that exact text.** Absent an explicit request,
+  leave the surface bare; do not "helpfully" explain a control to the user.
+- A panel whose subsystem does not exist yet stays **empty apart from the title it already has**.
+- Explanations live in `docs/` (user reference), in the console log and in `CommandError` text -
+  those stay verbose and English, because they are the documentation, not the chrome.
+- Tooltips/hover text are allowed only as the **name** of an icon-only control (e.g. a tool sidedock tab),
+  never as a sentence about it.
+
+## Colour scheme (STRICT)
+
+Two user settings in `[colors]` (`GuiColors`, `src/app/settings.rs`) are the whole colour scheme of the
+chrome. **No widget may hard-code a chrome surface colour** - read them from `GuiColors`.
+
+- **Background frame color** (`background_frame`, `colors set frame <#rrggbb>`, default `#181818`): the
+  surface everything is drawn *on* - the application bar, the tool sidedock strip, every dialog frame
+  (`modal_drag::modal_frame`) and the tabs of a dialog that are **not** open.
+- **Background dialog color** (`background_dialog`, `colors set dialog <#rrggbb>`, default `#303030`):
+  the raised surface - the **open tab and the content it opens** (the tool sidedock pane, every dialog
+  body through `chrome::body`). An open tab is square on the side that touches its content and is filled
+  with this colour, so it runs into that content; the others stay flat on the frame colour. That is what
+  makes a tab look like the tab of its content, as in `UI Settings`.
+- **Tabs** use `chrome::tab_fill` / `chrome::tab_rounding`; a hovered tab takes the dialog colour too.
+- **Foregrounds are derived, never fixed**: `chrome::foregrounds` / `chrome::is_dark` pick light or dark
+  icons, tab labels and dialog text for the surface they sit on, so a light frame colour stays readable.
+- **Drag edge color** (`drag_edge`, `colors set edge <#rrggbb>`, default `#CCCCCC`): **every edge the user
+  can drag** - the console panel edge and the tool sidedock edge today, any future one - draws its
+  hover/drag highlight with this colour. Implement it by setting
+  `widgets.hovered.fg_stroke` / `widgets.active.fg_stroke` on the panel's **root `Ui`** style: that is the
+  stroke `egui::Panel` paints a resizable edge with. Never give one edge a colour of its own.
+- The viewport background (`colors set background solid|gradient …`) and the console palette
+  (`colors set console …`) are **separate concepts** and are not part of this pair.
+- Both colours are edited in `UI Settings ▸ Colors` and saved with the other colours in `[colors]` of
+  `current.toml`; `colors` prints them as canonical lines like every other setting.

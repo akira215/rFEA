@@ -12,6 +12,8 @@
 
 use bevy_egui::egui;
 
+use crate::app::settings::GuiColors;
+
 /// The offset that places the modal in this frame, as a displacement from the
 /// centre of the view.
 ///
@@ -110,11 +112,14 @@ const MODAL_SHADOW: egui::Shadow = egui::Shadow {
 
 /// The frame a modal is drawn with.
 ///
-/// It keeps the whole popup look - fill, stroke, corner radius, margins - and only
-/// replaces the shadow, so every dialog still reads as the same surface while the
-/// band of alpha blending around it stays narrow.
-pub(crate) fn modal_frame(ctx: &egui::Context) -> egui::Frame {
-    egui::Frame::popup(&ctx.global_style()).shadow(MODAL_SHADOW)
+/// It keeps the whole popup look - stroke, corner radius and margins - and
+/// replaces the fill with the chrome surface (`GuiColors::background_frame`) and
+/// the shadow with a shallow one, so every dialog reads as the same surface as the
+/// bars around it while the band of alpha blending around it stays narrow.
+pub(crate) fn modal_frame(ctx: &egui::Context, colors: GuiColors) -> egui::Frame {
+    egui::Frame::popup(&ctx.global_style())
+        .fill(colors.background_frame)
+        .shadow(MODAL_SHADOW)
 }
 
 #[cfg(test)]
@@ -203,17 +208,24 @@ mod tests {
     }
 
     #[test]
-    fn the_modal_frame_keeps_the_popup_look_with_a_shallow_shadow() {
+    fn the_modal_frame_is_the_chrome_surface_with_a_shallow_shadow() {
         let ctx = egui::Context::default();
-        let frame = modal_frame(&ctx);
+        let colors = GuiColors::default();
+        let frame = modal_frame(&ctx, colors);
         let popup = egui::Frame::popup(&ctx.global_style());
 
-        // Only the shadow changes: a dialog is still the same surface it was.
-        assert_eq!(frame.fill, popup.fill);
+        // The fill is the frame colour of the chrome, so a dialog is the same
+        // surface as the bars around it ...
+        assert_eq!(frame.fill, colors.background_frame);
+        assert_ne!(
+            frame.fill, popup.fill,
+            "the popup fill is still the old one"
+        );
+        // ... and the rest of the popup look is kept.
         assert_eq!(frame.stroke, popup.stroke);
         assert_eq!(frame.corner_radius, popup.corner_radius);
         assert_eq!(frame.inner_margin, popup.inner_margin);
-        // ... and less of the screen is blended on every pass.
+        // ... with less of the screen blended on every pass.
         assert!(
             frame.shadow.blur < popup.shadow.blur,
             "blur {} is not shallower than {}",
