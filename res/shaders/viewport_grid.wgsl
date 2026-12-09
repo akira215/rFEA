@@ -91,13 +91,16 @@ fn plane_hit(ndc: vec2<f32>) -> vec4<f32> {
     let w = select(near.w, 1.0, abs(near.w) < 1e-8);
     let near_point = near.xyz / w;
 
-    // A parallel projection sends every pixel along the same direction. Its x/y
-    // offset comes from the near-plane point, but the ray starts on the camera's
-    // own plane: the depth the unprojected point lands at depends on the near/far
-    // values of the projection, which must not move the plane intersection.
+    // A parallel projection sends every pixel along the same direction, from its
+    // own place on the plane through the camera. Only the depth along the view is
+    // removed from the unprojected point: it depends on the projection's near/far
+    // values, and sliding the origin along the view must not move the point where
+    // the ray meets the ground - taking the camera's height instead of the pixel's
+    // own `z` shears the plane, which visibly tilts the grid of a grazing view.
     let parallel = grid.forward.w > 0.5;
-    let offset = vec3<f32>(near_point.xy, grid.camera_position.z);
-    let origin = select(grid.camera_position.xyz, offset, parallel);
+    let along = dot(near_point - grid.camera_position.xyz, grid.forward.xyz);
+    let on_camera_plane = near_point - grid.forward.xyz * along;
+    let origin = select(grid.camera_position.xyz, on_camera_plane, parallel);
     let direction = select(
         normalize(near_point - grid.camera_position.xyz),
         grid.forward.xyz,

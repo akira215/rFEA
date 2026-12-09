@@ -358,7 +358,7 @@ fn grid_triangle() -> Mesh {
 
 #[cfg(test)]
 mod tests {
-    use bevy::camera::{OrthographicProjection, PerspectiveProjection};
+    use bevy::camera::{OrthographicProjection, PerspectiveProjection, ScalingMode};
 
     use super::*;
     use crate::app::settings::GridColors;
@@ -387,16 +387,19 @@ mod tests {
         let near = uniform.world_from_clip * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
         let near_point = near.truncate() / near.w;
         let camera = uniform.camera_position.truncate();
+        let forward = uniform.forward.truncate();
         let parallel = uniform.forward.w > 0.5;
 
         let origin = if parallel {
-            // A parallel ray starts on the camera's own plane, at the pixel's x/y.
-            Vec3::new(near_point.x, near_point.y, camera.z)
+            // A parallel ray starts on the plane through the camera, at the pixel's
+            // own place on it: only the depth along the view is removed from the
+            // unprojected point.
+            near_point - forward * (near_point - camera).dot(forward)
         } else {
             camera
         };
         let direction = if parallel {
-            uniform.forward.truncate()
+            forward
         } else {
             (near_point - camera).normalize()
         };
@@ -670,5 +673,108 @@ mod tests {
 
         let hit = plane_hit(&uniform, Vec2::ZERO).expect("the centre pixel looks at the plane");
         assert!(hit.length() < EPSILON, "the centre ray hit {hit:?}");
+    }
+
+    /// The uniform of `orbit` seen through `projection` in a `width` x `height`
+    /// viewport.
+    fn uniform_for(
+        orbit: OrbitCamera,
+        projection: &Projection,
+        width: f32,
+        height: f32,
+    ) -> GridUniform {
+        let (clip_from_view, parallel) =
+            clip_from_view(projection, width, height).expect("the test projections are supported");
+        GridUniform::new(
+            GridSettings::default(),
+            orbit.view_from_world(),
+            clip_from_view,
+            orbit.position(),
+            orbit.basis().2,
+            parallel,
+        )
+    }
+
+    /// The viewport height of the parallel projection the tilted tests use.
+    const TILTED_VIEW_HEIGHT: f32 = 6.0;
+
+    /// Size of the viewport the tilted tests render into.
+    const TILTED_VIEW_SIZE: [f32; 2] = [900.0, 600.0];
+
+    /// A camera looking at the model from an ordinary, *tilted* viewpoint.
+    ///
+    /// A top view cannot tell the pixel-to-plane mapping apart: there the view
+    /// direction has no `x`/`y` component, so a sheared ray origin still lands on
+    /// the right place. Every test that pins the mapping has to tilt the camera.
+    fn tilted_view() -> OrbitCamera {
+        OrbitCamera::new(Vec3::new(-0.7, 1.3, 2.4), 9.0, 0.7, 0.35)
+    }
+
+    /// The parallel projection of [`tilted_view`]: `TILTED_VIEW_HEIGHT` units tall,
+    /// as wide as the viewport's aspect ratio makes it.
+    fn tilted_parallel_projection() -> Projection {
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: TILTED_VIEW_HEIGHT,
+            },
+            ..OrthographicProjection::default_3d()
+        })
+    }
+
+    #[test]
+    fn the_centre_ray_of_a_tilted_view_hits_the_view_axis() {
+        // The centre pixel looks along the view axis, so it must hit the ground
+        // where that axis crosses `z = 0` - in both projections.
+        let orbit = tilted_view();
+        let forward = orbit.basis().2;
+        let expected = orbit.position() + forward * (-orbit.position().z / forward.z);
+
+        for projection in [
+            Projection::Perspective(PerspectiveProjection::default()),
+            tilted_parallel_projection(),
+        ] {
+            let uniform = uniform_for(orbit, &projection, TILTED_VIEW_SIZE[0], TILTED_VIEW_SIZE[1]);
+            let hit = plane_hit(&uniform, Vec2::ZERO).expect("the centre pixel looks at the plane");
+            assert!(
+                (hit - expected).length() < 1e-2,
+                "{projection:?}: the centre ray hit {hit:?}, the view axis crosses at {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tilted_parallel_view_sends_each_pixel_along_its_own_ray() {
+        // A parallel projection is a translation of the same ray, one per pixel:
+        // each pixel starts at its own place on the camera's plane and travels
+        // along the view direction. Standing the ray on the camera's *height*
+        // instead of that place shears the grid, which is what tilts the ground
+        // plane of a grazing parallel view.
+        let orbit = tilted_view();
+        let (right, up, forward) = orbit.basis();
+        let camera = orbit.position();
+        let half_height = TILTED_VIEW_HEIGHT * 0.5;
+        let half_width = half_height * (TILTED_VIEW_SIZE[0] / TILTED_VIEW_SIZE[1]);
+        let uniform = uniform_for(
+            orbit,
+            &tilted_parallel_projection(),
+            TILTED_VIEW_SIZE[0],
+            TILTED_VIEW_SIZE[1],
+        );
+        assert_eq!(uniform.forward.w, 1.0, "the shader needs the parallel flag");
+
+        for ndc in [
+            Vec2::ZERO,
+            Vec2::new(0.6, -0.3),
+            Vec2::new(-0.9, 0.45),
+            Vec2::new(0.25, 0.8),
+        ] {
+            let origin = camera + right * (ndc.x * half_width) + up * (ndc.y * half_height);
+            let expected = origin + forward * (-origin.z / forward.z);
+            let hit = plane_hit(&uniform, ndc).expect("the pixel looks at the plane");
+            assert!(
+                (hit - expected).length() < 1e-2,
+                "the pixel at {ndc:?} hit {hit:?} instead of {expected:?}"
+            );
+        }
     }
 }

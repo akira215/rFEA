@@ -287,9 +287,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   stage unprojects its own pixel with the *inverse* clip-from-world matrix, intersects the `z = 0`
   plane and shades the grid in world space, writing the plane's real `@builtin(frag_depth)` so opaque
   geometry occludes it correctly. Do not replace it with a big quad: a finite plane shows its edge and
-  the fade must be per pixel. A parallel camera starts its rays on its own plane (only the x/y offset
-  comes from the unprojection), because the depth an unprojected point lands at depends on the
-  projection's near/far convention. Line width and the level fade are driven by `fwidth` of the cell
+  the fade must be per pixel. **A parallel camera starts its rays on the plane through the camera**:
+  the unprojected point is moved back along `forward` by `dot(point - camera, forward)`, which removes
+  only the depth the projection's near plane inserts. Never stand the ray on the camera's `z`
+  (`vec3(point.xy, camera.z)`): that removes the vertical part of the offset and leaves the rest, so the
+  plane is **sheared** - cells become parallelograms and the axis lines leave the world axes - the moment
+  the view is grazing (`view projection parallel` in a tilted view). A top view hides it (its view
+  direction has no x/y), so any test of the pixel-to-plane mapping must tilt the camera. Line width and
+  the level fade are driven by `fwidth` of the cell
   coordinate - one pixel in cell units - so lines stay ~1 px and a level dissolves only where its cells
   do; that is why a top/parallel view is crisp to the screen edge while a grazing view fades at the
   horizon. All derivatives are taken before the "missed the plane" case is turned into a transparent
