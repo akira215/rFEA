@@ -140,6 +140,8 @@ sidebar_frame_beams = "Beams"
 sidebar_frame_helpers = "Helpers"
 sidebar_frame_settings = "Settings"
 
+status_snap_grid = "Grid snapping"
+
 button_reset = "Reset"
 button_grid_reset = "Reset to defaults"
 button_ok = "OK"

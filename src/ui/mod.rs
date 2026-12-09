@@ -23,6 +23,7 @@ pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod sidebar;
+pub(crate) mod status_bar;
 pub(crate) mod ui_settings;
 pub(crate) mod units_dialog;
 
@@ -33,6 +34,7 @@ use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
+use status_bar::status_bar;
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
 
@@ -53,18 +55,21 @@ impl Plugin for UiPlugin {
             // out with the size the user chose (the console reads its own size
             // from `FontSettings` directly). The bar runs next, so a click on its
             // menu opens the dialog or toggles the console without waiting for a
-            // second frame. The tool bar follows: it is a docked panel, so the
-            // console has to be laid out in the room it leaves. The console then
-            // draws itself in the space the bar and the tool bar left over. The
-            // dialogs come after the panels so they cover them, and the gizmo is
-            // drawn last on the background layer: it is an overlay that must sit
-            // above the 3D view but below any modal.
+            // second frame. The status bar follows: it owns the bottom strip of the
+            // window, which the tool bar and the console have to stay clear of. The
+            // tool bar is a docked panel too, so the console has to be laid out in
+            // the room the bar, the status bar and the tool bar leave. The console
+            // then draws itself in the space they left over. The dialogs come after
+            // the panels so they cover them, and the gizmo is drawn last on the
+            // background layer: it is an overlay that must sit above the 3D view but
+            // below any modal.
             .add_systems(
                 EguiPrimaryContextPass,
                 (
                     apply_font_size,
                     reset_pointer_capture,
                     app_bar,
+                    status_bar,
                     sidebar_panel,
                     console_panel,
                     ui_settings_dialog,

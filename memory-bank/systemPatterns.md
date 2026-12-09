@@ -32,6 +32,8 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
+src/ui/status_bar.rs       bottom status strip (status_height = bar_height): icon-only controls on the
+                           right edge, StatusIcon::GridSnap queues `snap grid toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
@@ -72,7 +74,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Units`, `Projection`,
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Snap`, `Units`,
+  `Projection`,
   `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
   `FocusConsole`,
   `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
@@ -81,8 +84,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   in one auditable place. Consequences to preserve:
   - command handlers are plain functions over
     `CommandContext { colors, console, sidebar, fonts, language, navigation, gizmo, menu, grid,
-    units, projection, settings: SettingsPaths { folder, current, defaults }, registry }` and return
-    `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
+    snap, units, projection, settings: SettingsPaths { folder, current, defaults }, registry }` and
+    return `CommandOutcome { lines, effects }` - no `Res`/`ResMut`, no I/O, fully unit-testable;
   - `Effect` is **not `Copy`** (it carries paths); the test helpers take the single effect out of
     the vector instead of indexing it;
   - errors are data (`CommandError`: unknown/usage/invalid value/parse/unavailable) and are printed
@@ -176,7 +179,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   titled sections), and the one hover text left is the *name* of the gizmo preview quadrant.
 - **Five chrome surfaces, all user settings** (STRICT, `.clinerules/20-bevy.md` → *Colour scheme*):
   `GuiColors::background_frame` (`colors set frame`, default `#181818`) is what everything is drawn *on* -
-  the app bar, the tool sidedock strip, every dialog frame and the inactive tabs; `GuiColors::background_dialog`
+  the app bar, the status bar along the bottom edge, the tool sidedock strip, every dialog frame and the
+  inactive tabs; `GuiColors::background_dialog`
   (`colors set dialog`, default `#303030`) is the raised surface of the **open tab and the content it opens**
   (the tool sidedock pane, every dialog body via `chrome::body`). An open tab is square on the side that
   touches its content, so it runs into it; the others stay flat on the frame colour. Inside a body the
@@ -210,7 +214,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
   projection (not persisted). `SidebarLayout` owns the docked tool bar's side, tab, width and
   visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
-  described above (colours persisted, geometry project-level). The dialog keeps a `draft` (previewed
+  described above (colours persisted, geometry project-level). `SnapSettings` (`grid`) owns the
+  snapping mode of the editing tools: project state like `UnitSettings`, switched by `snap grid
+  on|off|toggle`, read by nobody yet (the tools that snap arrive with `model/`) and shown by the status
+  bar's first icon. The dialog keeps a `draft` (previewed
   live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
@@ -255,7 +262,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     compared through `persist::same_file` (lexical, then canonicalized).
 - **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is a root
   `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(..))`) - the bar
-  owns the top strip, the console the strip below `app_bar::bar_height(fonts)`. Menus use
+  owns the top strip, the status bar the bottom one, the console the strip between them (below
+  `app_bar::bar_height(fonts)`, above `status_bar::status_height(fonts)`). Menus use
   `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs `egui::Modal` (`Order::Foreground`). The chain ends
   with the orientation gizmo, drawn last on the background layer. Every UI system returns early when its
   panel is closed. `ui settings` has seven tabs (`Colors`, `Fonts`, `Language`, `View control`, `Gizmo`,
@@ -293,6 +301,18 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
+- **The shell has two fixed strips and the panels dock between them** (`src/ui/status_bar.rs`): the
+  application bar owns the top (`app_bar::bar_height`), the status bar the bottom
+  (`status_bar::status_height`, which *is* `bar_height`, so both scale with `FontSettings::menu` and
+  share the frame surface). Every other panel computes its strip as "below the app bar, above the status
+  bar" - the `console` and the `sidebar` both subtract `status_height`, and the console then applies
+  `sidebar::clear_of` - because each panel builds its own root `Ui` with its own `max_rect`, so egui
+  never shares the space they consume. A new docked panel must subtract both strips the same way.
+  The status bar's controls are pushed from the right edge (`Layout::right_to_left`) as icon-only
+  buttons painted with primitives: a control whose mode is on is filled with the dialog colour (the open
+  tab look), a hovered one takes it too, and its translated name is the hover text. A control only
+  queues a command (`StatusIcon::GridSnap` → `snap grid toggle`), and it publishes `UiPointerCapture`
+  like every other panel, so the camera ignores the pointer over it.
 - **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
   column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
   console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does

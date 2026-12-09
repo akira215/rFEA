@@ -12,6 +12,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::sidebar::{self, SidebarPanel};
+use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings, GuiColors,
@@ -189,13 +190,14 @@ pub(crate) fn console_panel(
     // stay English.
     let t = language.translations();
 
-    // The bar owns the top strip; the console is built in the rest of the window,
-    // minus the column the docked tool bar takes. The tool bar is drawn before
-    // this system, so the rectangle it reports is this frame's.
+    // The bar owns the top strip and the status bar the bottom one; the console is
+    // built in the rest of the window, minus the column the docked tool bar takes.
+    // The tool bar and the status bar are drawn before this system, so the rectangle
+    // the bar reports is this frame's.
     let viewport = ctx.viewport_rect();
     let strip = egui::Rect::from_min_max(
         egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
-        viewport.max,
+        egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
     );
     let strip = sidebar::clear_of(
         sidebar_layout.side,

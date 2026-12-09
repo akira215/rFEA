@@ -29,7 +29,7 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
-use settings::{GridSettings, UnitSettings};
+use settings::{GridSettings, SnapSettings, UnitSettings};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -106,6 +106,10 @@ impl Plugin for AppShellPlugin {
             // so they start from their defaults and are never read from the user
             // settings file; `io/` will save them with the project.
             .insert_resource(UnitSettings::default())
+            // Snapping modes of the editing tools. Project state like the units, so
+            // they start switched off and `io/` will save them with the project; the
+            // status bar's first icon shows the grid mode.
+            .insert_resource(SnapSettings::default())
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

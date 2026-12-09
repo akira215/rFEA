@@ -13,8 +13,8 @@ use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings,
     ForceUnit, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings,
     GuiColors, LengthUnit, MenuSettings, NavigationStyle, SidebarLayout, SidebarSide, SidebarTab,
-    UnitSettings, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
-    clamp_grid_subdivision, clamp_menu_opacity, clamp_sidebar_width,
+    SnapSettings, UnitSettings, clamp_font_size, clamp_gizmo_size, clamp_grid_fade,
+    clamp_grid_scale, clamp_grid_subdivision, clamp_menu_opacity, clamp_sidebar_width,
 };
 use crate::i18n::Language;
 use crate::viewport::{ViewAxis, ViewProjection};
@@ -58,6 +58,9 @@ const GIZMO_USAGE: &str = "gizmo [corner <top-right|top-left|bottom-right|bottom
 /// Usage line of the `grid` command.
 const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <cells> | \
                           fade <units> | color <minor|major> <#rrggbb> | reset]";
+
+/// Usage line of the `snap` command.
+const SNAP_USAGE: &str = "snap [grid [on|off|toggle]]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
@@ -172,6 +175,12 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: GRID_USAGE,
             summary: "Print or change the ground grid: visibility, cell size, subdivisions, colours.",
             run: grid,
+        },
+        CommandSpec {
+            name: "snap",
+            usage: SNAP_USAGE,
+            summary: "Print or change the snapping mode of the editing tools.",
+            run: snap,
         },
         CommandSpec {
             name: "units",
@@ -972,6 +981,45 @@ fn parse_grid_fade(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// `snap [grid [on|off|toggle]]`: prints or changes the snapping modes.
+///
+/// `grid` is the only target today: it makes the editing tools land on the nodes of
+/// the ground grid. Nothing snaps yet - the tools that do arrive with `model/` - so
+/// the command records the mode and prints the line that reproduces it; the status
+/// bar's first icon queues `snap grid toggle` and is the GUI control of this verb.
+fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(target) = args.first() else {
+        return Ok(describe_snap(context.snap));
+    };
+    if !target.eq_ignore_ascii_case("grid") {
+        return Err(usage(SNAP_USAGE));
+    }
+    let rest = &args[1..];
+    let Some(action) = rest.first() else {
+        // Naming the target without an action only asks for its state.
+        return Ok(describe_snap(context.snap));
+    };
+    no_more_args(&rest[1..], SNAP_USAGE)?;
+
+    let mut settings = context.snap;
+    settings.grid = match action.as_str() {
+        "on" => true,
+        "off" => false,
+        "toggle" => !settings.grid,
+        _ => return Err(usage(SNAP_USAGE)),
+    };
+    Ok(describe_snap(settings).effect(Effect::Snap(settings)))
+}
+
+/// Prints `settings` as the commands that would set the snapping modes again.
+fn describe_snap(settings: SnapSettings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::snap_commands(settings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
 /// `units [length <unit> | angle <unit> | force <unit> | dialog]`: prints or
 /// changes the display units of the project, or opens the Units dialog.
 ///
@@ -1158,6 +1206,7 @@ mod tests {
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
+            snap: SnapSettings::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             settings: SettingsPaths::default(),
@@ -1259,6 +1308,14 @@ mod tests {
     fn units_of(outcome: CommandOutcome) -> UnitSettings {
         match only_effect(outcome) {
             Effect::Units(settings) => settings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// The snapping modes an outcome applies.
+    fn snap_of(outcome: CommandOutcome) -> SnapSettings {
+        match only_effect(outcome) {
+            Effect::Snap(settings) => settings,
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -2308,6 +2365,46 @@ mod tests {
             error.to_string().contains("a fading distance in units"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn snap_prints_the_current_modes_and_changes_nothing() {
+        let outcome = run("snap", &[]).unwrap();
+        assert_eq!(outcome.lines, ["snap grid off"]);
+        assert!(outcome.effects.is_empty(), "printing must change nothing");
+
+        // Naming the target without an action only asks for its state.
+        let asked = run("snap", &["grid"]).unwrap();
+        assert_eq!(asked.lines, ["snap grid off"]);
+        assert!(asked.effects.is_empty());
+    }
+
+    #[test]
+    fn snap_turns_the_grid_snapping_mode_on_and_off() {
+        let on = run("snap", &["grid", "on"]).unwrap();
+        assert_eq!(on.lines, ["snap grid on"]);
+        assert!(snap_of(on).grid);
+
+        let off = run("snap", &["grid", "off"]).unwrap();
+        assert_eq!(off.lines, ["snap grid off"]);
+        assert!(!snap_of(off).grid);
+
+        // The mode starts switched off, so a `toggle` - the line the status bar
+        // icon queues - turns it on.
+        assert!(!SnapSettings::default().grid);
+        assert!(snap_of(run("snap", &["grid", "toggle"]).unwrap()).grid);
+    }
+
+    #[test]
+    fn snap_rejects_bad_arguments() {
+        for args in [
+            vec!["object"],
+            vec!["grid", "sideways"],
+            vec!["grid", "on", "extra"],
+            vec!["on"],
+        ] {
+            assert!(run("snap", &args).is_err(), "accepted {args:?}");
+        }
     }
 
     /// The contextual menu appearance an outcome applies.

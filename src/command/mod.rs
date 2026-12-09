@@ -26,7 +26,8 @@ use bevy::window::RequestRedraw;
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, SidebarLayout, SidebarTab, UnitSettings,
+    GuiColors, MenuSettings, NavigationStyle, SidebarLayout, SidebarTab, SnapSettings,
+    UnitSettings,
 };
 use crate::i18n::Language;
 use crate::ui::console::ConsolePanel;
@@ -199,6 +200,8 @@ pub(crate) enum Effect {
     Menu(MenuSettings),
     /// Replace the ground grid: visibility, cell size, subdivisions, colours.
     Grid(GridSettings),
+    /// Replace the snapping modes of the editing tools.
+    Snap(SnapSettings),
     /// Replace the display units of the project (length, angle, force).
     Units(UnitSettings),
     /// Replace the projection of the 3D view.
@@ -436,6 +439,18 @@ pub(crate) fn grid_commands(grid: GridSettings) -> [String; 6] {
     ]
 }
 
+/// The commands that would restore the snapping modes, grid first.
+///
+/// Like [`grid_commands`], these are the lines the console prints and the command the
+/// status bar's icon queues, so the log always contains the exact line that
+/// reproduces the mode: `snap grid on` or `snap grid off`.
+pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 1] {
+    [format!(
+        "snap grid {}",
+        if snap.grid { "on" } else { "off" }
+    )]
+}
+
 /// The commands that would restore the project's display `units`, length first.
 ///
 /// Like [`grid_commands`], these are the lines the console prints and the lines
@@ -471,6 +486,8 @@ pub(crate) struct CommandTargets<'w> {
     menu: ResMut<'w, MenuSettings>,
     /// Ground grid: visibility, cell size, subdivisions and colours.
     grid: ResMut<'w, GridSettings>,
+    /// Snapping modes of the editing tools.
+    snap: ResMut<'w, SnapSettings>,
     /// Display units of the project (length, angle, force).
     units: ResMut<'w, UnitSettings>,
     /// Projection of the 3D view.
@@ -528,6 +545,7 @@ pub(crate) fn dispatch_commands(
             gizmo: *targets.gizmo,
             menu: *targets.menu,
             grid: *targets.grid,
+            snap: *targets.snap,
             units: *targets.units,
             projection: *targets.projection,
             settings: SettingsPaths {
@@ -548,6 +566,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Grid(next) => *targets.grid = next.clamped(),
+                Effect::Snap(next) => *targets.snap = next,
                 Effect::Units(next) => *targets.units = next,
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
@@ -805,6 +824,7 @@ mod tests {
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
+            snap: SnapSettings::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             settings: SettingsPaths::default(),
@@ -1220,6 +1240,29 @@ mod tests {
             assert!(
                 matches!(effects.as_slice(), [Effect::Grid(_)]),
                 "`{line}` did not set the grid"
+            );
+        }
+    }
+
+    #[test]
+    fn snap_commands_reproduce_the_current_modes() {
+        assert_eq!(
+            snap_commands(SnapSettings::default()),
+            ["snap grid off"],
+            "grid snapping starts switched off"
+        );
+        assert_eq!(snap_commands(SnapSettings { grid: true }), ["snap grid on"]);
+
+        // ... and running the line again applies the same mode.
+        let registry = CommandRegistry::default();
+        for line in [
+            snap_commands(SnapSettings { grid: true })[0].clone(),
+            snap_commands(SnapSettings::default())[0].clone(),
+        ] {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert!(
+                matches!(effects.as_slice(), [Effect::Snap(_)]),
+                "`{line}` did not set the snapping mode"
             );
         }
     }

@@ -31,7 +31,7 @@ Everything listed here can be typed into the command-line console panel
 |---|---|
 | Console panel | visible, docked `bottom`, `220` points thick |
 | Tool sidedock | visible, docked `right`, `280` points wide, showing the `geometry` tab |
-| Background frame color | `#181818`: application bar, tool sidedock strip, dialog frames, inactive dialog tabs (see [`colors`](#colors)) |
+| Background frame color | `#181818`: application bar, status bar, tool sidedock strip, dialog frames, inactive dialog tabs (see [`colors`](#colors)) |
 | Background dialog color | `#303030`: open tab and the content beside/below it - the tool sidedock pane and every dialog body |
 | Drag edge color | `#CCCCCC`: highlight of every edge the user can drag (console panel, tool sidedock) while hovered or dragged |
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
@@ -44,6 +44,7 @@ Everything listed here can be typed into the command-line console panel
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
+| Snapping | grid snapping `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -58,6 +59,7 @@ Everything listed here can be typed into the command-line console panel
 | `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
+| status bar icon, counted from the right edge | the first one is the grid snapping mode: `snap grid toggle` |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
@@ -292,7 +294,7 @@ colors [set background solid <#rrggbb>
 | `colors` | Prints the eight canonical commands that reproduce the current colors. |
 | `set background solid <color>` | Flat viewport background (also the frame clear color). |
 | `set background gradient <start> <end> [direction]` | Two-color background. `direction` ∈ `vertical`, `horizontal`, `diagonal-down`, `diagonal-up`; omitted keeps the current direction. |
-| `set frame <color>` | **Background frame color** (default `#181818`): the surface of the application bar, the tool sidedock strip, the dialog frames and the tabs of a dialog that are not open. |
+| `set frame <color>` | **Background frame color** (default `#181818`): the surface of the application bar, the status bar, the tool sidedock strip, the dialog frames and the tabs of a dialog that are not open. |
 | `set dialog <color>` | **Background dialog color** (default `#303030`): the raised surface of the open tab and of the content beside/below it (the tool sidedock pane and every dialog body). |
 | `set top <color>` | **Background top level color** (default `#242424`): the fill of every section inside a dialog body (`chrome::section`) and of every collapsible frame of a tool pane (`chrome::collapsible`), e.g. the three groups of the `Colors` tab and the four frames of the `geometry` pane - one step darker than the body, so a section reads as cut into it. |
 | `set intermediate <color>` | **Background intermediate color** (default `#363636`): the recessed area inside a section, e.g. the text preview of the `Fonts` tab. |
@@ -532,6 +534,34 @@ grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
 
 Effect: `Grid(GridSettings)`.
 
+### `snap`
+
+```
+snap [grid [on|off|toggle]]
+```
+
+| Form | Behaviour |
+|---|---|
+| `snap` | Prints the canonical command that reproduces the snapping modes: `snap grid on` or `snap grid off`. |
+| `snap grid` | Names the target without changing it - same output as `snap`. |
+| `snap grid on` \| `off` \| `toggle` | Switches grid snapping on or off; `toggle` flips the mode in use. |
+
+- `grid` is the only snapping target today: with it on, the editing tools land on the nodes of the
+  ground grid. **Nothing snaps yet** - the tools that do arrive with `model/` - so the verb records the
+  mode and prints it, the way [`undo`](#undo) reports that there is nothing to undo. It becomes a
+  behaviour the moment the first drawing tool reads it, without changing the command line.
+- The mode is **project** state, not a user setting: it describes the model being edited, so it is
+  **not** written to the live settings file and starts `off` on every launch until `io/` saves it with
+  the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
+  and the [units](#units).
+- The GUI control is the **status bar**, the strip along the bottom edge of the window (below the
+  console when it is docked at the bottom, drawn on the **background frame color** like the application
+  bar). Its first icon, counted from the right edge, is the grid snapping mode: it is lit while the mode
+  is on and queues `snap grid toggle`, so clicking it and typing that line are the same action. The
+  controls are icon-only - the translated name is the hover text, no explanatory prose.
+
+Effect: `Snap(SnapSettings)`.
+
 ### `units`
 
 ```
@@ -617,5 +647,5 @@ Reserved names, added to the list above only when the owning subsystem lands:
 - `file new|open|save|save-as` (needs `io/`)
 - `model node|member|material|section|support|load …` (needs `model/`)
 - `solver run|results …` (needs `solver/`)
-- `undo`, `redo`, `history` (needs the undo stack on the command bus)
+- `history` (reads the undo stack; the stacks themselves arrive with the first `model …` command)
 - `script run <file>` (needs the plugin/script host)

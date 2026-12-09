@@ -43,6 +43,11 @@
 //! The axis lines are not part of it at all: the `X` axis is always red and the
 //! `Y` axis always green, because that pair is the orientation cue.
 //!
+//! [`SnapSettings`] owns the snapping modes of the editing tools. It is **project**
+//! state like [`UnitSettings`]: `snap grid` - and the status bar's first icon, which
+//! queues it - toggles it, nothing reads it yet (the tools that snap arrive with
+//! `model/`), and `io/` will save it with the project file rather than per user.
+//!
 //! The structs are serialized as the `[colors]`, `[console]`, `[sidebar]`,
 //! `[fonts]`, `[menu]`, `[gizmo]` and `[grid]` tables of the per-user
 //! `settings.toml`, and [`NavigationStyle`] as its top-level `navigation` key (see
@@ -236,8 +241,8 @@ const DEFAULT_DRAG_EDGE: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
 pub(crate) struct GuiColors {
     /// How the 3D viewport background is painted.
     pub(crate) background: BackgroundTheme,
-    /// Chrome surface: application bar, tool sidedock strip, dialog frames and
-    /// inactive dialog tabs.
+    /// Chrome surface: application bar, status bar, tool sidedock strip, dialog
+    /// frames and inactive dialog tabs.
     #[serde(with = "hex_color")]
     pub(crate) background_frame: Color32,
     /// Raised surface: the open tab and the content area beside/below it (the tool
@@ -1230,6 +1235,23 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
     } else {
         GRID_FADE_DEFAULT
     }
+}
+
+/// Whether the editing tools snap to the ground grid.
+///
+/// **Project** state, not a user setting: the snapping mode belongs to the model
+/// being edited, so it lives in the session and will be written by `io/` with the
+/// project file instead of into `current.toml` - the same split [`GridSettings`]
+/// uses for its project-level fields.
+///
+/// Nothing reads it yet. The tools that snap - drawing a node, dragging a member -
+/// arrive with `model/`, so `snap grid on` only records the mode and the status
+/// bar's first icon shows it; the icon queues that command, and the command is what
+/// changes the state.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SnapSettings {
+    /// Whether the tools land on the nodes of the ground grid.
+    pub(crate) grid: bool,
 }
 
 /// Length unit the model is displayed and edited in.

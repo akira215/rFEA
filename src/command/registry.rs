@@ -8,7 +8,7 @@ use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, SidebarLayout, UnitSettings,
+    NavigationStyle, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::viewport::ViewProjection;
@@ -88,6 +88,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) menu: MenuSettings,
     /// Ground grid: visibility, cell size, subdivisions and colours.
     pub(crate) grid: GridSettings,
+    /// Whether the editing tools snap to the ground grid.
+    pub(crate) snap: SnapSettings,
     /// Display units of the project (length, angle, force).
     pub(crate) units: UnitSettings,
     /// Projection of the 3D view currently applied.

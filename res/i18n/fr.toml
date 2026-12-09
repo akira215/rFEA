@@ -135,6 +135,8 @@ sidebar_frame_beams = "Poutres"
 sidebar_frame_helpers = "Repères"
 sidebar_frame_settings = "Paramètres"
 
+status_snap_grid = "Aimantation à la grille"
+
 button_reset = "Réinitialiser"
 button_grid_reset = "Rétablir les valeurs par défaut"
 button_ok = "OK"

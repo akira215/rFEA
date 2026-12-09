@@ -16,6 +16,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     FontSettings, GuiColors, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide,
@@ -226,12 +227,12 @@ pub(crate) fn sidebar_panel(
     // Only the chrome is translated; the command a click queues stays English.
     let t = language.translations();
 
-    // The app bar owns the top strip; the tool bar is built in the rest of the
-    // window.
+    // The app bar owns the top strip and the status bar the bottom one; the tool bar
+    // is built in the rest of the window.
     let viewport = ctx.viewport_rect();
     let strip = egui::Rect::from_min_max(
         egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
-        viewport.max,
+        egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
     );
     let columns = strip_width(*fonts);
     // A window too narrow to hold the bar is left to the 3D viewport instead of

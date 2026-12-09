@@ -66,8 +66,9 @@ Five user settings in `[colors]` (`GuiColors`, `src/app/settings.rs`) are the wh
 chrome. **No widget may hard-code a chrome surface colour** - read them from `GuiColors`.
 
 - **Background frame color** (`background_frame`, `colors set frame <#rrggbb>`, default `#181818`): the
-  surface everything is drawn *on* - the application bar, the tool sidedock strip, every dialog frame
-  (`modal_drag::modal_frame`) and the tabs of a dialog that are **not** open.
+  surface everything is drawn *on* - the application bar, the status bar along the bottom edge, the tool
+  sidedock strip, every dialog frame (`modal_drag::modal_frame`) and the tabs of a dialog that are
+  **not** open.
 - **Background dialog color** (`background_dialog`, `colors set dialog <#rrggbb>`, default `#303030`):
   the raised surface - the **open tab and the content it opens** (the tool sidedock pane, every dialog
   body through `chrome::body`). An open tab is square on the side that touches its content and is filled

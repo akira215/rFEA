@@ -5,8 +5,8 @@
 //! (`GuiColors::background_frame` / `GuiColors::background_dialog`):
 //!
 //! - **frame** - everything a bar or a dialog is *drawn on*: the application bar,
-//!   the tool sidedock strip, the dialog frames and the tabs of a dialog that are
-//!   not open;
+//!   the status bar along the bottom edge, the tool sidedock strip, the dialog
+//!   frames and the tabs of a dialog that are not open;
 //! - **dialog** - the raised surface that an open tab and its content share: the
 //!   tool sidedock pane and every dialog body.
 //!
