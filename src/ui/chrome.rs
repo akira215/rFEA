@@ -116,6 +116,76 @@ pub(crate) fn body<R>(
         .inner
 }
 
+/// Corner radius of a section inside a dialog body, in egui points.
+const SECTION_ROUNDING: u8 = 4;
+
+/// Margin inside a section, in egui points.
+const SECTION_MARGIN: i8 = 8;
+
+/// The frame a titled section is drawn on: the top-level surface, so a group of
+/// controls reads as a card on the dialog body it sits in.
+///
+/// The border is derived from that surface (never a literal), and stays subtle, so it
+/// also separates the two when the user picks the same colour for both.
+pub(crate) fn section_frame(colors: crate::app::settings::GuiColors) -> egui::Frame {
+    let surface = colors.background_top;
+    egui::Frame::NONE
+        .fill(surface)
+        .stroke(egui::Stroke::new(
+            1.0,
+            foregrounds(surface).idle.gamma_multiply(0.5),
+        ))
+        .corner_radius(egui::CornerRadius::same(SECTION_ROUNDING))
+        .inner_margin(egui::Margin::same(SECTION_MARGIN))
+}
+
+/// Draws `add_contents` as a titled section of a dialog body.
+///
+/// The section is the top-level surface, so the surface scheme stays visible inside a
+/// body; its title and its text take the foregrounds of *that* surface, which is what
+/// keeps them readable when the user picks a light surface.
+pub(crate) fn section<R>(
+    ui: &mut egui::Ui,
+    colors: crate::app::settings::GuiColors,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    section_frame(colors)
+        .show(ui, |ui| {
+            // `Frame::show` reports the rect of its *content*: without filling the
+            // width first the section would shrink to the width of its title.
+            ui.set_width(ui.available_width());
+            ui.visuals_mut().override_text_color = Some(foregrounds(colors.background_top).strong);
+            ui.label(egui::RichText::new(title).strong());
+            ui.add_space(4.0);
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Draws `add_contents` on the intermediate surface: the recessed area inside a
+/// section, e.g. the text preview of the `Fonts` tab.
+///
+/// It sets its own text colour for the same reason [`section`] does: the foregrounds
+/// of the section it sits in belong to a different surface.
+pub(crate) fn intermediate<R>(
+    ui: &mut egui::Ui,
+    colors: crate::app::settings::GuiColors,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let surface = colors.background_intermediate;
+    egui::Frame::NONE
+        .fill(surface)
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.visuals_mut().override_text_color = Some(foregrounds(surface).strong);
+            add_contents(ui)
+        })
+        .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +215,71 @@ mod tests {
         );
         assert!(on_light.idle.r() > on_light.strong.r());
         assert!(on_light.hovered.r() < on_light.idle.r());
+    }
+
+    #[test]
+    fn a_section_is_the_top_level_surface_with_its_own_foregrounds() {
+        let ctx = egui::Context::default();
+        let colors = crate::app::settings::GuiColors {
+            background_top: Color32::from_rgb(0xE0, 0xE0, 0xE0),
+            ..crate::app::settings::GuiColors::default()
+        };
+
+        let mut ran = false;
+        let mut inner_color = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let value = section(ui, colors, "Title", |ui| {
+                ran = true;
+                inner_color = ui.visuals().override_text_color;
+                ui.label("content");
+                7
+            });
+            assert_eq!(value, 7, "the section dropped its contents' value");
+        });
+
+        // The section fills itself with the top-level surface ...
+        assert!(
+            output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == colors.background_top,
+                _ => false,
+            }),
+            "the section is not drawn on the top-level surface"
+        );
+        assert!(ran, "the contents of the section never ran");
+        // ... and takes the foregrounds of that surface, not of the body below it.
+        assert_eq!(inner_color, Some(foregrounds(colors.background_top).strong));
+        // A headless test has no renderer to upload the font atlas to.
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn an_intermediate_area_is_the_recessed_surface_with_its_own_foregrounds() {
+        let ctx = egui::Context::default();
+        let colors = crate::app::settings::GuiColors {
+            background_intermediate: Color32::from_rgb(0x10, 0x18, 0x20),
+            ..crate::app::settings::GuiColors::default()
+        };
+
+        let mut inner_color = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            intermediate(ui, colors, |ui| {
+                inner_color = ui.visuals().override_text_color;
+                ui.label("preview");
+            });
+        });
+
+        assert!(
+            output.shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => rect.fill == colors.background_intermediate,
+                _ => false,
+            }),
+            "the intermediate area is not drawn on its own surface"
+        );
+        assert_eq!(
+            inner_color,
+            Some(foregrounds(colors.background_intermediate).strong)
+        );
+        output.textures_delta.clear();
     }
 
     #[test]

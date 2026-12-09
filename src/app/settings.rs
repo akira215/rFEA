@@ -204,18 +204,33 @@ const DEFAULT_BACKGROUND_FRAME: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
 /// the chrome, so a tab that uses it merges with the content beside it.
 const DEFAULT_BACKGROUND_DIALOG: Color32 = Color32::from_rgb(0x30, 0x30, 0x30);
 
+/// Default top-level surface: the fill of a section inside a dialog body, one step
+/// darker than the body so a group of controls reads as a section cut into it.
+const DEFAULT_BACKGROUND_TOP: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+
+/// Default intermediate surface: the recessed area inside a section (a preview well),
+/// one step darker than the top-level surface it sits in.
+const DEFAULT_BACKGROUND_INTERMEDIATE: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
+
+/// Default highlighted surface: the background of a chosen line (the selected row of
+/// the `View control` table).
+const DEFAULT_BACKGROUND_HIGHLIGHTED: Color32 = Color32::from_rgb(0x65, 0x65, 0x65);
+
 /// Default colour of a drag edge: the line a panel shows while its edge is hovered or
 /// being dragged.
 const DEFAULT_DRAG_EDGE: Color32 = Color32::from_rgb(0xCC, 0xCC, 0xCC);
 
 /// Editable GUI colors, owned by the app shell and edited by the settings dialog.
 ///
-/// Two of them are the whole colour scheme of the chrome: `background_frame` is the
+/// Five of them are the whole colour scheme of the chrome: `background_frame` is the
 /// surface every frame is drawn on (the application bar, the tool sidedock strip,
-/// the dialog frames and the tabs of a dialog that are not open) and
-/// `background_dialog` is the raised surface that the open tab and the content area
-/// share, which is what makes a tab look like the tab of its pane. Both are user
-/// settings: no widget may hard-code a chrome surface colour.
+/// the dialog frames and the tabs of a dialog that are not open), `background_dialog`
+/// is the raised surface that the open tab and the content area share (which is what
+/// makes a tab look like the tab of its pane), `background_top` is the fill of a
+/// section inside a dialog body (`chrome::section`), `background_intermediate` is the
+/// recessed area inside such a section and `background_highlighted` the background of
+/// a chosen line. All of them are user settings: no widget may hard-code a chrome
+/// surface colour.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct GuiColors {
@@ -229,6 +244,16 @@ pub(crate) struct GuiColors {
     /// sidedock pane and every dialog body).
     #[serde(with = "hex_color")]
     pub(crate) background_dialog: Color32,
+    /// Top-level surface: the fill of every section inside a dialog body.
+    #[serde(with = "hex_color")]
+    pub(crate) background_top: Color32,
+    /// Intermediate surface: the recessed area inside a section, e.g. the text
+    /// preview of the `Fonts` tab.
+    #[serde(with = "hex_color")]
+    pub(crate) background_intermediate: Color32,
+    /// Highlighted surface: the background of a chosen line.
+    #[serde(with = "hex_color")]
+    pub(crate) background_highlighted: Color32,
     /// Colour of every edge the user can drag (console panel, tool sidedock) while it
     /// is hovered or being dragged.
     #[serde(with = "hex_color")]
@@ -244,6 +269,9 @@ impl Default for GuiColors {
             background: BackgroundTheme::default(),
             background_frame: DEFAULT_BACKGROUND_FRAME,
             background_dialog: DEFAULT_BACKGROUND_DIALOG,
+            background_top: DEFAULT_BACKGROUND_TOP,
+            background_intermediate: DEFAULT_BACKGROUND_INTERMEDIATE,
+            background_highlighted: DEFAULT_BACKGROUND_HIGHLIGHTED,
             drag_edge: DEFAULT_DRAG_EDGE,
             console: ConsolePalette::default(),
         }

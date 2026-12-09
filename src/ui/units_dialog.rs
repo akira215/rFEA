@@ -134,9 +134,6 @@ pub(crate) fn units_dialog(
 
             // The form is the body of the dialog: the raised surface.
             chrome::body(ui, *colors, |ui| {
-                ui.label(t.units_description);
-                ui.add_space(4.0);
-
                 // One radio row per family: the symbols are SI, so they are the same
                 // in every language and are drawn straight from the enum.
                 ui.horizontal(|ui| {
@@ -158,8 +155,6 @@ pub(crate) fn units_dialog(
                     }
                 });
 
-                ui.separator();
-                ui.label(t.units_project_note);
                 ui.separator();
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

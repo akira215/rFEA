@@ -1443,10 +1443,13 @@ mod tests {
                         direction: GradientDirection::DiagonalUp,
                     },
                 },
-                // The two chrome surfaces are settings too, so the fixture moves
+                // The five chrome surfaces are settings too, so the fixture moves
                 // them away from their defaults as well.
                 background_frame: Color32::from_rgb(0x12, 0x14, 0x16),
                 background_dialog: Color32::from_rgb(0x22, 0x24, 0x26),
+                background_top: Color32::from_rgb(0x32, 0x34, 0x36),
+                background_intermediate: Color32::from_rgb(0x2A, 0x2C, 0x2E),
+                background_highlighted: Color32::from_rgb(0x60, 0x62, 0x64),
                 drag_edge: Color32::from_rgb(0xA0, 0xB0, 0xC0),
                 console: ConsolePalette {
                     background: Color32::from_rgb(1, 2, 3),

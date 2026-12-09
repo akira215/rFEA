@@ -62,7 +62,7 @@
 
 ## Colour scheme (STRICT)
 
-Two user settings in `[colors]` (`GuiColors`, `src/app/settings.rs`) are the whole colour scheme of the
+Five user settings in `[colors]` (`GuiColors`, `src/app/settings.rs`) are the whole colour scheme of the
 chrome. **No widget may hard-code a chrome surface colour** - read them from `GuiColors`.
 
 - **Background frame color** (`background_frame`, `colors set frame <#rrggbb>`, default `#181818`): the
@@ -73,15 +73,28 @@ chrome. **No widget may hard-code a chrome surface colour** - read them from `Gu
   body through `chrome::body`). An open tab is square on the side that touches its content and is filled
   with this colour, so it runs into that content; the others stay flat on the frame colour. That is what
   makes a tab look like the tab of its content, as in `UI Settings`.
+- **Background top level color** (`background_top`, `colors set top <#rrggbb>`, default `#242424`): the
+  fill of a **titled section inside a dialog body** - every `chrome::section` call, e.g. the three groups
+  of the `Colors` tab, the two of `Fonts`, the three of `Context menu` and `Grid`. It is one step darker
+  than the body, so a section reads as cut into it rather than raised.
+- **Background intermediate color** (`background_intermediate`, `colors set intermediate <#rrggbb>`,
+  default `#363636`): the **recessed area inside a section** - `chrome::intermediate`, e.g. the text
+  preview of the `Fonts` tab.
+- **Background highlighted color** (`background_highlighted`, `colors set highlighted <#rrggbb>`, default
+  `#656565`): the background of a **chosen line** - the row of the style in use in the `View control`
+  table, painted through `egui::Grid::with_row_color` so it sits behind the text.
 - **Tabs** use `chrome::tab_fill` / `chrome::tab_rounding`; a hovered tab takes the dialog colour too.
 - **Foregrounds are derived, never fixed**: `chrome::foregrounds` / `chrome::is_dark` pick light or dark
-  icons, tab labels and dialog text for the surface they sit on, so a light frame colour stays readable.
+  icons, tab labels, dialog text, section titles and preview text for the surface they sit on, so a light
+  surface colour stays readable. `chrome::section` / `chrome::intermediate` therefore set their own
+  `override_text_color`; a table drawn inside a section never inherits the body's.
 - **Drag edge color** (`drag_edge`, `colors set edge <#rrggbb>`, default `#CCCCCC`): **every edge the user
   can drag** - the console panel edge and the tool sidedock edge today, any future one - draws its
   hover/drag highlight with this colour. Implement it by setting
   `widgets.hovered.fg_stroke` / `widgets.active.fg_stroke` on the panel's **root `Ui`** style: that is the
   stroke `egui::Panel` paints a resizable edge with. Never give one edge a colour of its own.
 - The viewport background (`colors set background solid|gradient …`) and the console palette
-  (`colors set console …`) are **separate concepts** and are not part of this pair.
-- Both colours are edited in `UI Settings ▸ Colors` and saved with the other colours in `[colors]` of
-  `current.toml`; `colors` prints them as canonical lines like every other setting.
+  (`colors set console …`) are **separate concepts** and are not part of these surfaces.
+- The five surfaces are edited in `UI Settings ▸ Colors ▸ Global application` and saved with the other
+  colours in `[colors]` of `current.toml`; `colors` prints them as canonical lines like every other
+  setting.

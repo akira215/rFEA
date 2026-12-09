@@ -22,8 +22,9 @@ use crate::viewport::{ViewAxis, ViewProjection};
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
                             set background gradient <#start> <#end> [<direction>] | \
-                            set frame <#rrggbb> | set dialog <#rrggbb> | set edge <#rrggbb> | \
-                            set console <#background> <#text> | reset]";
+                            set frame <#rrggbb> | set dialog <#rrggbb> | set top <#rrggbb> | \
+                            set intermediate <#rrggbb> | set highlighted <#rrggbb> | \
+                            set edge <#rrggbb> | set console <#background> <#text> | reset]";
 
 /// Usage line of the `console` command.
 const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>|focus>";
@@ -399,6 +400,24 @@ fn colors(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
                 return Err(usage(COLORS_USAGE));
             };
             colors.background_dialog = parse_color(color)?;
+        }
+        "top" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.background_top = parse_color(color)?;
+        }
+        "intermediate" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.background_intermediate = parse_color(color)?;
+        }
+        "highlighted" => {
+            let [color] = rest else {
+                return Err(usage(COLORS_USAGE));
+            };
+            colors.background_highlighted = parse_color(color)?;
         }
         "edge" => {
             let [color] = rest else {
@@ -1301,12 +1320,15 @@ mod tests {
     #[test]
     fn colors_prints_the_current_palette_as_commands() {
         let outcome = run("colors", &[]).unwrap();
-        assert_eq!(outcome.lines.len(), 5);
+        assert_eq!(outcome.lines.len(), 8);
         assert!(outcome.lines[0].starts_with("colors set background gradient"));
         assert!(outcome.lines[1].starts_with("colors set frame"));
         assert!(outcome.lines[2].starts_with("colors set dialog"));
-        assert!(outcome.lines[3].starts_with("colors set edge"));
-        assert!(outcome.lines[4].starts_with("colors set console"));
+        assert!(outcome.lines[3].starts_with("colors set top"));
+        assert!(outcome.lines[4].starts_with("colors set intermediate"));
+        assert!(outcome.lines[5].starts_with("colors set highlighted"));
+        assert!(outcome.lines[6].starts_with("colors set edge"));
+        assert!(outcome.lines[7].starts_with("colors set console"));
         assert!(outcome.effects.is_empty());
     }
 
@@ -1405,7 +1427,7 @@ mod tests {
     #[test]
     fn colors_set_edge_replaces_the_drag_edge_colour() {
         let outcome = run("colors", &["set", "edge", "#9E9E9E"]).unwrap();
-        assert_eq!(outcome.lines[3], "colors set edge #9E9E9E");
+        assert_eq!(outcome.lines[6], "colors set edge #9E9E9E");
         let palette = colors(outcome);
         assert_eq!(palette.drag_edge, Color32::from_rgb(0x9E, 0x9E, 0x9E));
         // The surfaces are untouched by an edge change.
@@ -1417,6 +1439,56 @@ mod tests {
             palette.background_dialog,
             GuiColors::default().background_dialog
         );
+    }
+
+    #[test]
+    fn colors_set_top_intermediate_and_highlighted_replace_one_surface_each() {
+        // The section, the well inside it and the chosen line: one line each, so the
+        // log records exactly which surface changed.
+        for (target, line, expected) in [
+            ("top", 3, Color32::from_rgb(0x40, 0x42, 0x44)),
+            ("intermediate", 4, Color32::from_rgb(0x38, 0x3A, 0x3C)),
+            ("highlighted", 5, Color32::from_rgb(0x70, 0x72, 0x74)),
+        ] {
+            let hex = format!(
+                "#{:02X}{:02X}{:02X}",
+                expected.r(),
+                expected.g(),
+                expected.b()
+            );
+            let outcome = run("colors", &["set", target, &hex]).unwrap();
+            assert_eq!(outcome.lines[line], format!("colors set {target} {hex}"));
+            let palette = colors(outcome);
+            match target {
+                "top" => assert_eq!(palette.background_top, expected),
+                "intermediate" => assert_eq!(palette.background_intermediate, expected),
+                _ => assert_eq!(palette.background_highlighted, expected),
+            }
+            // One surface at a time: the other two keep their defaults.
+            let defaults = GuiColors::default();
+            for (surface, actual, default) in [
+                ("top", palette.background_top, defaults.background_top),
+                (
+                    "intermediate",
+                    palette.background_intermediate,
+                    defaults.background_intermediate,
+                ),
+                (
+                    "highlighted",
+                    palette.background_highlighted,
+                    defaults.background_highlighted,
+                ),
+            ] {
+                if surface != target {
+                    assert_eq!(actual, default, "`{target}` changed `{surface}` too");
+                }
+            }
+        }
+
+        // A missing or malformed colour is a usage error, not a silent no-op.
+        assert!(run("colors", &["set", "top"]).is_err());
+        assert!(run("colors", &["set", "intermediate", "#12345"]).is_err());
+        assert!(run("colors", &["set", "highlighted", "grey"]).is_err());
     }
 
     #[test]

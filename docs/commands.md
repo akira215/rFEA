@@ -63,8 +63,8 @@ Everything listed here can be typed into the command-line console panel
 | `Settings ▸ UI Settings…` | `ui settings` |
 | Units dialog `OK` | three lines, one per family: `units length …` + `units angle …` + `units force …` (the lines `units` prints) |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
-| UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
+| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
+| UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog`, `Background top level`, `Background intermediate`, `Background highlighted` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>`, `colors set top <#rrggbb>`, `colors set intermediate <#rrggbb>`, `colors set highlighted <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
@@ -236,6 +236,9 @@ colors [set background solid <#rrggbb>
       | set background gradient <#start> <#end> [<direction>]
       | set frame <#rrggbb>
       | set dialog <#rrggbb>
+      | set top <#rrggbb>
+      | set intermediate <#rrggbb>
+      | set highlighted <#rrggbb>
       | set edge <#rrggbb>
       | set console <#background> <#text>
       | reset]
@@ -243,22 +246,27 @@ colors [set background solid <#rrggbb>
 
 | Form | Behaviour |
 |---|---|
-| `colors` | Prints the five canonical commands that reproduce the current colors. |
+| `colors` | Prints the eight canonical commands that reproduce the current colors. |
 | `set background solid <color>` | Flat viewport background (also the frame clear color). |
 | `set background gradient <start> <end> [direction]` | Two-color background. `direction` ∈ `vertical`, `horizontal`, `diagonal-down`, `diagonal-up`; omitted keeps the current direction. |
 | `set frame <color>` | **Background frame color** (default `#181818`): the surface of the application bar, the tool sidedock strip, the dialog frames and the tabs of a dialog that are not open. |
 | `set dialog <color>` | **Background dialog color** (default `#303030`): the raised surface of the open tab and of the content beside/below it (the tool sidedock pane and every dialog body). |
+| `set top <color>` | **Background top level color** (default `#242424`): the fill of every section inside a dialog body (`chrome::section`), e.g. the three groups of the `Colors` tab - one step darker than the body, so a section reads as cut into it. |
+| `set intermediate <color>` | **Background intermediate color** (default `#363636`): the recessed area inside a section, e.g. the text preview of the `Fonts` tab. |
+| `set highlighted <color>` | **Background highlighted color** (default `#656565`): the background of a chosen line, e.g. the row of the style in use in the `View control` table. |
 | `set edge <color>` | **Drag edge color** (default `#CCCCCC`): the highlight of **every edge the user can drag** - the console panel edge and the tool sidedock edge - while it is hovered or being dragged. |
 | `set console <background> <text>` | Console panel fill and text/hint color; the outline is a 50/50 blend of both. |
-| `reset` | Every GUI color (background, the two chrome surfaces, the drag edge **and** console) back to the defaults. |
+| `reset` | Every GUI color (background, the five chrome surfaces, the drag edge **and** console) back to the defaults. |
 
 Effect: `Colors(GuiColors)`.
 
 A tab is drawn as the tab of its content: the open one takes the **dialog** colour and runs into what
-it opens, the others stay flat on the **frame** colour. Foregrounds (icons, tab labels, dialog text) are
-derived from the surface they sit on, so a light frame colour stays readable. Any edge that can be dragged
-uses the **drag edge** colour for its hover/drag highlight - a new draggable edge takes the same colour,
-never one of its own.
+it opens, the others stay flat on the **frame** colour. Inside a body, a group of controls is a
+**top level** section and a recessed preview inside it is an **intermediate** well; a chosen line takes
+the **highlighted** colour. Foregrounds (icons, tab labels, dialog text, section titles) are derived from
+the surface they sit on, so a light colour stays readable. Any edge that can be dragged uses the
+**drag edge** colour for its hover/drag highlight - a new draggable edge takes the same colour, never one
+of its own.
 
 ### `font`
 
@@ -332,19 +340,23 @@ ui settings
 ```
 
 Opens the modal `UI Settings…` dialog, which has a `Colors` tab, a `Fonts` tab, a `Language` tab, a
-`View control` tab, a `Gizmo` tab, a `Context menu` tab and a `Grid` tab. The `Colors` tab holds the
-viewport background, the two chrome surfaces (`Background frame` and `Background dialog`, see
-[`colors`](#colors)) and the console palette; the `Fonts` tab holds one
-slider per text size (menu and command line); the `View control` tab holds the `3D navigation` listbox
-plus a table of the `Orbit`/`Pan`/`Zoom` chords of each style (see [`view`](#view)) - the row of the
-style in use is bold and framed by two light rules, so the chords that actually apply stand out while
-the other styles stay comparable; the `Gizmo` tab holds a live preview of the view with the gizmo in
-place, a 2x2 corner picker laid out like the view itself, and the size slider (see [`gizmo`](#gizmo));
-the `Context menu` tab holds the background colour, the opacity, the text colour, the text size and a
-preview of a menu item over a checkerboard, so the transparency is visible (see [`menu`](#menu)); the
-`Grid` tab holds the `Show grid` switch, the cell size, the subdivision count, the fading distance, the
-two line colours and a `Reset to defaults` button (see
-[`grid`](#grid)). Edits are previewed live and, on `OK`, the dialog sends the canonical `colors set …`
+`View control` tab, a `Gizmo` tab, a `Context menu` tab and a `Grid` tab. The `Colors` tab is three
+titled sections: `3D viewport` (the viewport background), `Global application` (the five chrome surfaces
+`Background frame`, `Background dialog`, `Background top level`, `Background intermediate` and
+`Background highlighted`, plus the drag edge color, see [`colors`](#colors)) and `Command line` (the
+console palette); the `Fonts` tab is two sections, `Size settings` (one slider per text size, menu and
+command line) and `Preview` (a sample on the intermediate surface); the `View control` tab holds the
+table of the `Orbit`/`Pan`/`Zoom` chords of each style and **clicking a row picks that style** (see
+[`view`](#view)) - the row in use takes the highlighted background and its chords are bold, so the
+chords that actually apply stand out while the other styles stay comparable; the `Gizmo` tab holds a
+live preview of the view in which **clicking a corner places the gizmo there** (the zone under the
+pointer is outlined and named) plus the size slider (see [`gizmo`](#gizmo)); the `Context menu` tab is
+three sections, `Background` (colour and opacity), `Font` (text colour and size) and `Preview` (a menu
+item over a checkerboard, so the transparency is visible, see [`menu`](#menu)); the `Grid` tab is three
+sections, `Grid settings` (the `Show grid` switch, cell size, subdivision count and fading distance),
+`Line ticks` (the two line colours) and `Reset` (a `Reset to defaults` button, see
+[`grid`](#grid)). Every section is drawn on the **background top level** colour. Edits are previewed
+live and, on `OK`, the dialog sends the canonical `colors set …`
 lines, the canonical `font menu size …` and `font console size …` lines, the canonical `language …`
 line, the canonical `view navigation …` line, the canonical `gizmo corner …` / `gizmo size …` lines,
 the canonical `menu background …` / `menu text …` / `menu font size …` lines and the canonical

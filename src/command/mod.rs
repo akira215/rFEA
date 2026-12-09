@@ -276,9 +276,10 @@ impl Plugin for CommandPlugin {
 ///
 /// The console prints them, and the color dialog sends them on `OK`, so the log
 /// always contains the exact lines that reproduce the current colors - including
-/// the two chrome surfaces (`colors set frame`, `colors set dialog`) that the tabs,
-/// the tool sidedock and every dialog are drawn from, and the drag edge colour.
-pub(crate) fn color_commands(colors: GuiColors) -> [String; 5] {
+/// the five chrome surfaces (`colors set frame`, `set dialog`, `set top`,
+/// `set intermediate`, `set highlighted`) that the bars, the tabs, the dialog bodies,
+/// their sections and the chosen lines are drawn from, and the drag edge colour.
+pub(crate) fn color_commands(colors: GuiColors) -> [String; 8] {
     let background = &colors.background;
     let background = match background.mode {
         BackgroundMode::Solid => format!(
@@ -298,6 +299,15 @@ pub(crate) fn color_commands(colors: GuiColors) -> [String; 5] {
         format!(
             "colors set dialog {}",
             format_color(colors.background_dialog)
+        ),
+        format!("colors set top {}", format_color(colors.background_top)),
+        format!(
+            "colors set intermediate {}",
+            format_color(colors.background_intermediate)
+        ),
+        format!(
+            "colors set highlighted {}",
+            format_color(colors.background_highlighted)
         ),
         format!("colors set edge {}", format_color(colors.drag_edge)),
         format!(
@@ -985,13 +995,25 @@ mod tests {
 
     #[test]
     fn color_commands_reproduce_the_current_colors() {
-        let [background, frame, dialog, edge, console] = color_commands(GuiColors::default());
+        let [
+            background,
+            frame,
+            dialog,
+            top,
+            intermediate,
+            highlighted,
+            edge,
+            console,
+        ] = color_commands(GuiColors::default());
         assert_eq!(
             background,
             "colors set background gradient #5B9EE8 #999B9F vertical"
         );
         assert_eq!(frame, "colors set frame #181818");
         assert_eq!(dialog, "colors set dialog #303030");
+        assert_eq!(top, "colors set top #242424");
+        assert_eq!(intermediate, "colors set intermediate #363636");
+        assert_eq!(highlighted, "colors set highlighted #656565");
         assert_eq!(edge, "colors set edge #CCCCCC");
         assert_eq!(console, "colors set console #121214 #7FEB80");
 

@@ -52,17 +52,17 @@ const MODAL_ID: &str = "rfea_ui_settings_modal";
 /// Id of the gradient direction combo box.
 const DIRECTION_COMBO_ID: &str = "rfea_gradient_direction";
 
-/// Id of the 3D navigation style listbox.
-const NAVIGATION_COMBO_ID: &str = "rfea_navigation_style";
+/// Id of the table of the application chrome surfaces.
+const APPLICATION_COLORS_ID: &str = "rfea_application_colors";
 
-/// Id of the table explaining the navigation styles.
+/// Id of the table of navigation styles, whose rows are the style selector.
 const NAVIGATION_TABLE_ID: &str = "rfea_navigation_table";
-
-/// Id of the 2x2 gizmo corner picker.
-const CORNER_GRID_ID: &str = "rfea_gizmo_corner_grid";
 
 /// Id of the ground-grid colour table.
 const GRID_COLORS_ID: &str = "rfea_grid_colors";
+
+/// Gap between two sections of a tab, in egui points.
+const SECTION_GAP: f32 = 6.0;
 
 /// Tab selected in the dialog.
 ///
@@ -377,17 +377,22 @@ pub(crate) fn ui_settings_dialog(
 
             // Read once, so the panes never borrow the field the tab row mutated.
             let tab = dialog.tab;
+            // The scheme is read once as well: the tabs that draw their frames need it
+            // while they edit their own draft.
+            let scheme = dialog.draft;
             chrome::body(ui, *colors, |ui| {
                 match tab {
                     SettingsTab::Colors => colors_tab(ui, &mut dialog.draft, t),
-                    SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, t),
-                    SettingsTab::Language => language_tab(ui, &mut dialog.draft_language, t),
+                    SettingsTab::Fonts => fonts_tab(ui, &mut dialog.draft_fonts, scheme, t),
+                    SettingsTab::Language => language_tab(ui, &mut dialog.draft_language),
                     SettingsTab::ViewControl => {
-                        view_control_tab(ui, &mut dialog.draft_navigation, t);
+                        view_control_tab(ui, &mut dialog.draft_navigation, scheme, t);
                     }
                     SettingsTab::Gizmo => gizmo_tab(ui, &mut dialog.draft_gizmo, t),
-                    SettingsTab::ContextMenu => context_menu_tab(ui, &mut dialog.draft_menu, t),
-                    SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, t),
+                    SettingsTab::ContextMenu => {
+                        context_menu_tab(ui, &mut dialog.draft_menu, scheme, t);
+                    }
+                    SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, scheme, t),
                 }
 
                 ui.separator();
@@ -559,166 +564,194 @@ fn tab_row(ui: &mut egui::Ui, tab: &mut SettingsTab, colors: GuiColors, t: &Tran
 }
 
 /// Draws the `Colors` tab, editing `colors` in place.
+///
+/// The three groups are drawn as titled sections of the body, because they belong to
+/// three different parts of the interface: the 3D viewport, the application chrome and
+/// the command line.
 fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
-    let background = &mut colors.background;
+    // The sections are painted with the scheme, so they need a copy of it while the
+    // controls below borrow the draft.
+    let scheme = *colors;
 
-    ui.horizontal(|ui| {
-        ui.label(t.label_background);
-        ui.radio_value(
-            &mut background.mode,
-            BackgroundMode::Solid,
-            t.background_solid,
-        );
-        ui.radio_value(
-            &mut background.mode,
-            BackgroundMode::Gradient,
-            t.background_gradient,
-        );
-    });
+    chrome::section(ui, scheme, t.colors_section_viewport, |ui| {
+        let background = &mut colors.background;
 
-    ui.horizontal(|ui| {
-        ui.label(match background.mode {
-            BackgroundMode::Solid => t.label_color,
-            BackgroundMode::Gradient => t.label_start_color,
-        });
-        color_edit_button_srgba(ui, &mut background.color, Alpha::Opaque);
-    });
-
-    if background.mode == BackgroundMode::Gradient {
         ui.horizontal(|ui| {
-            ui.label(t.label_end_color);
-            color_edit_button_srgba(ui, &mut background.gradient.end_color, Alpha::Opaque);
+            ui.label(t.label_background);
+            ui.radio_value(
+                &mut background.mode,
+                BackgroundMode::Solid,
+                t.background_solid,
+            );
+            ui.radio_value(
+                &mut background.mode,
+                BackgroundMode::Gradient,
+                t.background_gradient,
+            );
         });
+
         ui.horizontal(|ui| {
-            ui.label(t.label_direction);
-            egui::ComboBox::from_id_salt(DIRECTION_COMBO_ID)
-                .selected_text(t.gradient_direction(background.gradient.direction))
-                .show_ui(ui, |ui| {
-                    for direction in GradientDirection::ALL {
-                        ui.selectable_value(
-                            &mut background.gradient.direction,
-                            direction,
-                            t.gradient_direction(direction),
-                        );
-                    }
-                });
+            ui.label(match background.mode {
+                BackgroundMode::Solid => t.label_color,
+                BackgroundMode::Gradient => t.label_start_color,
+            });
+            color_edit_button_srgba(ui, &mut background.color, Alpha::Opaque);
         });
-    }
 
-    ui.separator();
-
-    // The two chrome surfaces: every bar and dialog frame is drawn on the first,
-    // the open tab and the content area beside it on the second.
-    ui.horizontal(|ui| {
-        ui.label(t.label_background_frame);
-        color_edit_button_srgba(ui, &mut colors.background_frame, Alpha::Opaque);
-        ui.label(t.label_background_dialog);
-        color_edit_button_srgba(ui, &mut colors.background_dialog, Alpha::Opaque);
+        if background.mode == BackgroundMode::Gradient {
+            ui.horizontal(|ui| {
+                ui.label(t.label_end_color);
+                color_edit_button_srgba(ui, &mut background.gradient.end_color, Alpha::Opaque);
+            });
+            ui.horizontal(|ui| {
+                ui.label(t.label_direction);
+                egui::ComboBox::from_id_salt(DIRECTION_COMBO_ID)
+                    .selected_text(t.gradient_direction(background.gradient.direction))
+                    .show_ui(ui, |ui| {
+                        for direction in GradientDirection::ALL {
+                            ui.selectable_value(
+                                &mut background.gradient.direction,
+                                direction,
+                                t.gradient_direction(direction),
+                            );
+                        }
+                    });
+            });
+        }
     });
-    // Every edge the user can drag (the console panel, the tool sidedock) lights up
-    // with this colour while it is hovered or dragged.
-    ui.horizontal(|ui| {
-        ui.label(t.label_drag_edge);
-        color_edit_button_srgba(ui, &mut colors.drag_edge, Alpha::Opaque);
+
+    ui.add_space(SECTION_GAP);
+
+    // The application chrome: the surfaces every bar, dialog, section, well and
+    // chosen line is drawn on - plus the colour of every edge the user can drag (the
+    // console panel, the tool sidedock).
+    chrome::section(ui, scheme, t.colors_section_application, |ui| {
+        egui::Grid::new(APPLICATION_COLORS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (label, color) in [
+                    (t.label_background_frame, &mut colors.background_frame),
+                    (t.label_background_dialog, &mut colors.background_dialog),
+                    (t.label_background_top, &mut colors.background_top),
+                    (
+                        t.label_background_intermediate,
+                        &mut colors.background_intermediate,
+                    ),
+                    (
+                        t.label_background_highlighted,
+                        &mut colors.background_highlighted,
+                    ),
+                    (t.label_drag_edge, &mut colors.drag_edge),
+                ] {
+                    ui.label(label);
+                    color_edit_button_srgba(ui, color, Alpha::Opaque);
+                    ui.end_row();
+                }
+            });
     });
 
-    ui.separator();
+    ui.add_space(SECTION_GAP);
 
-    ui.label(t.label_command_line);
-    ui.horizontal(|ui| {
-        ui.label(t.label_background);
-        color_edit_button_srgba(ui, &mut colors.console.background, Alpha::Opaque);
-        ui.label(t.label_text);
-        color_edit_button_srgba(ui, &mut colors.console.text, Alpha::Opaque);
+    chrome::section(ui, scheme, t.colors_section_command_line, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t.label_background);
+            color_edit_button_srgba(ui, &mut colors.console.background, Alpha::Opaque);
+            ui.label(t.label_text);
+            color_edit_button_srgba(ui, &mut colors.console.text, Alpha::Opaque);
+        });
     });
 }
 
 /// Draws the `Fonts` tab, editing `fonts` in place.
 ///
-/// The two sizes are edited by two sliders over the same range; they are
-/// independent settings, so each one previews only its own part of the interface.
+/// The two sizes are edited by two sliders over the same range; they are independent
+/// settings, so each one previews only its own part of the interface.
 /// The contextual menu's text size belongs to the `Context menu` tab.
-fn fonts_tab(ui: &mut egui::Ui, fonts: &mut FontSettings, t: &Translations) {
-    ui.label(t.fonts_description);
-    ui.horizontal(|ui| {
-        ui.label(t.label_menu_font_size);
-        ui.add(
-            egui::Slider::new(&mut fonts.menu, FONT_SIZE_MIN..=FONT_SIZE_MAX)
-                .suffix(" pt")
-                .step_by(1.0),
-        );
-    });
-    ui.horizontal(|ui| {
-        ui.label(t.label_console_font_size);
-        ui.add(
-            egui::Slider::new(&mut fonts.console, FONT_SIZE_MIN..=FONT_SIZE_MAX)
-                .suffix(" pt")
-                .step_by(1.0),
-        );
+fn fonts_tab(ui: &mut egui::Ui, fonts: &mut FontSettings, colors: GuiColors, t: &Translations) {
+    chrome::section(ui, colors, t.fonts_section_sizes, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t.label_menu_font_size);
+            ui.add(
+                egui::Slider::new(&mut fonts.menu, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+                    .suffix(" pt")
+                    .step_by(1.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(t.label_console_font_size);
+            ui.add(
+                egui::Slider::new(&mut fonts.console, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+                    .suffix(" pt")
+                    .step_by(1.0),
+            );
+        });
     });
 
-    ui.separator();
+    ui.add_space(SECTION_GAP);
 
-    // The sample is drawn in the console font, so it follows the slider in the
-    // same frame the value changes; the menu size previews itself on this very
-    // dialog, whose labels are menu text.
-    ui.label(t.label_preview);
-    ui.label(egui::RichText::new(t.preview_sample).font(egui::FontId::monospace(fonts.console())));
+    chrome::section(ui, colors, t.fonts_section_preview, |ui| {
+        // The sample sits on the intermediate surface, in the console font, so it
+        // follows the slider in the same frame the value changes; the menu size
+        // previews itself on this very dialog, whose labels are menu text.
+        chrome::intermediate(ui, colors, |ui| {
+            ui.label(
+                egui::RichText::new(t.preview_sample)
+                    .font(egui::FontId::monospace(fonts.console())),
+            );
+        });
+    });
 }
 
 /// Draws the `Language` tab, selecting the interface language in place.
 ///
 /// Each language is listed in its own tongue, so a user can find their language
-/// even while the interface is in another one. The note under the choices spells
-/// out that commands are never translated.
-fn language_tab(ui: &mut egui::Ui, language: &mut Language, t: &Translations) {
-    ui.label(t.language_description);
-    ui.add_space(4.0);
+/// even while the interface is in another one.
+fn language_tab(ui: &mut egui::Ui, language: &mut Language) {
     for choice in Language::ALL {
         ui.radio_value(language, choice, choice.label());
     }
-    ui.separator();
-    ui.label(t.commands_english_note);
 }
 
-/// Draws the `View control` tab: the 3D navigation listbox and the table that
-/// explains what each style does with the mouse.
+/// Draws the `View control` tab: the table of the navigation styles, whose row is the
+/// selector.
 ///
-/// The table lists every style, not just the selected one, so the user can compare
-/// the chord sets before choosing. The row of the style in use is emphasised:
-/// its name *and* its `Orbit`/`Pan`/`Zoom` chords are drawn in bold, and the row is
-/// framed by two light rules that make it easy to follow across the columns. Its
-/// cells are the translated description of `viewport::orbit::drag_gesture`, which is
-/// the code the camera actually runs.
-fn view_control_tab(ui: &mut egui::Ui, style: &mut NavigationStyle, t: &Translations) {
-    ui.label(t.view_control_description);
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        ui.label(t.label_navigation_style);
-        // A listbox: the popup lists every style, the closed control shows the one
-        // in effect.
-        egui::ComboBox::from_id_salt(NAVIGATION_COMBO_ID)
-            .selected_text(t.navigation_style(*style))
-            .show_ui(ui, |ui| {
-                for choice in NavigationStyle::ALL {
-                    ui.selectable_value(style, choice, t.navigation_style(choice));
-                }
-            });
-    });
-
-    ui.separator();
-
-    // The bounds of the table and of the chosen row are collected while the grid is
-    // laid out: the two framing rules need the final width, which is only known once
-    // every column has been measured.
-    let mut table: Option<egui::Rect> = None;
-    let mut selected_row: Option<egui::Rect> = None;
+/// The table lists every style, not just the selected one, so the user can compare the
+/// chord sets before choosing - and a click on a row picks that style, as clicking the
+/// line of a list would. The row of the style in use is filled with the *highlighted*
+/// surface and its chords are drawn in bold, so the chords that actually apply stand
+/// out while the other styles stay comparable. Its cells are the translated description
+/// of `viewport::orbit::drag_gesture`, which is the code the camera actually runs.
+fn view_control_tab(
+    ui: &mut egui::Ui,
+    style: &mut NavigationStyle,
+    colors: GuiColors,
+    t: &Translations,
+) {
+    // The row of the style in use, as the grid counts rows: row 0 is the header.
+    let selected = NavigationStyle::ALL
+        .into_iter()
+        .position(|choice| choice == *style)
+        .map(|index| index + 1);
+    // The bounds of the row under the pointer are collected while the grid is laid out:
+    // the hover outline needs the final width, which is only known once every column
+    // has been measured.
+    let mut hovered_row: Option<egui::Rect> = None;
 
     egui::Grid::new(NAVIGATION_TABLE_ID)
         .num_columns(4)
-        .striped(true)
         .spacing([12.0, 4.0])
+        // `striped` is only a row-colour picker, so the highlight and the stripes come
+        // from this one closure - and a row background is painted *behind* its cells.
+        .with_row_color(move |row, grid_style| {
+            if Some(row) == selected {
+                Some(colors.background_highlighted)
+            } else if row % 2 == 1 {
+                Some(grid_style.visuals.faint_bg_color)
+            } else {
+                None
+            }
+        })
         .show(ui, |ui| {
             let mut header = None;
             for heading in [t.table_style, t.table_orbit, t.table_pan, t.table_zoom] {
@@ -728,76 +761,86 @@ fn view_control_tab(ui: &mut egui::Ui, style: &mut NavigationStyle, t: &Translat
                 );
             }
             ui.end_row();
-            table = header;
 
             for choice in NavigationStyle::ALL {
-                let selected = choice == *style;
+                let chosen = choice == *style;
                 let mut bounds = None;
 
                 let name = t.navigation_style(choice);
-                grow(&mut bounds, &ui.label(emphasised(name, selected)));
+                grow(&mut bounds, &ui.label(emphasised(name, chosen)));
                 for chord in t.navigation_gestures(choice) {
                     // For the style in use these are the chords that actually apply,
                     // so they are highlighted with the style name.
-                    grow(&mut bounds, &ui.label(emphasised(chord, selected)));
+                    grow(&mut bounds, &ui.label(emphasised(chord, chosen)));
                 }
                 ui.end_row();
 
                 // Every cell produced a label, so `bounds` always holds the row.
                 if let Some(bounds) = bounds {
-                    table = Some(table.map_or(bounds, |table| table.union(bounds)));
-                    if selected {
-                        selected_row = Some(bounds);
+                    // The whole line is the hit area: the table *is* the selector.
+                    let response = ui
+                        .interact(bounds, navigation_row_id(choice), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        *style = choice;
+                    }
+                    if response.hovered() {
+                        hovered_row = Some(bounds);
                     }
                 }
             }
         });
 
-    if let (Some(row), Some(table)) = (selected_row, table) {
-        // Two light rules around the chosen row, one spacing step away from its text.
-        let stroke = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
-        ui.painter().hline(table.x_range(), row.top() - 1.0, stroke);
-        ui.painter()
-            .hline(table.x_range(), row.bottom() + 1.0, stroke);
+    // The outline of the row a click would pick is painted *over* the grid, so it can
+    // never cover the chords it points at.
+    if let Some(row) = hovered_row {
+        ui.painter().rect_stroke(
+            row.expand(1.0),
+            egui::CornerRadius::same(2),
+            egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
-/// Draws the `Gizmo` tab: a live preview, the corner picker and the size slider.
+/// Id of the click target of one row of the navigation table.
 ///
-/// The preview is a miniature of the 3D view with the gizmo disc where it will be
-/// drawn, so both settings can be judged before the dialog is accepted.
+/// A fixed id per style - not the one egui would derive from the layout - so the row
+/// keeps its interaction between frames and a test can read its rect back.
+fn navigation_row_id(style: NavigationStyle) -> egui::Id {
+    egui::Id::new(("rfea_navigation_row", style.name()))
+}
+
+/// Draws the `Gizmo` tab: a live preview whose corners are the corner picker, and the
+/// size slider.
+///
+/// The preview is a miniature of the 3D view, so the corner can be picked by clicking
+/// the corner of the view it belongs to, and the size judged, before the dialog is
+/// accepted. The corner under the pointer is outlined and named, so the four zones need
+/// no legend.
 fn gizmo_tab(ui: &mut egui::Ui, gizmo: &mut GizmoSettings, t: &Translations) {
-    ui.label(t.gizmo_description);
-    ui.add_space(4.0);
-
     ui.horizontal(|ui| {
-        ui.label(t.label_preview);
+        ui.label(t.label_gizmo_position);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 120.0), egui::Sense::hover());
-        paint_gizmo_preview(ui, rect, *gizmo);
-    });
-    ui.add_space(4.0);
+        let response = ui
+            .interact(rect, gizmo_preview_id(), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    ui.label(t.label_gizmo_corner);
-    egui::Grid::new(CORNER_GRID_ID)
-        .num_columns(2)
-        .spacing([8.0, 2.0])
-        .show(ui, |ui| {
-            // Laid out like the view itself, so the buttons sit where the gizmo
-            // would appear.
-            for top in [true, false] {
-                for left in [true, false] {
-                    let corner = corner_at(left, top);
-                    let selected = gizmo.corner == corner;
-                    if ui
-                        .selectable_label(selected, t.gizmo_corner(corner))
-                        .clicked()
-                    {
-                        gizmo.corner = corner;
-                    }
-                }
-                ui.end_row();
-            }
-        });
+        let hovered = response
+            .hover_pos()
+            .map(|pos| corner_at(pos.x < rect.center().x, pos.y < rect.center().y));
+        if let Some(corner) = hovered {
+            // The name of the zone, not a sentence about it.
+            response.clone().on_hover_text(t.gizmo_corner(corner));
+        }
+        if response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            gizmo.corner = corner_at(pos.x < rect.center().x, pos.y < rect.center().y);
+        }
+
+        paint_gizmo_preview(ui, rect, *gizmo, hovered);
+    });
 
     ui.horizontal(|ui| {
         ui.label(t.label_gizmo_size);
@@ -809,7 +852,15 @@ fn gizmo_tab(ui: &mut egui::Ui, gizmo: &mut GizmoSettings, t: &Translations) {
     });
 }
 
-/// The corner of the 2x2 picker at `left`/`top`.
+/// Id of the preview, which is the corner picker of the tab.
+///
+/// Fixed instead of derived from the layout, so the click target survives the frame
+/// and a test can read its rect back.
+fn gizmo_preview_id() -> egui::Id {
+    egui::Id::new("rfea_gizmo_preview")
+}
+
+/// The corner of the view at `left`/`top`.
 fn corner_at(left: bool, top: bool) -> GizmoCorner {
     GizmoCorner::ALL
         .into_iter()
@@ -817,8 +868,31 @@ fn corner_at(left: bool, top: bool) -> GizmoCorner {
         .expect("every combination of edges exists")
 }
 
+/// The quarter of `rect` that picks `corner`.
+fn corner_zone(rect: egui::Rect, corner: GizmoCorner) -> egui::Rect {
+    let x = if corner.is_left() {
+        (rect.left(), rect.center().x)
+    } else {
+        (rect.center().x, rect.right())
+    };
+    let y = if corner.is_top() {
+        (rect.top(), rect.center().y)
+    } else {
+        (rect.center().y, rect.bottom())
+    };
+    egui::Rect::from_min_max(egui::pos2(x.0, y.0), egui::pos2(x.1, y.1))
+}
+
 /// Paints a miniature of the 3D view with the gizmo disc where it will sit.
-fn paint_gizmo_preview(ui: &egui::Ui, rect: egui::Rect, gizmo: GizmoSettings) {
+///
+/// The quadrant under the pointer is outlined, so the preview reads as the picker it
+/// is; the four zones themselves are not drawn, they would only crowd the miniature.
+fn paint_gizmo_preview(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    gizmo: GizmoSettings,
+    hovered: Option<GizmoCorner>,
+) {
     let visuals = ui.visuals();
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, visuals.extreme_bg_color);
@@ -828,6 +902,16 @@ fn paint_gizmo_preview(ui: &egui::Ui, rect: egui::Rect, gizmo: GizmoSettings) {
         egui::Stroke::new(1.0, visuals.weak_text_color()),
         egui::StrokeKind::Inside,
     );
+
+    if let Some(corner) = hovered {
+        // The area a click would pick that corner from.
+        painter.rect_stroke(
+            corner_zone(rect, corner),
+            2.0,
+            egui::Stroke::new(1.0, visuals.selection.bg_fill),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let margin = 6.0;
     let radius = (gizmo.size() * 0.12).clamp(6.0, rect.height() * 0.35);
@@ -855,45 +939,52 @@ fn paint_gizmo_preview(ui: &egui::Ui, rect: egui::Rect, gizmo: GizmoSettings) {
     );
 }
 
-/// Draws the `Context menu` tab: the background picker, the opacity slider and a
-/// live preview of a menu item over a checkerboard.
-fn context_menu_tab(ui: &mut egui::Ui, menu: &mut MenuSettings, t: &Translations) {
-    ui.label(t.context_menu_description);
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        ui.label(t.label_background);
-        color_edit_button_srgba(ui, &mut menu.background, Alpha::Opaque);
-    });
-    ui.horizontal(|ui| {
-        ui.label(t.label_menu_opacity);
-        ui.add(
-            egui::Slider::new(&mut menu.opacity, MENU_OPACITY_MIN..=MENU_OPACITY_MAX)
-                .step_by(0.05)
-                .fixed_decimals(2),
-        );
-    });
-
-    ui.separator();
-
-    ui.horizontal(|ui| {
-        ui.label(t.label_text);
-        color_edit_button_srgba(ui, &mut menu.text, Alpha::Opaque);
-    });
-    ui.horizontal(|ui| {
-        ui.label(t.label_context_font_size);
-        ui.add(
-            egui::Slider::new(&mut menu.font_size, FONT_SIZE_MIN..=FONT_SIZE_MAX)
-                .suffix(" pt")
-                .step_by(1.0),
-        );
+/// Draws the `Context menu` tab: the background, the text and a live preview, each in
+/// its own section.
+fn context_menu_tab(
+    ui: &mut egui::Ui,
+    menu: &mut MenuSettings,
+    colors: GuiColors,
+    t: &Translations,
+) {
+    chrome::section(ui, colors, t.menu_section_background, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t.label_background);
+            color_edit_button_srgba(ui, &mut menu.background, Alpha::Opaque);
+        });
+        ui.horizontal(|ui| {
+            ui.label(t.label_menu_opacity);
+            ui.add(
+                egui::Slider::new(&mut menu.opacity, MENU_OPACITY_MIN..=MENU_OPACITY_MAX)
+                    .step_by(0.05)
+                    .fixed_decimals(2),
+            );
+        });
     });
 
-    ui.separator();
+    ui.add_space(SECTION_GAP);
 
-    ui.label(t.label_preview);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 56.0), egui::Sense::hover());
-    paint_context_menu_preview(ui, rect, *menu, t.projection_parallel);
+    chrome::section(ui, colors, t.menu_section_font, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(t.label_text);
+            color_edit_button_srgba(ui, &mut menu.text, Alpha::Opaque);
+        });
+        ui.horizontal(|ui| {
+            ui.label(t.label_context_font_size);
+            ui.add(
+                egui::Slider::new(&mut menu.font_size, FONT_SIZE_MIN..=FONT_SIZE_MAX)
+                    .suffix(" pt")
+                    .step_by(1.0),
+            );
+        });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.menu_section_preview, |ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 56.0), egui::Sense::hover());
+        paint_context_menu_preview(ui, rect, *menu, t.projection_parallel);
+    });
 }
 
 /// Paints a sample menu item over a checkerboard, so the transparency is visible.
@@ -939,74 +1030,76 @@ fn paint_context_menu_preview(ui: &egui::Ui, rect: egui::Rect, menu: MenuSetting
     );
 }
 
-/// Draws the `Grid` tab: the visibility switch, the cell size, the subdivision
-/// count and the two greys of the ground grid.
+/// Draws the `Grid` tab: the visibility and geometry of the grid, the two greys of its
+/// lines and the reset, each in its own section.
 ///
 /// The axis lines are not part of the tab: they keep the fixed red/green that makes
 /// the ground plane readable. The tab is its own preview: every control edits the
 /// draft that is copied into the resource the viewport draws from, so the grid
 /// behind the dialog follows while the values are being set.
-fn grid_tab(ui: &mut egui::Ui, grid: &mut GridSettings, t: &Translations) {
-    ui.label(t.grid_description);
-    ui.add_space(4.0);
+fn grid_tab(ui: &mut egui::Ui, grid: &mut GridSettings, colors: GuiColors, t: &Translations) {
+    chrome::section(ui, colors, t.grid_section_settings, |ui| {
+        ui.checkbox(&mut grid.visible, t.label_grid_visible);
+        ui.add_space(4.0);
 
-    ui.checkbox(&mut grid.visible, t.label_grid_visible);
-    ui.add_space(4.0);
-
-    ui.horizontal(|ui| {
-        ui.label(t.label_grid_scale);
-        ui.add(
-            egui::Slider::new(&mut grid.scale, GRID_SCALE_MIN..=GRID_SCALE_MAX)
-                .logarithmic(true)
-                .fixed_decimals(3),
-        );
-    });
-    ui.horizontal(|ui| {
-        ui.label(t.label_grid_subdivision);
-        ui.add(egui::Slider::new(
-            &mut grid.subdivision,
-            GRID_SUBDIVISION_MIN..=GRID_SUBDIVISION_MAX,
-        ));
-    });
-    ui.horizontal(|ui| {
-        ui.label(t.label_grid_fade);
-        ui.add(
-            egui::Slider::new(&mut grid.fade, GRID_FADE_MIN..=GRID_FADE_MAX)
-                .logarithmic(true)
-                .fixed_decimals(0),
-        );
-    });
-
-    ui.separator();
-
-    egui::Grid::new(GRID_COLORS_ID)
-        .num_columns(2)
-        .spacing([12.0, 4.0])
-        .show(ui, |ui| {
-            // Only the two greys are editable: the axis lines keep their fixed
-            // red/green, which is what makes the orientation readable.
-            for (target, label) in [
-                (GridColorTarget::Minor, t.label_grid_minor),
-                (GridColorTarget::Major, t.label_grid_major),
-            ] {
-                ui.label(label);
-                let mut color = grid.colors.get(target);
-                if color_edit_button_srgba(ui, &mut color, Alpha::Opaque).changed() {
-                    grid.colors.set(target, color);
-                }
-                ui.end_row();
-            }
+        ui.horizontal(|ui| {
+            ui.label(t.label_grid_scale);
+            ui.add(
+                egui::Slider::new(&mut grid.scale, GRID_SCALE_MIN..=GRID_SCALE_MAX)
+                    .logarithmic(true)
+                    .fixed_decimals(3),
+            );
         });
+        ui.horizontal(|ui| {
+            ui.label(t.label_grid_subdivision);
+            ui.add(egui::Slider::new(
+                &mut grid.subdivision,
+                GRID_SUBDIVISION_MIN..=GRID_SUBDIVISION_MAX,
+            ));
+        });
+        ui.horizontal(|ui| {
+            ui.label(t.label_grid_fade);
+            ui.add(
+                egui::Slider::new(&mut grid.fade, GRID_FADE_MIN..=GRID_FADE_MAX)
+                    .logarithmic(true)
+                    .fixed_decimals(0),
+            );
+        });
+    });
 
-    ui.separator();
+    ui.add_space(SECTION_GAP);
 
-    // Resetting the draft is the same thing the dialog's own `Reset` does for the
-    // visible tab: nothing is applied here, `OK` records the `grid …` lines that
-    // put these defaults into effect, so the console stays the truth.
-    if ui.button(t.button_grid_reset).clicked() {
-        *grid = GridSettings::default();
-    }
-    ui.label(t.grid_project_note);
+    chrome::section(ui, colors, t.grid_section_ticks, |ui| {
+        egui::Grid::new(GRID_COLORS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                // Only the two greys are editable: the axis lines keep their fixed
+                // red/green, which is what makes the orientation readable.
+                for (target, label) in [
+                    (GridColorTarget::Minor, t.label_grid_minor),
+                    (GridColorTarget::Major, t.label_grid_major),
+                ] {
+                    ui.label(label);
+                    let mut color = grid.colors.get(target);
+                    if color_edit_button_srgba(ui, &mut color, Alpha::Opaque).changed() {
+                        grid.colors.set(target, color);
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.grid_section_reset, |ui| {
+        // Resetting the draft is the same thing the dialog's own `Reset` does for the
+        // visible tab: nothing is applied here, `OK` records the `grid …` lines that
+        // put these defaults into effect, so the console stays the truth.
+        if ui.button(t.button_grid_reset).clicked() {
+            *grid = GridSettings::default();
+        }
+    });
 }
 
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
@@ -1041,6 +1134,9 @@ mod tests {
             },
             background_frame: egui::Color32::from_rgb(20, 30, 40),
             background_dialog: egui::Color32::from_rgb(50, 60, 70),
+            background_top: egui::Color32::from_rgb(40, 50, 60),
+            background_intermediate: egui::Color32::from_rgb(35, 45, 55),
+            background_highlighted: egui::Color32::from_rgb(100, 110, 120),
             drag_edge: egui::Color32::from_rgb(90, 100, 110),
             console: ConsolePalette {
                 background: egui::Color32::from_rgb(5, 6, 7),
@@ -1334,36 +1430,41 @@ mod tests {
     }
 
     #[test]
-    fn the_view_control_tab_lays_out_and_frames_the_chosen_row() {
-        // A headless context: the tab is drawn twice per style, because a `Grid`
-        // discards its first frame while it measures the columns and the framing
-        // rules are only meaningful once those measurements exist.
+    fn the_view_control_tab_lays_out_and_highlights_the_chosen_row() {
+        // A headless context: a `Grid` paints a row's background from the row heights
+        // measured by the previous pass, so the first pass has no highlight yet.
         let ctx = egui::Context::default();
         let t = Language::English.translations();
-        let rule = ctx.style_of(egui::Theme::Dark).visuals.weak_text_color();
+        let colors = GuiColors::default();
 
         for mut style in NavigationStyle::ALL {
             let shown = style;
-            for pass in 0..2 {
+            let mut highlights = Vec::new();
+            for pass in 0..3 {
                 let mut output = ctx.run_ui(Default::default(), |ui| {
-                    view_control_tab(ui, &mut style, t);
+                    view_control_tab(ui, &mut style, colors, t);
                 });
                 assert!(
                     !output.shapes.is_empty(),
                     "pass {pass} of {shown:?} drew nothing"
                 );
-                // Exactly the two light rules frame the chosen row.
-                let rules = output
+                // One row - the style in use - takes the highlighted surface.
+                let count = output
                     .shapes
                     .iter()
                     .filter(|clipped| match &clipped.shape {
-                        egui::Shape::LineSegment { stroke, .. } => stroke.color == rule,
+                        egui::Shape::Rect(rect) => rect.fill == colors.background_highlighted,
                         _ => false,
                     })
                     .count();
-                assert_eq!(
-                    rules, 2,
-                    "pass {pass} of {shown:?} framed the row with {rules} rules"
+                highlights.push(count);
+                // The framing rules are gone: nothing else is drawn over the grid.
+                assert!(
+                    !output
+                        .shapes
+                        .iter()
+                        .any(|clipped| matches!(&clipped.shape, egui::Shape::LineSegment { .. })),
+                    "pass {pass} of {shown:?} still draws rules around the row"
                 );
 
                 // A headless test has no renderer to upload the font atlas to, so the
@@ -1371,6 +1472,11 @@ mod tests {
                 // `TexturesDelta::drop`.
                 output.textures_delta.clear();
             }
+            assert_eq!(
+                highlights.last().copied(),
+                Some(1),
+                "{shown:?} highlighted {highlights:?} rows instead of one"
+            );
             // Laying the tab out never changes the style it displays.
             assert_eq!(style, shown, "the tab changed the style it shows");
         }
@@ -1420,12 +1526,26 @@ mod tests {
             };
             let shown = menu;
             let mut output = ctx.run_ui(Default::default(), |ui| {
-                context_menu_tab(ui, &mut menu, t);
+                context_menu_tab(ui, &mut menu, GuiColors::default(), t);
             });
 
             // The checkerboard, the translucent fill, the outline and the sample
             // text all reach the painter.
             assert!(output.shapes.len() > 10, "opacity {opacity} drew little");
+            // `Background`, `Font` and `Preview`: three sections on the top-level
+            // surface.
+            let colors = GuiColors::default();
+            let sections = output
+                .shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == colors.background_top && rect.rect.width() > 100.0
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(sections, 3, "opacity {opacity} drew {sections} sections");
             output.textures_delta.clear();
             // Laying the tab out never changes the values it shows.
             assert_eq!(menu, shown);
@@ -1488,12 +1608,26 @@ mod tests {
                 // A `Grid` discards its first pass while it measures the columns.
                 for pass in 0..2 {
                     let mut output = ctx.run_ui(Default::default(), |ui| {
-                        grid_tab(ui, &mut grid, t);
+                        grid_tab(ui, &mut grid, GuiColors::default(), t);
                     });
                     assert!(
                         !output.shapes.is_empty(),
                         "pass {pass} of {shown:?} drew nothing"
                     );
+                    // `Grid settings`, `Line ticks` and `Reset`: three sections on the
+                    // top-level surface.
+                    let colors = GuiColors::default();
+                    let sections = output
+                        .shapes
+                        .iter()
+                        .filter(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(rect) => {
+                                rect.fill == colors.background_top && rect.rect.width() > 100.0
+                            }
+                            _ => false,
+                        })
+                        .count();
+                    assert_eq!(sections, 3, "pass {pass} drew {sections} sections");
                     output.textures_delta.clear();
                 }
                 // Laying the tab out never changes the settings it shows.
@@ -1711,5 +1845,179 @@ mod tests {
             dialog.placement(Some(moved), view_centre),
             clamped - view_centre
         );
+    }
+
+    #[test]
+    fn the_colors_tab_lays_out_its_three_sections() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        for mode in [BackgroundMode::Solid, BackgroundMode::Gradient] {
+            let mut colors = GuiColors {
+                background: BackgroundTheme {
+                    mode,
+                    ..GuiColors::default().background
+                },
+                ..GuiColors::default()
+            };
+            let shown = colors;
+            // The gradient direction listbox discards its first pass.
+            for pass in 0..2 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    colors_tab(ui, &mut colors, t);
+                });
+                // The 3D viewport, the application chrome and the command line: three
+                // sections, each drawn on the top-level surface. A colour swatch can
+                // hold that colour too, so only a full-width fill counts as a section.
+                let sections = output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => {
+                            rect.fill == colors.background_top && rect.rect.width() > 100.0
+                        }
+                        _ => false,
+                    })
+                    .count();
+                assert_eq!(
+                    sections, 3,
+                    "pass {pass} of {mode:?} drew {sections} sections"
+                );
+                output.textures_delta.clear();
+            }
+            // Laying the tab out never changes the colours it shows.
+            assert_eq!(colors, shown);
+        }
+    }
+
+    #[test]
+    fn the_fonts_tab_frames_both_sections_and_previews_on_the_intermediate_surface() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let colors = GuiColors::default();
+        let mut fonts = sample_fonts();
+        let shown = fonts;
+
+        // The first pass only measures the sliders.
+        for pass in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                fonts_tab(ui, &mut fonts, colors, t);
+            });
+            let fills = |color: egui::Color32| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) => rect.fill == color && rect.rect.width() > 100.0,
+                        _ => false,
+                    })
+                    .count()
+            };
+            // `Size settings` and `Preview` are sections on the top-level surface, and
+            // the sample sits in one well on the intermediate surface.
+            assert_eq!(
+                fills(colors.background_top),
+                2,
+                "pass {pass} drew another number of sections"
+            );
+            assert_eq!(
+                fills(colors.background_intermediate),
+                1,
+                "pass {pass} drew another number of wells"
+            );
+            output.textures_delta.clear();
+        }
+        // Laying the tab out never changes the sizes it shows.
+        assert_eq!(fonts, shown);
+    }
+
+    #[test]
+    fn clicking_a_row_of_the_navigation_table_selects_that_style() {
+        // A headless context: egui hit-tests against the *previous* pass, so the row
+        // is laid out once before the pointer can move onto it.
+        let ctx = egui::Context::default();
+        let screen = test_screen();
+        let t = Language::English.translations();
+        let mut style = NavigationStyle::default();
+        // A style that is *not* in use, so the click has to change it.
+        let target = NavigationStyle::Maya;
+
+        let run = |events: Vec<egui::Event>, style: &mut NavigationStyle| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                view_control_tab(ui, style, GuiColors::default(), t);
+            });
+            let cursor = output.platform_output.cursor_icon;
+            // A headless test has no renderer to upload the font atlas to.
+            output.textures_delta.clear();
+            cursor
+        };
+
+        run(Vec::new(), &mut style);
+        let row = ctx
+            .read_response(navigation_row_id(target))
+            .expect("the row registered no interaction")
+            .rect;
+
+        // The row advertises the click with a pointing hand ...
+        let cursor = run(vec![pointer_moved(row.center())], &mut style);
+        assert_eq!(
+            cursor,
+            egui::CursorIcon::PointingHand,
+            "the row does not advertise the click"
+        );
+
+        // ... and picking it selects that style - on release, like any click.
+        run(vec![pointer_button(row.center(), true)], &mut style);
+        assert_eq!(
+            style,
+            NavigationStyle::default(),
+            "the press selected the style"
+        );
+        run(vec![pointer_button(row.center(), false)], &mut style);
+        assert_eq!(style, target, "the click did not select the row");
+    }
+
+    #[test]
+    fn clicking_a_quadrant_of_the_gizmo_preview_places_the_gizmo_there() {
+        // A headless context: egui hit-tests against the *previous* pass, so the
+        // preview is laid out once before the pointer can move onto it.
+        let ctx = egui::Context::default();
+        let screen = test_screen();
+        let t = Language::English.translations();
+        let mut gizmo = GizmoSettings::default();
+
+        let run = |events: Vec<egui::Event>, gizmo: &mut GizmoSettings| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| gizmo_tab(ui, gizmo, t));
+            // A headless test has no renderer to upload the font atlas to.
+            output.textures_delta.clear();
+        };
+
+        run(Vec::new(), &mut gizmo);
+        let preview = ctx
+            .read_response(gizmo_preview_id())
+            .expect("the preview registered no interaction")
+            .rect;
+
+        // Each quarter of the preview picks the corner of the view it stands for.
+        for corner in GizmoCorner::ALL {
+            let zone = corner_zone(preview, corner);
+            run(vec![pointer_moved(zone.center())], &mut gizmo);
+            run(vec![pointer_button(zone.center(), true)], &mut gizmo);
+            run(vec![pointer_button(zone.center(), false)], &mut gizmo);
+            assert_eq!(
+                gizmo.corner, corner,
+                "clicking {corner:?} picked another corner"
+            );
+        }
     }
 }

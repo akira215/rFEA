@@ -27,7 +27,9 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
-src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame
+src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
+                           section/section_frame (titled group on the top-level surface) and
+                           intermediate (recessed well inside a section)
 src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
@@ -36,7 +38,8 @@ src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/fo
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
-                           title-bar move (UiSettingsDialog::offset)
+                           title-bar move (UiSettingsDialog::offset); the navigation table row and the
+                           gizmo preview are the selectors (no listbox, no corner picker)
 src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
                            draggable via modal_drag; OK queues the `units …` lines)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
@@ -148,16 +151,27 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   shows its own name/value/unit and nothing else - no helper sentences, no description lines under a
   panel title, no placeholder prose in an empty pane. Interface prose is added only when the user asks
   for that exact text; explanations belong to `docs/`, the console log and `CommandError`. Hover text is
-  a control's *name* at most (an icon-only tab). The tool sidedock's panes follow this: title only.
-- **Two chrome surfaces, both user settings** (STRICT, `.clinerules/20-bevy.md` → *Colour scheme*):
+  a control's *name* at most (an icon-only tab). The tool sidedock's panes follow this: title only. So
+  do the `ui settings` tabs - a tab is titles, field labels and values (`Colors` groups them in three
+  titled sections), and the one hover text left is the *name* of the gizmo preview quadrant.
+- **Five chrome surfaces, all user settings** (STRICT, `.clinerules/20-bevy.md` → *Colour scheme*):
   `GuiColors::background_frame` (`colors set frame`, default `#181818`) is what everything is drawn *on* -
   the app bar, the tool sidedock strip, every dialog frame and the inactive tabs; `GuiColors::background_dialog`
   (`colors set dialog`, default `#303030`) is the raised surface of the **open tab and the content it opens**
   (the tool sidedock pane, every dialog body via `chrome::body`). An open tab is square on the side that
-  touches its content, so it runs into it; the others stay flat on the frame colour. `src/ui/chrome.rs` owns
-  the helpers (`tab_fill`, `tab_rounding`, `body`, `foregrounds`, `is_dark` - foregrounds are *derived* from
-  the surface, so light chrome stays readable). No widget hard-codes a chrome colour; the viewport
-  background and the console palette are separate concepts. The same section defines the **drag edge color**
+  touches its content, so it runs into it; the others stay flat on the frame colour. Inside a body the
+  **section** surface (`background_top`, `colors set top`, default `#242424`) fills a titled group
+  (`chrome::section`), the **intermediate** surface (`background_intermediate`, `colors set intermediate`,
+  default `#363636`) a recessed well inside it (`chrome::intermediate`, the `Fonts` preview) and the
+  **highlighted** surface (`background_highlighted`, `colors set highlighted`, default `#656565`) a chosen
+  line (the `View control` row, through `egui::Grid::with_row_color` so it sits *behind* the text).
+  `src/ui/chrome.rs` owns the helpers (`tab_fill`, `tab_rounding`, `body`, `section`, `intermediate`,
+  `foregrounds`, `is_dark` - foregrounds are *derived* from the surface, so light chrome stays readable).
+  No widget hard-codes a chrome colour; the viewport background and the console palette are separate
+  concepts. Each frame helper sets its own `override_text_color` (a light surface over a dark one is
+  otherwise unreadable) and fills the width it is given, because `Frame::show` reports the rect of its
+  content.
+  The same section defines the **drag edge color**
   (`GuiColors::drag_edge`, `colors set edge`, default `#CCCCCC`): **every** user-draggable edge - the console
   panel edge and the tool sidedock edge - draws its hover/drag highlight with it, by setting
   `widgets.hovered/active.fg_stroke` on the panel's root `Ui` (the stroke `egui::Panel` paints a resizable
