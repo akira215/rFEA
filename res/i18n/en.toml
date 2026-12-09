@@ -10,9 +10,12 @@
 # purpose: commands are always English (see `.clinerules/50-localization.md`).
 
 menu_file = "File"
+menu_edit = "Edit"
 menu_view = "View"
 menu_settings = "Settings"
 menu_help = "Help"
+edit_undo = "Undo"
+edit_redo = "Redo"
 command_line = "Command Line"
 tool_sidedock = "Tool sidedock"
 projection_mode = "Perspective mode"

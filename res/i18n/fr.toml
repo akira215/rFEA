@@ -5,9 +5,12 @@
 # commands themselves stay in English.
 
 menu_file = "Fichier"
+menu_edit = "Édition"
 menu_view = "Affichage"
 menu_settings = "Paramètres"
 menu_help = "Aide"
+edit_undo = "Annuler"
+edit_redo = "Rétablir"
 command_line = "Ligne de commande"
 tool_sidedock = "Barre d'outils latérale"
 projection_mode = "Mode de projection"

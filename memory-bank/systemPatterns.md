@@ -31,7 +31,7 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
-src/ui/app_bar.rs          top menu bar (bar_height): File/View/Settings/Help; items queue commands
+src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
@@ -58,7 +58,8 @@ build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windo
 
 Planned, no files yet: `model/` domain (nodes, members, materials, sections, loads, supports),
 `solver/` assembly + solve + post-processing, `plugin/` script/module host, `io/` project
-(de)serialization and import/export.
+(de)serialization and import/export, and `src/command/history.rs` - the undo/redo stacks, which land
+with the first `model …` command because nothing can change the model before that.
 
 `docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
 embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
@@ -102,6 +103,22 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   4. only then bind the GUI control: it writes `CommandRequest::new("…")` and nothing else.
   Direct writes are limited to widget-owned transients (dialog draft/preview, prompt buffer/history/
   focus, hover flags) and continuous gestures (console resize drag, gizmo orbit drag).
+- **Undo/redo is for the model, never for the view (STRICT, `projectbrief.md`)**: the history exists so
+  a user can take back a *model* action - creating, moving, editing or deleting a node, member,
+  material, section, support or load - from a `model …` command or from a viewport gesture alike. The
+  scene is derived from the model, so one model change is one stack entry and the redraw follows it.
+  **Never recorded**: the camera (`view axis|reset|navigation`), the projection, the grid display
+  (`grid show|hide|scale|subdivision|fade|color`), the orientation gizmo, the chrome (colours, fonts,
+  language, menu look), the console and tool sidedock layout, the dialogs and their pickers, the
+  settings files, `quit` - and `undo` / `redo` themselves. Reverting those would fight the user's own
+  hands (dragging the console edge is not a change to the document) and a dragged slider would need
+  one entry per frame. Both verbs exist already (`undo`, `redo`, bound to `Edit ▸ Undo|Redo` in
+  `src/ui/app_bar.rs`) and answer `nothing to undo - no action has changed the model yet`, because no
+  command writes the model yet. With the first `model …` command, `src/command/history.rs` owns the
+  two stacks, `Effect::Undo` / `Effect::Redo` are applied by `dispatch_commands` (still the only
+  writer), a `CommandSpec` flag declares which verbs are model-scoped, a successful model command
+  pushes its entry and drops the redo side, and the console names the change it reverted - like every
+  other effect, so the log stays the truth.
 - **UI pointer capture**: `Context::is_pointer_over_egui()` cannot see background-layer panels, so
   the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
   (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus

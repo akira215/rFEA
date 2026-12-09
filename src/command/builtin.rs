@@ -62,6 +62,23 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
+/// Usage line of the `undo` command.
+const UNDO_USAGE: &str = "undo";
+
+/// Usage line of the `redo` command.
+const REDO_USAGE: &str = "redo";
+
+/// What `undo` prints while no command has changed the model.
+///
+/// Only actions on the model are undoable, and `model/` has no files yet, so the
+/// history has never recorded anything. The line says so instead of pretending
+/// success; `undo` starts applying `Effect::Undo` with the first `model …`
+/// command.
+const NOTHING_TO_UNDO: &str = "nothing to undo - no action has changed the model yet";
+
+/// What `redo` prints while nothing has been undone.
+const NOTHING_TO_REDO: &str = "nothing to redo - no action has been undone yet";
+
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
@@ -82,6 +99,18 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: "clear",
             summary: "Empty the console log.",
             run: clear,
+        },
+        CommandSpec {
+            name: "undo",
+            usage: UNDO_USAGE,
+            summary: "Revert the last change made to the model.",
+            run: undo,
+        },
+        CommandSpec {
+            name: "redo",
+            usage: REDO_USAGE,
+            summary: "Re-apply the change the last undo reverted.",
+            run: redo,
         },
         CommandSpec {
             name: "console",
@@ -233,6 +262,24 @@ fn echo(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
 fn clear(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, "clear")?;
     Ok(CommandOutcome::default().effect(Effect::ClearLog))
+}
+
+/// `undo`: reverts the last change made to the model.
+///
+/// The history only ever holds model changes - a camera move, a projection
+/// switch, a panel resize or a settings value is never recorded - and no command
+/// writes the model yet, so there is nothing to revert. The handler turns into
+/// `Effect::Undo` (applied by the dispatcher, which owns the stack) with the
+/// first `model …` command.
+fn undo(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, UNDO_USAGE)?;
+    Ok(CommandOutcome::text(NOTHING_TO_UNDO))
+}
+
+/// `redo`: re-applies the change the last `undo` reverted.
+fn redo(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, REDO_USAGE)?;
+    Ok(CommandOutcome::text(NOTHING_TO_REDO))
 }
 
 /// `console <show|hide|toggle|dock <side>|size <points>|focus>`.
@@ -1266,6 +1313,34 @@ mod tests {
         let outcome = run("clear", &[]).unwrap();
         assert_eq!(outcome.effects, [Effect::ClearLog]);
         assert!(outcome.lines.is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_report_an_empty_model_history() {
+        // Nothing writes the model yet, so the honest answer is the same line the
+        // user would get from a fresh session - and no effect pretends otherwise.
+        let undone = run("undo", &[]).unwrap();
+        assert_eq!(undone.lines, [NOTHING_TO_UNDO]);
+        assert!(undone.effects.is_empty());
+
+        let redone = run("redo", &[]).unwrap();
+        assert_eq!(redone.lines, [NOTHING_TO_REDO]);
+        assert!(redone.effects.is_empty());
+
+        // The two lines are distinct, so the log never mixes them up.
+        assert_ne!(NOTHING_TO_UNDO, NOTHING_TO_REDO);
+    }
+
+    #[test]
+    fn undo_and_redo_take_no_arguments() {
+        assert!(matches!(
+            run("undo", &["node"]),
+            Err(CommandError::Usage { usage: UNDO_USAGE })
+        ));
+        assert!(matches!(
+            run("redo", &["node"]),
+            Err(CommandError::Usage { usage: REDO_USAGE })
+        ));
     }
 
     #[test]

@@ -13,6 +13,11 @@
 - **`docs/commands.md` is authoritative:** it lists every command, its arguments and its GUI
   binding, and must be updated in the same change as the code. A unit test fails when the file and
   `CommandRegistry` disagree.
+- **Undo/redo covers the model, never the view (STRICT):** every action that changes the model -
+  creating or editing geometry, adding a support, changing a section, adding a load, … - is recorded
+  on the undo stack (`Edit ▸ Undo` = `undo`, `Edit ▸ Redo` = `redo`); a view-only action (camera,
+  projection, grid display, panel layout, colours, fonts, language, dialogs) never is. See
+  `memory-bank/systemPatterns.md` -> *Undo/redo is for the model, never for the view*.
 - **Localization (STRICT):** the interface chrome is translated (English, French) from compile-time
   `res/i18n/*.toml`; **commands, arguments, usage lines and all console output stay English** in every
   language (see `.clinerules/50-localization.md`).

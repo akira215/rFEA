@@ -54,6 +54,8 @@ Everything listed here can be typed into the command-line console panel
 |---|---|
 | `File ▸ Load user settings…` | `settings load` (opens the load picker; the picker then sends `settings load "<file>"`) |
 | `File ▸ Save user settings…` | `settings save as` (opens the save picker; the picker then sends `settings save as "<file>"`) |
+| `Edit ▸ Undo` | `undo` |
+| `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
@@ -181,6 +183,39 @@ Empties the console log. The command's own `> clear` echo is written afterwards,
 containing that single line.
 
 Effect: `ClearLog`.
+
+### `undo`
+
+```
+undo
+```
+
+Reverts the last change made to the **model**: a node, a member, a material, a section, a support or
+a load that was created, moved, edited or deleted - from a `model …` command as much as from a
+gesture in the 3D view.
+
+- Only model changes are recorded. A camera move (`view axis`, `view reset`), a projection switch, a
+  grid display toggle, a console or tool sidedock resize, a colour, font, language or dialog setting
+  is **never** on the history, so `undo` cannot touch the view.
+- A new model change drops the redo side of the history.
+- Until the `model …` commands exist nothing has been recorded, so the command answers
+  `nothing to undo - no action has changed the model yet`.
+
+Prints one line: the change it reverted, or why there is nothing to revert.
+
+### `redo`
+
+```
+redo
+```
+
+Re-applies the change the last `undo` reverted, and re-records it on the undo side, so `undo` and
+`redo` step back and forth through the same model history.
+
+- Same scope as [`undo`](#undo): model changes only, never the view.
+- Until the `model …` commands exist the answer is `nothing to redo - no action has been undone yet`.
+
+Prints one line: the change it re-applied, or why there is nothing to re-apply.
 
 ### `console`
 

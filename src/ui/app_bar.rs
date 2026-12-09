@@ -6,9 +6,9 @@
 //!
 //! Menu items never change the application themselves; they queue a command, so
 //! `File ▸ Load user settings…` and typing `settings load` do exactly the same
-//! thing, `Settings ▸ UI Settings…` and `ui settings` alike, and
-//! `View ▸ Perspective mode ▸ Orthographic|Perspective` sends `view projection
-//! parallel` / `view projection perspective`.
+//! thing, `Edit ▸ Undo` and typing `undo` alike, `Settings ▸ UI Settings…` and
+//! `ui settings` alike, and `View ▸ Perspective mode ▸ Orthographic|Perspective`
+//! sends `view projection parallel` / `view projection perspective`.
 
 use std::path::Path;
 
@@ -44,6 +44,15 @@ pub(super) fn bar_height(fonts: FontSettings) -> f32 {
     fonts.menu() + BAR_PADDING
 }
 
+/// The command `Edit ▸ Undo` queues.
+///
+/// The history only holds model changes, so this never reverts a camera move or a
+/// panel resize; the console prompt runs the same verb.
+const UNDO_COMMAND: &str = "undo";
+
+/// The command `Edit ▸ Redo` queues.
+const REDO_COMMAND: &str = "redo";
+
 /// The command `File ▸ Load user settings…` queues.
 ///
 /// The bare form opens the load picker; picking a file in it queues the same
@@ -68,7 +77,8 @@ const UNITS_COMMAND: &str = "units dialog";
 /// flips it, so the menu item and the console prompt are the same action.
 const SIDEBAR_TOGGLE_COMMAND: &str = "sidebar toggle";
 
-/// Draws the application bar with its `File`, `View`, `Settings` and `Help` menus.
+/// Draws the application bar with its `File`, `Edit`, `View`, `Settings` and `Help`
+/// menus.
 ///
 /// The parameter list is the bar's data flow - the resources it reads and the two
 /// queues it writes - so it is left visible instead of grouped.
@@ -155,6 +165,18 @@ pub(crate) fn app_bar(
                         .clicked()
                     {
                         requests.write(CommandRequest::new(SAVE_SETTINGS_COMMAND));
+                        ui.close();
+                    }
+                });
+                // `Edit` sits right after `File`, with the two history verbs in the
+                // order every desktop application teaches: undo first, then redo.
+                ui.menu_button(t.menu_edit, |ui| {
+                    if ui.button(t.edit_undo).clicked() {
+                        requests.write(CommandRequest::new(UNDO_COMMAND));
+                        ui.close();
+                    }
+                    if ui.button(t.edit_redo).clicked() {
+                        requests.write(CommandRequest::new(REDO_COMMAND));
                         ui.close();
                     }
                 });
@@ -251,6 +273,25 @@ mod tests {
         // then queues the same verb with the path the user chose.
         assert_eq!(LOAD_SETTINGS_COMMAND, "settings load");
         assert_eq!(SAVE_SETTINGS_COMMAND, "settings save as");
+    }
+
+    #[test]
+    fn the_edit_menu_queues_the_history_commands() {
+        let t = Language::English.translations();
+        let french = Language::French.translations();
+
+        // The menu sits between `File` and `View` and is translated like them ...
+        assert_eq!(t.menu_edit, "Edit");
+        assert_eq!(french.menu_edit, "Édition");
+        assert_ne!(t.menu_edit, t.menu_file);
+        assert_ne!(t.menu_edit, t.menu_view);
+        // ... its two items are named like every other item, in both languages ...
+        assert_eq!(t.edit_undo, "Undo");
+        assert_eq!(t.edit_redo, "Redo");
+        assert_ne!(french.edit_undo, french.edit_redo);
+        // ... and they queue the verbs the user can type, never a direct write.
+        assert_eq!(UNDO_COMMAND, "undo");
+        assert_eq!(REDO_COMMAND, "redo");
     }
 
     #[test]
