@@ -12,14 +12,15 @@
 //! [`OrbitCamera::basis`], the same basis `Transform::look_at` derives, so it can
 //! never disagree with what is rendered.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings, SidebarLayout,
-    SidebarSide,
+    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings,
+    NodeTableLayout, SidebarLayout, SidebarSide,
 };
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::Language;
@@ -27,6 +28,7 @@ use crate::viewport::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
 use super::app_bar::bar_height;
 use super::console::ConsolePanel;
+use super::node_table::NodeTablePanel;
 use super::sidebar::SidebarPanel;
 
 /// Id of the egui area the gizmo is drawn in.
@@ -457,6 +459,27 @@ fn paint_ball(
     }
 }
 
+/// The docked panels the gizmo has to stay clear of, as they were laid out this pass.
+///
+/// Bundled into one [`SystemParam`] because the overlay already takes more parameters
+/// than a plain function system allows - and because it names what the gizmo keeps out
+/// of: the console, the tool bar and the node table.
+#[derive(SystemParam)]
+pub(crate) struct PanelBands<'w> {
+    /// Where the console sits and how thick it is.
+    console_layout: Res<'w, ConsoleLayout>,
+    /// The rectangle the console reported, `None` while it is hidden.
+    console: Res<'w, ConsolePanel>,
+    /// Where the tool bar is docked and whether it is shown.
+    sidebar_layout: Res<'w, SidebarLayout>,
+    /// The rectangle the tool bar reported.
+    sidebar: Res<'w, SidebarPanel>,
+    /// Whether the node table is shown.
+    table_layout: Res<'w, NodeTableLayout>,
+    /// The rectangle the node table reported.
+    table: Res<'w, NodeTablePanel>,
+}
+
 /// Draws the orientation gizmo and routes its pointer to the camera.
 ///
 /// This is the one place a view click becomes an orbit drag without a command, in
@@ -470,10 +493,7 @@ pub(crate) fn orientation_gizmo(
     settings: Res<GizmoSettings>,
     fonts: Res<FontSettings>,
     menu: Res<MenuSettings>,
-    layout: Res<ConsoleLayout>,
-    sidebar_layout: Res<SidebarLayout>,
-    sidebar: Res<SidebarPanel>,
-    panel: Res<ConsolePanel>,
+    bands: PanelBands,
     language: Res<Language>,
     projection: Res<ViewProjection>,
     mut gizmo: ResMut<ViewportGizmo>,
@@ -489,12 +509,23 @@ pub(crate) fn orientation_gizmo(
     let t = language.translations();
 
     // The gizmo lives in the free part of the 3D view, and never grows past it.
-    // Both docked panels are excluded: the tool bar's column and the console.
-    let band = sidebar
+    // The docked panels are excluded: the tool bar's column, the console and the node
+    // table.
+    let band = bands
+        .sidebar
         .rect()
-        .filter(|_| sidebar_layout.visible)
-        .map(|rect| (sidebar_layout.side, rect));
-    let area = view_area(ctx.viewport_rect(), *fonts, *layout, panel.rect(), band);
+        .filter(|_| bands.sidebar_layout.visible)
+        .map(|rect| (bands.sidebar_layout.side, rect));
+    let area = view_area(
+        ctx.viewport_rect(),
+        *fonts,
+        *bands.console_layout,
+        bands.console.rect(),
+        band,
+    );
+    // The node table is another left band: the gizmo stays clear of it too.
+    let table_band = bands.table.rect().filter(|_| bands.table_layout.visible);
+    let area = super::sidebar::clear_of(SidebarSide::Left, table_band.is_some(), table_band, area);
     let size = settings.size().min(area.width()).min(area.height());
     if size < MIN_DRAW_SIZE {
         return;

@@ -140,8 +140,16 @@ sidebar_frame_beams = "Beams"
 sidebar_frame_helpers = "Helpers"
 sidebar_frame_settings = "Settings"
 
-status_snap_grid = "Grid snapping"
+nodes_frame_tool = "Node tool"
+nodes_frame_table = "Node table"
+nodes_frame_size = "Size:"
 
+status_snap_grid = "Grid snapping"
+status_ready = "Ready"
+status_creating_node = "Creating Node"
+
+button_add = "Add"
+button_delete = "Delete"
 button_reset = "Reset"
 button_grid_reset = "Reset to defaults"
 button_ok = "OK"

@@ -135,8 +135,16 @@ sidebar_frame_beams = "Poutres"
 sidebar_frame_helpers = "Repères"
 sidebar_frame_settings = "Paramètres"
 
-status_snap_grid = "Aimantation à la grille"
+nodes_frame_tool = "Outil nœud"
+nodes_frame_table = "Table des nœuds"
+nodes_frame_size = "Taille :"
 
+status_snap_grid = "Aimantation à la grille"
+status_ready = "Prêt"
+status_creating_node = "Création de nœud"
+
+button_add = "Ajouter"
+button_delete = "Supprimer"
 button_reset = "Réinitialiser"
 button_grid_reset = "Rétablir les valeurs par défaut"
 button_ok = "OK"

@@ -1,5 +1,5 @@
-//! 3D viewport: background, placeholder scene, lighting rig and orbit camera
-//! controls.
+//! 3D viewport: background, the scene derived from the model, lighting rig, orbit
+//! camera controls and the modelling tools that act on it.
 //!
 //! The world is **Z-up** - `+X`/`+Y` span the ground plane and `+Z` points up -
 //! the convention structural engineering uses and the one the orientation gizmo
@@ -7,51 +7,56 @@
 
 mod background;
 mod grid;
+mod node_tool;
+mod nodes;
 pub(crate) mod orbit;
 
 use bevy::prelude::*;
 
 use background::BackgroundPlugin;
 use grid::GridPlugin;
+use node_tool::NodeToolPlugin;
+use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
-/// Registers the viewport background, the ground grid, the placeholder scene, its
-/// lighting and the camera controls.
+/// Registers the viewport background, the ground grid, the scene derived from the
+/// model, the modelling tools, its lighting and the camera controls.
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((BackgroundPlugin, GridPlugin))
-            .init_resource::<ViewProjection>()
-            .init_resource::<ViewTransition>()
-            .add_systems(Startup, spawn_scene)
-            // The camera systems run in this order: user input first, then the
-            // command-driven flight, then the derived transform and projection.
-            .add_systems(
-                Update,
-                (
-                    orbit_controls,
-                    reset_camera,
-                    align_camera,
-                    advance_view_transition,
-                    sync_camera,
-                )
-                    .chain(),
-            );
+        app.add_plugins((
+            BackgroundPlugin,
+            GridPlugin,
+            NodeMarkersPlugin,
+            NodeToolPlugin,
+        ))
+        .init_resource::<ViewProjection>()
+        .init_resource::<ViewTransition>()
+        .add_systems(Startup, spawn_scene)
+        // The camera systems run in this order: user input first, then the
+        // command-driven flight, then the derived transform and projection.
+        .add_systems(
+            Update,
+            (
+                orbit_controls,
+                reset_camera,
+                align_camera,
+                advance_view_transition,
+                sync_camera,
+            )
+                .chain(),
+        );
     }
 }
 
-/// Spawns a camera with orbit controls, a key light and a few placeholder meshes.
+/// Spawns a camera with orbit controls and the key light.
 ///
-/// The geometry is a stand-in used to validate the render pipeline and the camera
-/// controller; the real scene will be derived from the domain model.
-fn spawn_scene(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
+/// The visible geometry is the model: the viewport draws nothing of its own, so an
+/// empty model is an empty view (see `nodes`).
+fn spawn_scene(mut commands: Commands) {
     // The camera transform is derived from `OrbitCamera` on the first update.
     commands.spawn((
         Name::new("ViewportCamera"),
@@ -70,31 +75,5 @@ fn spawn_scene(
     ));
 
     // The `z = 0` plane stays an implied reference only: there is no ground slab,
-    // so the placeholder meshes float over the background.
-
-    // Diffuse block, resting on the implied `z = 0` plane.
-    commands.spawn((
-        Name::new("Block"),
-        Mesh3d(meshes.add(Cuboid::new(1.6, 1.6, 1.6))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.78, 0.50, 0.25),
-            perceptual_roughness: 0.35,
-            metallic: 0.1,
-            ..default()
-        })),
-        Transform::from_xyz(-1.5, 0.0, 0.8),
-    ));
-
-    // Glossy metallic sphere, to make lighting and reflections easy to judge.
-    commands.spawn((
-        Name::new("Sphere"),
-        Mesh3d(meshes.add(Sphere::new(0.85).mesh())),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.35, 0.55, 0.80),
-            perceptual_roughness: 0.15,
-            metallic: 0.9,
-            ..default()
-        })),
-        Transform::from_xyz(1.6, -0.4, 0.85),
-    ));
+    // so the model floats over the background and the grid.
 }

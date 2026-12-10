@@ -45,6 +45,10 @@ Everything listed here can be typed into the command-line console panel
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
 | Snapping | grid snapping `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
+| Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Ready` until it is armed, `Creating Node` while it is (see [`model`](#model)) |
+| Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), the default node colour is `#F2A01E`, and the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
+| Node table | hidden, `320` points wide; **view** state, stored in `current.toml` (see [`nodetable`](#nodetable)) |
+| Node markers | `10` cm across (range `0 … 10`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -60,8 +64,21 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | status bar icon, counted from the right edge | the first one is the grid snapping mode: `snap grid toggle` |
+| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`) or `Ready` while none is armed |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
+| tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
+| tool sidedock `Nodes` frame, table icon | `nodetable toggle` (lit while the table is open) |
+| tool sidedock `Nodes` frame, size field | `nodes size <cm>`, sent once when the drag or the typed edit ends - one command per gesture |
+| node table, coordinate fields | `model node move <id> <x> <y> <z>`, sent once when the drag or the typed edit ends - one command per gesture |
+| node table, picking cells | a click picks a coordinate cell, `Ctrl`/`Shift` adds or drops one, and a click on a picked cell keeps the set; a picked cell lights the rounded plate of its field (`colors set highlighted`, with a derived ring and lettering) instead of painting over the cell; a value entered in a picked cell sends one `model node move <id> <x> <y> <z>` per picked node it moved (a fill) - a click anywhere in a cell starts its edit, and only a value that really changed is a command |
+| node table, column separators | dragged to resize a coordinate column (gesture, remembered for the session); a sheet wider than the panel pans in the well |
+| node table, colour swatch | `model node color <id> <#rrggbb>`, sent once the picker's gesture ends |
+| node table, `×` | `model node delete <id>` |
+| node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
+| node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
+| 3D view, node tool armed, left click | `model node add <x> <y> 0` for the point under the pointer (on the grid while `snap grid` is on) |
+| `Esc`, while an editing tool is armed | `model node tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
@@ -111,16 +128,20 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   (`settings: imported … into …`), and the now dead pointer file is deleted.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
   interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
-  visibility, dock, tab and width, the orientation gizmo's corner and size, the contextual menus'
-  background colour, opacity, text colour and text size, the ground grid's fading distance and two grey
-  levels, the window size and position and whether it is maximized. The camera pose, the projection and
-  the console history are **not** stored.
+  visibility, dock, tab and width, the node table's visibility and width, the size the node markers are
+  drawn with, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
+  text colour and text size, the ground grid's fading distance and two grey levels, the window size and
+  position and whether it is maximized. The camera pose, the projection and the console history are
+  **not** stored.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - they are session state
   until `io/` saves them with the project file (see [`grid`](#grid)).
 - Also **not** stored: the project's display units (length, angle, force). They describe the model, so
   they belong to the project rather than to the user - they are session state until `io/` saves them
   with the project file (see [`units`](#units)).
+- Also **not** stored: the **nodes** of the model, the snapping mode and the armed tool. They are the
+  project itself, so they are session state until `io/` saves them with the project document (see
+  [`model`](#model) and [`snap`](#snap)).
 - `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
@@ -199,11 +220,14 @@ gesture in the 3D view.
 - Only model changes are recorded. A camera move (`view axis`, `view reset`), a projection switch, a
   grid display toggle, a console or tool sidedock resize, a colour, font, language or dialog setting
   is **never** on the history, so `undo` cannot touch the view.
+- One model change is one entry: dragging a coordinate in the node table or clicking with the node
+  tool commits once per gesture, so the console never fills with intermediate states.
 - A new model change drops the redo side of the history.
-- Until the `model …` commands exist nothing has been recorded, so the command answers
-  `nothing to undo - no action has changed the model yet`.
+- While nothing has been recorded the command answers `nothing to undo - no action has changed the
+  model yet`.
 
-Prints one line: the change it reverted, or why there is nothing to revert.
+Prints one line: `undid <the line the change printed>` - e.g. `undid node 3 added at (1, 2, 0)` - or
+why there is nothing to revert.
 
 ### `redo`
 
@@ -215,9 +239,8 @@ Re-applies the change the last `undo` reverted, and re-records it on the undo si
 `redo` step back and forth through the same model history.
 
 - Same scope as [`undo`](#undo): model changes only, never the view.
-- Until the `model …` commands exist the answer is `nothing to redo - no action has been undone yet`.
-
-Prints one line: the change it re-applied, or why there is nothing to re-apply.
+- It prints `redid <the line the change printed>`, or `nothing to redo - no action has been undone
+  yet` while nothing has been undone.
 
 ### `console`
 
@@ -269,10 +292,82 @@ sidebar [show|hide|toggle | dock <left|right> | tab <tab> | width <points>]
   (`>` while the frame is closed, the same chevron turned a quarter turn - `v` - while it is open), the
   frames sitting flush against each other. The whole header row - not just the words - opens and closes
   the frame. Which frames are open is view state of the panel: it has no command and is not written to
-  `current.toml`, so a restart shows all four open. Their bodies are empty until the `model/` editors
-  fill them.
+  `current.toml`, so a restart shows all four open.
+- The `Nodes` frame holds two icon buttons and one size field, and no list: the first button arms the
+  [node tool](#model), the second opens the [node table](#nodetable), and the field is the diameter of
+  the node markers in centimetres (`0 … 10`, see [`nodes`](#nodes)). Each button is lit while its mode is
+  on and its translated name is the hover text; the field sends its line when the gesture ends, and a
+  click only ever queues the command. The other three frames stay empty until their editors land.
 
 Effect: `Sidebar(SidebarLayout)`.
+
+### `nodetable`
+
+```
+nodetable [show|hide|toggle | width <points>]
+```
+
+| Sub-command | Arguments | Behaviour |
+|---|---|---|
+| `nodetable` | - | Prints the two canonical commands that reproduce the panel: `nodetable show`/`hide` and `nodetable width …`. |
+| `nodetable show` \| `hide` \| `toggle` | - | Shows, hides or flips the node table - the docked spreadsheet of the model's nodes. |
+| `nodetable width <points>` | positive number of egui points, clamped to `200 … 720` | Width of the panel **and shows it**. |
+
+- The table is docked to the **left edge** of the window, between the application bar and the status
+  bar, on the `background dialog` surface; the spreadsheet itself sits in a recessed well on the
+  **background intermediate** surface. A left-docked tool bar takes the outer column first, so the
+  table hugs the room beside it, and the console and the orientation gizmo keep clear of the table.
+- One row per node: its id (the model's own number, **read-only**), its `x`/`y`/`z` coordinates in the
+  project unit, its colour and a `×` button that deletes it. The sheet's **last row** (`+`) creates a
+  node at the coordinates typed beside its `Add` button. A coordinate or a colour reaches the model when
+  the gesture ends - one `model node move` / `model node color` per drag - so a drag is one log line and
+  one entry on the undo history.
+- The sheet is an `egui_extras` table: the centred header row (`#`, `x`, `y`, `z`) stays visible while the
+  rows scroll, every other row is striped, the id, colour and action columns keep their width, and the
+  three coordinate columns can be **widened or narrowed by dragging their separators**. A sheet wider than
+  the panel pans inside the well, so it never pins the panel edge the user drags.
+- A coordinate cell can be **picked**: a click picks it alone, `Ctrl` (or `Shift`) adds a cell or drops
+  one, and a plain click on an already picked cell keeps the set (so it can be clicked into to type the
+  value). A value entered in **any** picked cell fills **every** picked cell - the model is updated with
+  one `model node move` per node the fill moved, in selection order - so one edit is one log line per
+  node and one undo entry per node.
+- The table is **view state**, so it is stored in the `[node-table]` table of the active user settings
+  file and reopens where it was left. The nodes it lists are **project** state (see
+  [`model`](#model)).
+- The GUI control is the table icon of the tool sidedock's `Nodes` frame, which queues
+  `nodetable toggle`; dragging the panel's edge writes the same width this verb does, and the edge is
+  drawn in the **drag edge color**. The edge follows the pointer, the released width is the one the
+  panel keeps, and **a drag that reaches the window edge puts the panel down**: it queues
+  `nodetable hide`, so the `Nodes` frame's icon goes dark and the console records the gesture - the
+  panel never shrinks to a sliver. The width stored by a drag is floored at `200` points, so a panel
+  reopened after such a drag comes back at a usable size.
+
+Effect: `NodeTable(NodeTableLayout)`.
+
+### `nodes`
+
+```
+nodes [size <centimetres>]
+```
+
+| Form | Behaviour |
+|---|---|
+| `nodes` | Prints the one canonical command that reproduces the marker size. |
+| `nodes size <cm>` | Diameter of the sphere a node is drawn as, in centimetres; clamped to `0 … 10` and rounded to a tenth. `0` collapses the markers, which is how they are hidden. |
+
+- A node is drawn as an unlit sphere in its own colour (`model node color`); `size` is how wide that
+  sphere is, and it applies to every node at once - the glyph is a unit sphere scaled per marker, so a
+  change costs a rebuild of the scene, not a new mesh.
+- The node tool's ghost marker takes the same size, so the point about to be created looks like the node
+  it will become.
+- It is a **display** preference: the model carries no size, so nothing here is a `Scope::Model` change
+  and nothing here can be undone. It is stored in the `[nodes]` table of the active user settings file as
+  `size`; the `Nodes` frame of the tool sidedock holds the same value as a field and sends this command
+  when the gesture ends - one line per drag or typed edit.
+- A size of `0` keeps the nodes in the model (they are still listed, editable and selectable); it only
+  stops drawing them.
+
+Effect: `Nodes(NodeDisplay)`.
 
 ### `colors`
 
@@ -547,9 +642,9 @@ snap [grid [on|off|toggle]]
 | `snap grid on` \| `off` \| `toggle` | Switches grid snapping on or off; `toggle` flips the mode in use. |
 
 - `grid` is the only snapping target today: with it on, the editing tools land on the nodes of the
-  ground grid. **Nothing snaps yet** - the tools that do arrive with `model/` - so the verb records the
-  mode and prints it, the way [`undo`](#undo) reports that there is nothing to undo. It becomes a
-  behaviour the moment the first drawing tool reads it, without changing the command line.
+  ground grid. The [node tool](#model) is what reads it: a node it places lands on the nearest grid
+  node instead of the exact point under the pointer, and the ghost marker shows where that is before
+  the click. The cell size is [`grid scale`](#grid).
 - The mode is **project** state, not a user setting: it describes the model being edited, so it is
   **not** written to the live settings file and starts `off` on every launch until `io/` saves it with
   the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
@@ -558,7 +653,9 @@ snap [grid [on|off|toggle]]
   console when it is docked at the bottom, drawn on the **background frame color** like the application
   bar). Its first icon, counted from the right edge, is the grid snapping mode: it is lit while the mode
   is on and queues `snap grid toggle`, so clicking it and typing that line are the same action. The
-  controls are icon-only - the translated name is the hover text, no explanatory prose.
+  controls are icon-only - the translated name is the hover text, no explanatory prose. The **left edge**
+  of the same strip is the read-out of the tool in hand (see [`model`](#model)):
+  `Ready` while no editing tool is armed.
 
 Effect: `Snap(SnapSettings)`.
 
@@ -588,6 +685,40 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
   [`ui settings`](#ui), because they describe the model, not the user.
 
 Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`dialog`).
+
+### `model`
+
+```
+model node [list | add <x> <y> <z> [<#rrggbb>] | move <id> <x> <y> <z> |
+            color <id> <#rrggbb> | delete <id> | tool [on|off|toggle]]
+```
+
+| Form | Behaviour |
+|---|---|
+| `model` \| `model node` \| `model node list` | Prints every node in id order as `node 1 at (1, 2, 0) #F2A01E`, or `no nodes in the model` while there is none. |
+| `model node add <x> <y> <z> [<color>]` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it; the colour defaults to `#F2A01E`. |
+| `model node move <id> <x> <y> <z>` | Moves an existing node. |
+| `model node color <id> <#rrggbb>` | Repaints an existing node. |
+| `model node delete <id>` | Deletes an existing node. |
+| `model node tool [on\|off\|toggle]` | Prints or arms the node tool; the bare form prints `model node tool off` or `… on`. |
+
+- Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`node 3 added at (1, 2, 0)`) and [`undo`](#undo) reverts exactly that change, printing `undid node 3 added at (1, 2, 0)`.
+- Coordinates are typed and printed in the **project length unit** (see [`units`](#units)); the model stores SI metres, so in a project measured in `mm` the line `model node add 1000 0 0` creates the node one metre from the origin.
+- `<id>` is the number `model node list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node`.
+- `<color>` is the usual `#rrggbb` (`#` optional on input, uppercase on output). It is the colour the node marker is painted with in the 3D view, and it stays until `model node color` changes it.
+- The **node tool** places nodes with the pointer: while it is armed, a click on the ground plane (`z = 0`) queues the `model node add` line for the point under the cursor, so a click and a typed coordinate are the same action, one log line and one undo entry. A dragging gesture never drops a node (that would be a camera move), a view exactly edge-on to the ground has no point to click, and a ghost marker shows where the next node would land.
+- With [`snap grid on`](#snap) the tool lands on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off it uses the exact point under the pointer.
+- **`Esc` puts the tool down**: the shortcut queues `model node tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
+- Nodes are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
+- GUI controls: the `Nodes` frame of the tool sidedock carries the **node tool** icon, which queues
+  `model node tool toggle`, and the [node table](#nodetable) is where the nodes are listed, edited,
+  created and deleted. A coordinate or a colour reaches the model when the gesture ends, so dragging a
+  value is one command and not one per frame.
+- While the tool is armed the **status bar** names it on its **left edge**: `Creating Node` instead of
+  `Ready`. It is the read-out of the tool in hand, so it always answers "what does the next click do?" -
+  and it follows the state the command bus produced, never a separate flag.
+
+Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` (`tool`).
 
 ### `settings`
 
@@ -645,7 +776,7 @@ Effect: `Exit`.
 Reserved names, added to the list above only when the owning subsystem lands:
 
 - `file new|open|save|save-as` (needs `io/`)
-- `model node|member|material|section|support|load …` (needs `model/`)
+- `model member|material|section|support|load …` (the rest of `model/`; the nodes land above)
 - `solver run|results …` (needs `solver/`)
-- `history` (reads the undo stack; the stacks themselves arrive with the first `model …` command)
+- `history` (reads the undo stack; the stacks themselves are in `src/command/history.rs`)
 - `script run <file>` (needs the plugin/script host)

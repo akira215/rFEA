@@ -6,11 +6,13 @@
 mod app;
 mod command;
 mod i18n;
+mod model;
 mod ui;
 mod viewport;
 
-// Dynamic linking is a development-only setting: it needs `bevy_dylib.dll` next
-// to the executable, so a release build must opt out of it explicitly.
+// Dynamic linking is a development-only setting: it needs `bevy_dylib.dll` - and
+// the toolchain's dynamic `std-<hash>.dll`, which `build.rs` copies beside it -
+// next to the executable, so a release build must opt out of it explicitly.
 #[cfg(all(feature = "dev-dynamic-linking", not(debug_assertions)))]
 compile_error!(
     "`dev-dynamic-linking` is development-only (it needs bevy_dylib.dll next to the \

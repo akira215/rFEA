@@ -6,17 +6,22 @@
 
 use std::path::{Path, PathBuf};
 
-use super::parser::parse_color;
-use super::registry::{CommandContext, CommandOutcome, CommandSpec, SettingsPaths};
+use bevy::math::DVec3;
+
+use super::parser::{format_color, parse_color};
+use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{CommandError, Effect};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings,
     ForceUnit, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings,
-    GuiColors, LengthUnit, MenuSettings, NavigationStyle, SidebarLayout, SidebarSide, SidebarTab,
-    SnapSettings, UnitSettings, clamp_font_size, clamp_gizmo_size, clamp_grid_fade,
-    clamp_grid_scale, clamp_grid_subdivision, clamp_menu_opacity, clamp_sidebar_width,
+    GuiColors, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
+    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, UnitSettings, clamp_font_size,
+    clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    clamp_menu_opacity, clamp_node_size, clamp_node_table_width, clamp_sidebar_width,
 };
 use crate::i18n::Language;
+use crate::model::units::{format_length, parse_length};
+use crate::model::{ModelEdit, NODE_COLOR, Node, NodeId};
 use crate::viewport::{ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
@@ -33,6 +38,12 @@ const CONSOLE_USAGE: &str = "console <show|hide|toggle|dock <side>|size <points>
 const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
                              tab <geometry|transform|materials|sections|joints|supports|loads> | \
                              width <points>]";
+
+/// Usage line of the `nodetable` command.
+const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
+
+/// Usage line of the `nodes` command.
+const NODES_USAGE: &str = "nodes [size <centimetres>]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -65,22 +76,18 @@ const SNAP_USAGE: &str = "snap [grid [on|off|toggle]]";
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
+/// Usage line of the `model` command.
+const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> [<#rrggbb>] | move <id> <x> <y> <z> | \
+                           color <id> <#rrggbb> | delete <id> | tool [on|off|toggle]]";
+
+/// What `model node list` prints while the model holds no node.
+const NO_NODES: &str = "no nodes in the model";
+
 /// Usage line of the `undo` command.
 const UNDO_USAGE: &str = "undo";
 
 /// Usage line of the `redo` command.
 const REDO_USAGE: &str = "redo";
-
-/// What `undo` prints while no command has changed the model.
-///
-/// Only actions on the model are undoable, and `model/` has no files yet, so the
-/// history has never recorded anything. The line says so instead of pretending
-/// success; `undo` starts applying `Effect::Undo` with the first `model …`
-/// command.
-const NOTHING_TO_UNDO: &str = "nothing to undo - no action has changed the model yet";
-
-/// What `redo` prints while nothing has been undone.
-const NOTHING_TO_REDO: &str = "nothing to redo - no action has been undone yet";
 
 /// Every built-in command, in the order `help` lists them.
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -89,72 +96,98 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             name: "help",
             usage: "help [command]",
             summary: "Open the command reference dialog, or describe one command.",
+            scope: Scope::View,
             run: help,
         },
         CommandSpec {
             name: "echo",
             usage: "echo <text...>",
             summary: "Print the given text.",
+            scope: Scope::View,
             run: echo,
         },
         CommandSpec {
             name: "clear",
             usage: "clear",
             summary: "Empty the console log.",
+            scope: Scope::View,
             run: clear,
         },
         CommandSpec {
             name: "undo",
             usage: UNDO_USAGE,
             summary: "Revert the last change made to the model.",
+            scope: Scope::View,
             run: undo,
         },
         CommandSpec {
             name: "redo",
             usage: REDO_USAGE,
             summary: "Re-apply the change the last undo reverted.",
+            scope: Scope::View,
             run: redo,
         },
         CommandSpec {
             name: "console",
             usage: CONSOLE_USAGE,
             summary: "Show, hide, dock, resize or focus the console.",
+            scope: Scope::View,
             run: console,
         },
         CommandSpec {
             name: "sidebar",
             usage: SIDEBAR_USAGE,
             summary: "Show, hide, dock or resize the tool bar, or switch its tab.",
+            scope: Scope::View,
             run: sidebar,
+        },
+        CommandSpec {
+            name: "nodetable",
+            usage: NODETABLE_USAGE,
+            summary: "Show, hide or resize the node table.",
+            scope: Scope::View,
+            run: nodetable,
+        },
+        CommandSpec {
+            name: "nodes",
+            usage: NODES_USAGE,
+            summary: "Print or change how large the node markers are drawn.",
+            scope: Scope::View,
+            run: nodes,
         },
         CommandSpec {
             name: "colors",
             usage: COLORS_USAGE,
             summary: "Print or change the GUI and console colors.",
+            scope: Scope::View,
             run: colors,
         },
         CommandSpec {
             name: "font",
             usage: FONT_USAGE,
             summary: "Print or change the menu and command-line font sizes.",
+            scope: Scope::View,
             run: font,
         },
         CommandSpec {
             name: "menu",
             usage: MENU_USAGE,
             summary: "Print or change the contextual menu colours and text size.",
+            scope: Scope::View,
             run: menu,
         },
         CommandSpec {
             name: "language",
             usage: LANGUAGE_USAGE,
             summary: "Print or change the interface language (commands stay English).",
+            scope: Scope::View,
             run: language,
         },
         CommandSpec {
             name: "ui",
             usage: "ui settings",
             summary: "Open the UI Settings dialog.",
+            scope: Scope::View,
             run: ui,
         },
         CommandSpec {
@@ -162,42 +195,57 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             usage: VIEW_USAGE,
             summary: "Reset the camera, align it to an axis, choose the projection, or \
                       print/change the 3D navigation style.",
+            scope: Scope::View,
             run: view,
         },
         CommandSpec {
             name: "gizmo",
             usage: GIZMO_USAGE,
             summary: "Print or change where the orientation gizmo sits and how big it is.",
+            scope: Scope::View,
             run: gizmo,
         },
         CommandSpec {
             name: "grid",
             usage: GRID_USAGE,
             summary: "Print or change the ground grid: visibility, cell size, subdivisions, colours.",
+            scope: Scope::View,
             run: grid,
         },
         CommandSpec {
             name: "snap",
             usage: SNAP_USAGE,
             summary: "Print or change the snapping mode of the editing tools.",
+            scope: Scope::View,
             run: snap,
         },
         CommandSpec {
             name: "units",
             usage: UNITS_USAGE,
             summary: "Print or change the display units of the project, or open the Units dialog.",
+            scope: Scope::View,
             run: units,
+        },
+        CommandSpec {
+            name: "model",
+            usage: MODEL_USAGE,
+            summary: "Print, create, move, paint or delete the nodes of the model, or arm the \
+                      node tool.",
+            scope: Scope::Model,
+            run: model,
         },
         CommandSpec {
             name: "settings",
             usage: SETTINGS_USAGE,
             summary: "Show the settings files, save the active one, or switch to another.",
+            scope: Scope::View,
             run: settings,
         },
         CommandSpec {
             name: "quit",
             usage: "quit",
             summary: "Close the application.",
+            scope: Scope::View,
             run: quit,
         },
     ]
@@ -276,19 +324,22 @@ fn clear(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
 /// `undo`: reverts the last change made to the model.
 ///
 /// The history only ever holds model changes - a camera move, a projection
-/// switch, a panel resize or a settings value is never recorded - and no command
-/// writes the model yet, so there is nothing to revert. The handler turns into
-/// `Effect::Undo` (applied by the dispatcher, which owns the stack) with the
-/// first `model …` command.
+/// switch, a panel resize or a settings value is never recorded - so `undo` cannot
+/// touch the view. The stacks belong to the dispatcher, which applies the inverse of
+/// the entry it takes and prints the result: `undid <the line the command printed>`,
+/// or the documented `nothing to undo …` while the history is empty.
 fn undo(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, UNDO_USAGE)?;
-    Ok(CommandOutcome::text(NOTHING_TO_UNDO))
+    Ok(CommandOutcome::default().effect(Effect::Undo))
 }
 
 /// `redo`: re-applies the change the last `undo` reverted.
+///
+/// Like [`undo`], the work happens in the dispatcher: it takes the entry, replays it
+/// and files it back on the undo side, so the two verbs step through one history.
 fn redo(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, REDO_USAGE)?;
-    Ok(CommandOutcome::text(NOTHING_TO_REDO))
+    Ok(CommandOutcome::default().effect(Effect::Redo))
 }
 
 /// `console <show|hide|toggle|dock <side>|size <points>|focus>`.
@@ -416,6 +467,118 @@ fn parse_sidebar_width(text: &str) -> Result<f32, CommandError> {
     };
     match text.parse::<f32>() {
         Ok(points) if points.is_finite() => Ok(clamp_sidebar_width(points)),
+        _ => Err(invalid()),
+    }
+}
+
+/// `nodetable [show|hide|toggle | width <points>]`: prints or changes the node table.
+///
+/// The table is a docked panel, so this is **view** state: the verb prints the
+/// commands that reproduce it, the `Nodes` frame of the tool sidedock queues the
+/// toggle with its icon, and dragging the panel's edge writes the same width.
+fn nodetable(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let mut layout = context.node_table;
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_node_table(layout));
+    };
+    let rest = &args[1..];
+
+    match subcommand {
+        "show" | "hide" | "toggle" => {
+            no_more_args(rest, NODETABLE_USAGE)?;
+            layout.visible = match subcommand {
+                "show" => true,
+                "hide" => false,
+                _ => !layout.visible,
+            };
+            let state = if layout.visible { "visible" } else { "hidden" };
+            Ok(
+                CommandOutcome::text(format!("nodetable {state}"))
+                    .effect(Effect::NodeTable(layout)),
+            )
+        }
+        "width" => {
+            let [size] = rest else {
+                return Err(usage(NODETABLE_USAGE));
+            };
+            layout.width = clamp_node_table_width(parse_size(size)?);
+            // A width only makes sense for a table the user can see.
+            layout.visible = true;
+            Ok(
+                CommandOutcome::text(format!("nodetable width {} points", layout.width()))
+                    .effect(Effect::NodeTable(layout)),
+            )
+        }
+        _ => Err(usage(NODETABLE_USAGE)),
+    }
+}
+
+/// Prints the node table layout as the commands that would set it again.
+fn describe_node_table(layout: NodeTableLayout) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::node_table_commands(layout) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// `nodes [size <centimetres>]`: prints or changes how large the node markers are
+/// drawn.
+///
+/// The markers are display glyphs, not geometry: the model keeps no size, so this is a
+/// view setting stored per user in `[nodes]` of the settings file. The command is the
+/// only way it changes - the field of the `Nodes` frame queues the very line the user
+/// could have typed.
+fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut display = context.nodes.clamped();
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_node_display(display));
+    };
+    let rest = &args[1..];
+
+    match subcommand {
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(NODES_USAGE));
+            };
+            display.size = parse_node_size(size)?;
+        }
+        _ => return Err(usage(NODES_USAGE)),
+    }
+
+    Ok(
+        CommandOutcome::text(super::node_size_command(display.size()))
+            .effect(Effect::Nodes(display)),
+    )
+}
+
+/// Prints the marker size as the command that would set it again.
+fn describe_node_display(display: NodeDisplay) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::nodes_commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Parses a node marker diameter in centimetres, clamped into the allowed range.
+///
+/// The value is rounded to a tenth of a centimetre - the resolution the field of the
+/// `Nodes` frame offers - so the line the command prints reproduces exactly what it
+/// stored, whatever the user typed.
+fn parse_node_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in centimetres",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_node_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
         _ => Err(invalid()),
     }
 }
@@ -1084,6 +1247,195 @@ fn describe_units(settings: UnitSettings) -> CommandOutcome {
     outcome
 }
 
+/// `model node [list|add|move|color|delete|tool]`: prints or changes the nodes of
+/// the model.
+///
+/// Every form that changes the model returns one `Effect::Model`, carrying the
+/// change and the line it printed: the dispatcher applies it and records it on the
+/// undo history, so `undo` reverts exactly this change and names it the same way.
+/// The reading forms (`model`, `model node`, `model node list`) change nothing.
+fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(target) = args.first() else {
+        return Ok(describe_nodes(context));
+    };
+    if !target.eq_ignore_ascii_case("node") {
+        return Err(usage(MODEL_USAGE));
+    }
+    let rest = &args[1..];
+    let Some(subcommand) = rest.first().map(String::as_str) else {
+        // Naming the target without an action only asks for the nodes.
+        return Ok(describe_nodes(context));
+    };
+    match subcommand {
+        "list" => {
+            no_more_args(&rest[1..], MODEL_USAGE)?;
+            Ok(describe_nodes(context))
+        }
+        "add" => add_node(context, &rest[1..]),
+        "move" => move_node(context, &rest[1..]),
+        "color" => color_node(context, &rest[1..]),
+        "delete" => delete_node(context, &rest[1..]),
+        "tool" => node_tool(context, &rest[1..]),
+        _ => Err(usage(MODEL_USAGE)),
+    }
+}
+
+/// `model node add <x> <y> <z> [<#rrggbb>]`: creates a node and returns it.
+fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let position = match args {
+        [x, y, z] | [x, y, z, _] => parse_position(context.units.length, [x, y, z])?,
+        _ => return Err(usage(MODEL_USAGE)),
+    };
+    let color = match args.get(3) {
+        Some(text) => parse_color(text)?,
+        None => NODE_COLOR,
+    };
+
+    // The model hands out the id, and the change carries it, so a replayed addition
+    // lands on the same node number.
+    let node = Node::new(context.model.next_id(), position, color);
+    let line = format!(
+        "node {} added at {}",
+        node.id,
+        format_position(context.units.length, node.position)
+    );
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::Add(node),
+        label: line,
+    }))
+}
+
+/// `model node move <id> <x> <y> <z>`: moves an existing node.
+fn move_node(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, x, y, z] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_node(context, id)?.clone();
+    let after = before.moved(parse_position(context.units.length, [x, y, z])?);
+    let line = format!(
+        "node {} moved to {}",
+        after.id,
+        format_position(context.units.length, after.position)
+    );
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::Update { before, after },
+        label: line,
+    }))
+}
+
+/// `model node color <id> <#rrggbb>`: repaints an existing node.
+fn color_node(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, color] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_node(context, id)?.clone();
+    let after = before.painted(parse_color(color)?);
+    let line = format!("node {} color {}", after.id, format_color(after.color));
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::Update { before, after },
+        label: line,
+    }))
+}
+
+/// `model node delete <id>`: deletes an existing node.
+fn delete_node(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let node = existing_node(context, id)?.clone();
+    let line = format!("node {} deleted", node.id);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::Remove(node),
+        label: line,
+    }))
+}
+
+/// `model node tool [on|off|toggle]`: prints or arms the node tool.
+///
+/// The tool itself lives in the viewport: it reads the pointer, the ground plane and
+/// the snapping mode, and queues the very `model node add` line a user would type, so
+/// a click and a typed coordinate are one action and one history entry.
+fn node_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let mut tool = context.tool;
+    match args {
+        [] => {}
+        [action] => {
+            tool.armed = match action.as_str() {
+                "on" => true,
+                "off" => false,
+                "toggle" => !tool.armed,
+                _ => return Err(usage(MODEL_USAGE)),
+            };
+        }
+        _ => return Err(usage(MODEL_USAGE)),
+    }
+    let state = if tool.armed { "on" } else { "off" };
+    Ok(CommandOutcome::text(format!("model node tool {state}")).effect(Effect::Tool(tool)))
+}
+
+/// The node a command names, or the `invalid value` error that lists the ids.
+fn existing_node<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a Node, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "the id of an existing node",
+    };
+    let id = NodeId::parse(text).ok_or_else(invalid)?;
+    context.model.node(id).ok_or_else(invalid)
+}
+
+/// Parses three coordinates, typed in `unit`, into a position in metres.
+fn parse_position(unit: LengthUnit, [x, y, z]: [&String; 3]) -> Result<DVec3, CommandError> {
+    let parse = |text: &String| {
+        parse_length(unit, text).ok_or_else(|| CommandError::InvalidValue {
+            value: text.clone(),
+            expected: "a coordinate in the project unit",
+        })
+    };
+    Ok(DVec3::new(parse(x)?, parse(y)?, parse(z)?))
+}
+
+/// Formats a position the way the console prints it: `(1, 2, 0)`.
+fn format_position(unit: LengthUnit, position: DVec3) -> String {
+    format!(
+        "({}, {}, {})",
+        format_length(unit, position.x),
+        format_length(unit, position.y),
+        format_length(unit, position.z)
+    )
+}
+
+/// Prints every node of the model, in id order, as `node 1 at (1, 2, 0) #FFB300`.
+fn describe_nodes(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    if context.model.is_empty() {
+        return outcome.line(NO_NODES);
+    }
+    for node in context.model.nodes() {
+        outcome = outcome.line(format!(
+            "node {} at {} {}",
+            node.id,
+            format_position(context.units.length, node.position),
+            format_color(node.color)
+        ));
+    }
+    outcome
+}
+
 /// `quit`: closes the application.
 fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, "quit")?;
@@ -1171,10 +1523,13 @@ mod tests {
         ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
         GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_DEFAULT, GRID_SCALE_MAX,
         GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
-        MENU_OPACITY_MIN,
+        MENU_OPACITY_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
     use crate::command::registry::CommandRegistry;
+    use crate::model::Model;
     use bevy_egui::egui::Color32;
+
+    use crate::app::settings::NodeTool;
 
     /// The settings layout a test user has, in the shape the store builds.
     fn test_paths() -> SettingsPaths<'static> {
@@ -1194,12 +1549,23 @@ mod tests {
         run_with_settings(name, args, SettingsPaths::default())
     }
 
-    /// Snapshot of the default app state, borrowing `registry`.
-    fn context_of(registry: &CommandRegistry) -> CommandContext<'_> {
+    /// Runs the command `name` with `args` against a model that already holds `nodes`.
+    fn run_with_model(
+        name: &str,
+        args: &[&str],
+        model: &Model,
+    ) -> Result<CommandOutcome, CommandError> {
+        run_with(name, args, SettingsPaths::default(), model)
+    }
+
+    /// Snapshot of the default app state, borrowing `registry` and `model`.
+    fn context_of<'a>(registry: &'a CommandRegistry, model: &'a Model) -> CommandContext<'a> {
         CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
+            node_table: NodeTableLayout::default(),
+            nodes: NodeDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -1207,8 +1573,10 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
+            tool: NodeTool::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
+            model,
             settings: SettingsPaths::default(),
             registry,
         }
@@ -1220,10 +1588,20 @@ mod tests {
         args: &[&str],
         settings: SettingsPaths<'_>,
     ) -> Result<CommandOutcome, CommandError> {
+        run_with(name, args, settings, &Model::default())
+    }
+
+    /// Runs `name` against a snapshot of `settings` and `model`.
+    fn run_with(
+        name: &str,
+        args: &[&str],
+        settings: SettingsPaths<'_>,
+        model: &Model,
+    ) -> Result<CommandOutcome, CommandError> {
         let registry = CommandRegistry::default();
         let context = CommandContext {
             settings,
-            ..context_of(&registry)
+            ..context_of(&registry, model)
         };
         let spec = registry.find(name).expect("command is registered");
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -1296,6 +1674,14 @@ mod tests {
         }
     }
 
+    /// The node display an outcome applies.
+    fn nodes_of(outcome: CommandOutcome) -> NodeDisplay {
+        match only_effect(outcome) {
+            Effect::Nodes(display) => display,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     /// The tool bar layout an outcome applies.
     fn sidebar_of(outcome: CommandOutcome) -> SidebarLayout {
         match only_effect(outcome) {
@@ -1320,10 +1706,19 @@ mod tests {
         }
     }
 
+    /// The node table layout an outcome applies.
+    fn node_table_of(outcome: CommandOutcome) -> NodeTableLayout {
+        match only_effect(outcome) {
+            Effect::NodeTable(layout) => layout,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
     #[test]
     fn help_opens_the_command_reference_instead_of_printing_the_list() {
         let registry = CommandRegistry::default();
-        let context = context_of(&registry);
+        let model = Model::default();
+        let context = context_of(&registry, &model);
         let outcome = help(&context, &[]).unwrap();
 
         assert_eq!(outcome.effects, [Effect::OpenHelpDialog]);
@@ -1373,19 +1768,17 @@ mod tests {
     }
 
     #[test]
-    fn undo_and_redo_report_an_empty_model_history() {
-        // Nothing writes the model yet, so the honest answer is the same line the
-        // user would get from a fresh session - and no effect pretends otherwise.
+    fn undo_and_redo_ask_the_dispatcher_to_move_through_the_history() {
+        // The stacks belong to the dispatcher, so the handlers only ask for the move:
+        // the outcome line ("undid …" / "nothing to undo …") is written next to the
+        // change it reports.
         let undone = run("undo", &[]).unwrap();
-        assert_eq!(undone.lines, [NOTHING_TO_UNDO]);
-        assert!(undone.effects.is_empty());
+        assert!(undone.lines.is_empty());
+        assert_eq!(undone.effects, [Effect::Undo]);
 
         let redone = run("redo", &[]).unwrap();
-        assert_eq!(redone.lines, [NOTHING_TO_REDO]);
-        assert!(redone.effects.is_empty());
-
-        // The two lines are distinct, so the log never mixes them up.
-        assert_ne!(NOTHING_TO_UNDO, NOTHING_TO_REDO);
+        assert!(redone.lines.is_empty());
+        assert_eq!(redone.effects, [Effect::Redo]);
     }
 
     #[test]
@@ -2189,6 +2582,61 @@ mod tests {
     }
 
     #[test]
+    fn nodes_prints_and_changes_the_marker_size() {
+        // Printing changes nothing and reproduces the current size.
+        let printed = run("nodes", &[]).unwrap();
+        assert_eq!(printed.lines, ["nodes size 10"]);
+        assert!(printed.effects.is_empty(), "printing must change nothing");
+
+        // A size reaches the display and is echoed as the command that set it.
+        let sized = run("nodes", &["size", "4.5"]).unwrap();
+        assert_eq!(sized.lines, ["nodes size 4.5"]);
+        assert_eq!(nodes_of(sized).size(), 4.5);
+
+        // `0` is a legal size: it hides the markers.
+        assert_eq!(nodes_of(run("nodes", &["size", "0"]).unwrap()).size(), 0.0);
+        assert_eq!(
+            nodes_of(run("nodes", &["size", "0"]).unwrap()).radius(),
+            0.0
+        );
+
+        // Out-of-range sizes are pulled into the range, and a finer value is rounded to
+        // the resolution the field offers - so the printed line reproduces it.
+        assert_eq!(
+            nodes_of(run("nodes", &["size", "99"]).unwrap()).size(),
+            NODE_SIZE_MAX
+        );
+        assert_eq!(
+            nodes_of(run("nodes", &["size", "-2"]).unwrap()).size(),
+            NODE_SIZE_MIN
+        );
+        assert_eq!(
+            nodes_of(run("nodes", &["size", "3.33"]).unwrap()).size(),
+            3.3
+        );
+        assert_eq!(
+            run("nodes", &["size", "3.33"]).unwrap().lines,
+            ["nodes size 3.3"]
+        );
+    }
+
+    #[test]
+    fn nodes_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["size"],
+            vec!["size", "big"],
+            vec!["size", "nan"],
+            vec!["size", "4", "extra"],
+        ] {
+            assert!(run("nodes", &args).is_err(), "accepted {args:?}");
+        }
+        // A rejected size names what it wanted.
+        let error = run("nodes", &["size", "big"]).unwrap_err();
+        assert!(error.to_string().contains("size in centimetres"), "{error}");
+    }
+
+    #[test]
     fn grid_prints_its_current_settings() {
         let outcome = run("grid", &[]).unwrap();
         assert_eq!(
@@ -2306,6 +2754,7 @@ mod tests {
     #[test]
     fn grid_reset_puts_every_field_back() {
         let registry = CommandRegistry::default();
+        let model = Model::default();
         let context = CommandContext {
             grid: GridSettings {
                 visible: false,
@@ -2317,7 +2766,7 @@ mod tests {
                     ..GridColors::default()
                 },
             },
-            ..context_of(&registry)
+            ..context_of(&registry, &model)
         };
         let outcome = grid(&context, &["reset".to_owned()]).unwrap();
 
@@ -2578,5 +3027,241 @@ mod tests {
         // A bad unit names the accepted symbols.
         let error = run("units", &["length", "km"]).unwrap_err();
         assert!(error.to_string().contains("m, cm or mm"), "{error}");
+    }
+
+    /// The model change an outcome carries, with the line that names it.
+    fn model_change(outcome: CommandOutcome) -> (ModelEdit, String) {
+        match only_effect(outcome) {
+            Effect::Model { edit, label } => (edit, label),
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// A model holding a single node at `(1, 2, 0)`, so id `1` exists.
+    fn model_with_a_node() -> Model {
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::Add(Node::at(
+                NodeId::new(1),
+                DVec3::new(1.0, 2.0, 0.0),
+            )))
+            .unwrap();
+        model
+    }
+
+    #[test]
+    fn model_adds_a_node_with_the_id_the_model_hands_out() {
+        let model = Model::default();
+        let outcome = run_with_model("model", &["node", "add", "1.5", "2", "0"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 added at (1.5, 2, 0)"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "node 1 added at (1.5, 2, 0)");
+        let ModelEdit::Add(node) = edit else {
+            panic!("`add` did not add a node");
+        };
+        assert_eq!(node.id, NodeId::new(1));
+        assert_eq!(node.position, DVec3::new(1.5, 2.0, 0.0));
+        // Without a colour the node takes the documented default.
+        assert_eq!(node.color, NODE_COLOR);
+    }
+
+    #[test]
+    fn model_add_takes_a_colour_and_the_next_id() {
+        let model = model_with_a_node();
+        let outcome = run_with_model("model", &["node", "add", "0", "0", "3", "#ff8800"], &model)
+            .expect("a colour is a valid last argument");
+        assert_eq!(outcome.lines, ["node 2 added at (0, 0, 3)"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Add(node) = edit else {
+            panic!("`add` did not add a node");
+        };
+        assert_eq!(node.id, NodeId::new(2));
+        assert_eq!(node.color, Color32::from_rgb(0xFF, 0x88, 0x00));
+    }
+
+    #[test]
+    fn model_moves_and_paints_an_existing_node() {
+        let model = model_with_a_node();
+
+        let outcome =
+            run_with_model("model", &["node", "move", "1", "4", "5", "6"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 moved to (4, 5, 6)"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Update { before, after } = edit else {
+            panic!("`move` did not update a node");
+        };
+        assert_eq!(before.position, DVec3::new(1.0, 2.0, 0.0));
+        assert_eq!(after.position, DVec3::new(4.0, 5.0, 6.0));
+        assert_eq!(after.color, before.color);
+
+        let outcome = run_with_model("model", &["node", "color", "1", "#123456"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 color #123456"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Update { before, after } = edit else {
+            panic!("`color` did not update a node");
+        };
+        assert_eq!(before.color, NODE_COLOR);
+        assert_eq!(after.color, Color32::from_rgb(0x12, 0x34, 0x56));
+    }
+
+    #[test]
+    fn model_deletes_a_node_with_the_record_that_was_there() {
+        let model = model_with_a_node();
+        let outcome = run_with_model("model", &["node", "delete", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 deleted"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Remove(node) = edit else {
+            panic!("`delete` did not remove a node");
+        };
+        assert_eq!(node.id, NodeId::new(1));
+        assert_eq!(node.position, DVec3::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn model_lists_the_nodes_in_id_order_and_says_when_there_are_none() {
+        assert_eq!(run("model", &[]).unwrap().lines, [NO_NODES]);
+        assert_eq!(run("model", &["node"]).unwrap().lines, [NO_NODES]);
+        assert_eq!(run("model", &["node", "list"]).unwrap().lines, [NO_NODES]);
+        // Reading the model changes nothing.
+        assert!(run("model", &["node", "list"]).unwrap().effects.is_empty());
+
+        let model = model_with_a_node();
+        assert_eq!(
+            run_with_model("model", &["node", "list"], &model)
+                .unwrap()
+                .lines,
+            ["node 1 at (1, 2, 0) #F2A01E"]
+        );
+    }
+
+    #[test]
+    fn model_coordinates_are_typed_in_the_project_unit() {
+        // A project measured in centimetres stores metres: `100 cm` is one metre, and
+        // the line it prints reads back in centimetres.
+        let model = Model::default();
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            units: UnitSettings {
+                length: LengthUnit::Centimeter,
+                ..UnitSettings::default()
+            },
+            ..context_of(&registry, &model)
+        };
+        let args = ["node", "add", "100", "50", "0"].map(str::to_owned);
+        let outcome = (registry.find("model").expect("registered").run)(&context, &args).unwrap();
+        assert_eq!(outcome.lines, ["node 1 added at (100, 50, 0)"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Add(node) = edit else {
+            panic!("`add` did not add a node");
+        };
+        assert_eq!(node.position, DVec3::new(1.0, 0.5, 0.0));
+    }
+
+    #[test]
+    fn model_arms_and_disarms_the_node_tool() {
+        assert_eq!(
+            run("model", &["node", "tool"]).unwrap().lines,
+            ["model node tool off"]
+        );
+        let outcome = run("model", &["node", "tool", "on"]).unwrap();
+        assert_eq!(outcome.lines, ["model node tool on"]);
+        assert_eq!(only_effect(outcome), Effect::Tool(NodeTool { armed: true }));
+
+        // `toggle` flips whatever mode is in use.
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let context = CommandContext {
+            tool: NodeTool { armed: true },
+            ..context_of(&registry, &model)
+        };
+        let args = ["node", "tool", "toggle"].map(str::to_owned);
+        let outcome = (registry.find("model").expect("registered").run)(&context, &args).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::Tool(NodeTool { armed: false })
+        );
+    }
+
+    #[test]
+    fn model_rejects_bad_arguments_and_unknown_ids() {
+        let model = model_with_a_node();
+        for args in [
+            vec!["member"],
+            vec!["node", "nonsense"],
+            vec!["node", "add"],
+            vec!["node", "add", "1"],
+            vec!["node", "add", "1", "2"],
+            vec!["node", "add", "1", "2", "0", "#12345"],
+            vec!["node", "add", "1", "two", "0"],
+            vec!["node", "move", "1", "2", "3"],
+            vec!["node", "delete"],
+            vec!["node", "list", "now"],
+            vec!["node", "tool", "maybe"],
+            vec!["node", "tool", "on", "off"],
+        ] {
+            assert!(
+                run_with_model("model", &args, &model).is_err(),
+                "accepted {args:?}"
+            );
+        }
+
+        // An id the model does not hold names what was expected instead of failing
+        // silently.
+        let error = run_with_model("model", &["node", "delete", "9"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing node"),
+            "{error}"
+        );
+        let error =
+            run_with_model("model", &["node", "move", "one", "0", "0", "0"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing node"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn nodetable_prints_the_lines_that_reproduce_it() {
+        assert_eq!(
+            run("nodetable", &[]).unwrap().lines,
+            ["nodetable hide", "nodetable width 320"]
+        );
+    }
+
+    #[test]
+    fn nodetable_shows_hides_toggles_and_resizes_the_panel() {
+        let outcome = run("nodetable", &["show"]).unwrap();
+        assert_eq!(outcome.lines, ["nodetable visible"]);
+        assert!(node_table_of(outcome).visible);
+
+        // The default is hidden, so `toggle` shows it.
+        let outcome = run("nodetable", &["toggle"]).unwrap();
+        assert_eq!(outcome.lines, ["nodetable visible"]);
+        assert!(node_table_of(outcome).visible);
+
+        // A width is clamped into the panel's range and shows the table.
+        let outcome = run("nodetable", &["width", "5000"]).unwrap();
+        assert_eq!(outcome.lines, ["nodetable width 720 points"]);
+        let layout = node_table_of(outcome);
+        assert!(layout.visible, "a width shows the table");
+        assert_eq!(layout.width(), 720.0);
+
+        let outcome = run("nodetable", &["hide"]).unwrap();
+        assert_eq!(outcome.lines, ["nodetable hidden"]);
+        assert!(!node_table_of(outcome).visible);
+    }
+
+    #[test]
+    fn nodetable_rejects_bad_arguments() {
+        for args in [
+            vec!["nonsense"],
+            vec!["show", "now"],
+            vec!["width"],
+            vec!["width", "wide"],
+            vec!["width", "0"],
+            vec!["width", "400", "500"],
+        ] {
+            assert!(run("nodetable", &args).is_err(), "accepted {args:?}");
+        }
     }
 }

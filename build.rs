@@ -1,4 +1,5 @@
-//! Build script: compiles the UI translations and embeds the Windows icon.
+//! Build script: compiles the UI translations, embeds the Windows icon and copies the
+//! toolchain DLL the development binary imports.
 //!
 //! # Translations
 //!
@@ -19,6 +20,16 @@
 //! Every other platform gets its icon from packaging instead (macOS `.app`
 //! bundle, Linux `.desktop` entry), so the embedding step is a no-op unless the
 //! *target* OS is Windows. Tests and other targets are unaffected.
+//!
+//! # Development DLLs
+//!
+//! `dev-dynamic-linking` (the default feature) links `bevy` as a `dylib`, and a
+//! `dylib` crate always shares the toolchain's dynamic `std`, so both `rFEA.exe`
+//! and `bevy_dylib.dll` import `std-<hash>.dll`. That file ships in the
+//! toolchain, never in `target/`: `cargo run` puts the toolchain folder on `PATH`
+//! for the child process, but a `rFEA.exe` launched any other way dies with
+//! `std-<hash>.dll not found` *before* `main` runs. [`copy_runtime_dlls`] copies
+//! it next to the executable, so the built binary launches on its own.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -39,6 +50,90 @@ const CANONICAL: &str = "en";
 fn main() {
     generate_i18n();
     embed_icon();
+    copy_runtime_dlls();
+}
+
+/// Copies the toolchain's dynamic `std` next to the development executable.
+///
+/// Only the Windows targets have the DLL split out this way, and only a build with
+/// `dev-dynamic-linking` shares it - a release build (`--no-default-features`) is
+/// self-contained, so it gets nothing extra. The file name carries the hash of the
+/// toolchain's `std`, so the copy is refreshed whenever a new toolchain rebuilds this
+/// script, and a stale copy of another one is left alone: nothing imports it.
+fn copy_runtime_dlls() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var_os("CARGO_FEATURE_DEV_DYNAMIC_LINKING").is_none() {
+        return;
+    }
+    let Some(bin_dir) = executable_dir() else {
+        return;
+    };
+    let Some(sysroot) = sysroot() else {
+        println!(
+            "cargo:warning=could not ask rustc for its sysroot; `rFEA.exe` may not find \
+             the toolchain's `std-<hash>.dll` when it is launched outside `cargo run`"
+        );
+        return;
+    };
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let lib_dir = sysroot.join("lib").join("rustlib").join(target).join("lib");
+    let Ok(entries) = std::fs::read_dir(&lib_dir) else {
+        println!(
+            "cargo:warning={} holds no dynamic `std`; `rFEA.exe` may not launch on its own",
+            lib_dir.display()
+        );
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let source = entry.path();
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if !(name.starts_with("std-") && name.ends_with(".dll")) {
+            continue;
+        }
+        if let Err(error) = std::fs::copy(&source, bin_dir.join(name)) {
+            println!(
+                "cargo:warning=could not copy {} next to the executable: {error}",
+                source.display()
+            );
+        }
+    }
+}
+
+/// The folder cargo writes the executable (and `bevy_dylib.dll`) to.
+///
+/// `OUT_DIR` sits at `target/<profile>/build/…/out` (and `target/<triple>/<profile>/…`
+/// with a `--target`), so the profile folder is the first ancestor named like cargo's
+/// own `PROFILE` - `debug`, `release` or the name of a custom profile - which is where
+/// that executable lands too. Walking the ancestors keeps this right whichever way the
+/// `build` tree is nested.
+fn executable_dir() -> Option<PathBuf> {
+    let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from)?;
+    let profile = std::env::var("PROFILE").ok()?;
+    out_dir
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == profile.as_str()))
+        .map(Path::to_path_buf)
+}
+
+/// The toolchain root, as `rustc --print sysroot` reports it.
+fn sysroot() -> Option<PathBuf> {
+    let rustc = std::env::var_os("RUSTC")?;
+    let output = std::process::Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(PathBuf::from(text.trim()))
 }
 
 /// Parses `res/i18n/*.toml` and writes the `Translations` tables to `OUT_DIR`.

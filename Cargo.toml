@@ -15,6 +15,11 @@ default-run = "rFEA"
 # `bevy`, `bevy_internal` and `bevy_diagnostic` and relinks the 83 MB
 # `bevy_dylib.dll` (+ ~850 MB PDB) on every switch. Release builds must opt out:
 # `cargo build --release --no-default-features` (`src/main.rs` guards this).
+#
+# A `dylib` crate shares the toolchain's dynamic `std`, so `rFEA.exe` imports
+# `std-<hash>.dll` as well. That file ships in the toolchain, never in `target/`,
+# so `build.rs` copies it next to the executable - which is what lets a
+# `rFEA.exe` launched outside `cargo run` start at all.
 default = ["dev-dynamic-linking"]
 dev-dynamic-linking = ["bevy/dynamic_linking"]
 
@@ -55,6 +60,10 @@ bevy_egui = { version = "0.43.1", default-features = false, features = [
     "render",
     "default_fonts",
 ] }
+egui_extras = { version = "0.36", default-features = false }
+# ^ the widget crate of egui itself (the node table is a `TableBuilder`): pinned to the
+#   egui minor bevy_egui brings in, and kept `no-default-features` so no image loader
+#   comes with it.
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"

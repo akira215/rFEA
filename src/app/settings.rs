@@ -43,10 +43,13 @@
 //! The axis lines are not part of it at all: the `X` axis is always red and the
 //! `Y` axis always green, because that pair is the orientation cue.
 //!
-//! [`SnapSettings`] owns the snapping modes of the editing tools. It is **project**
-//! state like [`UnitSettings`]: `snap grid` - and the status bar's first icon, which
-//! queues it - toggles it, nothing reads it yet (the tools that snap arrive with
-//! `model/`), and `io/` will save it with the project file rather than per user.
+//! [`SnapSettings`] owns the snapping modes of the editing tools and [`NodeTool`]
+//! which tool is armed in the 3D view. Both are **project** state like
+//! [`UnitSettings`]: `snap grid` - and the `Nodes` frame's icon, which queues it -
+//! toggles snapping, `model node tool` and the same frame's other icon arm the node
+//! tool, the node tool is what reads the snapping mode, and `io/` will save both with
+//! the project file rather than per user. [`NodeTableLayout`] is the opposite: where
+//! the node table sits is **view** state, persisted with the other panel layouts.
 //!
 //! The structs are serialized as the `[colors]`, `[console]`, `[sidebar]`,
 //! `[fonts]`, `[menu]`, `[gizmo]` and `[grid]` tables of the per-user
@@ -600,6 +603,77 @@ pub(crate) fn clamp_sidebar_width(width: f32) -> f32 {
     }
 }
 
+/// Smallest width the node table can be dragged to, in egui points.
+///
+/// Wide enough for the id, the three coordinates, a colour and the delete button of
+/// one row.
+pub(crate) const NODE_TABLE_WIDTH_MIN: f32 = 200.0;
+
+/// Largest width the node table can be dragged to, in egui points.
+pub(crate) const NODE_TABLE_WIDTH_MAX: f32 = 720.0;
+
+/// Width a freshly shown node table starts with, in egui points.
+pub(crate) const NODE_TABLE_WIDTH_DEFAULT: f32 = 320.0;
+
+/// Largest fraction of the free view the node table may take along its axis.
+pub(crate) const NODE_TABLE_MAX_FRACTION: f32 = 0.7;
+
+/// Whether the node table is shown and how wide it is.
+///
+/// **View state**, like [`ConsoleLayout`] and [`SidebarLayout`], so it *is* a user
+/// setting (persisted as the `[node-table]` table): where a panel sits is how the
+/// user works, not part of the model. The table is docked to the left edge and its
+/// `width` covers the whole panel - it is written back while the user drags the edge,
+/// so a `nodetable width` command and a drag never disagree.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct NodeTableLayout {
+    /// Whether the table is shown.
+    pub(crate) visible: bool,
+    /// Width of the panel, in egui points, kept inside
+    /// [`NODE_TABLE_WIDTH_MIN`]..=[`NODE_TABLE_WIDTH_MAX`].
+    pub(crate) width: f32,
+}
+
+impl NodeTableLayout {
+    /// The layout with its width floored and capped into the allowed range.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            width: clamp_node_table_width(self.width),
+            ..self
+        }
+    }
+
+    /// Width of the panel, in egui points, inside the allowed range.
+    pub(crate) fn width(self) -> f32 {
+        self.clamped().width
+    }
+}
+
+impl Default for NodeTableLayout {
+    /// Hidden: a model may hold no node at all, and the table is opened from the
+    /// `Nodes` frame of the tool sidedock.
+    fn default() -> Self {
+        Self {
+            visible: false,
+            width: NODE_TABLE_WIDTH_DEFAULT,
+        }
+    }
+}
+
+/// `width` floored and capped into
+/// [`NODE_TABLE_WIDTH_MIN`]..=[`NODE_TABLE_WIDTH_MAX`].
+///
+/// Like [`clamp_sidebar_width`], a non-finite value falls back to the default instead
+/// of poisoning the setting.
+pub(crate) fn clamp_node_table_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(NODE_TABLE_WIDTH_MIN, NODE_TABLE_WIDTH_MAX)
+    } else {
+        NODE_TABLE_WIDTH_DEFAULT
+    }
+}
+
 /// Smallest font size the user can choose for either text size, in egui points.
 pub(crate) const FONT_SIZE_MIN: f32 = 8.0;
 
@@ -970,6 +1044,79 @@ pub(crate) fn clamp_gizmo_size(size: f32) -> f32 {
     }
 }
 
+/// Smallest diameter a node marker may be drawn with, in centimetres.
+pub(crate) const NODE_SIZE_MIN: f32 = 0.0;
+
+/// Largest diameter a node marker may be drawn with, in centimetres.
+pub(crate) const NODE_SIZE_MAX: f32 = 10.0;
+
+/// Diameter a node marker starts with, in centimetres.
+///
+/// The viewport has always drawn a 5 cm-radius sphere, so `10` keeps that look; `0`
+/// collapses the markers to nothing, which is how the user hides them.
+pub(crate) const NODE_SIZE_DEFAULT: f32 = 10.0;
+
+/// How the node markers are drawn.
+///
+/// `size` is the **diameter** of the sphere a node is drawn as, in centimetres - the
+/// unit the node table shows its coordinates in, so the two read together. It is a
+/// display preference, not project state: the model carries no size, `nodes size 4` and
+/// the field of the `Nodes` frame mean the same thing, and it is stored per user in the
+/// `[nodes]` table of the settings file.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct NodeDisplay {
+    /// Diameter of a node marker, in centimetres, kept inside
+    /// [`NODE_SIZE_MIN`]..=[`NODE_SIZE_MAX`].
+    pub(crate) size: f32,
+}
+
+impl NodeDisplay {
+    /// The size floored and capped into the allowed range.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the
+    /// value is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            size: clamp_node_size(self.size),
+        }
+    }
+
+    /// Diameter of a node marker, in centimetres, inside the allowed range.
+    pub(crate) fn size(self) -> f32 {
+        self.clamped().size
+    }
+
+    /// Radius of the sphere a node is drawn as, in world units (metres).
+    ///
+    /// A model unit is a metre, so the centimetre diameter is converted and halved:
+    /// the marker is scaled from a unit sphere instead of rebuilding its mesh.
+    pub(crate) fn radius(self) -> f32 {
+        self.size() * 0.005
+    }
+}
+
+impl Default for NodeDisplay {
+    /// The design default: a marker the user can see at the default camera distance.
+    fn default() -> Self {
+        Self {
+            size: NODE_SIZE_DEFAULT,
+        }
+    }
+}
+
+/// `size` floored and capped into [`NODE_SIZE_MIN`]..=[`NODE_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`NODE_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_node_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(NODE_SIZE_MIN, NODE_SIZE_MAX)
+    } else {
+        NODE_SIZE_DEFAULT
+    }
+}
+
 /// Smallest cell size the ground grid can be set to, in world units.
 pub(crate) const GRID_SCALE_MIN: f32 = 0.001;
 
@@ -1244,14 +1391,27 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
 /// project file instead of into `current.toml` - the same split [`GridSettings`]
 /// uses for its project-level fields.
 ///
-/// Nothing reads it yet. The tools that snap - drawing a node, dragging a member -
-/// arrive with `model/`, so `snap grid on` only records the mode and the status
-/// bar's first icon shows it; the icon queues that command, and the command is what
-/// changes the state.
+/// The node tool (`crate::viewport::node_tool`) is what reads it: with the mode on,
+/// a node placed in the 3D view lands on the nearest node of the grid. `snap grid
+/// on|off|toggle` and the status bar's first icon change the mode.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct SnapSettings {
     /// Whether the tools land on the nodes of the ground grid.
     pub(crate) grid: bool,
+}
+
+/// Which modelling tool is armed in the 3D view.
+///
+/// **Project** state like [`SnapSettings`]: which tool is in the user's hand
+/// describes the session being edited, so it is not written to `current.toml`. Only
+/// the node tool exists so far - with it armed, a click on the ground plane creates a
+/// node there (`model node tool on|off|toggle`, bound to the status bar's second
+/// icon) - and the field is a flag rather than an enum because a second tool will
+/// arrive as a sibling field when it lands.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct NodeTool {
+    /// Whether a click on the ground plane creates a node.
+    pub(crate) armed: bool,
 }
 
 /// Length unit the model is displayed and edited in.
@@ -1735,6 +1895,34 @@ mod tests {
     }
 
     #[test]
+    fn the_node_table_starts_hidden_at_a_usable_width() {
+        let layout = NodeTableLayout::default();
+        // A model may hold no node at all, so the table is opened on request.
+        assert!(!layout.visible);
+        assert_eq!(layout.width(), NODE_TABLE_WIDTH_DEFAULT);
+        assert!(layout.width() >= NODE_TABLE_WIDTH_MIN);
+        assert!(layout.width() <= NODE_TABLE_WIDTH_MAX);
+    }
+
+    #[test]
+    fn the_node_table_width_is_clamped() {
+        let width = |width| {
+            NodeTableLayout {
+                visible: true,
+                width,
+            }
+            .width()
+        };
+        assert_eq!(width(0.0), NODE_TABLE_WIDTH_MIN);
+        assert_eq!(width(-10.0), NODE_TABLE_WIDTH_MIN);
+        assert_eq!(width(5_000.0), NODE_TABLE_WIDTH_MAX);
+        assert_eq!(width(f32::NAN), NODE_TABLE_WIDTH_DEFAULT);
+        assert_eq!(width(f32::INFINITY), NODE_TABLE_WIDTH_DEFAULT);
+        // A value inside the range is kept as it is.
+        assert_eq!(width(420.0), 420.0);
+    }
+
+    #[test]
     fn the_tool_bar_width_is_clamped() {
         let clamp = |width| {
             SidebarLayout {
@@ -2029,6 +2217,38 @@ mod tests {
             size: 10_000.0,
         };
         assert_eq!(cornered.clamped().corner, GizmoCorner::BottomLeft);
+    }
+
+    #[test]
+    fn node_markers_default_to_ten_centimetres_and_clamp_their_size() {
+        let default = NodeDisplay::default();
+        assert_eq!(default.size(), NODE_SIZE_DEFAULT);
+        // The default reproduces the 5 cm-radius sphere the viewport always drew.
+        assert!((default.radius() - 0.05).abs() < 1e-6);
+
+        // Out-of-range sizes are pulled back into the range; `0` is allowed - that is
+        // how the markers are hidden.
+        assert_eq!(
+            NodeDisplay { size: -3.0 }.size(),
+            NODE_SIZE_MIN,
+            "a negative size is a hidden marker, not a mirror image"
+        );
+        assert_eq!(NodeDisplay { size: 0.0 }.radius(), 0.0);
+        assert_eq!(NodeDisplay { size: 40.0 }.size(), NODE_SIZE_MAX);
+        assert_eq!(NodeDisplay { size: 4.0 }.radius(), 0.02);
+
+        // A non-finite size falls back to the default instead of poisoning it.
+        assert_eq!(
+            NodeDisplay { size: f32::NAN }.clamped(),
+            NodeDisplay::default()
+        );
+        assert_eq!(
+            NodeDisplay {
+                size: f32::INFINITY
+            }
+            .size(),
+            NODE_SIZE_DEFAULT
+        );
     }
 
     #[test]

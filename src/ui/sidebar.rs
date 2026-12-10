@@ -19,10 +19,11 @@ use super::chrome;
 use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    FontSettings, GuiColors, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide,
-    SidebarTab, clamp_sidebar_width,
+    FontSettings, GuiColors, NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool,
+    SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab,
+    clamp_sidebar_width,
 };
-use crate::command::{CommandRequest, sidebar_tab_command};
+use crate::command::{CommandRequest, node_size_command, sidebar_tab_command};
 use crate::i18n::{Language, Translations};
 
 /// Id of the root ui the bar is built in.
@@ -78,6 +79,33 @@ const FRAME_GAP: f32 = 0.0;
 
 /// Id of the scroll area that holds the frames of the `geometry` pane.
 const FRAMES_AREA_ID: &str = "rfea_sidebar_geometry_frames";
+
+/// Side of one icon button of a tool-pane frame, in egui points.
+const FRAME_ICON_BUTTON: f32 = 22.0;
+
+/// Space between two icon buttons of a frame, in egui points.
+const FRAME_ICON_SPACING: f32 = 4.0;
+
+/// Space between the icon buttons of a frame and the fields below them, in egui points.
+const FRAME_FIELD_GAP: f32 = 6.0;
+
+/// Centimetres a drag of the size field adds or removes per point, in cm per point.
+///
+/// One point per tenth of a centimetre: the whole `0 … 10` range is a short drag, and
+/// `Shift` gives the finer control egui already offers.
+const NODE_SIZE_STEP: f64 = 0.1;
+
+/// Unit suffix of the size field: the value it holds is in centimetres.
+const NODE_SIZE_UNIT: &str = " cm";
+
+/// Corner radius of an icon button of a frame, in egui points.
+const FRAME_ICON_ROUNDING: u8 = 4;
+
+/// Side of the box a frame glyph is painted in, as a fraction of its button.
+const FRAME_GLYPH_FRACTION: f32 = 0.68;
+
+/// Stroke width of a frame glyph, in egui points.
+const FRAME_GLYPH_STROKE: f32 = 1.3;
 
 /// Side of one icon box for `fonts`, in egui points.
 ///
@@ -149,8 +177,64 @@ impl Default for GeometryFrames {
     }
 }
 
+/// The icon-only controls of the `Nodes` frame.
+///
+/// Two controls, both a mode: whether the node tool is armed, and whether the node
+/// table is open. Each is lit while its mode is on, its translated name is the hover
+/// text and a click only queues the command the user could type - the frame has no
+/// behaviour of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeFrameIcon {
+    /// Arms or disarms the node tool.
+    Tool,
+    /// Opens or closes the node table.
+    Table,
+}
+
+impl NodeFrameIcon {
+    /// Every control, in the order the frame draws them.
+    pub(crate) const ALL: [Self; 2] = [Self::Tool, Self::Table];
+
+    /// The command a click queues.
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::Tool => "model node tool toggle",
+            Self::Table => "nodetable toggle",
+        }
+    }
+
+    /// The translated name of the control, drawn as its hover text.
+    fn label(self, t: &Translations) -> &'static str {
+        match self {
+            Self::Tool => t.nodes_frame_tool,
+            Self::Table => t.nodes_frame_table,
+        }
+    }
+
+    /// Whether the mode this icon stands for is on.
+    fn is_on(self, modes: NodeFrameModes) -> bool {
+        match self {
+            Self::Tool => modes.tool,
+            Self::Table => modes.table,
+        }
+    }
+}
+
+/// The state of the two modes the `Nodes` frame shows.
+///
+/// The frame is a read-out: it draws the mode each control stands for and queues the
+/// command that flips it, never the mode itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct NodeFrameModes {
+    /// Whether the node tool is armed in the 3D view.
+    tool: bool,
+    /// Whether the node table is open.
+    table: bool,
+}
+
 /// Transient widget state of the bar: the width a command asked for, the rectangle
-/// the last layout pass reported and which frames of the `geometry` pane are open.
+/// the last layout pass reported, which frames of the `geometry` pane are open and the
+/// marker size the `Nodes` frame's field is editing.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SidebarPanel {
     /// Width the bar should enforce on the next layout pass.
@@ -160,6 +244,14 @@ pub(crate) struct SidebarPanel {
     rect: Option<egui::Rect>,
     /// Frames of the `geometry` pane, open or closed.
     frames: GeometryFrames,
+    /// Marker size the `Nodes` frame's field is being edited to, in centimetres.
+    ///
+    /// `None` while the field is at rest, so it follows `NodeDisplay` - which is how a
+    /// `nodes size` line typed in the console reaches it. While the field is in a
+    /// gesture the draft holds the value instead: egui writes into a `DragValue`'s value
+    /// only on the frames it is dragged, so the release frame would otherwise see the
+    /// value the field was *seeded* with.
+    node_size: Option<f32>,
 }
 
 impl SidebarPanel {
@@ -211,6 +303,9 @@ pub(crate) fn sidebar_panel(
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
+    tool: Res<NodeTool>,
+    table: Res<NodeTableLayout>,
+    nodes: Res<NodeDisplay>,
     mut panel: ResMut<SidebarPanel>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -218,6 +313,9 @@ pub(crate) fn sidebar_panel(
 ) {
     if !layout.visible {
         panel.rect = None;
+        // A gesture cannot outlive the bar: the field starts from the applied size when
+        // the bar comes back.
+        panel.node_size = None;
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -291,6 +389,9 @@ pub(crate) fn sidebar_panel(
     // A frame of the pane is view state of the panel, so the click is applied to
     // `SidebarPanel` below instead of queueing a command.
     let mut toggled: Option<GeometryFrame> = None;
+    // The lines the controls of the pane queue: a commit is one command, so they are
+    // collected here and sent after the pass.
+    let mut queued: Vec<String> = Vec::new();
     let frames = panel.frames;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
@@ -327,7 +428,17 @@ pub(crate) fn sidebar_panel(
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(PANE_MARGIN, 0))
                         .show(ui, |ui| {
-                            toggled = tab_content(ui, active, frames, t, *fonts, chrome_colors);
+                            let mut pane = PaneData {
+                                frames,
+                                tool: *tool,
+                                table: *table,
+                                nodes: *nodes,
+                                node_size: &mut panel.node_size,
+                                t,
+                                colors: chrome_colors,
+                                commands: &mut queued,
+                            };
+                            toggled = tab_content(ui, active, *fonts, &mut pane);
                         });
                 },
             );
@@ -336,6 +447,12 @@ pub(crate) fn sidebar_panel(
 
     if let Some(tab) = clicked {
         requests.write(CommandRequest::new(sidebar_tab_command(tab)));
+    }
+
+    // One commit in the pane is one command, so the log and the undo history record
+    // the edit once - exactly as if the line had been typed.
+    for line in queued {
+        requests.write(CommandRequest::new(line));
     }
 
     // Opening or closing a frame is a widget-owned transient: the panel writes it
@@ -430,6 +547,30 @@ fn icon_strip(
     clicked
 }
 
+/// What the tool pane draws from.
+///
+/// One value instead of a long argument list, and the place the pane queues the
+/// commands its controls stand for: they are sent once the egui pass is over, so a
+/// widget only ever asks for the line the user could have typed.
+struct PaneData<'a> {
+    /// Which frames of the `geometry` pane are open.
+    frames: GeometryFrames,
+    /// Whether the node tool is armed.
+    tool: NodeTool,
+    /// Whether the node table is open.
+    table: NodeTableLayout,
+    /// How large the node markers are drawn.
+    nodes: NodeDisplay,
+    /// Marker size the `Nodes` frame's field is editing, kept across frames of a gesture.
+    node_size: &'a mut Option<f32>,
+    /// Translated chrome.
+    t: &'a Translations,
+    /// The chrome colours.
+    colors: GuiColors,
+    /// Lines a control queued during this pass.
+    commands: &'a mut Vec<String>,
+}
+
 /// Draws the content pane of the highlighted tab and reports the frame whose header
 /// was clicked.
 ///
@@ -440,20 +581,18 @@ fn icon_strip(
 fn tab_content(
     ui: &mut egui::Ui,
     tab: SidebarTab,
-    frames: GeometryFrames,
-    t: &Translations,
     fonts: FontSettings,
-    colors: GuiColors,
+    pane: &mut PaneData<'_>,
 ) -> Option<GeometryFrame> {
     ui.add_space(CONTENT_TOP_SPACE);
     ui.add(egui::Label::new(
-        egui::RichText::new(t.sidebar_tab(tab))
+        egui::RichText::new(pane.t.sidebar_tab(tab))
             .font(egui::FontId::proportional(fonts.menu() * TITLE_SCALE))
-            .color(chrome::foregrounds(colors.background_dialog).strong),
+            .color(chrome::foregrounds(pane.colors.background_dialog).strong),
     ));
 
     match tab {
-        SidebarTab::Geometry => geometry_frames(ui, frames, t, colors),
+        SidebarTab::Geometry => geometry_frames(ui, pane),
         _ => None,
     }
 }
@@ -461,30 +600,164 @@ fn tab_content(
 /// Draws the four collapsible frames of the `geometry` pane and returns the frame
 /// whose header was clicked.
 ///
-/// The frames scroll when the bar is shorter than they are. Their bodies are empty on
-/// purpose: they are the room the `model/` editors will fill, and nothing is written
-/// there before that editor exists.
-fn geometry_frames(
-    ui: &mut egui::Ui,
-    frames: GeometryFrames,
-    t: &Translations,
-    colors: GuiColors,
-) -> Option<GeometryFrame> {
+/// The frames scroll when the bar is shorter than they are. Only `Nodes` has a body
+/// today; the other three are the room their editors will fill.
+fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<GeometryFrame> {
     let mut toggled = None;
+    let frames = pane.frames;
+    let colors = pane.colors;
     egui::ScrollArea::vertical()
         .id_salt(FRAMES_AREA_ID)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.add_space(FRAMES_TOP_GAP);
             for frame in GeometryFrame::ALL {
-                let title = t.geometry_frame(frame);
-                if chrome::collapsible(ui, colors, frames.is_open(frame), title, |_body| {}) {
+                let title = pane.t.geometry_frame(frame);
+                let open = frames.is_open(frame);
+                if chrome::collapsible(ui, colors, open, title, |body| {
+                    if frame == GeometryFrame::Nodes {
+                        nodes_frame(body, pane);
+                    }
+                }) {
                     toggled = Some(frame);
                 }
                 ui.add_space(FRAME_GAP);
             }
         });
     toggled
+}
+
+/// Draws the controls of the `Nodes` frame and queues the command one stands for.
+///
+/// The frame holds two icon buttons and one size field. The buttons are mode read-outs -
+/// lit while their mode is on, their translated name as hover text - and the field is
+/// the display size of the markers in centimetres. A click or a committed field only
+/// queues the command the user could have typed.
+fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let modes = NodeFrameModes {
+        tool: pane.tool.armed,
+        table: pane.table.visible,
+    };
+    let colors = pane.colors;
+    let t = pane.t;
+    let nodes = pane.nodes;
+
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        for icon in NodeFrameIcon::ALL {
+            if frame_icon(ui, icon, icon.is_on(modes), t, colors) {
+                clicked = Some(icon);
+            }
+        }
+    });
+
+    if let Some(icon) = clicked {
+        pane.commands.push(icon.command().to_owned());
+    }
+
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.label(t.nodes_frame_size);
+        // The field edits a draft, not the applied size: `DragValue` writes into its
+        // value only on the frames it is dragged, so the release frame - the one that
+        // commits - would otherwise carry the value the field was seeded with.
+        let mut size = pane.node_size.unwrap_or_else(|| nodes.size());
+        let response = ui.add(
+            egui::DragValue::new(&mut size)
+                .speed(NODE_SIZE_STEP)
+                .range(NODE_SIZE_MIN..=NODE_SIZE_MAX)
+                .max_decimals(1)
+                .suffix(NODE_SIZE_UNIT),
+        );
+        // One gesture is one command: a dragged or typed value reaches the display when
+        // the gesture ends, so the console records a single `nodes size` line.
+        // One gesture is one command: a dragged or typed value reaches the display when
+        // the gesture ends, so the console records a single `nodes size` line.
+        if response.dragged() || response.has_focus() {
+            *pane.node_size = Some(size);
+        } else if response.drag_stopped() || response.lost_focus() {
+            *pane.node_size = None;
+            pane.commands.push(node_size_command(size));
+        } else {
+            // At rest the field follows the applied value again.
+            *pane.node_size = None;
+        }
+    });
+}
+
+/// Draws one icon-only control of a frame and returns whether it was clicked.
+///
+/// Drawn like the status bar's controls - the raised surface while its mode is on, the
+/// top-level shade under the pointer - so a lit button reads at a glance.
+fn frame_icon(
+    ui: &mut egui::Ui,
+    icon: NodeFrameIcon,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::splat(FRAME_ICON_BUTTON), egui::Sense::click());
+    let on_top = chrome::foregrounds(colors.background_top);
+    let on_raised = chrome::foregrounds(colors.background_dialog);
+    let fill = chrome::tab_fill(on, response.hovered(), colors);
+    let color = if on {
+        on_raised.strong
+    } else if response.hovered() {
+        on_top.hovered
+    } else {
+        on_top.idle
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(FRAME_ICON_ROUNDING), fill);
+
+    let glyph = rect.shrink(FRAME_ICON_BUTTON * (1.0 - FRAME_GLYPH_FRACTION) * 0.5);
+    paint_frame_icon(ui.painter(), icon, glyph, color);
+    // An icon-only control: the label is the hover text.
+    response.on_hover_text(icon.label(t)).clicked()
+}
+
+/// Paints the glyph of `icon` inside `glyph`, in `color`.
+///
+/// Plain painter primitives and fractions of the box, like the tab glyphs: crisp at any
+/// DPI and at any menu font size.
+fn paint_frame_icon(
+    painter: &egui::Painter,
+    icon: NodeFrameIcon,
+    glyph: egui::Rect,
+    color: egui::Color32,
+) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    let dot = glyph.width() * 0.09;
+    match icon {
+        NodeFrameIcon::Tool => {
+            // A node being placed: a filled point with four ticks aiming at it.
+            painter.circle_filled(point(0.50, 0.50), dot * 2.0, color);
+            for (from, to) in [
+                (point(0.50, 0.04), point(0.50, 0.26)),
+                (point(0.50, 0.74), point(0.50, 0.96)),
+                (point(0.04, 0.50), point(0.26, 0.50)),
+                (point(0.74, 0.50), point(0.96, 0.50)),
+            ] {
+                painter.line_segment([from, to], stroke);
+            }
+        }
+        NodeFrameIcon::Table => {
+            // A spreadsheet: an outlined table with a header row and two columns.
+            painter.rect_stroke(
+                glyph.shrink(glyph.width() * 0.04),
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([point(0.04, 0.30), point(0.96, 0.30)], stroke);
+            for x in [0.34_f32, 0.66] {
+                painter.line_segment([point(x, 0.04), point(x, 0.96)], stroke);
+            }
+        }
+    }
 }
 
 /// Paints the icon of `tab` inside `glyph`, in `color`.
@@ -864,6 +1137,15 @@ mod tests {
 
     /// The captions the content pane paints for `tab`, headlessly.
     fn pane_captions(tab: SidebarTab, frames: GeometryFrames) -> Vec<String> {
+        pane_captions_of(tab, frames, NodeDisplay::default())
+    }
+
+    /// The captions the content pane paints for `tab`, with `nodes` drawn too.
+    fn pane_captions_of(
+        tab: SidebarTab,
+        frames: GeometryFrames,
+        nodes: NodeDisplay,
+    ) -> Vec<String> {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0));
         let input = egui::RawInput {
@@ -871,16 +1153,21 @@ mod tests {
             ..Default::default()
         };
         let t = Language::default().translations();
+        let mut commands = Vec::new();
+        let mut node_size = None;
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
-            let _ = tab_content(
-                ui,
-                tab,
+            let mut pane = PaneData {
                 frames,
+                tool: NodeTool::default(),
+                table: NodeTableLayout::default(),
+                nodes,
+                node_size: &mut node_size,
                 t,
-                FontSettings::default(),
-                GuiColors::default(),
-            );
+                colors: GuiColors::default(),
+                commands: &mut commands,
+            };
+            let _ = tab_content(ui, tab, FontSettings::default(), &mut pane);
         });
         // The delta belongs to a renderer this test does not have.
         output.textures_delta.clear();
@@ -895,18 +1182,150 @@ mod tests {
     }
 
     #[test]
+    fn the_nodes_frame_shows_the_applied_marker_size() {
+        // The field is a read-out of the preference: the size the viewport draws with,
+        // in centimetres, with the unit beside it - and drawing it queues nothing.
+        let captions = pane_captions_of(
+            SidebarTab::Geometry,
+            GeometryFrames::default(),
+            NodeDisplay { size: 4.5 },
+        );
+        assert!(
+            captions.iter().any(|text| text.contains("4.5")),
+            "the size field does not show 4.5: {captions:?}"
+        );
+        assert!(
+            captions.iter().any(|text| text.contains("cm")),
+            "the size field has no unit: {captions:?}"
+        );
+
+        // The whole range is offered: `0` hides the markers, `10` is the largest.
+        assert_eq!(NODE_SIZE_MIN, 0.0);
+        assert_eq!(NODE_SIZE_MAX, 10.0);
+    }
+
+    /// State of the headless drag simulation of the `Nodes` frame's size field.
+    struct SizeField {
+        ctx: egui::Context,
+        screen: egui::Rect,
+        /// The draft the pane keeps while the field is in a gesture.
+        node_size: Option<f32>,
+        /// Lines the field queued.
+        commands: Vec<String>,
+        /// Centre of the field, taken from the number it paints.
+        centre: Option<egui::Pos2>,
+    }
+
+    impl SizeField {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0)),
+                node_size: None,
+                commands: Vec::new(),
+                centre: None,
+            }
+        }
+
+        /// One frame of the `Nodes` frame, with `events` as its input.
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            let t = Language::default().translations();
+            let node_size = &mut self.node_size;
+            let commands = &mut self.commands;
+            let mut centre = None;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                ui.set_min_width(272.0);
+                let mut pane = PaneData {
+                    frames: GeometryFrames::default(),
+                    tool: NodeTool::default(),
+                    table: NodeTableLayout::default(),
+                    nodes: NodeDisplay::default(),
+                    node_size,
+                    t,
+                    colors: GuiColors::default(),
+                    commands,
+                };
+                nodes_frame(ui, &mut pane);
+            });
+            // The delta belongs to a renderer this test does not have.
+            output.textures_delta.clear();
+            // The field writes its number as text, so that is where it is on screen.
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.text().trim().parse::<f32>().is_ok()
+                {
+                    centre = Some(text.pos + text.galley.size() * 0.5);
+                }
+            }
+            if centre.is_some() {
+                self.centre = centre;
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_the_size_field_queues_the_dragged_value_once() {
+        let mut field = SizeField::new();
+        field.frame(Vec::new());
+        let centre = field.centre.expect("the field painted no value");
+
+        // Hover it, press, then drag 40 points to the left - a tenth of a centimetre per
+        // point, so the field should end near 6 cm.
+        field.frame(vec![moved(centre)]);
+        field.frame(vec![button(centre, true)]);
+        for step in 1..=4 {
+            field.frame(vec![moved(centre - egui::vec2(10.0 * step as f32, 0.0))]);
+        }
+        assert!(
+            field.commands.is_empty(),
+            "a drag must not commit while it is running: {:?}",
+            field.commands
+        );
+
+        let end = centre - egui::vec2(40.0, 0.0);
+        field.frame(vec![button(end, false)]);
+        assert_eq!(
+            field.commands.len(),
+            1,
+            "the release queues one line: {:?}",
+            field.commands
+        );
+        let line = &field.commands[0];
+        let size: f32 = line
+            .strip_prefix("nodes size ")
+            .unwrap_or_else(|| panic!("the field queues a `nodes size` line, not {line}"))
+            .parse()
+            .expect("the line carries a number");
+        assert!(
+            size < 10.0,
+            "the field committed the value it was seeded with: {line}"
+        );
+        assert!(
+            (size - 6.0).abs() < 0.6,
+            "the drag queued {line}, not ~6 cm"
+        );
+    }
+
+    #[test]
     fn the_geometry_pane_draws_its_four_frames_and_the_other_tabs_do_not() {
         let t = Language::default().translations();
         let captions = pane_captions(SidebarTab::Geometry, GeometryFrames::default());
+        // The tab's own title comes first, then the frames, in the order they stack -
+        // and nothing else: the frame controls are glyphs, not prose.
+        assert_eq!(captions[0], t.sidebar_tab(SidebarTab::Geometry));
+        let mut captions = captions.iter();
         for frame in GeometryFrame::ALL {
+            let title = t.geometry_frame(frame);
             assert!(
-                captions.iter().any(|text| text == t.geometry_frame(frame)),
-                "{frame:?} has no caption in {captions:?}"
+                captions.any(|text| text == title),
+                "{frame:?} is missing or out of order"
             );
         }
-        // The tab's own title plus the four frames, and nothing else: no frame
-        // carries prose (`.clinerules/20-bevy.md`).
-        assert_eq!(captions.len(), 5, "{captions:?}");
 
         // Every other tab keeps its title alone.
         for tab in SidebarTab::ALL
@@ -917,6 +1336,101 @@ mod tests {
                 pane_captions(tab, GeometryFrames::default()),
                 [t.sidebar_tab(tab).to_owned()],
                 "{tab:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_nodes_frame_controls_queue_commands_the_user_could_type() {
+        assert_eq!(
+            NodeFrameIcon::ALL,
+            [NodeFrameIcon::Tool, NodeFrameIcon::Table]
+        );
+        // A control, not an implementation: it sends the line the user can type, and
+        // that line is the one the command reference documents.
+        assert_eq!(NodeFrameIcon::Tool.command(), "model node tool toggle");
+        assert_eq!(NodeFrameIcon::Table.command(), "nodetable toggle");
+
+        // Each shows one mode, and only its own.
+        let off = NodeFrameModes::default();
+        assert!(!NodeFrameIcon::Tool.is_on(off));
+        assert!(!NodeFrameIcon::Table.is_on(off));
+        let tool = NodeFrameModes {
+            tool: true,
+            table: false,
+        };
+        assert!(NodeFrameIcon::Tool.is_on(tool));
+        assert!(!NodeFrameIcon::Table.is_on(tool));
+        let table = NodeFrameModes {
+            tool: false,
+            table: true,
+        };
+        assert!(NodeFrameIcon::Table.is_on(table));
+        assert!(!NodeFrameIcon::Tool.is_on(table));
+    }
+
+    #[test]
+    fn every_frame_control_is_named_in_every_language() {
+        for icon in NodeFrameIcon::ALL {
+            for language in Language::ALL {
+                let label = icon.label(language.translations());
+                assert!(!label.is_empty(), "{icon:?} has no name in {language:?}");
+            }
+        }
+        // The names are translated chrome, and the two controls are told apart.
+        let t = Language::default().translations();
+        assert_ne!(t.nodes_frame_tool, t.nodes_frame_table);
+    }
+
+    /// The points a frame glyph paints, in a headless paint pass.
+    fn frame_glyph(icon: NodeFrameIcon) -> (egui::Rect, Vec<egui::Pos2>) {
+        let ctx = egui::Context::default();
+        let box_ = egui::Rect::from_min_size(egui::pos2(4.0, 6.0), egui::Vec2::splat(20.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_frame_icon(ui.painter(), icon, box_, egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+
+        let mut points = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Circle(circle) => {
+                    let radius = egui::vec2(circle.radius, circle.radius);
+                    points.push(circle.center - radius);
+                    points.push(circle.center + radius);
+                }
+                egui::Shape::LineSegment { points: ends, .. } => points.extend_from_slice(ends),
+                egui::Shape::Rect(rect) => {
+                    // A rectangle is bounded by its four corners.
+                    let (min, max) = (rect.rect.min, rect.rect.max);
+                    points.extend_from_slice(&[
+                        min,
+                        max,
+                        egui::pos2(min.x, max.y),
+                        egui::pos2(max.x, min.y),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+        (box_, points)
+    }
+
+    #[test]
+    fn every_frame_glyph_stays_inside_its_box() {
+        for icon in NodeFrameIcon::ALL {
+            let (box_, points) = frame_glyph(icon);
+            assert!(!points.is_empty(), "{icon:?} painted nothing");
+            let painted = egui::Rect::from_points(&points);
+            assert!(
+                box_.contains_rect(painted),
+                "{icon:?} paints outside its box: {painted:?} vs {box_:?}"
+            );
+            // ... and it is a glyph, not a dot: it fills most of the box it is given,
+            // which is what makes it readable at 22 points.
+            assert!(
+                painted.width() > box_.width() * 0.6,
+                "{icon:?} only paints {painted:?}"
             );
         }
     }

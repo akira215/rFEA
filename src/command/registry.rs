@@ -8,14 +8,30 @@ use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, SidebarLayout, SnapSettings, UnitSettings,
+    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SnapSettings,
+    UnitSettings,
 };
 use crate::i18n::Language;
+use crate::model::Model;
 use crate::viewport::ViewProjection;
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
     fn(&CommandContext<'_>, &[String]) -> Result<CommandOutcome, CommandError>;
+
+/// What a command acts on.
+///
+/// The history records the model and never the view (`projectbrief.md`), so a verb
+/// has to say which side it is on: only a [`Self::Model`] verb may return an
+/// `Effect::Model`, and `run_line` refuses one from a [`Self::View`] verb instead of
+/// letting an unrecorded change slip into the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Changes what the user sees: camera, palette, panels, dialogs, settings files.
+    View,
+    /// Changes the model - creating, moving, editing or deleting geometry.
+    Model,
+}
 
 /// One command the console knows how to run.
 #[derive(Debug)]
@@ -26,6 +42,8 @@ pub(crate) struct CommandSpec {
     pub(crate) usage: &'static str,
     /// What the command does, printed by `help <command>`.
     pub(crate) summary: &'static str,
+    /// Whether the command changes the model (and is therefore on the undo history).
+    pub(crate) scope: Scope,
     /// The implementation.
     pub(crate) run: CommandFn,
 }
@@ -76,6 +94,10 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) console: ConsoleLayout,
     /// Where the tool bar currently sits, which tab it shows and how wide it is.
     pub(crate) sidebar: SidebarLayout,
+    /// Whether the node table is shown and how wide it is.
+    pub(crate) node_table: NodeTableLayout,
+    /// How large the node markers are drawn, in centimetres.
+    pub(crate) nodes: NodeDisplay,
     /// Menu and console font sizes currently applied.
     pub(crate) fonts: FontSettings,
     /// Interface language currently applied (commands themselves stay English).
@@ -90,10 +112,15 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) grid: GridSettings,
     /// Whether the editing tools snap to the ground grid.
     pub(crate) snap: SnapSettings,
+    /// Which modelling tool is armed in the 3D view.
+    pub(crate) tool: NodeTool,
     /// Display units of the project (length, angle, force).
     pub(crate) units: UnitSettings,
     /// Projection of the 3D view currently applied.
     pub(crate) projection: ViewProjection,
+    /// The model as it stands, read-only: a command validates against it and
+    /// describes its change as an `Effect::Model`.
+    pub(crate) model: &'a Model,
     /// Where the user settings files live.
     pub(crate) settings: SettingsPaths<'a>,
     /// Every registered command, so `help` can list them.
@@ -199,6 +226,25 @@ mod tests {
             .filter_map(|line| line.strip_prefix("### `"))
             .filter_map(|line| line.split('`').next())
             .collect()
+    }
+
+    #[test]
+    fn only_the_model_verb_is_declared_as_changing_the_model() {
+        let registry = CommandRegistry::default();
+        let model_scoped: Vec<&str> = registry
+            .specs()
+            .iter()
+            .filter(|spec| spec.scope == Scope::Model)
+            .map(|spec| spec.name)
+            .collect();
+        assert_eq!(model_scoped, ["model"]);
+
+        // The history verbs act on the history, never on the model: reverting a
+        // change must not record itself as a change.
+        for verb in ["undo", "redo"] {
+            let spec = registry.find(verb).expect("the verb is registered");
+            assert_eq!(spec.scope, Scope::View, "{verb}");
+        }
     }
 
     #[test]

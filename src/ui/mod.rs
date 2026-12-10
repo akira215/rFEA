@@ -10,9 +10,12 @@
 //! GUI action also exists as a command the user can type.
 
 use bevy::prelude::*;
+use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use crate::app::input::UiPointerCapture;
+use crate::app::settings::NodeTool;
+use crate::command::CommandRequest;
 
 mod app_bar;
 pub(crate) mod chrome;
@@ -21,6 +24,7 @@ mod fonts;
 pub(crate) mod gizmo;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
+pub(crate) mod node_table;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
@@ -32,6 +36,7 @@ use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
+use node_table::{NodeTablePanel, node_table_panel};
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::status_bar;
@@ -50,6 +55,7 @@ impl Plugin for UiPlugin {
             .init_resource::<UnitsDialog>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
+            .init_resource::<NodeTablePanel>()
             .init_resource::<ViewportGizmo>()
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
@@ -57,27 +63,35 @@ impl Plugin for UiPlugin {
             // menu opens the dialog or toggles the console without waiting for a
             // second frame. The status bar follows: it owns the bottom strip of the
             // window, which the tool bar and the console have to stay clear of. The
-            // tool bar is a docked panel too, so the console has to be laid out in
-            // the room the bar, the status bar and the tool bar leave. The console
-            // then draws itself in the space they left over. The dialogs come after
-            // the panels so they cover them, and the gizmo is drawn last on the
+            // tool bar is a docked panel too, so the node table hugs the left edge of
+            // the room it leaves, and the console is laid out in what the bar, the
+            // status bar, the tool bar and the table leave over. The dialogs come
+            // after the panels so they cover them, and the gizmo is drawn last on the
             // background layer: it is an overlay that must sit above the 3D view but
             // below any modal.
             .add_systems(
                 EguiPrimaryContextPass,
                 (
-                    apply_font_size,
-                    reset_pointer_capture,
-                    app_bar,
-                    status_bar,
-                    sidebar_panel,
-                    console_panel,
-                    ui_settings_dialog,
-                    units_dialog,
-                    help_dialog,
-                    settings_file_dialog,
-                    capture_modal_pointer,
-                    orientation_gizmo,
+                    (
+                        apply_font_size,
+                        reset_pointer_capture,
+                        escape_tool,
+                        app_bar,
+                        status_bar,
+                        sidebar_panel,
+                        node_table_panel,
+                        console_panel,
+                    )
+                        .chain(),
+                    (
+                        ui_settings_dialog,
+                        units_dialog,
+                        help_dialog,
+                        settings_file_dialog,
+                        capture_modal_pointer,
+                        orientation_gizmo,
+                    )
+                        .chain(),
                 )
                     .chain(),
             );
@@ -87,6 +101,58 @@ impl Plugin for UiPlugin {
 /// Drops the pointer capture the panels published last frame.
 fn reset_pointer_capture(mut capture: ResMut<UiPointerCapture>) {
     capture.reset();
+}
+
+/// The command that puts the node tool down - what `Esc` queues.
+///
+/// Each editing tool has one of these, so putting a tool down is always an action the
+/// user can type as well (`.clinerules/20-bevy.md`, *Editing tools*).
+const NODE_TOOL_ESCAPE: &str = "model node tool off";
+
+/// Puts the armed editing tool down when the user presses `Esc`.
+///
+/// **Every editing tool is escapable**, and escaping is a command: the shortcut queues
+/// the tool's own `… off` line, so the console records it like any other action and
+/// nothing writes the tool state behind the command bus. The shortcut is inert while the
+/// UI owns the keyboard - a dialog, a popup or a focused text field - where `Esc`
+/// already means "close" or "release"; that is what stops it from disarming a tool on
+/// the way out of a dialog.
+#[allow(clippy::too_many_arguments)]
+fn escape_tool(
+    keys: Res<ButtonInput<KeyCode>>,
+    egui_wants: Res<EguiWantsInput>,
+    settings: Res<UiSettingsDialog>,
+    units: Res<UnitsDialog>,
+    picker: Res<SettingsFileDialog>,
+    help: Res<HelpDialog>,
+    tool: Res<NodeTool>,
+    mut requests: MessageWriter<CommandRequest>,
+) {
+    if !keys.just_pressed(KeyCode::Escape) {
+        return;
+    }
+    let dialog_open = settings.is_open() || units.is_open() || picker.is_open() || help.is_open();
+    if ui_owns_keyboard(&egui_wants, dialog_open) {
+        return;
+    }
+
+    for line in escape_commands(*tool) {
+        requests.write(CommandRequest::new(line));
+    }
+}
+
+/// Whether the UI owns the keyboard, so `Esc` means "close" or "release" instead of
+/// "put the tool down".
+fn ui_owns_keyboard(egui_wants: &EguiWantsInput, dialog_open: bool) -> bool {
+    dialog_open || egui_wants.wants_any_keyboard_input()
+}
+
+/// The lines that disarm the editing tools currently armed, one per tool.
+///
+/// A new tool adds its own `… off` form here (and its icon to the tool pane), so the
+/// shortcut keeps meaning "the current tool" for every tool.
+fn escape_commands(tool: NodeTool) -> impl Iterator<Item = &'static str> {
+    tool.armed.then_some(NODE_TOOL_ESCAPE).into_iter()
 }
 
 /// A modal owns the whole viewport: the camera must not orbit, pan or zoom behind
@@ -108,6 +174,8 @@ fn capture_modal_pointer(
 
 #[cfg(test)]
 mod tests {
+    use bevy::ecs::message::Messages;
+
     use super::*;
 
     #[test]
@@ -128,5 +196,87 @@ mod tests {
         app.world_mut().resource_mut::<HelpDialog>().open();
         app.update();
         assert!(app.world().resource::<UiPointerCapture>().over_ui());
+    }
+
+    /// An app with the escape shortcut and the resources it reads.
+    fn escape_app(tool: NodeTool) -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<EguiWantsInput>()
+            .init_resource::<UiSettingsDialog>()
+            .init_resource::<UnitsDialog>()
+            .init_resource::<SettingsFileDialog>()
+            .init_resource::<HelpDialog>()
+            .insert_resource(tool)
+            .add_message::<CommandRequest>()
+            .add_systems(Update, escape_tool);
+        app.update();
+        app
+    }
+
+    /// The command lines `app` queued since the last call.
+    fn queued(app: &mut App) -> Vec<String> {
+        app.world_mut()
+            .resource_mut::<Messages<CommandRequest>>()
+            .drain()
+            .map(|request| request.line)
+            .collect()
+    }
+
+    /// Presses `Esc` and runs one frame.
+    fn press_escape(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+    }
+
+    #[test]
+    fn escape_puts_the_armed_tool_down_through_its_own_command() {
+        let mut app = escape_app(NodeTool { armed: true });
+        // Nothing is queued until the key is pressed.
+        assert!(queued(&mut app).is_empty());
+
+        press_escape(&mut app);
+        assert_eq!(queued(&mut app), [NODE_TOOL_ESCAPE]);
+        // The shortcut is not a hidden path: the line is the tool's own `off` form.
+        assert_eq!(NODE_TOOL_ESCAPE, "model node tool off");
+    }
+
+    #[test]
+    fn escape_does_nothing_while_no_tool_is_armed() {
+        let mut app = escape_app(NodeTool::default());
+        press_escape(&mut app);
+        assert!(queued(&mut app).is_empty());
+    }
+
+    #[test]
+    fn escape_is_inert_while_a_dialog_owns_the_keyboard() {
+        let mut app = escape_app(NodeTool { armed: true });
+        app.world_mut().resource_mut::<HelpDialog>().open();
+
+        // `Esc` closes the dialog; it must not put the tool down on the way out.
+        press_escape(&mut app);
+        assert!(queued(&mut app).is_empty());
+    }
+
+    #[test]
+    fn the_ui_owns_the_keyboard_while_a_dialog_is_open_or_egui_wants_it() {
+        let egui = EguiWantsInput::default();
+        assert!(!ui_owns_keyboard(&egui, false));
+        assert!(ui_owns_keyboard(&egui, true));
+    }
+
+    #[test]
+    fn every_armed_tool_has_one_escape_line() {
+        assert_eq!(
+            escape_commands(NodeTool { armed: true }).collect::<Vec<_>>(),
+            [NODE_TOOL_ESCAPE]
+        );
+        assert_eq!(
+            escape_commands(NodeTool { armed: false }).count(),
+            0,
+            "a tool that is not armed has nothing to escape"
+        );
     }
 }

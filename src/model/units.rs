@@ -1,0 +1,134 @@
+//! Lengths where the model meets the user.
+//!
+//! The model stores SI metres (`f64`); the project's [`LengthUnit`] only decides how
+//! a length is typed on the command line, printed in the console and shown in the
+//! tool bar. Both boundaries go through this module, so the command that creates a
+//! node from the 3D view and the one typed into the prompt cannot disagree about
+//! what `100` means in a project measured in millimetres.
+//!
+//! Nothing here is state: a unit is passed in, a number comes out.
+
+use crate::app::settings::LengthUnit;
+
+/// How many metres one `unit` is.
+///
+/// The factors are exact powers of ten, so a value converted to metres and back is
+/// the value the user typed.
+const fn metres_per(unit: LengthUnit) -> f64 {
+    match unit {
+        LengthUnit::Meter => 1.0,
+        LengthUnit::Centimeter => 0.01,
+        LengthUnit::Millimeter => 0.001,
+    }
+}
+
+/// The length `value`, given in `unit`, in metres.
+pub(crate) fn to_metres(unit: LengthUnit, value: f64) -> f64 {
+    value * metres_per(unit)
+}
+
+/// The length `metres`, expressed in `unit`.
+pub(crate) fn from_metres(unit: LengthUnit, metres: f64) -> f64 {
+    metres / metres_per(unit)
+}
+
+/// Parses a length typed in `unit` and returns it in metres.
+///
+/// Returns `None` for anything that is not a finite number, so the command that
+/// asked can report `invalid value` instead of storing a `NaN` coordinate.
+pub(crate) fn parse_length(unit: LengthUnit, text: &str) -> Option<f64> {
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then(|| to_metres(unit, value))
+}
+
+/// Formats the length `metres` for a user of `unit`.
+pub(crate) fn format_length(unit: LengthUnit, metres: f64) -> String {
+    format_number(from_metres(unit, metres))
+}
+
+/// Formats `value` the way coordinates read: at most six decimals, no trailing
+/// zeros, and never `-0`.
+pub(crate) fn format_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    let mut text = format!("{value:.6}");
+    if text.contains('.') {
+        text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+    }
+    if text.is_empty() || text == "-0" {
+        "0".to_owned()
+    } else {
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_unit_converts_to_metres_and_back() {
+        for (unit, metres) in [
+            (LengthUnit::Meter, 2.5),
+            (LengthUnit::Centimeter, 0.025),
+            (LengthUnit::Millimeter, 0.0025),
+        ] {
+            let typed = from_metres(unit, metres);
+            assert!((to_metres(unit, typed) - metres).abs() < 1e-12, "{unit:?}");
+        }
+        // The symbol the user picks is the factor the model applies.
+        assert_eq!(to_metres(LengthUnit::Meter, 1.5), 1.5);
+        assert_eq!(to_metres(LengthUnit::Centimeter, 100.0), 1.0);
+        assert_eq!(to_metres(LengthUnit::Millimeter, 250.0), 0.25);
+    }
+
+    #[test]
+    fn a_length_is_typed_in_the_project_unit() {
+        assert_eq!(parse_length(LengthUnit::Centimeter, "100"), Some(1.0));
+        assert_eq!(parse_length(LengthUnit::Meter, "-2.5"), Some(-2.5));
+        assert_eq!(parse_length(LengthUnit::Meter, " 3 "), Some(3.0));
+    }
+
+    #[test]
+    fn a_length_that_is_not_a_number_is_rejected() {
+        for text in ["", " ", "abc", "1m", "NaN", "inf", "1,5"] {
+            assert_eq!(parse_length(LengthUnit::Meter, text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_length_reads_in_the_project_unit() {
+        assert_eq!(format_length(LengthUnit::Meter, 1.0), "1");
+        assert_eq!(format_length(LengthUnit::Centimeter, 1.0), "100");
+        assert_eq!(format_length(LengthUnit::Millimeter, 1.0), "1000");
+        assert_eq!(format_length(LengthUnit::Meter, -0.5), "-0.5");
+    }
+
+    #[test]
+    fn numbers_lose_their_trailing_zeros() {
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(format_number(-0.0), "0");
+        assert_eq!(format_number(1.0), "1");
+        assert_eq!(format_number(1.50), "1.5");
+        assert_eq!(format_number(1.234_567_8), "1.234568");
+        assert_eq!(format_number(-2.25), "-2.25");
+        // A value the formatter cannot show stays readable instead of printing `NaN`.
+        assert_eq!(format_number(f64::NAN), "0");
+        assert_eq!(format_number(f64::INFINITY), "0");
+    }
+
+    #[test]
+    fn formatting_is_the_inverse_of_parsing() {
+        for unit in LengthUnit::ALL {
+            for metres in [0.0, 1.0, -3.25, 0.125] {
+                let text = format_length(unit, metres);
+                let parsed = parse_length(unit, &text).expect("the formatter wrote a number");
+                assert!(
+                    (parsed - metres).abs() < 1e-9,
+                    "{unit:?} {metres} -> {text}"
+                );
+            }
+        }
+    }
+}

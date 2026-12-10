@@ -9,6 +9,7 @@
 //! itself, which lives in the [`icon`] submodule.
 
 use std::num::NonZero;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bevy::asset::AssetPlugin;
@@ -18,6 +19,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
+use crate::model::ModelPlugin;
 use crate::ui::UiPlugin;
 use crate::viewport::ViewportPlugin;
 
@@ -29,12 +31,34 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
-use settings::{GridSettings, SnapSettings, UnitSettings};
+use settings::{GridSettings, NodeTool, SnapSettings, UnitSettings};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
 /// `assets/` folder; packaged builds ship `res/` next to the executable.
 const ASSET_ROOT: &str = "res";
+
+/// `res/`, as an absolute path the asset server can always find.
+///
+/// Bevy resolves a *relative* `AssetPlugin::file_path` against `CARGO_MANIFEST_DIR`
+/// when that variable is set (which `cargo run` does) and against the **executable's
+/// folder** otherwise - so a binary launched on its own looked for
+/// `target/<profile>/res` and lost its shaders. The folder is resolved here instead:
+/// a packaged build keeps `res/` next to the executable, and a development build
+/// falls back to the workspace copy it was built from.
+fn asset_root() -> PathBuf {
+    let packaged = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(ASSET_ROOT)))
+        .filter(|dir| dir.is_dir());
+    if let Some(packaged) = packaged {
+        return packaged;
+    }
+    if cfg!(debug_assertions) {
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join(ASSET_ROOT);
+    }
+    PathBuf::from(ASSET_ROOT)
+}
 
 /// Window `name`, reused as the Wayland app id, the X11 `WM_CLASS` and the
 /// Windows window class so the desktop shell can match the window to
@@ -61,6 +85,11 @@ impl Plugin for AppShellPlugin {
         let console = store.settings().console();
         // The tool bar's side, tab and width are user settings, like the console's.
         let sidebar = store.settings().sidebar();
+        // ... and so is the node table: whether it is open and how wide it is.
+        let node_table = store.settings().node_table();
+        // How large the node markers are drawn; a display preference, so it is per user
+        // like the panel layouts rather than part of the model.
+        let nodes = store.settings().nodes();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
@@ -89,6 +118,12 @@ impl Plugin for AppShellPlugin {
             .insert_resource(console)
             // The tool bar reopens on the edge and tab the user left it on.
             .insert_resource(sidebar)
+            // Whether the node table is open and how wide it is; view state, so it is
+            // restored from the settings file like the two panel layouts above.
+            .insert_resource(node_table)
+            // How large the node markers are drawn (a display preference, in
+            // centimetres), restored with the panels above.
+            .insert_resource(nodes)
             // The UI text size the egui layer derives its styles from.
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.
@@ -110,6 +145,9 @@ impl Plugin for AppShellPlugin {
             // they start switched off and `io/` will save them with the project; the
             // status bar's first icon shows the grid mode.
             .insert_resource(SnapSettings::default())
+            // Which modelling tool is armed in the 3D view. Project state too: the
+            // node tool starts disarmed.
+            .insert_resource(NodeTool::default())
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
@@ -124,9 +162,11 @@ impl Plugin for AppShellPlugin {
             .add_systems(Update, keep_awake_while_the_pointer_is_down)
             .add_plugins(
                 DefaultPlugins
-                    // Single `res/` tree for every runtime resource.
+                    // Single `res/` tree for every runtime resource, resolved to the
+                    // folder that exists - beside a packaged executable, or the
+                    // workspace copy for a development build (see `asset_root`).
                     .set(AssetPlugin {
-                        file_path: ASSET_ROOT.to_string(),
+                        file_path: asset_root().to_string_lossy().into_owned(),
                         ..default()
                     })
                     .set(WindowPlugin {
@@ -148,6 +188,7 @@ impl Plugin for AppShellPlugin {
                     }),
             )
             .add_plugins((
+                ModelPlugin,
                 ViewportPlugin,
                 UiPlugin,
                 CommandPlugin,
@@ -200,6 +241,32 @@ fn update_mode_for_pointer(gesture: bool) -> UpdateMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_asset_root_is_a_folder_that_really_holds_the_resources() {
+        // The test binary lives under `target/…`, where there is no `res/`, so this
+        // exercises the development fallback - the one a directly launched binary needs
+        // (`cargo run` hides the problem by setting `CARGO_MANIFEST_DIR`).
+        let root = asset_root();
+        assert!(
+            root.is_dir(),
+            "the asset root {} does not exist",
+            root.display()
+        );
+        for asset in [
+            "shaders/viewport_grid.wgsl",
+            "shaders/viewport_background.wgsl",
+            "icons/app/rfea.ico",
+            "i18n/en.toml",
+        ] {
+            assert!(
+                root.join(asset).is_file(),
+                "{} is missing from the asset root {}",
+                asset,
+                root.display()
+            );
+        }
+    }
 
     #[test]
     fn the_loop_sleeps_between_gestures_and_runs_flat_out_during_one() {

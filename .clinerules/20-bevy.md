@@ -16,10 +16,39 @@
 - **Non-Blocking Event Loop:** Keep the main thread strictly focused on window events, input polling, and GPU command submission. Offload heavy compute, asset decoding, or network tasks to a thread pool (`rayon` or `std::thread`).
 - **Surface Resizing:** Always handle `WindowEvent::Resized` and `SurfaceError::Lost` / `Outdated` gracefully by reconfiguring the swapchain/surface and guarding against zero-width or zero-height dimensions (e.g., when minimized).
 - **GUI Integration:** If using an immediate-mode UI overlay (`egui`), keep UI state decoupled from simulation state and avoid heavy layout calculations when panels are collapsed.
+- **Docked panels: the edge follows the pointer, and a drag onto the window edge puts the panel down.**
+  A resize writes its width back to the panel's layout only while the pointer is down, and the width
+  the panel keeps after the release is the one the drag left. Two mechanics make that work and are
+  easy to get wrong: **never put an inner margin on the *panel* frame** (`Frame::show` then reports
+  the content rect, ~16 points short, and every reuse of the stored width shrinks the panel) and **keep
+  the body's reported width bounded** - content wider than the panel pins that rect, so the edge stops
+  moving and the panel springs back on release. Two ways to bound it: the body in a `ScrollArea` (a
+  `both`/`horizontal` area's content ui is *infinitely* wide, so hand it the width it really has instead
+  of letting it read `available_width`), or an `egui_extras` `TableBuilder` whose columns are **all**
+  `clip(true)` - a `remainder` column otherwise remembers the widest cell it ever held and the sheet
+  can never shrink again. A drag that reaches the window edge queues the panel's own `… hide` line
+  (`nodetable hide`), so the panel never lingers as a sliver, the console records the gesture and its
+  toggle icon goes dark.
+
+## Editing Tools (STRICT)
+- **Every editing tool is escapable.** `Esc` puts the tool in the user's hand down - it queues the
+  tool's own `… off` command (`model node tool off` today), never a direct write of the armed flag, so
+  the console records the escape like any other action. `escape_tool` in `src/ui/mod.rs` owns the
+  keyboard shortcut and the list of armed tools; a new tool adds one `… off` line there, an `… on|off|toggle`
+  form to its verb and an icon to the `Nodes` frame, and nothing else.
+- **The shortcut is inert while the UI owns the keyboard**: a dialog, a popup or a focused text field
+  (`EguiWantsInput::wants_any_keyboard_input()`), where `Esc` already means "close" or "release" - the
+  console prompt's own `Esc` must keep releasing focus without disarming the tool.
+- **A tool never changes the model on its own**: it turns input into the command line the user could
+  have typed (`model node add …`), so a click and a typed coordinate are one action and one undo entry.
+- **The status bar names the tool in hand** on its left edge (`Ready` while none is armed,
+  `Creating Node` while the node tool is) - `active_tool_text` in `src/ui/status_bar.rs`, which a new
+  tool extends with its own line. It is a read-out of the state the command bus produced, never a
+  separate flag, so the strip cannot disagree with the tool.
 
 ## Build & Compile Speed Optimization
 - **Fast Debug Iteration:** Ensure `Cargo.toml` uses `opt-level = 1` for the dev profile and `opt-level = 3` for dependencies (`[profile.dev.package."*"]`), so real-time frame rates remain playable during debug builds.
-- **Asset Paths:** Resolve asset paths relative to the executable or a configurable workspace root, never via hardcoded absolute paths.
+- **Asset Paths:** Resolve asset paths relative to the executable or a configurable workspace root, never via hardcoded absolute paths. In practice: `asset_root()` in `src/app/mod.rs` hands `AssetPlugin::file_path` an **absolute** folder - `res/` beside the executable when that exists (a packaged build), otherwise the workspace `res/` for a development build. A *relative* path is what broke: Bevy resolves it against `CARGO_MANIFEST_DIR` when that is set (only `cargo run` sets it) and against the executable's folder otherwise, so a directly launched dev binary lost its shaders.
 
 
 # Bevy 0.20 & bevy_egui 0.43 (egui 0.36) Architecture Rules
@@ -47,6 +76,12 @@
   frame two to three vsyncs deep, which is what makes a dialog being dragged trail the cursor (~33-50 ms).
 - **Explicit Redraws (`RequestRedraw`):** Whenever a system mutates camera transforms, materials, scene geometry, or UI state that affects visuals, emit `redraw_writer.write(RequestRedraw)`. Never trigger continuous redraws while idle.
 - **Fast Dev Compilation:** Dynamic linking is the *default* feature `dev-dynamic-linking` (-> `bevy/dynamic_linking`), so plain `cargo run` / `cargo check --all-targets` / `cargo test` / `cargo clippy` already use it. **Never** pass `--features bevy/dynamic_linking` by hand and never mix flagged and unflagged commands: each switch recompiles `bevy`, `bevy_internal`, `bevy_diagnostic` and relinks the 83 MB `bevy_dylib.dll` (~850 MB PDB). Release builds use `cargo build --release --no-default-features` (guarded by a `compile_error!` in `src/main.rs`).
+- **The dev binary carries its own DLLs:** a `dylib` crate shares the toolchain's dynamic `std`,
+  so `rFEA.exe` imports `std-<hash>.dll`, which ships in the toolchain and never in `target/`.
+  `build.rs` copies it next to the executable (`copy_runtime_dlls`), so a `target/<profile>/rFEA.exe`
+  started from Explorer, a shortcut or a task bar works like `cargo run` does - `cargo run` only works
+  because cargo puts the toolchain on the child's `PATH`. The copy follows a toolchain change by
+  itself (the name carries the `std` hash).
 
 ## UI Copy (STRICT)
 - **No explanatory text in GUI controls.** A control shows its own name, value and unit - nothing
@@ -95,6 +130,10 @@ chrome. **No widget may hard-code a chrome surface colour** - read them from `Gu
   hover/drag highlight with this colour. Implement it by setting
   `widgets.hovered.fg_stroke` / `widgets.active.fg_stroke` on the panel's **root `Ui`** style: that is the
   stroke `egui::Panel` paints a resizable edge with. Never give one edge a colour of its own.
+  That stroke is also the text colour of a hovered/active control - and exactly what
+  `RichText::strong()` resolves to - so **no label inside such a panel may use `.strong()`**: a header
+  or a title takes the `override_text_color` of the surface it sits on, like every other label
+  (`header_row` in `src/ui/node_table.rs`, which used to paint its `#  x  y  z` in the edge colour).
 - The viewport background (`colors set background solid|gradient …`) and the console palette
   (`colors set console …`) are **separate concepts** and are not part of these surfaces.
 - The five surfaces are edited in `UI Settings ▸ Colors ▸ Global application` and saved with the other

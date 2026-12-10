@@ -15,8 +15,11 @@ src/bin/gen_app_icons.rs   dev tool: res/icons/app/png/*.png -> rfea.ico / rfea.
 src/app/mod.rs             AppShellPlugin: window (present mode + frame latency), WinitSettings +
                            keep_awake_while_the_pointer_is_down, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
-                           NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers);
-                           UnitSettings = project display units (session-only, not persisted)
+                           NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
+                           NodeTableLayout = the docked node table; NodeDisplay = how large the node
+                           markers are drawn (cm, 0…10); UnitSettings = project display
+                           units and SnapSettings/NodeTool = snapping mode and armed tool (the last
+                           three session-only, not persisted)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
@@ -25,20 +28,36 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            dispatch_commands (the only writer), canonical-line helpers, COMMAND_REFERENCE
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
-src/command/registry.rs    CommandRegistry, CommandSpec, CommandContext, docs/commands.md sync test
-src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
+src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
+                           docs/commands.md sync test
+src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
+                           command printed + the ModelEdit that made it)
+src/model/mod.rs           Model resource (nodes by id + the next id), apply/invert of a ModelEdit,
+                           ModelError, ModelPlugin
+src/model/node.rs          NodeId (attributed by the model, never reused), Node (id, SI position,
+                           colour) + the default node colour
+src/model/edit.rs          ModelEdit (Add/Remove/Update) and its exact inverse
+src/model/units.rs         length boundary: metres <-> project unit, parsing, zero-trimmed formatting
+src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer,
+                           escape_tool (Esc puts the armed editing tool down through its own command)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
-src/ui/status_bar.rs       bottom status strip (status_height = bar_height): icon-only controls on the
-                           right edge, StatusIcon::GridSnap queues `snap grid toggle`
+src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
+                           edge (`Ready` / `Creating Node`, active_tool_text) and icon-only controls on
+                           the right edge - StatusIcon::GridSnap queues `snap grid toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
+                           (sticky header, stripes) over the model's nodes - id, coordinates, colour,
+                           delete, add - over per-row NodeDraft copies; one command per committed
+                           gesture, never per frame
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
-                           pane, widget-owned), clear_of (the band the console and the gizmo stay
-                           clear of)
+                           pane, widget-owned), NodeFrameIcon (the nodes/table icons of the `Nodes`
+                           frame) + its marker-size field, clear_of (the band the console, the table and
+                           the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
@@ -51,17 +70,22 @@ src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
 src/ui/gizmo.rs            orientation gizmo overlay + context-menu style
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
-src/viewport/mod.rs        ViewportPlugin: Z-up scene, plugin chain, camera system order
+src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), plugin chain, camera
+                           system order
 src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
+src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (one unlit sphere per
+                           node, rebuilt on change, materials cached per colour)
+src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
+                           preview, and the `model node add` line a click queues
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
-Planned, no files yet: `model/` domain (nodes, members, materials, sections, loads, supports),
-`solver/` assembly + solve + post-processing, `plugin/` script/module host, `io/` project
-(de)serialization and import/export, and `src/command/history.rs` - the undo/redo stacks, which land
-with the first `model …` command because nothing can change the model before that.
+Planned, no files yet: members, materials, sections, supports and loads (the rest of `model/`),
+`solver/` assembly + solve + post-processing, `plugin/` script/module host, and `io/` project
+(de)serialization and import/export - the nodes, and the model itself, are session-only until `io/`
+lands.
 
 `docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
 embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
@@ -74,7 +98,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Command bus is the spine**: every user action is a command line. Widgets and the console
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
-  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Snap`, `Units`,
+  (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Snap`, `Tool`, `Units`,
+  `Model { edit, label }`, `Undo`, `Redo`,
   `Projection`,
   `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
   `FocusConsole`,
@@ -115,13 +140,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   language, menu look), the console and tool sidedock layout, the dialogs and their pickers, the
   settings files, `quit` - and `undo` / `redo` themselves. Reverting those would fight the user's own
   hands (dragging the console edge is not a change to the document) and a dragged slider would need
-  one entry per frame. Both verbs exist already (`undo`, `redo`, bound to `Edit ▸ Undo|Redo` in
-  `src/ui/app_bar.rs`) and answer `nothing to undo - no action has changed the model yet`, because no
-  command writes the model yet. With the first `model …` command, `src/command/history.rs` owns the
-  two stacks, `Effect::Undo` / `Effect::Redo` are applied by `dispatch_commands` (still the only
-  writer), a `CommandSpec` flag declares which verbs are model-scoped, a successful model command
-  pushes its entry and drops the redo side, and the console names the change it reverted - like every
-  other effect, so the log stays the truth.
+  one entry per frame. **Implemented** in `src/command/history.rs`: `History` owns the two stacks of
+  `HistoryEntry { label, edit }`, `CommandSpec::scope` (`View`/`Model`) declares which verbs may
+  change the model - `run_line` refuses an `Effect::Model` from a `View` verb - and
+  `dispatch_commands` applies `Effect::Model { edit, label }` through `Model::apply`, records the
+  same edit (dropping the redo side) and prints `undid <label>` / `redid <label>` for
+  `Effect::Undo` / `Effect::Redo`. The stacks are capped (200) and the entries carry the edit, so an
+  undo applies its exact inverse instead of reconstructing state. `undo` and `redo` are bound to
+  `Edit ▸ Undo|Redo` (`src/ui/app_bar.rs`) and stay `Scope::View`: a history verb never records
+  itself.
 - **UI pointer capture**: `Context::is_pointer_over_egui()` cannot see background-layer panels, so
   the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
   (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus
@@ -129,9 +156,44 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   straddles the panel edge). New panels must publish their rect the same way; the modals do it
   through `capture_modal_pointer` (`src/ui/mod.rs`), which captures while any dialog is open, so
   the camera also ignores the frame a dialog appears.
-- **Domain model is the single source of truth**: the model lives in one resource; the render scene is
-  *derived* from it. Never treat ECS transforms as authoritative geometry - rebuild the derived scene
-  on model-change events.
+- **Domain model is the single source of truth** (`src/model/`): the model lives in one resource
+  (`Model`); the render scene is *derived* from it (`src/viewport/nodes.rs`, `run_if(resource_changed
+  ::<Model>)`). Never treat ECS transforms as authoritative geometry - rebuild the derived scene on
+  model-change events. The rules that keep it honest:
+  - every change is a `ModelEdit` applied by `Model::apply` (the only mutation), and every variant
+    carries the whole record it touches, so `inverted()` is exact and the undo history never
+    reconstructs state;
+  - ids are attributed by the model (`next_id`), **start at 1 and are never reused**: an undone
+    addition leaves its number unused for good, and a replayed one keeps the id it was created with
+    (`next_id = max(next_id, id + 1)`), so a future member/support can never point at a recycled node;
+  - coordinates are SI **metres in `f64`** (`DVec3`, the solver's precision); the project unit is
+    applied only at the boundaries, which is what `src/model/units.rs` is for - the command line, the
+    node tool's queued line and the tool pane all convert through it, never by hand;
+  - the node marker is a **unit** unlit sphere scaled to `NodeDisplay` (`nodes size`, a 10 cm diameter
+    by default - the 5 cm radius the viewport started with), in the node's own colour, rebuilt wholesale
+    per change with the mesh and the per-colour materials cached, and `NotShadowCaster`; a size of `0`
+    scales the marker to nothing, which is how the user hides them. The derived
+    scene is cheap because a change is rare, never because it is amortized over frames;
+  - **a gesture is one command**: the node table keeps a `NodeDraft` per row and commits with
+    `model node move` / `model node color` when the drag or the typed edit ends, and the node tool
+    queues one `model node add` per click (press and release on the same spot), so one user action is
+    one log line and one undo entry. `NodeDraft::source` is the **model state the row was taken from**,
+    never "what the row now shows": the refresh follows the model only when the row is *clean* (it
+    equals the model) and the model has moved on, and when the row equals the model it adopts it as the
+    new source. A row that holds an edit of its own - the drag being typed, or a command still on its
+    way to the dispatcher - is left alone, which is what makes a typed value survive the next frame and
+    how an undo or a second command still reaches the row. A committed gesture that changed nothing is
+    dropped: picking a cell or moving the focus is not a command.
+  - the **node tool** (`src/viewport/node_tool.rs`) owns no behaviour: it turns the pointer into a
+    point of the `z = 0` plane with `Camera::viewport_to_world` + a ray/plane intersection (a grazing
+    view has no answer and places nothing), snaps it to `GridSettings::scale` when `SnapSettings::grid`
+    is on, shows the point with a translucent ghost, and queues the `model node add` line the user
+    could have typed. It ignores a captured pointer (`UiPointerCapture`) and a dragged pointer.
+  - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
+    tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
+    armed tool), never by writing the armed flag - so the log records the escape like any other action.
+    The shortcut is inert while the UI owns the keyboard (`EguiWantsInput::wants_any_keyboard_input()`
+    or an open dialog), where `Esc` means "close" or "release".
 - **World is Z-up**: `+X`/`+Y` span the ground plane, `+Z` points up - the structural-engineering
   convention the model will use. `OrbitCamera` measures `yaw` around `+Z` from `+X` and pans against
   `OrbitCamera::up()`, which falls back to the analytic pole limit `-flat(yaw)` so an exact top/bottom
@@ -216,9 +278,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
   described above (colours persisted, geometry project-level). `SnapSettings` (`grid`) owns the
   snapping mode of the editing tools: project state like `UnitSettings`, switched by `snap grid
-  on|off|toggle`, read by nobody yet (the tools that snap arrive with `model/`) and shown by the status
-  bar's first icon. The dialog keeps a `draft` (previewed
-  live) plus an `applied` snapshot it restores on cancel, per tab.
+  on|off|toggle`, read by the node tool and shown by the status bar's icon. `NodeTool` (`armed`)
+  is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
+  `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `NodeTableLayout`
+  (`visible`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
+  (`size`, the marker diameter in centimetres, `0 … 10`) is view state as well: the markers are drawn
+  from it, `nodes size` sets it and the field of the `Nodes` frame queues that line. The dialog keeps a
+  `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
   `Translations` struct of `&'static str` + one `static` per language + `all()`), which `src/i18n/mod.rs`
@@ -305,14 +371,17 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   application bar owns the top (`app_bar::bar_height`), the status bar the bottom
   (`status_bar::status_height`, which *is* `bar_height`, so both scale with `FontSettings::menu` and
   share the frame surface). Every other panel computes its strip as "below the app bar, above the status
-  bar" - the `console` and the `sidebar` both subtract `status_height`, and the console then applies
-  `sidebar::clear_of` - because each panel builds its own root `Ui` with its own `max_rect`, so egui
-  never shares the space they consume. A new docked panel must subtract both strips the same way.
-  The status bar's controls are pushed from the right edge (`Layout::right_to_left`) as icon-only
-  buttons painted with primitives: a control whose mode is on is filled with the dialog colour (the open
-  tab look), a hovered one takes it too, and its translated name is the hover text. A control only
-  queues a command (`StatusIcon::GridSnap` → `snap grid toggle`), and it publishes `UiPointerCapture`
-  like every other panel, so the camera ignores the pointer over it.
+  bar" - the `console`, the `sidebar` and the `node_table` all subtract `status_height` - because each
+  panel builds its own root `Ui` with its own `max_rect`, so egui never shares the space they consume;
+  the chain is therefore explicit: `sidebar` (a docked column) → `node_table` (the left band, drawn
+  after the bar so a left-docked bar keeps its column) → `console`, each applying `sidebar::clear_of` for
+  the bands drawn before it. A new docked panel must subtract both strips and clear the same bands.
+  The status bar's **left edge** is the read-out of the tool in hand (`active_tool_text`: `Ready` while
+  none is armed, `Creating Node` while the node tool is), and its icon-only controls are pushed from the
+  right edge (`Layout::right_to_left`) as buttons painted with primitives: a control whose mode is on is
+  filled with the dialog colour (the open tab look), a hovered one takes it too, and its translated name
+  is the hover text. A control only queues a command (`StatusIcon::GridSnap` → `snap grid toggle`), and
+  it publishes `UiPointerCapture` like every other panel, so the camera ignores the pointer over it.
 - **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
   column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
   console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does
@@ -348,7 +417,48 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`SidebarPanel::frames`, `.clinerules/40-command-first.md` → *allowed direct writes*): there is no
   command for it and it is not persisted, unlike the tab and the width. The frame helper only reports the
   click; the panel toggles its own flag and writes `RequestRedraw`. Bodies are empty until the `model/`
-  editors land, and an open body reserves a minimum height so an empty frame still reads as open.
+  editors land, and an open body reserves a minimum height so an empty frame still reads as open. The
+  `Nodes` body is the first one filled - two icon buttons, the node tool and the node table, each a
+  mode read-out like the status bar's (`NodeFrameIcon::command()` is what a click queues), plus the
+  marker-size field (a `DragValue` over `NodeDisplay`, `0 … 10` cm, kept in
+  `SidebarPanel::node_size` while the gesture runs, and queuing `nodes size <cm>` when it ends) - while
+  `Beams`, `Helpers` and `Settings` are still empty.
+- **The node table is a docked spreadsheet** (`src/ui/node_table.rs`, `NodeTableLayout`, `nodetable`): a
+  left-docked `Panel` on the dialog surface, its sheet an `egui_extras` **`TableBuilder`** in a
+  `chrome::intermediate` well - a centred, sticky header row (`#`, `x`, `y`, `z`, two unlabelled action
+  columns), striped rows, one row per node (the model's id, read-only, three `DragValue`s in the project
+  unit, a colour swatch and a `×` that deletes it) and, as the **sheet's last row**, the `+` row whose
+  `Add` button creates a node at the coordinates typed beside it. The id, colour and action columns are
+  fixed, the three coordinate columns are **resizable by their separators** (`range(COORDINATE_MIN ..
+  COORDINATE_MAX)`, `clip(true)`), and a sheet wider than the panel pans inside the well. It reads
+  `Model` and `UnitSettings` and queues `model node …` lines; the row drafts, the seed coordinates, the
+  requested width and the **picked cells** (`Vec<Cell { node, axis }>`, a widget-owned selection) are
+  `NodeTablePanel` state. **A picked cell fills**: a click picks one cell, `Ctrl`/`Shift` adds or drops
+  one, and a value entered in any picked cell writes the same value into every picked cell
+  (`fill_selection`), so one edit is one `model node move` per node it moved - the typed cell
+  included, since its model still holds the old value. A click *anywhere* in a cell starts its edit
+  (`request_focus` on the drag value when the cell itself was clicked, because a `DragValue` only covers
+  its own text), a click that changes nothing is not a command, and the row's draft is refreshed only
+  when it is clean and the model moved on - a row that treated its own edit as a change of the model
+  dropped every typed value one frame later. **A picked cell lights its own field**, never the cell
+  rectangle: the field hugs its number and the cell ui is dressed with the scheme's **highlighted**
+  surface as the rounded plate, ringed and lettered with the foregrounds derived from *that* surface
+  (`picked_cell_style`). The table's `set_selected` row flag is not used - `egui_extras` paints a flat
+  rectangle over the whole cell and forces its text to `selection.stroke.color`, which made a picked
+  value disappear. It is opened from the
+  `Nodes` frame of the tool sidedock (its second icon) or with `nodetable show`, its width is persisted
+  as `[node-table]` (view state, like the console), and the console and the orientation gizmo clear its
+  band with `sidebar::clear_of(SidebarSide::Left, …)`.
+  **Its edge follows the pointer** and the released width is the one it keeps; the drag reaches almost
+  to the window edge and **a drag that gets there queues `nodetable hide`** (`width_update` decides:
+  keep / resize / collapse), so the panel is put down through the command bus instead of lingering as
+  a sliver and the `Nodes` frame's icon goes dark with it. Four mechanics are load-bearing: the *panel*
+  frame carries no inner margin (the padding is an inner frame), so the rect `show` reports is the
+  panel's own and the mirrored width is right; a horizontal `ScrollArea` shields the sheet (with
+  `min_scrolled_width(0)`, or its 64 pt default would stop the panel before the collapse threshold);
+  no `Column` may remember a width it cannot shrink from (`clip(true)`); and nothing is a `Column::
+  remainder` (a column sharing "what is left" cannot be sized against the infinitely wide content ui of
+  that shield).
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.
@@ -412,9 +522,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 
 ## Resource layout (`res/`)
 
-- **One root only**: `AssetPlugin { file_path: "res" }` (`ASSET_ROOT` in `src/app/mod.rs`).
+- **One root only**: `AssetPlugin { file_path: asset_root() }` (`ASSET_ROOT` in `src/app/mod.rs`).
   Runtime paths are relative to it (`icons/gui/mesh.png`). Never introduce a second `assets/`
   folder; packaged builds ship `res/` next to the executable.
+  `asset_root()` returns an **absolute** folder - `res/` beside the executable when it exists,
+  otherwise (debug builds) the workspace `res/`. A *relative* `file_path` looks for `res/` beside the
+  executable when the process was not started by `cargo run`, which is why a directly launched dev
+  binary used to fail every shader load (`Path not found: target/<profile>/res/shaders/…`).
 - `res/icons/app/png/rfea_<size>.png` is the master PNG set; `rfea.ico` and `rfea.icns` are
   **generated** by `src/bin/gen_app_icons.rs` (`cargo run --bin gen_app_icons`) - never hand-edit.
 - Windows: `build.rs` (`winresource`) embeds `rfea.ico` + version info into the exe (Explorer,

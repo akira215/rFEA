@@ -72,7 +72,7 @@ use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
     ConsoleLayout, FontSettings, GizmoSettings, GridLook, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, SidebarLayout,
+    NavigationStyle, NodeDisplay, NodeTableLayout, SidebarLayout,
 };
 use crate::i18n::Language;
 
@@ -526,6 +526,10 @@ pub(crate) struct SettingsFile {
     console: ConsoleLayout,
     /// Where the tool bar is docked, which tab it shows and how wide it is.
     sidebar: SidebarLayout,
+    /// Whether the node table is shown and how wide it is.
+    node_table: NodeTableLayout,
+    /// How large the node markers are drawn, in centimetres.
+    nodes: NodeDisplay,
     /// Size of the UI text.
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
@@ -554,6 +558,8 @@ impl Default for SettingsFile {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
+            node_table: NodeTableLayout::default(),
+            nodes: NodeDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -583,6 +589,16 @@ impl SettingsFile {
     /// Where the tool bar is docked, which tab it shows and how wide it is.
     pub(crate) fn sidebar(&self) -> SidebarLayout {
         self.sidebar
+    }
+
+    /// Whether the node table is shown and how wide it is.
+    pub(crate) fn node_table(&self) -> NodeTableLayout {
+        self.node_table
+    }
+
+    /// How large the node markers are drawn, in centimetres.
+    pub(crate) fn nodes(&self) -> NodeDisplay {
+        self.nodes
     }
 
     /// Size of the UI text.
@@ -624,6 +640,7 @@ impl SettingsFile {
         self.gizmo = self.gizmo.clamped();
         self.menu = self.menu.clamped();
         self.sidebar = self.sidebar.clamped();
+        self.node_table = self.node_table.clamped();
         self
     }
 }
@@ -744,6 +761,15 @@ impl ConfigStore {
         }
     }
 
+    /// Replaces the node table layout, marking the file dirty when it differs.
+    pub(crate) fn set_node_table(&mut self, node_table: NodeTableLayout) {
+        let node_table = node_table.clamped();
+        if self.file.node_table != node_table {
+            self.file.node_table = node_table;
+            self.dirty = true;
+        }
+    }
+
     /// Replaces the UI font size, marking the file dirty when it differs.
     pub(crate) fn set_fonts(&mut self, fonts: FontSettings) {
         let fonts = fonts.clamped();
@@ -765,6 +791,16 @@ impl ConfigStore {
     pub(crate) fn set_navigation(&mut self, navigation: NavigationStyle) {
         if self.file.navigation != navigation {
             self.file.navigation = navigation;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the marker size the nodes are drawn with, marking the file dirty when
+    /// it differs.
+    pub(crate) fn set_nodes(&mut self, nodes: NodeDisplay) {
+        let nodes = nodes.clamped();
+        if self.file.nodes != nodes {
+            self.file.nodes = nodes;
             self.dirty = true;
         }
     }
@@ -1228,6 +1264,8 @@ fn capture_settings(
     colors: Res<GuiColors>,
     console: Res<ConsoleLayout>,
     sidebar: Res<SidebarLayout>,
+    node_table: Res<NodeTableLayout>,
+    nodes: Res<NodeDisplay>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
     navigation: Res<NavigationStyle>,
@@ -1247,6 +1285,12 @@ fn capture_settings(
     }
     if sidebar.is_changed() {
         store.set_sidebar(*sidebar);
+    }
+    if node_table.is_changed() {
+        store.set_node_table(*node_table);
+    }
+    if nodes.is_changed() {
+        store.set_nodes(*nodes);
     }
     if fonts.is_changed() {
         store.set_fonts(*fonts);
@@ -1468,6 +1512,14 @@ mod tests {
                 tab: SidebarTab::Loads,
                 width: 360.0,
             },
+            // The node table round-trips as a whole too: visibility and width.
+            node_table: NodeTableLayout {
+                visible: true,
+                width: 380.0,
+            },
+            // Not the default: the round-trip test compares the whole struct, so this is
+            // what proves the marker size is persisted.
+            nodes: NodeDisplay { size: 2.5 },
             fonts: FontSettings {
                 menu: 22.0,
                 console: 16.0,
@@ -1628,6 +1680,8 @@ mod tests {
             "console = 16.0",
             "language = \"french\"",
             "navigation = \"maya\"",
+            "[nodes]",
+            "size = 2.5",
             "[gizmo]",
             "corner = \"bottom-left\"",
             "size = 180.0",

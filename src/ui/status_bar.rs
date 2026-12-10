@@ -16,7 +16,7 @@ use bevy_egui::{EguiContexts, egui};
 use super::app_bar::bar_height;
 use super::chrome;
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{FontSettings, GuiColors, SnapSettings};
+use crate::app::settings::{FontSettings, GuiColors, NodeTool, SnapSettings};
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
 
@@ -93,13 +93,16 @@ impl StatusIcon {
     }
 }
 
-/// Draws the status bar with its icon-only controls on the right edge.
+/// Draws the status bar: the active tool on its left edge and its icon-only controls
+/// on the right.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn status_bar(
     mut contexts: EguiContexts,
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
     snap: Res<SnapSettings>,
+    tool: Res<NodeTool>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -110,7 +113,7 @@ pub(crate) fn status_bar(
     // Only the tooltip is translated; the command a click queues stays English.
     let t = language.translations();
 
-    let (clicked, bar) = draw_status_bar(&ctx, status_height(*fonts), *snap, t, *colors);
+    let (clicked, bar) = draw_status_bar(&ctx, status_height(*fonts), *snap, *tool, t, *colors);
     if let Some(icon) = clicked {
         requests.write(CommandRequest::new(icon.command()));
     }
@@ -123,16 +126,30 @@ pub(crate) fn status_bar(
     capture.capture(hovered);
 }
 
+/// The line the bar shows on its left edge: the tool in the user's hand, or `Ready`
+/// while none is armed.
+///
+/// Every editing tool contributes its own line here, so the strip always answers "what
+/// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*).
+fn active_tool_text(tool: NodeTool, t: &Translations) -> &'static str {
+    if tool.armed {
+        t.status_creating_node
+    } else {
+        t.status_ready
+    }
+}
+
 /// Draws the bar into `ctx` and returns the control that was clicked, with the
 /// rectangle of the strip it took.
 ///
 /// Split from the system so a headless test can draw it: the bar is the bottom strip
 /// of the viewport, filled with the chrome frame surface like the application bar at
-/// the top, and its controls are placed from the right edge.
+/// the top, its read-out on the left edge and its controls on the right.
 fn draw_status_bar(
     ctx: &egui::Context,
     height: f32,
     snap: SnapSettings,
+    tool: NodeTool,
     t: &Translations,
     colors: GuiColors,
 ) -> (Option<StatusIcon>, egui::Rect) {
@@ -158,9 +175,8 @@ fn draw_status_bar(
         .show(&mut root, |ui| {
             ui.visuals_mut().override_text_color =
                 Some(chrome::foregrounds(colors.background_frame).strong);
-            // The controls sit against the right edge: the state of the session reads
-            // from there, leaving the left of the bar to the messages a status bar
-            // normally carries.
+            // The controls sit against the right edge, so the state of the session reads
+            // from there; the read-out of the tool in hand runs from the left one.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = ICON_SPACING;
                 for icon in StatusIcon::ALL {
@@ -168,6 +184,12 @@ fn draw_status_bar(
                         clicked = Some(icon);
                     }
                 }
+                // In the room the controls left, laid out from the left edge.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // A read-out, not selectable text: dragging it must not take the
+                    // pointer from the camera.
+                    ui.add(egui::Label::new(active_tool_text(tool, t)).selectable(false));
+                });
             });
         });
 
@@ -249,6 +271,16 @@ mod tests {
         events: Vec<egui::Event>,
         snap: SnapSettings,
     ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
+        pass_with(ctx, events, snap, NodeTool::default())
+    }
+
+    /// One headless pass of the bar with a given tool in hand.
+    fn pass_with(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        snap: SnapSettings,
+        tool: NodeTool,
+    ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -260,7 +292,7 @@ mod tests {
         let mut hit = None;
         let mut strip = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(input, |ui| {
-            let (clicked, rect) = draw_status_bar(ui.ctx(), height, snap, t, colors);
+            let (clicked, rect) = draw_status_bar(ui.ctx(), height, snap, tool, t, colors);
             hit = clicked;
             strip = rect;
         });
@@ -272,6 +304,17 @@ mod tests {
             .map(|clipped| clipped.shape)
             .collect();
         (hit, strip, shapes)
+    }
+
+    /// The text the bar painted, with the position each line starts at.
+    fn captions(shapes: &[egui::Shape]) -> Vec<(String, egui::Pos2)> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// A primary-button event at `pos`.
@@ -431,8 +474,8 @@ mod tests {
     #[test]
     fn the_grid_snap_icon_queues_a_typeable_command() {
         assert_eq!(StatusIcon::ALL, [StatusIcon::GridSnap]);
-        // The icon is a control, not an implementation: it sends the line the user
-        // can type, and that line is the one the command reference documents.
+        // An icon is a control, not an implementation: it sends the line the user can
+        // type, and that line is the one the command reference documents.
         assert_eq!(StatusIcon::GridSnap.command(), "snap grid toggle");
         assert!(StatusIcon::GridSnap.command().starts_with("snap"));
     }
@@ -444,10 +487,12 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_snap_icon_is_named_in_every_language() {
-        for language in Language::ALL {
-            let label = StatusIcon::GridSnap.label(language.translations());
-            assert!(!label.is_empty(), "{language:?} has no name for the icon");
+    fn every_icon_is_named_in_every_language() {
+        for icon in StatusIcon::ALL {
+            for language in Language::ALL {
+                let label = icon.label(language.translations());
+                assert!(!label.is_empty(), "{icon:?} has no name in {language:?}");
+            }
         }
         // The name is translated chrome, not a copy of the English one.
         assert_ne!(
@@ -477,5 +522,74 @@ mod tests {
                 "{icon:?} only paints {painted:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_bar_names_the_tool_in_hand_on_its_left_edge() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        // No tool: the strip says it is ready.
+        let (_, _, shapes) = pass_with(
+            &ctx,
+            Vec::new(),
+            SnapSettings::default(),
+            NodeTool::default(),
+        );
+        let lines = captions(&shapes);
+        let (ready, ready_at) = lines
+            .iter()
+            .find(|(text, _)| text == t.status_ready)
+            .unwrap_or_else(|| panic!("no ready line in {lines:?}"));
+        assert_eq!(ready, t.status_ready);
+        // ... on the left edge of the strip, well clear of the icons on the right.
+        assert!(
+            ready_at.x < 120.0 && ready_at.x > SCREEN.min.x,
+            "the read-out is not on the left edge: {ready_at:?}"
+        );
+
+        // The node tool armed: the same place says what the next click will do.
+        let armed = NodeTool { armed: true };
+        let (_, _, shapes) = pass_with(&ctx, Vec::new(), SnapSettings::default(), armed);
+        let lines = captions(&shapes);
+        let (creating, creating_at) = lines
+            .iter()
+            .find(|(text, _)| text == t.status_creating_node)
+            .unwrap_or_else(|| panic!("no tool line in {lines:?}"));
+        assert_eq!(creating, t.status_creating_node);
+        assert!(
+            creating_at.x < 120.0 && creating_at.x > SCREEN.min.x,
+            "the tool line is not on the left edge: {creating_at:?}"
+        );
+        assert!(
+            !lines.iter().any(|(text, _)| text == t.status_ready),
+            "a tool in hand still says it is ready: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_read_out_is_translated_for_every_tool_state() {
+        for tool in [NodeTool::default(), NodeTool { armed: true }] {
+            for language in Language::ALL {
+                let text = active_tool_text(tool, language.translations());
+                assert!(!text.is_empty(), "{tool:?} has no line in {language:?}");
+            }
+        }
+        // The two states are told apart, in every language.
+        for language in Language::ALL {
+            let t = language.translations();
+            assert_ne!(
+                active_tool_text(NodeTool::default(), t),
+                active_tool_text(NodeTool { armed: true }, t),
+                "{language:?}"
+            );
+        }
+        // The English lines are the documented ones.
+        let t = Language::English.translations();
+        assert_eq!(active_tool_text(NodeTool::default(), t), "Ready");
+        assert_eq!(
+            active_tool_text(NodeTool { armed: true }, t),
+            "Creating Node"
+        );
     }
 }

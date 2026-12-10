@@ -1,0 +1,195 @@
+//! Undo/redo history: the model changes a user can take back.
+//!
+//! Only the model is recorded (`memory-bank/projectbrief.md`): the camera, the
+//! projection, the grid display, the chrome, the panels and the dialogs are view
+//! state, and reverting them would fight the user's own hands. One model change is
+//! one entry, and the entry carries the edit that produced it, so `undo` applies its
+//! exact inverse and `redo` replays it - no state is reconstructed by hand.
+//!
+//! The stacks belong to the command bus: `dispatch_commands` is the only writer, so a
+//! change can never reach the model without being recorded.
+
+use bevy::prelude::*;
+
+use crate::model::ModelEdit;
+
+/// How many changes the history keeps.
+///
+/// The oldest entry is dropped once the cap is reached, so a long editing session
+/// cannot grow the stacks without bound.
+const HISTORY_CAPACITY: usize = 200;
+
+/// What `undo` prints while nothing has been recorded yet.
+pub(crate) const NOTHING_TO_UNDO: &str = "nothing to undo - no action has changed the model yet";
+
+/// What `redo` prints while nothing has been undone.
+pub(crate) const NOTHING_TO_REDO: &str = "nothing to redo - no action has been undone yet";
+
+/// One recorded change.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HistoryEntry {
+    /// The line the command printed, which `undo` / `redo` echo as `undid …` /
+    /// `redid …`. Keeping the text makes the log read as a mirror of the action.
+    pub(crate) label: String,
+    /// The change itself; applying [`ModelEdit::inverted`] takes it back.
+    pub(crate) edit: ModelEdit,
+}
+
+impl HistoryEntry {
+    /// A change named by the line it printed.
+    pub(crate) fn new(label: impl Into<String>, edit: ModelEdit) -> Self {
+        Self {
+            label: label.into(),
+            edit,
+        }
+    }
+}
+
+/// The two stacks of the undo history.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct History {
+    /// Changes that produced the current model, newest last.
+    undo: Vec<HistoryEntry>,
+    /// Changes that were undone and can be re-applied, newest last.
+    redo: Vec<HistoryEntry>,
+}
+
+impl History {
+    /// Records a change a command just applied.
+    ///
+    /// A new change is a new branch of the history, so the redo side is dropped: the
+    /// user moves forward from here.
+    pub(crate) fn record(&mut self, entry: HistoryEntry) {
+        self.redo.clear();
+        push(&mut self.undo, entry);
+    }
+
+    /// Takes the newest change to revert.
+    ///
+    /// The caller applies its inverse and hands the entry back through
+    /// [`Self::undone`], so a change is only filed for redo once it really was taken
+    /// back.
+    pub(crate) fn take_undo(&mut self) -> Option<HistoryEntry> {
+        self.undo.pop()
+    }
+
+    /// Takes the newest change to re-apply.
+    pub(crate) fn take_redo(&mut self) -> Option<HistoryEntry> {
+        self.redo.pop()
+    }
+
+    /// Files a change that was undone, so `redo` can re-apply it.
+    pub(crate) fn undone(&mut self, entry: HistoryEntry) {
+        push(&mut self.redo, entry);
+    }
+
+    /// Files a change that was redone, so `undo` can revert it again.
+    pub(crate) fn redone(&mut self, entry: HistoryEntry) {
+        push(&mut self.undo, entry);
+    }
+}
+
+/// Pushes `entry`, dropping the oldest one once the cap is reached.
+fn push(stack: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
+    stack.push(entry);
+    if stack.len() > HISTORY_CAPACITY {
+        stack.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::math::DVec3;
+
+    use super::*;
+    use crate::model::{Model, Node, NodeId};
+
+    fn entry(id: u64) -> HistoryEntry {
+        let node = Node::at(NodeId::new(id), DVec3::new(id as f64, 0.0, 0.0));
+        HistoryEntry::new(format!("node {id} added"), ModelEdit::Add(node))
+    }
+
+    #[test]
+    fn nothing_to_undo_and_nothing_to_redo_read_as_documented() {
+        let mut history = History::default();
+        assert_eq!(history.take_undo(), None);
+        assert_eq!(history.take_redo(), None);
+        assert!(NOTHING_TO_UNDO.starts_with("nothing to undo"));
+        assert!(NOTHING_TO_REDO.starts_with("nothing to redo"));
+    }
+
+    #[test]
+    fn a_recorded_change_is_taken_back_once_and_then_filed_for_redo() {
+        let mut history = History::default();
+        history.record(entry(1));
+
+        let taken = history.take_undo().expect("the change was not recorded");
+        assert_eq!(taken.label, "node 1 added");
+        history.undone(taken);
+        // The undo side is empty, the redo side holds the change.
+        assert_eq!(history.take_undo(), None);
+
+        let taken = history
+            .take_redo()
+            .expect("the change was not filed for redo");
+        assert_eq!(taken.label, "node 1 added");
+        history.redone(taken);
+        assert_eq!(
+            history.take_undo().map(|entry| entry.label),
+            Some("node 1 added".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_new_change_drops_the_redo_side() {
+        let mut history = History::default();
+        history.record(entry(1));
+        let taken = history.take_undo().expect("recorded");
+        history.undone(taken);
+        // Branching: the next new change makes the undone one unreachable.
+        history.record(entry(2));
+        assert_eq!(history.take_redo(), None);
+        assert_eq!(
+            history.take_undo().map(|entry| entry.label),
+            Some("node 2 added".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_history_keeps_the_newest_changes_only() {
+        let mut history = History::default();
+        for id in 1..=(HISTORY_CAPACITY as u64 + 5) {
+            history.record(entry(id));
+        }
+        // The oldest entries fell off the bottom, the newest one is on top.
+        assert_eq!(
+            history.take_undo().map(|entry| entry.label),
+            Some(format!("node {} added", HISTORY_CAPACITY + 5))
+        );
+        for _ in 0..HISTORY_CAPACITY - 1 {
+            assert!(history.take_undo().is_some());
+        }
+        assert_eq!(history.take_undo(), None);
+    }
+
+    #[test]
+    fn an_undone_change_restores_the_model_because_the_edit_inverts() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        let node = Node::at(NodeId::new(1), DVec3::new(1.0, 2.0, 0.0));
+        let edit = ModelEdit::Add(node.clone());
+        model.apply(&edit).unwrap();
+        history.record(HistoryEntry::new("node 1 added at (1, 2, 0)", edit));
+        assert!(!model.is_empty());
+
+        let taken = history.take_undo().expect("recorded");
+        model.apply(&taken.edit.inverted()).unwrap();
+        history.undone(taken);
+        assert!(model.is_empty());
+
+        let taken = history.take_redo().expect("filed for redo");
+        model.apply(&taken.edit).unwrap();
+        history.redone(taken);
+        assert_eq!(model.node(NodeId::new(1)), Some(&node));
+    }
+}

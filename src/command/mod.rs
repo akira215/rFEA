@@ -26,12 +26,14 @@ use bevy::window::RequestRedraw;
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, SidebarLayout, SidebarTab, SnapSettings,
-    UnitSettings,
+    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
+    SidebarLayout, SidebarTab, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
+use crate::model::{Model, ModelEdit};
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
+use crate::ui::node_table::NodeTablePanel;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::ui_settings::UiSettingsDialog;
@@ -39,11 +41,13 @@ use crate::ui::units_dialog::UnitsDialog;
 use crate::viewport::{ViewAxis, ViewProjection};
 
 mod builtin;
+mod history;
 mod parser;
 mod registry;
 
+use history::{History, HistoryEntry, NOTHING_TO_REDO, NOTHING_TO_UNDO};
 use parser::format_color;
-use registry::{CommandContext, CommandRegistry, SettingsPaths};
+use registry::{CommandContext, CommandRegistry, Scope, SettingsPaths};
 
 /// How many lines the console keeps; older lines are dropped.
 ///
@@ -196,6 +200,8 @@ pub(crate) enum Effect {
     Navigation(NavigationStyle),
     /// Replace the corner and size of the orientation gizmo.
     Gizmo(GizmoSettings),
+    /// Replace how large the node markers are drawn.
+    Nodes(NodeDisplay),
     /// Replace the background colour and opacity of the contextual menus.
     Menu(MenuSettings),
     /// Replace the ground grid: visibility, cell size, subdivisions, colours.
@@ -204,6 +210,19 @@ pub(crate) enum Effect {
     Snap(SnapSettings),
     /// Replace the display units of the project (length, angle, force).
     Units(UnitSettings),
+    /// Arm or disarm a modelling tool of the 3D view.
+    Tool(NodeTool),
+    /// Change the model; the change is recorded on the undo history under `label`.
+    Model {
+        /// The reversible change to apply.
+        edit: ModelEdit,
+        /// The line the command printed, which `undo` echoes as `undid …`.
+        label: String,
+    },
+    /// Revert the last change made to the model.
+    Undo,
+    /// Re-apply the change the last `undo` reverted.
+    Redo,
     /// Replace the projection of the 3D view.
     Projection(ViewProjection),
     /// Glide the camera onto an axis.
@@ -212,6 +231,8 @@ pub(crate) enum Effect {
     Console(ConsoleLayout),
     /// Show, hide, dock, resize or switch the tab of the tool bar.
     Sidebar(SidebarLayout),
+    /// Show, hide or resize the node table.
+    NodeTable(NodeTableLayout),
     /// Open the `UI Settings…` dialog.
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
@@ -271,6 +292,9 @@ impl Plugin for CommandPlugin {
             .add_message::<AlignCamera>()
             .insert_resource(log)
             .init_resource::<CommandRegistry>()
+            // The model history: the stacks every model change is recorded on. Only
+            // `dispatch_commands` writes them.
+            .init_resource::<History>()
             .add_systems(Update, dispatch_commands);
     }
 }
@@ -382,6 +406,24 @@ pub(crate) fn gizmo_commands(gizmo: GizmoSettings) -> [String; 2] {
     ]
 }
 
+/// The command that sets the diameter of a node marker, in centimetres.
+///
+/// Rounded to a tenth of a centimetre - the precision the field of the `Nodes` frame
+/// offers - so a dragged value and a typed one produce the same line, and the console
+/// log and `docs/commands.md` show the same number.
+pub(crate) fn node_size_command(size: f32) -> String {
+    let size = (size * 10.0).round() / 10.0;
+    format!("nodes size {size}")
+}
+
+/// The commands that would restore `display`: the marker size, nothing else.
+///
+/// Like [`gizmo_commands`], this is the line the console prints, so the log always
+/// contains the exact command that reproduces what the viewport draws.
+pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 1] {
+    [node_size_command(display.size())]
+}
+
 /// The command that selects `mode`, the projection of the 3D view.
 pub(crate) fn projection_command(mode: ViewProjection) -> String {
     format!("view projection {}", mode.name())
@@ -409,6 +451,18 @@ pub(crate) fn sidebar_commands(layout: SidebarLayout) -> [String; 4] {
 /// are the same action and the log records both the same way.
 pub(crate) fn sidebar_tab_command(tab: SidebarTab) -> String {
     format!("sidebar tab {}", tab.name())
+}
+
+/// The commands that would restore the node table, visibility first.
+///
+/// Like [`sidebar_commands`], these are the lines the console prints, so the log
+/// always contains the exact commands that reproduce the panel.
+pub(crate) fn node_table_commands(layout: NodeTableLayout) -> [String; 2] {
+    let layout = layout.clamped();
+    [
+        format!("nodetable {}", if layout.visible { "show" } else { "hide" }),
+        format!("nodetable width {}", layout.width()),
+    ]
 }
 
 /// The commands that would restore the ground grid, visibility first.
@@ -488,14 +542,24 @@ pub(crate) struct CommandTargets<'w> {
     grid: ResMut<'w, GridSettings>,
     /// Snapping modes of the editing tools.
     snap: ResMut<'w, SnapSettings>,
+    /// Which modelling tool is armed in the 3D view.
+    tool: ResMut<'w, NodeTool>,
     /// Display units of the project (length, angle, force).
     units: ResMut<'w, UnitSettings>,
+    /// The structure being edited; every change to it is recorded on the history.
+    model: ResMut<'w, Model>,
+    /// The undo and redo stacks of the model.
+    history: ResMut<'w, History>,
     /// Projection of the 3D view.
     projection: ResMut<'w, ViewProjection>,
     /// Where the console sits and how thick it is.
     layout: ResMut<'w, ConsoleLayout>,
     /// Where the tool bar sits, which tab it shows and how wide it is.
     sidebar: ResMut<'w, SidebarLayout>,
+    /// Whether the node table is shown and how wide it is.
+    node_table: ResMut<'w, NodeTableLayout>,
+    /// How large the node markers are drawn, in centimetres.
+    nodes: ResMut<'w, NodeDisplay>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
     /// The console log.
@@ -514,6 +578,7 @@ pub(crate) fn dispatch_commands(
     mut targets: CommandTargets,
     mut panel: ResMut<ConsolePanel>,
     mut tool_bar: ResMut<SidebarPanel>,
+    mut table: ResMut<NodeTablePanel>,
     mut dialog: ResMut<UiSettingsDialog>,
     mut help: ResMut<HelpDialog>,
     mut files: ResMut<SettingsFileDialog>,
@@ -539,6 +604,8 @@ pub(crate) fn dispatch_commands(
             colors: *targets.colors,
             console: *targets.layout,
             sidebar: *targets.sidebar,
+            node_table: *targets.node_table,
+            nodes: *targets.nodes,
             fonts: *targets.fonts,
             language: *targets.language,
             navigation: *targets.navigation,
@@ -546,8 +613,10 @@ pub(crate) fn dispatch_commands(
             menu: *targets.menu,
             grid: *targets.grid,
             snap: *targets.snap,
+            tool: *targets.tool,
             units: *targets.units,
             projection: *targets.projection,
+            model: &targets.model,
             settings: SettingsPaths {
                 folder: folder.as_deref(),
                 current: current.as_deref(),
@@ -564,10 +633,25 @@ pub(crate) fn dispatch_commands(
                 Effect::Language(next) => *targets.language = next,
                 Effect::Navigation(next) => *targets.navigation = next,
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
+                Effect::Nodes(next) => *targets.nodes = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Grid(next) => *targets.grid = next.clamped(),
                 Effect::Snap(next) => *targets.snap = next,
+                Effect::Tool(next) => *targets.tool = next,
                 Effect::Units(next) => *targets.units = next,
+                Effect::Model { edit, label } => apply_model_edit(
+                    &mut targets.model,
+                    &mut targets.history,
+                    edit,
+                    label,
+                    &mut lines,
+                ),
+                Effect::Undo => {
+                    apply_undo(&mut targets.model, &mut targets.history, &mut lines);
+                }
+                Effect::Redo => {
+                    apply_redo(&mut targets.model, &mut targets.history, &mut lines);
+                }
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
                     aligns.write(AlignCamera(axis));
@@ -588,6 +672,14 @@ pub(crate) fn dispatch_commands(
                         tool_bar.request_width(next.width);
                     }
                     *targets.sidebar = next;
+                }
+                Effect::NodeTable(next) => {
+                    let next = next.clamped();
+                    if (next.width() - targets.node_table.width()).abs() > f32::EPSILON {
+                        // Same again: the panel owns the real width of its edge.
+                        table.request_width(next.width());
+                    }
+                    *targets.node_table = next;
                 }
                 Effect::OpenUiSettingsDialog => dialog.open(
                     *targets.colors,
@@ -642,6 +734,7 @@ pub(crate) fn dispatch_commands(
                                 &mut targets,
                                 &mut panel,
                                 &mut tool_bar,
+                                &mut table,
                                 &mut windows,
                             );
                             lines.push(loaded_line(&loaded, targets.store.current_path()));
@@ -669,6 +762,70 @@ pub(crate) fn dispatch_commands(
 
     if busy {
         redraw.write(RequestRedraw);
+    }
+}
+
+/// Applies a model change and records it on the undo history.
+///
+/// The two halves belong together: a change that is not recorded could not be taken
+/// back, so they happen in one place and only here.
+fn apply_model_edit(
+    model: &mut Model,
+    history: &mut History,
+    edit: ModelEdit,
+    label: String,
+    lines: &mut Vec<LogLine>,
+) {
+    match model.apply(&edit) {
+        Ok(()) => history.record(HistoryEntry::new(label, edit)),
+        // A command validates against its own snapshot, so this is the safety net -
+        // and it must not pretend the change happened.
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("the model did not change: {error}"),
+        )),
+    }
+}
+
+/// Reverts the last change made to the model and files it for `redo`.
+fn apply_undo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) {
+    let Some(entry) = history.take_undo() else {
+        lines.push(LogLine::new(LogKind::Output, NOTHING_TO_UNDO));
+        return;
+    };
+    match model.apply(&entry.edit.inverted()) {
+        Ok(()) => {
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!("undid {}", entry.label),
+            ));
+            history.undone(entry);
+        }
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("{} was not undone: {error}", entry.label),
+        )),
+    }
+}
+
+/// Re-applies the change the last `undo` reverted and files it for `undo` again.
+fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) {
+    let Some(entry) = history.take_redo() else {
+        lines.push(LogLine::new(LogKind::Output, NOTHING_TO_REDO));
+        return;
+    };
+    match model.apply(&entry.edit) {
+        Ok(()) => {
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!("redid {}", entry.label),
+            ));
+            history.redone(entry);
+        }
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("{} was not redone: {error}", entry.label),
+        )),
     }
 }
 
@@ -702,6 +859,7 @@ fn apply_loaded_settings(
     targets: &mut CommandTargets<'_>,
     panel: &mut ConsolePanel,
     tool_bar: &mut SidebarPanel,
+    table: &mut NodeTablePanel,
     windows: &mut MessageWriter<ApplyWindow>,
 ) {
     let file = *targets.store.settings();
@@ -711,6 +869,7 @@ fn apply_loaded_settings(
     *targets.language = file.language();
     *targets.navigation = file.navigation();
     *targets.gizmo = file.gizmo();
+    *targets.nodes = file.nodes();
     *targets.menu = file.menu();
     // Only the fading distance and the two greys are user settings: the grid's
     // visibility, cell size and subdivision count describe the project.
@@ -734,6 +893,13 @@ fn apply_loaded_settings(
         tool_bar.request_width(sidebar.width());
     }
     *targets.sidebar = sidebar;
+
+    // ... and so is the node table: whether it is open and how wide it is.
+    let node_table = file.node_table();
+    if (node_table.width() - targets.node_table.width()).abs() > f32::EPSILON {
+        table.request_width(node_table.width());
+    }
+    *targets.node_table = node_table;
 
     // The window belongs to the shell, which applies the geometry in `Last`.
     windows.write(ApplyWindow(file.window()));
@@ -773,6 +939,21 @@ fn run_line(
 
     match (spec.run)(context, invocation.args()) {
         Ok(outcome) => {
+            // A view verb may not change the model: an unrecorded model change could
+            // never be undone, so it is refused here instead of reaching the
+            // dispatcher (`.clinerules/40-command-first.md`).
+            if spec.scope == Scope::View
+                && outcome
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Model { .. }))
+            {
+                lines.push(LogLine::new(
+                    LogKind::Error,
+                    format!("\"{}\" is not a model command", spec.name),
+                ));
+                return (lines, Vec::new());
+            }
             lines.extend(
                 outcome
                     .lines
@@ -812,12 +993,23 @@ mod tests {
     use super::*;
     use crate::app::settings::SidebarSide;
 
+    /// An empty model for the snapshots below.
+    ///
+    /// A `CommandContext` borrows the model, and these helpers hand a context back to
+    /// their caller, so the model cannot be a local of the helper. The tests only read
+    /// it - which is what makes leaking one per test acceptable here.
+    fn empty_model() -> &'static Model {
+        Box::leak(Box::new(Model::default()))
+    }
+
     /// Snapshot a command sees while the tests run.
     fn context(registry: &CommandRegistry) -> CommandContext<'_> {
         CommandContext {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
+            node_table: NodeTableLayout::default(),
+            nodes: NodeDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -825,8 +1017,10 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
+            tool: NodeTool::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
+            model: empty_model(),
             settings: SettingsPaths::default(),
             registry,
         }
@@ -1188,6 +1382,31 @@ mod tests {
     }
 
     #[test]
+    fn nodes_commands_reproduce_the_marker_size() {
+        assert_eq!(nodes_commands(NodeDisplay::default()), ["nodes size 10"]);
+
+        // A size finer than the field offers is echoed at the resolution it stores, and
+        // an out-of-range one is echoed clamped - the line always reproduces the value.
+        assert_eq!(
+            nodes_commands(NodeDisplay { size: 3.333 }),
+            ["nodes size 3.3"]
+        );
+        assert_eq!(
+            nodes_commands(NodeDisplay { size: 40.0 }),
+            ["nodes size 10"]
+        );
+
+        // ... and running the line again applies the same size.
+        let registry = CommandRegistry::default();
+        let [size] = nodes_commands(NodeDisplay { size: 2.5 });
+        let (_, effects) = run_line(&registry, &size, &context(&registry));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Nodes(display)] if display.size() == 2.5
+        ));
+    }
+
+    #[test]
     fn grid_commands_reproduce_the_current_settings() {
         assert_eq!(
             grid_commands(GridSettings::default()),
@@ -1374,5 +1593,124 @@ mod tests {
             effects.as_slice(),
             [Effect::Projection(ViewProjection::Parallel)]
         ));
+    }
+
+    /// Applies the model effect of `line` the way the dispatcher does.
+    ///
+    /// Returns the model, the history and the lines the dispatcher would have
+    /// printed, so a test can check the log without building the whole app.
+    fn dispatch_model(line: &str, model: &mut Model, history: &mut History) -> Vec<LogLine> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            model,
+            ..context(&registry)
+        };
+        let (_, effects) = run_line(&registry, line, &context);
+        let mut lines = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Model { edit, label } => {
+                    apply_model_edit(model, history, edit, label, &mut lines)
+                }
+                other => panic!("`{line}` produced {other:?}"),
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn a_model_line_changes_the_model_and_is_recorded_once() {
+        let mut model = Model::default();
+        let mut history = History::default();
+
+        dispatch_model("model node add 1 2 0", &mut model, &mut history);
+        assert_eq!(model.nodes().count(), 1);
+        let node = model.node(crate::model::NodeId::new(1)).expect("node 1");
+        assert_eq!(node.position, bevy::math::DVec3::new(1.0, 2.0, 0.0));
+
+        // The recorded change is the one `undo` reverts - and it reverts exactly one.
+        let entry = history.take_undo().expect("the change was not recorded");
+        assert_eq!(entry.label, "node 1 added at (1, 2, 0)");
+        assert_eq!(history.take_undo(), None);
+    }
+
+    #[test]
+    fn undo_and_redo_step_back_and_forth_through_the_model() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        dispatch_model("model node add 1 2 0", &mut model, &mut history);
+        dispatch_model("model node add 3 0 0", &mut model, &mut history);
+        assert_eq!(model.nodes().count(), 2);
+
+        // undo: the second node goes away and the log says what was reverted.
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut lines);
+        assert_eq!(model.nodes().count(), 1);
+        assert_eq!(lines[0].text, "undid node 2 added at (3, 0, 0)");
+        assert_eq!(lines[0].kind, LogKind::Output);
+
+        // undo again: back to the empty model.
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut lines);
+        assert!(model.is_empty());
+        assert_eq!(lines[0].text, "undid node 1 added at (1, 2, 0)");
+
+        // Nothing left to revert: the documented line, no change.
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut lines);
+        assert!(model.is_empty());
+        assert_eq!(lines[0].text, NOTHING_TO_UNDO);
+
+        // redo replays the two additions in order.
+        let mut lines = Vec::new();
+        apply_redo(&mut model, &mut history, &mut lines);
+        assert_eq!(model.nodes().count(), 1);
+        assert_eq!(lines[0].text, "redid node 1 added at (1, 2, 0)");
+        let mut lines = Vec::new();
+        apply_redo(&mut model, &mut history, &mut lines);
+        assert_eq!(model.nodes().count(), 2);
+        assert_eq!(lines[0].text, "redid node 2 added at (3, 0, 0)");
+
+        let mut lines = Vec::new();
+        apply_redo(&mut model, &mut history, &mut lines);
+        assert_eq!(lines[0].text, NOTHING_TO_REDO);
+    }
+
+    #[test]
+    fn a_deletion_is_undone_with_exactly_the_node_that_was_removed() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        dispatch_model("model node add 1 2 0", &mut model, &mut history);
+        let before = model.node(crate::model::NodeId::new(1)).cloned();
+
+        dispatch_model("model node delete 1", &mut model, &mut history);
+        assert!(model.is_empty());
+
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut lines);
+        assert_eq!(model.node(crate::model::NodeId::new(1)).cloned(), before);
+    }
+
+    #[test]
+    fn a_view_command_changes_nothing_on_the_history() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            model: &model,
+            ..context(&registry)
+        };
+        let (_, effects) = run_line(&registry, "console hide", &context);
+        assert!(matches!(effects.as_slice(), [Effect::Console(_)]));
+
+        // None of the effects the dispatcher saw was a model change, so the history
+        // is still empty.
+        for effect in effects {
+            if let Effect::Model { edit, label } = effect {
+                apply_model_edit(&mut model, &mut history, edit, label, &mut Vec::new());
+            }
+        }
+        assert_eq!(history.take_undo(), None);
+        assert!(model.is_empty());
     }
 }

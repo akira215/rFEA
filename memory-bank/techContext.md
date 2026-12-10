@@ -8,6 +8,7 @@
 | Toolchain | rustc/cargo 1.100.1, pinned by `rust-toolchain.toml` (float-free) |
 | Engine | bevy 0.20.1, `default-features = false` |
 | GUI | bevy_egui 0.43.1 (features `render`, `default_fonts` only) -> egui 0.36.2 |
+| Spreadsheet | egui_extras 0.36.2 (`TableBuilder` of the node table; no default features, no loaders) |
 | Renderer | wgpu 30.0.2 |
 | Math | glam 0.33.12 |
 | License | GPL-3.0 |
@@ -114,6 +115,74 @@ cargo add <crate>                                  # add deps; never hand-edit v
   resizing"). Fill the panel first - `ui.set_min_size(ui.available_size())` at the top of the panel
   closure - so the reported rect is the panel's own; the tool bar's drag test
   (`dragging_the_inner_edge_resizes_the_panel`) pins it headlessly.
+- **Content wider than the panel pins the reported width too**, which is the same bug from the other
+  side: a body wider than the panel (the old `Grid` was ~302 points wide whatever the panel did) keeps
+  the rect at 302 while the panel shrinks to 240 - the edge stops moving and the released width is the
+  content's, not the panel's. Rules: **no inner margin on the *panel* frame** (put the padding in an
+  inner `Frame`, or the reported rect is short by the margin), and **keep the body's width bounded**:
+  a `ScrollArea` shield (`both`/`horizontal`) reports its own rect, but its content ui is *infinitely*
+  wide, so hand the inner body the width it really has (`ui.set_max_width(w)`) instead of letting it
+  read `available_width`; and an `egui_extras` `TableBuilder` keeps its rect only when **every column is
+  `clip(true)`** - a `remainder` column otherwise remembers the widest cell it ever held
+  (`TableState::load` uses `max_used` unless the column clips) and the sheet can never shrink again.
+  `node_table::width_update` decides keep / resize / collapse,
+  `the_edge_follows_the_pointer_and_keeps_the_released_width` pins the drag headlessly, and
+  `the_body_is_drawn_inside_the_panel_it_belongs_to` reads the painted well's *visible* width (the
+  painted rect against its clip rect) - that is what catches a body handed an infinite width.
+- **A `DragValue` cannot be committed on its release frame from a freshly seeded value**: egui writes
+  into the value it is given only on the frames it is *dragged* (the precise in-progress value lives in
+  `ui.data`), so `drag_stopped()` sees a local that still holds what the field was seeded with - the
+  `Nodes` frame's size field therefore queued `nodes size 10` after every drag. Keep the value across the
+  gesture in widget state (`SidebarPanel::node_size`, like the node table's `NodeDraft`), commit it on
+  `drag_stopped() || lost_focus()`, and drop the draft so the field follows its resource again.
+  `dragging_the_size_field_queues_the_dragged_value_once` pins it.
+- **A `ScrollArea` keeps its content at least `min_scrolled_size` (64 pt) wide**: a horizontal scroll
+  area used as the shield of a docked panel therefore stops that panel at 64 + its margins before it can
+  reach a collapse threshold - `min_scrolled_width(0.0)` is what lets the edge travel to the window edge.
+- **A row must never treat its own edit as a change of the model (STRICT)**: `NodeDraft::source` is the
+  model state the row was *taken from*. `node_row` refreshes the draft in two cases only - the row
+  equals the model (then it adopts it as the source) or the row is clean and the model moved on (undo,
+  another command) - so a value being typed or dragged, and a fill whose command is still on its way to
+  the dispatcher, survive the next frame. Writing `source = draft.position` after a commit is what made
+  a cell impossible to edit: the next frame saw `source != model`, refreshed the row and dropped the
+  typed value one frame after every keystroke. A commit is a command only when the value really
+  changed, so `fill_selection` asks the **source** (does the model still need this value?) rather than
+  the draft, and a click that merely moves the focus logs nothing.
+  `a_value_typed_into_a_picked_cell_fills_the_picked_cells` drives the sheet with real pointer and key
+  events (`Sheet` harness: `click`, `type_value`) and pins the whole gesture - pick two cells with
+  `Ctrl`, click one of them again, type `7`, press `Enter` - including the two `model node move` lines.
+- **A picked cell lights its own field, never the cell rectangle (STRICT)**: the picked look is the
+  `Nodes` frame's `Size` field look - a rounded plate, a ring and readable lettering. `picked_cell_style`
+  dresses the *cell ui's* widget visuals (`widgets.inactive` **and** `widgets.hovered`, so the highlight
+  survives a pointer elsewhere) with `colors.background_highlighted` as the fill,
+  `chrome::foregrounds(background_highlighted).hovered` as the ring and
+  `chrome::foregrounds(background_highlighted).strong` as `override_text_color` - derived, so a light
+  highlighted colour letters itself dark. The field must **hug its value** (`ui.add(number(..))`, *not*
+  `add_sized(ui.available_size(), ..)`), or the plate spans the whole column; a click in the padding still
+  edits the cell through the cell's own response.
+- **`TableRow::set_selected` cannot paint a cell highlight**: `egui_extras`' `StripLayout` fills a
+  `CornerRadius::ZERO` rect over the whole cell and sets `override_text_color =
+  selection.stroke.color`, so with `selection.stroke = Stroke::NONE` every picked **value turned
+  invisible** - and the flat rectangle is exactly what the user did not want. Keep
+  `visuals.selection.bg_fill = colors.background_highlighted` for the text selection inside a field
+  editor, and leave the flag alone. `a_picked_cell_lights_up_its_field_and_keeps_its_value` pins the
+  plate (rounded, narrower than the column, inside the row), the derived lettering on a light plate, and
+  that a click in the cell padding still starts the edit.
+- **A picked cell fills through the draft, like a drag**: the value a `DragValue` commits on
+  `drag_stopped() || lost_focus()` is written into every picked cell's draft and becomes one
+  `model node move` line per node (`fill_selection`), so a fill is undoable per node and the rows show the
+  new values before the dispatcher runs. The typed cell needs its own line too: it already carries the
+  value in its draft while its model still holds the old one.
+- **A click anywhere in a cell edits it**: a `DragValue` only covers its own text, so `node_row` keeps
+  the cell's response too and calls `request_focus` on the drag value when the *cell* was clicked -
+  without it, only the few points on the number itself started an edit.
+- **Text inside a draggable panel is never `.strong()`**: `RichText::strong()` resolves to
+  `Visuals::strong_text_color()` = `widgets.active.fg_stroke.color`, and the panels that paint a drag
+  edge install that stroke as the *drag edge colour* on their root `Ui`. So a `.strong()` label inside
+  the node table (its `# x y z` header was one) comes out in the edge colour, and a hovered control's
+  glyph would too. Labels take the surface's `override_text_color` (`chrome::intermediate` /
+  `chrome::section` set it); `chrome::collapsible` paints its title with explicit `foregrounds`.
+  Pinned by `no_text_in_the_table_is_painted_in_the_drag_edge_colour`.
 - UI font size: `Style::text_styles` is a public `BTreeMap<TextStyle, FontId>`; rebuild it from
   `egui::style::default_text_styles()` (Body/Monospace 13, Small 9, Heading 18) scaled by
   `FontSettings::menu_scale()` (the menu size; the console has its own `console` size). `TextStyle`
@@ -122,6 +191,17 @@ cargo add <crate>                                  # add deps; never hand-edit v
   guards that with a `Local<Option<f32>>`. The app bar height is `bar_height(fonts)` (13 pt text ->
   24 pt bar) so it grows with the chosen menu size.
 - `DirectionalLight` uses `shadow_maps_enabled` (default `false`), not `shadows_enabled`.
+- **A dev binary needs the toolchain's `std` beside it**: `bevy/dynamic_linking` links a `dylib`, and a
+  `dylib` crate shares the toolchain's dynamic `std`, so `rFEA.exe` *and* `bevy_dylib.dll` import
+  `std-<hash>.dll` (it lives in `<sysroot>/lib/rustlib/<target>/lib`, never in `target/`). `cargo run`
+  works only because cargo puts that folder on the child's `PATH`, so a directly launched exe died with
+  `std-<hash>.dll not found` before `main`. `build.rs::copy_runtime_dlls` copies it into the profile
+  folder (`PROFILE` names the ancestor of `OUT_DIR`); the file name carries the toolchain hash, so a new
+  toolchain rebuilds the script and the copy follows.
+- **`AssetPlugin::file_path` must be absolute**: Bevy's `get_base_path()` prefers `BEVY_ASSET_ROOT`,
+  then `CARGO_MANIFEST_DIR` (only `cargo run` sets it), then the executable's folder - so a relative
+  `res` lost every shader when the binary was launched on its own. `app::asset_root()` picks `res/` beside
+  the executable when it exists, else the workspace copy in debug builds.
 - Legacy event APIs are gone: use `MessageWriter<RequestRedraw>` (`write`), `MessageReader`.
   `RequestRedraw` is registered by `WindowPlugin`; winit consumes it after `Update`. **A frame is only
   presented when one is written**: egui's `request_repaint()` reaches the loop as
