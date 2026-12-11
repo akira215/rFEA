@@ -13,7 +13,7 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::model::Model;
-use crate::viewport::ViewProjection;
+use crate::viewport::{NodeSelection, ViewProjection};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
@@ -85,8 +85,10 @@ impl SettingsPaths<'_> {
 /// Read-only view of the application state a command may inspect while it runs.
 ///
 /// Commands never receive `Res`/`ResMut`; they get a copy of what they need and
-/// describe their changes as [`Effect`]s instead.
-#[derive(Clone, Copy)]
+/// describe their changes as [`Effect`]s instead. The selection is the one member taken
+/// by value rather than borrowed - it is a handful of ids, and the `toggle` form
+/// computes its answer from it.
+#[derive(Clone)]
 pub(crate) struct CommandContext<'a> {
     /// Colors currently applied.
     pub(crate) colors: GuiColors,
@@ -121,6 +123,11 @@ pub(crate) struct CommandContext<'a> {
     /// The model as it stands, read-only: a command validates against it and
     /// describes its change as an `Effect::Model`.
     pub(crate) model: &'a Model,
+    /// The nodes selected in the 3D view, as they stand.
+    ///
+    /// Taken by value, unlike the model: a selection is a handful of ids, and the
+    /// `toggle` form has to compute its answer from it.
+    pub(crate) selection: NodeSelection,
     /// Where the user settings files live.
     pub(crate) settings: SettingsPaths<'a>,
     /// Every registered command, so `help` can list them.

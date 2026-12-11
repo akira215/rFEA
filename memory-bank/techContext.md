@@ -78,6 +78,39 @@ cargo add <crate>                                  # add deps; never hand-edit v
 
 ## Gotchas
 
+- **Screen-space picking is a projection, not a raycast**: `OrbitCamera::project(world, size, mode)` and
+  `project_radius(...)` (`src/viewport/orbit.rs`) turn a world point into egui points measured from the
+  *top-left of the viewport* (the camera renders the whole window, so that is the pointer's space), with
+  screen `y` growing **down**. They build the matrix from the pose (`view_from_world` + the private
+  `write_projection`) instead of the camera's `GlobalTransform`, which `PostUpdate` propagates a frame
+  later - that is why the node rings sit on their markers during an orbit while the node tool's
+  `GlobalTransform` read is documented as one frame late. `Projection::update` **panics on a 0 x 0
+  viewport** (a minimized window), so `project` floors the size at one point; `get_clip_from_view` needs
+  the `CameraProjection` trait, which `bevy::prelude` already brings (no explicit import).
+- **A brand-new `egui::Area` is painted from the *second* pass on**: the first pass only lays it out, so a
+  headless paint test of an area-based overlay (`node_menu::draw_menu`, the gizmo) needs a warm-up frame
+  before it can read the text or click an item - and `egui::Context::run_ui` runs the multi-pass loop for
+  you. A hand-rolled popup is `egui::Area::new(id).order(Order::Foreground).fixed_pos(..)` +
+  `egui::Frame::menu(ui.style())`, with `gizmo::context_menu_style` swapped into the *global* style for the
+  pass (and restored right after) so the user's contextual-menu colours, opacity and font size apply.
+- **`bevy_picking`/`mesh_picking` are enabled but unused**: the node markers are picked in screen space
+  (a 10 cm sphere at 9 m is a couple of points wide, which a mesh ray has no tolerance for), so a new
+  picking feature should not reach for them without measuring that first.
+- **`CommandContext` is `Clone`, not `Copy`**: it carries the whole `NodeSelection` by value (a
+  `BTreeSet`, so the `toggle` form can compute its answer); the model stays borrowed (`&'a Model`). Struct
+  update (`CommandContext { selection, ..context_of(..) }`) still works because the base is an owned
+  rvalue; every handler takes `&CommandContext`.
+- **The selection overlay paints through a `LayerId`, not a widget**: `ctx.layer_painter(LayerId::new(
+  Order::Background, ..)).with_clip_rect(area)` plus `Painter::{circle_stroke, layout_no_wrap,
+  galley(pos, galley, fallback_color)}`. `bevy_text`/`bevy_ui` are **not** in the Bevy feature list, so
+  there is no 3D text: an egui overlay is the only way to print a node id over the viewport, and the id is
+  painted with **no background** (no `rect_filled` - the viewport shows through). The rings read their
+  extra diameter and colour from `NodeDisplay` (`nodes hover|selection diameter|color`); the radius is the
+  marker's on-screen radius plus half that extra diameter. Headless paint tests read
+  `ctx.run_ui(..).shapes` (`Shape::Circle`, `Shape::Rect`, `Shape::Text`) exactly like the gizmo's.
+- **The status bar's idle read-out is `Select`** (`status_select`), not `Ready`: the pointer is in the
+  select mode whenever no tool is armed, so the strip names that mode instead of a neutral word.
+
 - **Stale artifacts after restoring a file with `Copy-Item`**: `Copy-Item` stamps the destination with
   the *source's* timestamp, so a restored file can be older than the last build and Cargo then reuses
   the artifact it already has - the binary silently lacks the change. Telltale sign: the code is
@@ -154,11 +187,21 @@ cargo add <crate>                                  # add deps; never hand-edit v
   the dispatcher, survive the next frame. Writing `source = draft.position` after a commit is what made
   a cell impossible to edit: the next frame saw `source != model`, refreshed the row and dropped the
   typed value one frame after every keystroke. A commit is a command only when the value really
-  changed, so `fill_selection` asks the **source** (does the model still need this value?) rather than
-  the draft, and a click that merely moves the focus logs nothing.
+  changed, so the fill asks the **model** (does it still need this value?) rather than the draft, and a
+  click that merely moves the focus logs nothing.
   `a_value_typed_into_a_picked_cell_fills_the_picked_cells` drives the sheet with real pointer and key
   events (`Sheet` harness: `click`, `type_value`) and pins the whole gesture - pick two cells with
   `Ctrl`, click one of them again, type `7`, press `Enter` - including the two `model node move` lines.
+- **A committed value fills the picked cells *and* the 3D selection** (`filled_column`): a picked cell
+  takes the value in its own column, and when the edited row is one of the nodes selected in the 3D view,
+  **every** selected node takes the value of the edited column (keeping its own other coordinates) - one
+  `model node move` per node, with a node named by both rules still written **once**. Where a target
+  starts is `start_of`: the row's draft only while it holds an edit the model has not taken, else the
+  model's own position - a row scrolled out of view holds a draft of any age, and a stale position would
+  undo whatever moved the node meanwhile. Nodes the model already holds the value of get no line.
+  Pinned by `every_selected_node_takes_the_value_typed_into_a_selected_row`,
+  `a_row_outside_the_selection_edits_only_itself` and the end-to-end
+  `a_value_typed_into_a_selected_row_moves_every_selected_node`.
 - **A picked cell lights its own field, never the cell rectangle (STRICT)**: the picked look is the
   `Nodes` frame's `Size` field look - a rounded plate, a ring and readable lettering. `picked_cell_style`
   dresses the *cell ui's* widget visuals (`widgets.inactive` **and** `widgets.hovered`, so the highlight
@@ -168,17 +211,44 @@ cargo add <crate>                                  # add deps; never hand-edit v
   highlighted colour letters itself dark. The field must **hug its value** (`ui.add(number(..))`, *not*
   `add_sized(ui.available_size(), ..)`), or the plate spans the whole column; a click in the padding still
   edits the cell through the cell's own response.
-- **`TableRow::set_selected` cannot paint a cell highlight**: `egui_extras`' `StripLayout` fills a
-  `CornerRadius::ZERO` rect over the whole cell and sets `override_text_color =
-  selection.stroke.color`, so with `selection.stroke = Stroke::NONE` every picked **value turned
-  invisible** - and the flat rectangle is exactly what the user did not want. Keep
-  `visuals.selection.bg_fill = colors.background_highlighted` for the text selection inside a field
-  editor, and leave the flag alone. `a_picked_cell_lights_up_its_field_and_keeps_its_value` pins the
-  plate (rounded, narrower than the column, inside the row), the derived lettering on a light plate, and
-  that a click in the cell padding still starts the edit.
+- **`TableRow::set_selected` paints a *row*, never a cell (and its text colour is `selection.stroke`)**:
+  `egui_extras`' `StripLayout` fills a `CornerRadius::ZERO` rect over every cell of a selected row with
+  `visuals.selection.bg_fill` and sets `override_text_color = selection.stroke.color`. That is exactly what
+  the sheet wants for the row of a node selected in the 3D view (`node_row`), so the table sets
+  `selection.bg_fill = colors.background_highlighted` **and** `selection.stroke = Stroke::new(1.0,
+  chrome::foregrounds(background_highlighted).strong)` - with `Stroke::NONE` a chosen value vanished, which
+  is the bug the picked-*cell* look exists to avoid. A picked **cell** still uses `picked_cell_style` on its
+  own field: the flat row rectangle would hide the field and the number it holds.
+  `a_picked_cell_lights_up_its_field_and_keeps_its_value` pins the plate (rounded, narrower than the
+  column, inside the row), the derived lettering on a light plate, and that a click in the cell padding
+  still starts the edit; `a_node_selected_in_the_3d_view_is_chosen_in_the_sheet` pins the row band (one per
+  column, two rows apart when the node between them is not selected).
+- **`egui_extras`' built-in row hover never fires in a table whose cells hold widgets**: `TableBody::row`
+  stores the hovered row index from `row.response().hovered()`, but a `DragValue`, a clickable `Label` or a
+  `Button` is the widget *under* the pointer, so the cell response is not `hovered` - and `TableRow` has no
+  public response accessor either. The node table therefore tracks it itself: `NodeTablePanel::hovered_row`
+  (through `TableData::hovered_row` / `RowContext::{hovered, next_hovered}`), read from the **cells' own
+  widgets** (`ui.add(..).hovered()` plus the cell response for the padding), and fed back with
+  `row.set_hovered(..)` on the next pass - a row has to know it is hovered *before* its cells exist, because
+  the flag only dresses the cells added after it. One pass of lag, which is what egui's own hit test has.
+  The band itself is `visuals.widgets.hovered.bg_fill` (the highlighted surface at `HOVER_ALPHA` 0.55, not
+  the theme's grey, which disappears into the well), and a **chosen** row keeps its chosen colour
+  (`egui_extras` paints hovered only when the row is not selected).
+- **A control inside a panel with a draggable edge does not letter itself with the edge colour**: the panel
+  installs `colors.drag_edge` as `widgets.hovered/active.fg_stroke` (that is the stroke `egui::Panel` paints
+  its resizable edge with), and a hovered `Label`/`Button`/`DragValue` then *texts* itself in that colour -
+  the node table's id cell did. The table body puts the resting stroke back (`widgets.hovered/active.fg_stroke
+  = widgets.inactive.fg_stroke`), so hovering lights a background and never repaints lettering. Pinned by
+  `hovering_a_row_lights_its_band_and_leaves_the_id_lettering_alone`.
+- **A table cell used as a control needs `.selectable(false)`**: `egui::Label::new(text).selectable(false)
+  .sense(egui::Sense::click())` is a plain click target; with the default `selectable` the label behaves like
+  selectable text (an I-beam and a text cursor) instead of a control. The node table's **id cell** is one:
+  it queues `select node <id>` (`Shift` → `select node <id> toggle`), which is the same line the 3D view
+  queues, so the two views share one selection. `RowContext::shift` is read apart from the cells' `additive`
+  (`Ctrl` *or* `Shift`) because the node selection is the view's and uses `Shift` alone.
 - **A picked cell fills through the draft, like a drag**: the value a `DragValue` commits on
-  `drag_stopped() || lost_focus()` is written into every picked cell's draft and becomes one
-  `model node move` line per node (`fill_selection`), so a fill is undoable per node and the rows show the
+  `drag_stopped() || lost_focus()` is written into the target rows' drafts and becomes one
+  `model node move` line per node (`filled_column`), so a fill is undoable per node and the rows show the
   new values before the dispatcher runs. The typed cell needs its own line too: it already carries the
   value in its draft while its model still holds the old one.
 - **A click anywhere in a cell edits it**: a `DragValue` only covers its own text, so `node_row` keeps

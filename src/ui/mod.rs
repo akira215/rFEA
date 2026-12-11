@@ -16,6 +16,7 @@ use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::NodeTool;
 use crate::command::CommandRequest;
+use crate::viewport::NodeSelection;
 
 mod app_bar;
 pub(crate) mod chrome;
@@ -24,6 +25,9 @@ mod fonts;
 pub(crate) mod gizmo;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
+pub(crate) mod move_nodes_dialog;
+pub(crate) mod node_labels;
+pub(crate) mod node_menu;
 pub(crate) mod node_table;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod sidebar;
@@ -36,6 +40,9 @@ use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
+use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
+use node_labels::node_labels;
+use node_menu::{NodeMenu, node_menu};
 use node_table::{NodeTablePanel, node_table_panel};
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
@@ -53,6 +60,8 @@ impl Plugin for UiPlugin {
             .init_resource::<HelpDialog>()
             .init_resource::<SettingsFileDialog>()
             .init_resource::<UnitsDialog>()
+            .init_resource::<MoveNodesDialog>()
+            .init_resource::<NodeMenu>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
@@ -81,15 +90,24 @@ impl Plugin for UiPlugin {
                         sidebar_panel,
                         node_table_panel,
                         console_panel,
+                        // The rings and the ids of the selected nodes: an overlay on the
+                        // 3D view, drawn after the panels so it knows the band they left
+                        // and before the dialogs, which must cover it.
+                        node_labels,
                     )
                         .chain(),
                     (
                         ui_settings_dialog,
                         units_dialog,
+                        move_nodes_dialog,
                         help_dialog,
                         settings_file_dialog,
                         capture_modal_pointer,
                         orientation_gizmo,
+                        // The node context menu is drawn last: it must see the pointer the
+                        // panels and the gizmo already claimed, so a right-click on any of
+                        // them never opens it.
+                        node_menu,
                     )
                         .chain(),
                 )
@@ -109,6 +127,9 @@ fn reset_pointer_capture(mut capture: ResMut<UiPointerCapture>) {
 /// user can type as well (`.clinerules/20-bevy.md`, *Editing tools*).
 const NODE_TOOL_ESCAPE: &str = "model node tool off";
 
+/// The command that empties the selection, which `Esc` queues while no tool is armed.
+const SELECTION_CLEAR: &str = "select clear";
+
 /// Puts the armed editing tool down when the user presses `Esc`.
 ///
 /// **Every editing tool is escapable**, and escaping is a command: the shortcut queues
@@ -125,18 +146,27 @@ fn escape_tool(
     units: Res<UnitsDialog>,
     picker: Res<SettingsFileDialog>,
     help: Res<HelpDialog>,
+    move_nodes: Res<MoveNodesDialog>,
+    menu: Res<NodeMenu>,
     tool: Res<NodeTool>,
+    selection: Res<NodeSelection>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
-    let dialog_open = settings.is_open() || units.is_open() || picker.is_open() || help.is_open();
-    if ui_owns_keyboard(&egui_wants, dialog_open) {
+    let dialog_open = settings.is_open()
+        || units.is_open()
+        || picker.is_open()
+        || help.is_open()
+        || move_nodes.is_open();
+    // An open node menu answers `Esc` itself (it puts the menu away), so the selection is
+    // left alone - the same reason a dialog owns the key.
+    if ui_owns_keyboard(&egui_wants, dialog_open || menu.is_open()) {
         return;
     }
 
-    for line in escape_commands(*tool) {
+    for line in escape_commands(*tool, &selection) {
         requests.write(CommandRequest::new(line));
     }
 }
@@ -147,12 +177,19 @@ fn ui_owns_keyboard(egui_wants: &EguiWantsInput, dialog_open: bool) -> bool {
     dialog_open || egui_wants.wants_any_keyboard_input()
 }
 
-/// The lines that disarm the editing tools currently armed, one per tool.
+/// The lines `Esc` queues: the armed editing tool's own `… off` form - one per tool, so a
+/// new tool adds its line here and its icon to the tool pane - or, while nothing is in
+/// hand, the line that empties the selection.
 ///
-/// A new tool adds its own `… off` form here (and its icon to the tool pane), so the
-/// shortcut keeps meaning "the current tool" for every tool.
-fn escape_commands(tool: NodeTool) -> impl Iterator<Item = &'static str> {
-    tool.armed.then_some(NODE_TOOL_ESCAPE).into_iter()
+/// The tool wins: `Esc` is "put down what I am holding", and what the user holds is the
+/// tool, then the selection.
+fn escape_commands(
+    tool: NodeTool,
+    selection: &NodeSelection,
+) -> impl Iterator<Item = &'static str> {
+    let armed = tool.armed.then_some(NODE_TOOL_ESCAPE);
+    let clear = (!tool.armed && !selection.is_empty()).then_some(SELECTION_CLEAR);
+    armed.into_iter().chain(clear)
 }
 
 /// A modal owns the whole viewport: the camera must not orbit, pan or zoom behind
@@ -167,9 +204,16 @@ fn capture_modal_pointer(
     units: Res<UnitsDialog>,
     picker: Res<SettingsFileDialog>,
     help: Res<HelpDialog>,
+    move_nodes: Res<MoveNodesDialog>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    capture.capture(settings.is_open() || units.is_open() || picker.is_open() || help.is_open());
+    capture.capture(
+        settings.is_open()
+            || units.is_open()
+            || picker.is_open()
+            || help.is_open()
+            || move_nodes.is_open(),
+    );
 }
 
 #[cfg(test)]
@@ -185,6 +229,7 @@ mod tests {
             .init_resource::<UnitsDialog>()
             .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
+            .init_resource::<MoveNodesDialog>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -207,6 +252,9 @@ mod tests {
             .init_resource::<UnitsDialog>()
             .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
+            .init_resource::<MoveNodesDialog>()
+            .init_resource::<NodeMenu>()
+            .init_resource::<NodeSelection>()
             .insert_resource(tool)
             .add_message::<CommandRequest>()
             .add_systems(Update, escape_tool);
@@ -270,13 +318,39 @@ mod tests {
     #[test]
     fn every_armed_tool_has_one_escape_line() {
         assert_eq!(
-            escape_commands(NodeTool { armed: true }).collect::<Vec<_>>(),
+            escape_commands(NodeTool { armed: true }, &NodeSelection::default())
+                .collect::<Vec<_>>(),
             [NODE_TOOL_ESCAPE]
         );
         assert_eq!(
-            escape_commands(NodeTool { armed: false }).count(),
+            escape_commands(NodeTool { armed: false }, &NodeSelection::default()).count(),
             0,
-            "a tool that is not armed has nothing to escape"
+            "a tool that is not armed and a selection that is empty have nothing to escape"
         );
+    }
+
+    #[test]
+    fn escape_clears_the_selection_while_no_tool_is_armed() {
+        let mut app = escape_app(NodeTool::default());
+        let mut selection = NodeSelection::default();
+        selection.replace([crate::model::NodeId::new(1)].into_iter().collect());
+        *app.world_mut().resource_mut::<NodeSelection>() = selection;
+
+        // The shortcut is the command, so the console records the clear like any action.
+        press_escape(&mut app);
+        assert_eq!(queued(&mut app), [SELECTION_CLEAR]);
+        assert_eq!(SELECTION_CLEAR, "select clear");
+    }
+
+    #[test]
+    fn a_tool_in_hand_escapes_before_the_selection_does() {
+        let mut app = escape_app(NodeTool { armed: true });
+        let mut selection = NodeSelection::default();
+        selection.replace([crate::model::NodeId::new(1)].into_iter().collect());
+        *app.world_mut().resource_mut::<NodeSelection>() = selection;
+
+        // One press puts the tool down; the selection is left for the next one.
+        press_escape(&mut app);
+        assert_eq!(queued(&mut app), [NODE_TOOL_ESCAPE]);
     }
 }

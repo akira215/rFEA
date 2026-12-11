@@ -17,7 +17,8 @@ use crate::app::settings::{
     GuiColors, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
     SidebarLayout, SidebarSide, SidebarTab, SnapSettings, UnitSettings, clamp_font_size,
     clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
-    clamp_menu_opacity, clamp_node_size, clamp_node_table_width, clamp_sidebar_width,
+    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_node_table_width,
+    clamp_sidebar_width,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_length, parse_length};
@@ -43,7 +44,15 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
 const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
 
 /// Usage line of the `nodes` command.
-const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb>]";
+const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
+                           hover [diameter <points> | color <#rrggbb>] | \
+                           selection [diameter <points> | color <#rrggbb>]]";
+
+/// Usage line of the `select` command.
+const SELECT_USAGE: &str = "select [node <id>... [add|remove|toggle] | clear]";
+
+/// The modifiers a `select node …` line may end with.
+const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -77,8 +86,11 @@ const SNAP_USAGE: &str = "snap [grid [on|off|toggle]]";
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
 /// Usage line of the `model` command.
-const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move <id> <x> <y> <z> | \
+const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] | \
                            delete <id> | tool [on|off|toggle]]";
+
+/// What `model node move` with no node says while nothing is selected.
+const NO_SELECTION_TO_MOVE: &str = "no nodes are selected - select the nodes to move first";
 
 /// What `model node list` prints while the model holds no node.
 const NO_NODES: &str = "no nodes in the model";
@@ -154,6 +166,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Print or change how the node markers are drawn: their size and colour.",
             scope: Scope::View,
             run: nodes,
+        },
+        CommandSpec {
+            name: "select",
+            usage: SELECT_USAGE,
+            summary: "Print or change the nodes selected in the 3D view.",
+            scope: Scope::View,
+            run: select,
         },
         CommandSpec {
             name: "colors",
@@ -525,14 +544,18 @@ fn describe_node_table(layout: NodeTableLayout) -> CommandOutcome {
     outcome
 }
 
-/// `nodes [size <centimetres> | color <#rrggbb>]`: prints or changes how the node markers
-/// are drawn.
+/// `nodes [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or
+/// changes how the nodes and their highlight circles are drawn.
 ///
 /// The markers are display glyphs, not geometry: the model keeps neither a size nor a
 /// colour, so both are view settings stored per user in `[nodes]` of the settings file.
 /// A node is never painted on its own - one colour applies to the whole model - and the
 /// command is the only way it changes: the fields of the `Nodes` frame queue the very
 /// lines the user could have typed.
+///
+/// The circles around a hovered and around a selected node are preferences for the same
+/// reason, and they read the same way: `nodes hover|selection` prints the pair, and
+/// `… diameter <points>` / `… color <#rrggbb>` sets one of them.
 fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.nodes.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -540,27 +563,99 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     };
     let rest = &args[1..];
 
-    match subcommand {
+    let line = match subcommand {
         "size" => {
             let [size] = rest else {
                 return Err(usage(NODES_USAGE));
             };
             display.size = parse_node_size(size)?;
+            super::node_size_command(display.size())
         }
         "color" => {
             let [color] = rest else {
                 return Err(usage(NODES_USAGE));
             };
             display.color = parse_color(color)?;
+            super::node_color_command(display.color())
+        }
+        "hover" | "selection" => {
+            let circle = if subcommand == "hover" {
+                Circle::Hover
+            } else {
+                Circle::Selection
+            };
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the circle without an attribute only asks for its pair.
+                return Ok(describe_circle(display, circle));
+            };
+            let [value] = value else {
+                return Err(usage(NODES_USAGE));
+            };
+            circle.set(&mut display, attribute, value)?
         }
         _ => return Err(usage(NODES_USAGE)),
-    }
-
-    let line = match subcommand {
-        "size" => super::node_size_command(display.size()),
-        _ => super::node_color_command(display.color()),
     };
     Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
+}
+
+/// Which of the two highlight circles a `nodes hover …` / `nodes selection …` form edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Circle {
+    /// The circle drawn around the node the pointer is on.
+    Hover,
+    /// The circle drawn around a selected node.
+    Selection,
+}
+
+impl Circle {
+    /// The pair of canonical lines that reproduce this circle.
+    fn commands(self, display: NodeDisplay) -> [String; 2] {
+        match self {
+            Self::Hover => super::node_hover_commands(display),
+            Self::Selection => super::node_selection_commands(display),
+        }
+    }
+
+    /// Sets one attribute of this circle on `display`, and returns the line that
+    /// reproduces the value it stored.
+    fn set(
+        self,
+        display: &mut NodeDisplay,
+        attribute: &str,
+        value: &str,
+    ) -> Result<String, CommandError> {
+        match attribute {
+            "diameter" => {
+                let diameter = parse_highlight_diameter(value)?;
+                let line = match self {
+                    Self::Hover => {
+                        display.hover_diameter = diameter;
+                        super::node_hover_diameter_command(display.hover_diameter())
+                    }
+                    Self::Selection => {
+                        display.selection_diameter = diameter;
+                        super::node_selection_diameter_command(display.selection_diameter())
+                    }
+                };
+                Ok(line)
+            }
+            "color" => {
+                let color = parse_color(value)?;
+                let line = match self {
+                    Self::Hover => {
+                        display.hover_color = color;
+                        super::node_hover_color_command(display.hover_color())
+                    }
+                    Self::Selection => {
+                        display.selection_color = color;
+                        super::node_selection_color_command(display.selection_color())
+                    }
+                };
+                Ok(line)
+            }
+            _ => Err(usage(NODES_USAGE)),
+        }
+    }
 }
 
 /// Prints the marker size and colour as the commands that would set them again.
@@ -570,6 +665,77 @@ fn describe_node_display(display: NodeDisplay) -> CommandOutcome {
         outcome = outcome.line(command);
     }
     outcome
+}
+
+/// Prints the two values of `circle` as the commands that would set them again.
+fn describe_circle(display: NodeDisplay, circle: Circle) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in circle.commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// `select [node <id>... [add|remove|toggle] | clear]`: prints or changes the nodes
+/// selected in the 3D view.
+///
+/// Selection is **view** state - the model says nothing about it - so nothing here is
+/// undoable and nothing is written to the project. Every form prints the selection it
+/// produced as one canonical line (`select node 1 3`, or `select clear`), which is what
+/// a replay of the log would set again. The `toggle` form is what a `Shift`+click queues:
+/// the widget never decides whether a click adds or drops a node, the selection does.
+fn select(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut selected = context.selection.selected().clone();
+    let Some(target) = args.first().map(String::as_str) else {
+        return Ok(CommandOutcome::text(super::selection_command(&selected)));
+    };
+
+    match target {
+        "clear" => {
+            no_more_args(&args[1..], SELECT_USAGE)?;
+            selected.clear();
+        }
+        "node" => {
+            let rest = &args[1..];
+            // The ids come first and the mode, if any, is the last word.
+            let (ids, mode) = match rest.split_last() {
+                Some((last, ids)) if SELECT_MODES.contains(&last.as_str()) => {
+                    (ids, Some(last.as_str()))
+                }
+                Some(_) => (rest, None),
+                None => return Err(usage(SELECT_USAGE)),
+            };
+            if ids.is_empty() {
+                return Err(usage(SELECT_USAGE));
+            }
+            // Every id has to exist: naming one the model does not hold fails the whole
+            // line, like every other command that names a node.
+            let mut named = Vec::with_capacity(ids.len());
+            for id in ids {
+                named.push(existing_node(context, id)?.id);
+            }
+
+            match mode {
+                Some("add") => selected.extend(named),
+                Some("remove") => selected.retain(|id| !named.contains(id)),
+                Some("toggle") => {
+                    for id in named {
+                        if !selected.remove(&id) {
+                            selected.insert(id);
+                        }
+                    }
+                }
+                // `SELECT_MODES` is the only set of words that gets here, so this arm
+                // is unreachable until one is added without a branch.
+                Some(_) => return Err(usage(SELECT_USAGE)),
+                None => selected = named.into_iter().collect(),
+            }
+        }
+        _ => return Err(usage(SELECT_USAGE)),
+    }
+
+    Ok(CommandOutcome::text(super::selection_command(&selected))
+        .effect(Effect::Selection(selected)))
 }
 
 /// Parses a node marker diameter in centimetres, clamped into the allowed range.
@@ -586,6 +752,24 @@ fn parse_node_size(text: &str) -> Result<f32, CommandError> {
         Ok(size) if size.is_finite() => {
             let size = clamp_node_size(size);
             Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the extra diameter of a highlight circle, in points, rounded to a tenth and
+/// clamped into the allowed range.
+///
+/// `0` is allowed: the circle then sits on the marker itself instead of around it.
+fn parse_highlight_diameter(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a diameter in points",
+    };
+    match text.parse::<f32>() {
+        Ok(diameter) if diameter.is_finite() => {
+            let diameter = clamp_highlight_diameter(diameter);
+            Ok((diameter * 10.0).round() / 10.0)
         }
         _ => Err(invalid()),
     }
@@ -1307,12 +1491,26 @@ fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     }))
 }
 
-/// `model node move <id> <x> <y> <z>`: moves an existing node.
+/// `model node move [<id> <x> <y> <z>]`: moves an existing node, or opens the dialog that
+/// moves the whole selection by one offset.
+///
+/// The bare form is the line a context menu queues: the dialog asks for one offset and
+/// sends one `model node move` line per selected node, so a menu item, a typed line and the
+/// node table's own edit all end up on the same undo history.
 fn move_node(
     context: &CommandContext<'_>,
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
     let [id, x, y, z] = args else {
+        // Naming no node asks for the dialog of the selection - and with nothing selected
+        // there is nothing it could move.
+        if args.is_empty() {
+            if context.selection.is_empty() {
+                return Err(CommandError::Unavailable(NO_SELECTION_TO_MOVE));
+            }
+            return Ok(CommandOutcome::text("opened the Move Nodes dialog")
+                .effect(Effect::OpenMoveNodesDialog));
+        }
         return Err(usage(MODEL_USAGE));
     };
     let before = existing_node(context, id)?.clone();
@@ -1500,6 +1698,7 @@ fn settings_target(paths: SettingsPaths<'_>, text: &str) -> Result<PathBuf, Comm
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use super::*;
@@ -1511,6 +1710,7 @@ mod tests {
     };
     use crate::command::registry::CommandRegistry;
     use crate::model::Model;
+    use crate::viewport::NodeSelection;
     use bevy_egui::egui::Color32;
 
     use crate::app::settings::NodeTool;
@@ -1561,6 +1761,7 @@ mod tests {
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model,
+            selection: NodeSelection::default(),
             settings: SettingsPaths::default(),
             registry,
         }
@@ -2567,9 +2768,19 @@ mod tests {
 
     #[test]
     fn nodes_prints_and_changes_the_marker_size() {
-        // Printing changes nothing and reproduces the current size and colour.
+        // Printing changes nothing and reproduces every value the group shows.
         let printed = run("nodes", &[]).unwrap();
-        assert_eq!(printed.lines, ["nodes size 10", "nodes color #F2A01E"]);
+        assert_eq!(
+            printed.lines,
+            [
+                "nodes size 10",
+                "nodes color #F2A01E",
+                "nodes hover diameter 6",
+                "nodes hover color #F6C16C",
+                "nodes selection diameter 10",
+                "nodes selection color #FFFFFF",
+            ]
+        );
         assert!(printed.effects.is_empty(), "printing must change nothing");
 
         // A size reaches the display and is echoed as the command that set it.
@@ -2601,6 +2812,56 @@ mod tests {
         assert_eq!(
             run("nodes", &["size", "3.33"]).unwrap().lines,
             ["nodes size 3.3"]
+        );
+    }
+
+    #[test]
+    fn nodes_shapes_the_hover_and_selection_circles() {
+        // The bare form of each circle prints the pair that reproduces it.
+        assert_eq!(
+            run("nodes", &["hover"]).unwrap().lines,
+            ["nodes hover diameter 6", "nodes hover color #F6C16C"]
+        );
+        assert_eq!(
+            run("nodes", &["selection"]).unwrap().lines,
+            [
+                "nodes selection diameter 10",
+                "nodes selection color #FFFFFF"
+            ]
+        );
+
+        // A diameter reaches the display, in points, and is echoed as the line that set it.
+        let hover = run("nodes", &["hover", "diameter", "12.34"]).unwrap();
+        assert_eq!(hover.lines, ["nodes hover diameter 12.3"]);
+        let display = nodes_of(hover);
+        assert_eq!(display.hover_diameter(), 12.3);
+        // ... and it leaves both the marker and the other circle alone.
+        assert_eq!(display.size(), NODE_SIZE_DEFAULT);
+        assert_eq!(display.selection_diameter(), 10.0);
+
+        // `0` is legal: the circle sits on the marker itself. Out-of-range values are
+        // pulled into the range.
+        assert_eq!(
+            nodes_of(run("nodes", &["selection", "diameter", "0"]).unwrap()).selection_diameter(),
+            0.0
+        );
+        assert_eq!(
+            nodes_of(run("nodes", &["selection", "diameter", "999"]).unwrap()).selection_diameter(),
+            40.0
+        );
+
+        // A colour is echoed uppercase, with or without the `#` on input.
+        let painted = run("nodes", &["selection", "color", "00ff80"]).unwrap();
+        assert_eq!(painted.lines, ["nodes selection color #00FF80"]);
+        assert_eq!(
+            nodes_of(painted).selection_color(),
+            Color32::from_rgb(0x00, 0xFF, 0x80)
+        );
+        let hovered = run("nodes", &["hover", "color", "#123456"]).unwrap();
+        assert_eq!(hovered.lines, ["nodes hover color #123456"]);
+        assert_eq!(
+            nodes_of(hovered).hover_color(),
+            Color32::from_rgb(0x12, 0x34, 0x56)
         );
     }
 
@@ -2645,6 +2906,15 @@ mod tests {
             vec!["color", "grey"],
             vec!["color", "#12345"],
             vec!["color", "#123456", "extra"],
+            // A circle needs an attribute, and the attribute needs its value.
+            vec!["hover", "nonsense"],
+            vec!["hover", "diameter"],
+            vec!["hover", "diameter", "big"],
+            vec!["hover", "diameter", "4", "extra"],
+            vec!["hover", "color", "grey"],
+            vec!["selection", "nonsense"],
+            vec!["selection", "color"],
+            vec!["selection", "diameter", "4", "extra"],
         ] {
             assert!(run("nodes", &args).is_err(), "accepted {args:?}");
         }
@@ -2653,6 +2923,8 @@ mod tests {
         assert!(error.to_string().contains("size in centimetres"), "{error}");
         let error = run("nodes", &["color", "grey"]).unwrap_err();
         assert!(error.to_string().contains("#rrggbb"), "{error}");
+        let error = run("nodes", &["selection", "diameter", "big"]).unwrap_err();
+        assert!(error.to_string().contains("diameter in points"), "{error}");
     }
 
     #[test]
@@ -3113,6 +3385,21 @@ mod tests {
     }
 
     #[test]
+    fn model_move_with_no_node_opens_the_dialog_of_the_selection() {
+        let model = model_with_two_nodes();
+
+        // Nothing selected: the dialog would have nothing to move, and the line says so.
+        let error = run_with_model("model", &["node", "move"], &model).unwrap_err();
+        assert!(error.to_string().contains(NO_SELECTION_TO_MOVE), "{error}");
+
+        // With a selection the bare form asks the bus for the dialog, and prints what it
+        // did - the menu item queues exactly this line.
+        let outcome = run_with_selection("model", &["node", "move"], &model, &[1, 2]).unwrap();
+        assert_eq!(outcome.lines, ["opened the Move Nodes dialog"]);
+        assert_eq!(only_effect(outcome), Effect::OpenMoveNodesDialog);
+    }
+
+    #[test]
     fn model_deletes_a_node_with_the_record_that_was_there() {
         let model = model_with_a_node();
         let outcome = run_with_model("model", &["node", "delete", "1"], &model).unwrap();
@@ -3272,5 +3559,139 @@ mod tests {
         ] {
             assert!(run("nodetable", &args).is_err(), "accepted {args:?}");
         }
+    }
+
+    /// A model holding nodes `1` and `2`.
+    fn model_with_two_nodes() -> Model {
+        let mut model = model_with_a_node();
+        model
+            .apply(&ModelEdit::Add(Node::at(
+                NodeId::new(2),
+                DVec3::new(-1.0, 0.0, 2.0),
+            )))
+            .unwrap();
+        model
+    }
+
+    /// A selection of the given node ids.
+    fn selected(ids: &[u64]) -> NodeSelection {
+        let mut selection = NodeSelection::default();
+        selection.replace(ids.iter().copied().map(NodeId::new).collect());
+        selection
+    }
+
+    /// Runs `select` with `args` against `model` and `selection`.
+    fn run_select(
+        args: &[&str],
+        model: &Model,
+        selection: NodeSelection,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            selection,
+            ..context_of(&registry, model)
+        };
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (registry.find("select").expect("registered").run)(&context, &args)
+    }
+
+    /// Runs `name` with `args` against `model` and a selection of `ids`.
+    fn run_with_selection(
+        name: &str,
+        args: &[&str],
+        model: &Model,
+        ids: &[u64],
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            selection: selected(ids),
+            ..context_of(&registry, model)
+        };
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (registry.find(name).expect("command is registered").run)(&context, &args)
+    }
+
+    /// The selection an outcome applies.
+    fn selection_of(outcome: CommandOutcome) -> BTreeSet<NodeId> {
+        match only_effect(outcome) {
+            Effect::Selection(selected) => selected,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_prints_the_line_that_restores_the_selection_it_has() {
+        let model = model_with_two_nodes();
+
+        assert_eq!(
+            run_select(&[], &model, NodeSelection::default())
+                .unwrap()
+                .lines,
+            ["select clear"]
+        );
+        // The ids are printed in id order, whatever order they were picked in.
+        let outcome = run_select(&[], &model, selected(&[2, 1])).unwrap();
+        assert_eq!(outcome.lines, ["select node 1 2"]);
+        // Reading the selection changes nothing.
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn select_replaces_adds_removes_toggles_and_clears() {
+        let model = model_with_two_nodes();
+        let ids = |outcome: CommandOutcome| selection_of(outcome).into_iter().collect::<Vec<_>>();
+
+        // A plain click replaces the selection.
+        let replace = run_select(&["node", "2"], &model, selected(&[1])).unwrap();
+        assert_eq!(replace.lines, ["select node 2"]);
+        assert_eq!(ids(replace), [NodeId::new(2)]);
+
+        // `add` keeps what is already picked ...
+        let add = run_select(&["node", "2", "add"], &model, selected(&[1])).unwrap();
+        assert_eq!(add.lines, ["select node 1 2"]);
+        assert_eq!(ids(add), [NodeId::new(1), NodeId::new(2)]);
+
+        // ... and `toggle` is the same click on a node that is already in.
+        let dropped = run_select(&["node", "1", "toggle"], &model, selected(&[1, 2])).unwrap();
+        assert_eq!(dropped.lines, ["select node 2"]);
+        let added = run_select(&["node", "1", "toggle"], &model, selected(&[2])).unwrap();
+        assert_eq!(added.lines, ["select node 1 2"]);
+
+        let remove = run_select(&["node", "1", "remove"], &model, selected(&[1, 2])).unwrap();
+        assert_eq!(remove.lines, ["select node 2"]);
+        // Removing what is not there changes nothing.
+        let untouched = run_select(&["node", "1", "remove"], &model, selected(&[2])).unwrap();
+        assert_eq!(untouched.lines, ["select node 2"]);
+
+        let cleared = run_select(&["clear"], &model, selected(&[1, 2])).unwrap();
+        assert_eq!(cleared.lines, ["select clear"]);
+        assert!(selection_of(cleared).is_empty());
+    }
+
+    #[test]
+    fn select_rejects_bad_arguments_and_unknown_ids() {
+        let model = model_with_two_nodes();
+        for args in [
+            vec!["nonsense"],
+            vec!["node"],
+            vec!["node", "add"],
+            vec!["node", "1", "maybe"],
+            // The mode is the last word, so an id cannot follow it.
+            vec!["node", "1", "2", "add", "3"],
+            vec!["node", "1", "list"],
+            vec!["clear", "now"],
+        ] {
+            assert!(
+                run_select(&args, &model, NodeSelection::default()).is_err(),
+                "accepted {args:?}"
+            );
+        }
+
+        // An id the model does not hold names what was expected.
+        let error = run_select(&["node", "9"], &model, NodeSelection::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing node"),
+            "{error}"
+        );
     }
 }

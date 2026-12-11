@@ -45,10 +45,11 @@ Everything listed here can be typed into the command-line console panel
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
 | Snapping | grid snapping `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
-| Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Ready` until it is armed, `Creating Node` while it is (see [`model`](#model)) |
+| Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Select` until a tool is armed, `Creating Node` while it is (see [`model`](#model)) |
 | Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
 | Node table | hidden, `320` points wide; **view** state, stored in `current.toml` (see [`nodetable`](#nodetable)) |
-| Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
+| Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
+| Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; the hover circle `6` points wider than the marker in `#F6C16C`, the selection circle `10` points wider in `#FFFFFF` (both `0 … 40`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -64,21 +65,33 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | status bar icon, counted from the right edge | the first one is the grid snapping mode: `snap grid toggle` |
-| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`) or `Ready` while none is armed |
+| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`) or `Select` while none is armed, followed by the number of selected objects (`3 selected`) while the selection is not empty |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
 | tool sidedock `Nodes` frame, table icon | `nodetable toggle` (lit while the table is open) |
 | tool sidedock `Nodes` frame, `Style` group, size field | `nodes size <cm>`, sent once when the drag or the typed edit ends - one command per gesture |
 | tool sidedock `Nodes` frame, `Style` group, colour swatch | `nodes color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** node at once, and it shares the size field's row (a bar too narrow to hold both stacks them) |
-| node table, coordinate fields | `model node move <id> <x> <y> <z>`, sent once when the drag or the typed edit ends - one command per gesture |
+| tool sidedock `Nodes` frame, `Style` group, `Hover` row | `nodes hover diameter <points>` from the `Over diameter:` field and `nodes hover color <#rrggbb>` from the swatch, each sent once its gesture ends |
+| tool sidedock `Nodes` frame, `Style` group, `Selected` row | `nodes selection diameter <points>` from the `Over diameter:` field and `nodes selection color <#rrggbb>` from the swatch, each sent once its gesture ends |
+| node table, id cell | `select node <id>`, or `select node <id> toggle` with `Shift` held - the same lines the 3D view queues, so the row and the node marker are chosen together |
+| node table, coordinate fields | `model node move <id> <x> <y> <z>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-node selection**, one line per selected node, each keeping its own other two coordinates |
 | node table, picking cells | a click picks a coordinate cell, `Ctrl`/`Shift` adds or drops one, and a click on a picked cell keeps the set; a picked cell lights the rounded plate of its field (`colors set highlighted`, with a derived ring and lettering) instead of painting over the cell; a value entered in a picked cell sends one `model node move <id> <x> <y> <z>` per picked node it moved (a fill) - a click anywhere in a cell starts its edit, and only a value that really changed is a command |
 | node table, column separators | dragged to resize a coordinate column (gesture, remembered for the session); a sheet wider than the panel pans in the well |
 | node table, `×` | `model node delete <id>` |
 | node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
 | node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
 | 3D view, node tool armed, left click | `model node add <x> <y> 0` for the point under the pointer (on the grid while `snap grid` is on) |
+| 3D view, no tool armed, pointer over a node | highlights that node (a pointer transient of the viewport - no command, nothing in the log) |
+| 3D view, no tool armed, left click on a node | `select node <id>` - the previous selection is dropped |
+| 3D view, `Shift` + left click on a node | `select node <id> toggle` - adds it, or drops it when it is already selected |
+| 3D view, no tool armed, left click on the empty view | `select clear` (nothing is logged while nothing is selected) |
+| 3D view, right click while something is selected | opens the node context menu at the pointer |
+| node context menu, `Delete` | one `model node delete <id>` per selected node, in id order |
+| node context menu, `Move…` | `model node move` - opens the **Move nodes** dialog |
+| Move nodes dialog, `OK` | one `model node move <id> <x> <y> <z>` per selected node that the offset moves, in the project unit |
 | `Esc`, while an editing tool is armed | `model node tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard |
+| `Esc`, while no tool is armed and something is selected | `select clear` |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
@@ -322,6 +335,19 @@ nodetable [show|hide|toggle | width <points>]
   coordinates typed beside its `Add` button. A coordinate reaches the model when the gesture ends - one
   `model node move` per drag - so a drag is one log line and one entry on the undo history. The colour is
   not a row: every node is drawn with the one colour of the `Nodes` frame (see [`nodes`](#nodes)).
+- Every node the **3D view** has selected is the **chosen line** of the sheet: its whole row takes the
+  highlighted surface (`colors set highlighted`, lettered with the foreground derived from it), so a click
+  in the viewport is visible in the table as well, and the table is the precise read-out of that selection.
+  The picking of *cells* (the fill, below) is a separate, widget-owned thing: a picked cell lights its own
+  field, a selected node lights its row.
+- The row under the pointer lights a **weaker band** than a chosen one - the highlighted surface tinted
+  over the well - so "the pointer is on this row" never reads as "this row is selected". Hovering never
+  repaints the *lettering*: the drag edge colour this panel installs for its resizable edge would otherwise
+  bleed into a hovered label, button or number, so the table puts the resting stroke back for its body.
+- The **id cell is the selection handle** of a row: a click selects that node - in the sheet *and* in the
+  3D view, because both read the one selection - and `Shift`+click adds it, or drops it when it is already
+  selected. It queues exactly the line the 3D view queues, `select node <id>` or `select node <id> toggle`,
+  so the console records a pick made here like any other action.
 - The sheet is an `egui_extras` table: the centred header row (`#`, `x`, `y`, `z`) stays visible while the
   rows scroll, every other row is striped, the id and action columns keep their width, and the
   three coordinate columns can be **widened or narrowed by dragging their separators**. A sheet wider than
@@ -331,6 +357,12 @@ nodetable [show|hide|toggle | width <points>]
   value). A value entered in **any** picked cell fills **every** picked cell - the model is updated with
   one `model node move` per node the fill moved, in selection order - so one edit is one log line per
   node and one undo entry per node.
+- A value typed into a row of a **multi-node selection** fills that same column of the whole selection:
+  with the nodes of the 3D view selected, setting `x` on one of their rows queues one
+  `model node move <id> <x> <y> <z>` per selected node, each keeping its own `y` and `z`. The model
+  decides which nodes really move - a selected node already at that value gets no line - and a row that
+  is *not* part of the selection edits only itself. A picked cell and the selection can name the same
+  node; it still gets **one** line.
 - The table is **view state**, so it is stored in the `[node-table]` table of the active user settings
   file and reopens where it was left. The nodes it lists are **project** state (see
   [`model`](#model)).
@@ -347,14 +379,21 @@ Effect: `NodeTable(NodeTableLayout)`.
 ### `nodes`
 
 ```
-nodes [size <centimetres> | color <#rrggbb>]
+nodes [size <centimetres> | color <#rrggbb> | hover [diameter <points> | color <#rrggbb>]
+      | selection [diameter <points> | color <#rrggbb>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `nodes` | Prints the two canonical commands that reproduce how the markers are drawn: `nodes size …` then `nodes color …`. |
+| `nodes` | Prints the six canonical commands that reproduce how the markers and their two highlight circles are drawn: `nodes size …`, `nodes color …`, then the hover pair and the selection pair. |
 | `nodes size <cm>` | Diameter of the sphere a node is drawn as, in centimetres; clamped to `0 … 10` and rounded to a tenth. `0` collapses the markers, which is how they are hidden. |
 | `nodes color <#rrggbb>` | Colour **every** node marker is painted with. `#` is optional on input and the line prints it uppercase. |
+| `nodes hover` | Prints the two canonical commands of the circle drawn around the node under the pointer: `nodes hover diameter …` then `nodes hover color …`. |
+| `nodes hover diameter <points>` | How much **larger than the marker** that circle is drawn, in points; clamped to `0 … 40` and rounded to a tenth. `0` puts the circle on the marker itself. |
+| `nodes hover color <#rrggbb>` | Colour of that circle. |
+| `nodes selection` | Prints the two canonical commands of the circle drawn around a selected node - and of the id beside it. |
+| `nodes selection diameter <points>` | Extra diameter of the selection circle, in points, `0 … 40`. |
+| `nodes selection color <#rrggbb>` | Colour of the selection circle **and** of the id tag of a selected node. |
 
 - A node is drawn as an unlit sphere, and `size` is how wide that sphere is while `color` is the one
   colour of every marker: both apply to the whole model at once, because a node carries its position
@@ -362,16 +401,61 @@ nodes [size <centimetres> | color <#rrggbb>]
   scene, not a new mesh.
 - The node tool's ghost marker takes the same size and colour, so the point about to be created looks
   like the node it will become.
-- Both are **display** preferences: the model carries neither, so nothing here is a `Scope::Model`
-  change and nothing here can be undone. They are stored in the `[nodes]` table of the active user
-  settings file as `size` and `color`; the `Nodes` frame of the tool sidedock holds the same values in
-  one titled `Style` group - a size field and a colour swatch on one row, which stacks the swatch under
-  the field when the bar is too narrow to hold both - and sends these commands when
-  the gesture ends: one line per drag, typed edit or pick.
+- The two circles are the highlight the viewport draws (see [`select`](#select)): a ring around the node
+  under the pointer and around every selected node, with the id of each selected one beside its ring.
+  Their **diameter is how much wider than the marker** they are drawn, in screen points, so a circle
+  keeps its distance from the node at any zoom; the id itself has no background and is lettered in the
+  selection colour, so the viewport shows through.
+- Every value is a **display** preference: the model carries none of them, so nothing here is a
+  `Scope::Model` change and nothing here can be undone. They are stored in the `[nodes]` table of the
+  active user settings file as `size`, `color`, `hover_diameter`, `hover_color`, `selection_diameter`
+  and `selection_color`; the `Nodes` frame of the tool sidedock holds the same values in one titled
+  `Style` group of three rows - the marker (`Size:`, `Color:`), the hover circle and the selection
+  circle (each `Over diameter:`, `Color:`) - and every row stacks its second control under the first
+  when the bar is too narrow to hold both. A gesture sends one line: one per drag, typed edit or pick.
+- Hovering or selecting a node changes what the viewport **highlights**, never what the `Style` group
+  edits: the values are global, so the fields already describe how the highlighted node is drawn - and
+  every other node with it.
 - A size of `0` keeps the nodes in the model (they are still listed, editable and selectable); it only
   stops drawing them.
 
 Effect: `Nodes(NodeDisplay)`.
+
+### `select`
+
+```
+select [node <id>... [add|remove|toggle] | clear]
+```
+
+| Form | Behaviour |
+|---|---|
+| `select` | Prints the line that restores the selection: `select node 1 3`, or `select clear`. |
+| `select node <id>...` | Selects exactly those nodes, dropping whatever was selected before. |
+| `select node <id>... add` | Adds them to the selection. |
+| `select node <id>... remove` | Drops them from the selection. |
+| `select node <id>... toggle` | Adds each node that is not selected and drops each one that is - what a `Shift`+click queues, so the click and the line mean the same thing. |
+| `select clear` | Empties the selection. |
+
+- Selection is **view** state: the model says nothing about it, so nothing here is undoable and nothing is written to the project or to the user settings file.
+- This verb is the only writer of the selection. A click in the 3D view queues exactly these lines: a click on a node sends `select node <id>`, `Shift`+click sends `select node <id> toggle`, and a click on the empty view sends `select clear` (which logs nothing while there is nothing to clear).
+- **Hovering is not a command.** The node under the pointer is highlighted by the viewport, a pointer transient deliberately kept out of the log - it changes with every pixel of the mouse. It is *kept* while the pointer is over a panel, so the highlight the user just made is the one the panel is still about.
+- The **overlay** marks a selected node with a ring and with its **id**, a hovered one with a thinner ring; both circles take their extra diameter and their colour from [`nodes`](#nodes) (`hover diameter|color`, `selection diameter|color`), and the id is lettered in the selection colour **with no background**, so the viewport shows through. A node that is both keeps the selected look. Rings are drawn in screen space on the 3D view, clipped to the band the docked panels leave free, so nothing is painted over the console, the tool bar or the node table. A marker hidden by `nodes size 0` still selects: its ring falls back to a minimum radius.
+- The ids are the numbers [`model node list`](#model) prints. A node the model does not hold fails the whole line with `invalid value "9" - expected the id of an existing node`, and a node that disappears from the model - deleted, or left behind by an undone addition - leaves the selection with it.
+- `Esc` queues `select clear` while no tool is armed; with a tool in hand it puts the tool down first, and
+  while the node context menu is open it closes that menu instead.
+- The **node context menu** is what the selection is for: a right-click on the 3D view opens it with
+  `Delete` (one `model node delete` per selected node) and `Move…` ([`model node move`](#model), the dialog
+  that moves the whole selection by one offset). It closes on its own item, on `Esc`, on a click outside
+  it, or as soon as the selection empties.
+- The **node table** follows the selection, and drives it: the row of every selected node is the chosen
+  line of the sheet, and a click on a row's **id** queues `select node <id>` (`Shift`+click
+  `select node <id> toggle`), so the table is the precise read-out of what was picked in the view - and a
+  place to pick it from, with the same gesture.
+- The node table keeps a picking of its own - of *cells*, not of nodes ([`nodetable`](#nodetable)) - and
+  it is widget state: the two never interfere, and this selection is not what a picked cell means.
+- GUI controls: the 3D view itself (see the bindings table above). The node table's `×` deletes through [`model node delete`](#model), which prunes the selection with the node.
+
+Effect: `Selection(<ids>)`.
 
 ### `colors`
 
@@ -693,7 +777,7 @@ Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`di
 ### `model`
 
 ```
-model node [list | add <x> <y> <z> | move <id> <x> <y> <z> |
+model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] |
             delete <id> | tool [on|off|toggle]]
 ```
 
@@ -702,6 +786,7 @@ model node [list | add <x> <y> <z> | move <id> <x> <y> <z> |
 | `model` \| `model node` \| `model node list` | Prints every node in id order as `node 1 at (1, 2, 0)`, or `no nodes in the model` while there is none. |
 | `model node add <x> <y> <z>` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it. |
 | `model node move <id> <x> <y> <z>` | Moves an existing node. |
+| `model node move` | Opens the **Move nodes** dialog for the selection: `OK` sends one `model node move <id> <x> <y> <z>` per selected node, with the offset typed in the project unit. It fails with `no nodes are selected - select the nodes to move first` while the selection is empty. |
 | `model node delete <id>` | Deletes an existing node. |
 | `model node tool [on\|off\|toggle]` | Prints or arms the node tool; the bare form prints `model node tool off` or `… on`. |
 
@@ -718,11 +803,18 @@ model node [list | add <x> <y> <z> | move <id> <x> <y> <z> |
   created and deleted. A coordinate reaches the model when the gesture ends, so dragging a value is one
   command and not one per frame. The colour is not a node table control: it is the swatch of the `Nodes`
   frame, which queues [`nodes color`](#nodes).
+- Right-clicking the 3D view while something is selected opens the **node context menu**
+  (`Delete`, `Move…`): `Delete` queues one `model node delete <id>` per selected node, and `Move…` queues
+  `model node move`, the dialog above. The menu is chrome over the view - it is dismissed by its own item,
+  by `Esc`, by a click outside it, or when the selection empties - and it never opens over a panel, a
+  dialog or the orientation gizmo, which answer their own right-clicks.
 - While the tool is armed the **status bar** names it on its **left edge**: `Creating Node` instead of
-  `Ready`. It is the read-out of the tool in hand, so it always answers "what does the next click do?" -
-  and it follows the state the command bus produced, never a separate flag.
+  `Select`. It is the read-out of the tool in hand, so it always answers "what does the next click do?" -
+  and it follows the state the command bus produced, never a separate flag. Beside it, the strip counts
+  the selection (`3 selected`) while it is not empty.
 
-Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` (`tool`).
+Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` (`tool`), `OpenMoveNodesDialog`
+(`move` with no arguments).
 
 ### `settings`
 

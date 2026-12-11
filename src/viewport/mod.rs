@@ -10,6 +10,7 @@ mod grid;
 mod node_tool;
 mod nodes;
 pub(crate) mod orbit;
+mod selection;
 
 use bevy::prelude::*;
 
@@ -18,8 +19,10 @@ use grid::GridPlugin;
 use node_tool::NodeToolPlugin;
 use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
+use selection::NodeSelectPlugin;
 
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
+pub(crate) use selection::{NodeSelection, world_of};
 
 /// Registers the viewport background, the ground grid, the scene derived from the
 /// model, the modelling tools, its lighting and the camera controls.
@@ -32,6 +35,7 @@ impl Plugin for ViewportPlugin {
             GridPlugin,
             NodeMarkersPlugin,
             NodeToolPlugin,
+            NodeSelectPlugin,
         ))
         .init_resource::<ViewProjection>()
         .init_resource::<ViewTransition>()

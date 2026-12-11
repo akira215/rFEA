@@ -40,7 +40,8 @@ src/model/node.rs          NodeId (attributed by the model, never reused) and No
 src/model/edit.rs          ModelEdit (Add/Remove/Update) and its exact inverse
 src/model/units.rs         length boundary: metres <-> project unit, parsing, zero-trimmed formatting
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer,
-                           escape_tool (Esc puts the armed editing tool down through its own command)
+                           escape_tool (Esc puts the armed editing tool down through its own command,
+                           else queues `select clear`)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
@@ -50,10 +51,15 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            edge (`Ready` / `Creating Node`, active_tool_text) and icon-only controls on
                            the right edge - StatusIcon::GridSnap queues `snap grid toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/node_labels.rs      the node overlay: a ring around the node under the pointer and around every
+                           selected node, and the id tag of each selected one (egui `Area` on the
+                           background layer, projected with `OrbitCamera::project`, clipped to the band
+                           the panels leave)
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
-                           (sticky header, stripes) over the model's nodes - id, coordinates,
-                           delete, add - over per-row NodeDraft copies; one command per committed
-                           gesture, never per frame; no colour column (one colour paints them all)
+                           (sticky header, stripes, hover band tracked by the panel) over the model's
+                           nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
+                           command per committed gesture, never per frame; no colour column (one colour
+                           paints them all)
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), NodeFrameIcon (the nodes/table icons of the `Nodes`
@@ -61,6 +67,11 @@ src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, 
                            console, the table and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
+src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes by a typed offset - one
+                           `model node move` per node on OK, queued from the positions of that moment
+src/ui/node_menu.rs        the node context menu: right-clicking the 3D view while something is selected
+                           (`Delete` = one `model node delete` per node, `Move…` = `model node move`);
+                           NodeMenu (where it is open), drawn with the contextual-menu look
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset); the navigation table row and the
@@ -68,18 +79,23 @@ src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-t
 src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
                            draggable via modal_drag; OK queues the `units …` lines)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
-src/ui/gizmo.rs            orientation gizmo overlay + context-menu style
+src/ui/gizmo.rs            orientation gizmo overlay + context-menu style; PanelBands::view_area (the
+                           band the 3D view keeps, shared with the node overlay)
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
 src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), plugin chain, camera
                            system order
-src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture
+src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture;
+                           project/project_radius (world -> screen points, from the pose itself)
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
 src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (one unlit sphere per
                            node in the one `NodeDisplay` colour, rebuilt on change)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
                            preview, and the `model node add` line a click queues
+src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
+                           screen-space picking, the latched hover, and the `select node`/`select clear`
+                           lines a click queues; NodeSelection (selected set + hovered id)
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
@@ -217,6 +233,17 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   in with `set_style_of(theme, …)` for the duration of the popup, then restored, so no other egui
   surface sees it. The popup is only built while it is open (or on the opening click) so the idle app
   sleeps, and a dismissing click does not snap the view.
+- **The node context menu is the same idea, hand-rolled** (`src/ui/node_menu.rs`): it has no widget to own
+  a `Response` (the 3D view is not an egui surface), so it opens on `pointer.secondary_clicked()` in the
+  parts of the window the UI does not already own (`UiPointerCapture`, no modal - `node_menu` runs last in
+  the egui chain for exactly that reason), draws a `Frame::menu` in an `Area` on `Order::Foreground` with
+  `context_menu_style`, and puts itself away on its own item, on `Esc`, on a click outside its rect, or
+  when the selection empties. Its items are commands and nothing else: `Delete` queues one `model node
+  delete <id>` per selected node (so `undo` steps node by node), `Move…` queues `model node move`, the bare
+  form that opens the move dialog (`Effect::OpenMoveNodesDialog`). The open state is a widget-owned
+  transient (`NodeMenu`), and while it is open `Esc` closes the menu instead of clearing the selection
+  (`escape_tool` treats it like a dialog), and a pointer on the menu is captured, so the camera and the
+  select tool leave it alone.
 - **Camera flights**: `view axis` does not jump the camera. `ViewTransition` (a `Resource` holding a
   `Copy` of the from/to poses) is advanced by `advance_view_transition`, eased with smoothstep over
   0.3 s, taking the short yaw arc; any gesture or `view reset` cancels it. `ViewProjection` is a
@@ -442,19 +469,32 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   COORDINATE_MAX)`, `clip(true)`), and a sheet wider than the panel pans inside the well. It reads
   `Model` and `UnitSettings` and queues `model node …` lines; the row drafts, the seed coordinates, the
   requested width and the **picked cells** (`Vec<Cell { node, axis }>`, a widget-owned selection) are
-  `NodeTablePanel` state. **A picked cell fills**: a click picks one cell, `Ctrl`/`Shift` adds or drops
-  one, and a value entered in any picked cell writes the same value into every picked cell
-  (`fill_selection`), so one edit is one `model node move` per node it moved - the typed cell
-  included, since its model still holds the old value. A click *anywhere* in a cell starts its edit
+  `NodeTablePanel` state. **A committed value fills two ways** (`filled_column`, which writes each node
+  **once**): every **picked cell** takes the value in its own column - a click picks one cell,
+  `Ctrl`/`Shift` adds or drops one - and, when the edited row is one of the nodes **selected in the 3D
+  view**, every selected node takes the value of the edited column, keeping its own other coordinates.
+  Each node it really moves gets one `model node move` line (the model decides: a node already at that
+  value is skipped), so one edit is one log line per node and one undo entry per node; the typed cell is
+  included, since its model still holds the old value. Where a target starts is `start_of`: its row's
+  draft **while that row holds an edit the model has not taken**, and the model's own position otherwise
+  (a row scrolled out of view holds a draft of any age). A click *anywhere* in a cell starts its edit
   (`request_focus` on the drag value when the cell itself was clicked, because a `DragValue` only covers
   its own text), a click that changes nothing is not a command, and the row's draft is refreshed only
   when it is clean and the model moved on - a row that treated its own edit as a change of the model
   dropped every typed value one frame later. **A picked cell lights its own field**, never the cell
   rectangle: the field hugs its number and the cell ui is dressed with the scheme's **highlighted**
   surface as the rounded plate, ringed and lettered with the foregrounds derived from *that* surface
-  (`picked_cell_style`). The table's `set_selected` row flag is not used - `egui_extras` paints a flat
-  rectangle over the whole cell and forces its text to `selection.stroke.color`, which made a picked
-  value disappear. It is opened from the
+  (`picked_cell_style`). The **row** flag is the other half: `row.set_selected(selection.contains(id))` makes
+  the row of every node selected in the 3D view the chosen line of the sheet - `egui_extras` fills each cell
+  of that row with `visuals.selection.bg_fill` (`colors.background_highlighted`) and forces the cell text to
+  `selection.stroke.color`, which the table sets to `chrome::foregrounds(background_highlighted).strong` so
+  a chosen row stays readable. A picked cell is still lit by `picked_cell_style` instead of the row flag: a
+  flat rectangle over the whole cell would hide the field it is about. The panel reads `Res<NodeSelection>`
+  for it, so a click in the viewport is visible in the table with no command in between. The **id cell is
+  the handle in the other direction**: `Label::new(id).selectable(false).sense(Sense::click())` queues
+  `select node <id>`, and with `Shift` (`RowContext::shift`, the 3D view's modifier - cell picking keeps its
+  own `Ctrl`/`Shift`) `select node <id> toggle`, so a pick made in the sheet and one made in the view are the
+  same command and the same row. It is opened from the
   `Nodes` frame of the tool sidedock (its second icon) or with `nodetable show`, its width is persisted
   as `[node-table]` (view state, like the console), and the console and the orientation gizmo clear its
   band with `sidebar::clear_of(SidebarSide::Left, …)`.
@@ -468,6 +508,41 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   no `Column` may remember a width it cannot shrink from (`clip(true)`); and nothing is a `Column::
   remainder` (a column sharing "what is left" cannot be sized against the infinitely wide content ui of
   that shield).
+- **Node selection is view state, and hovering is not a command** (`src/viewport/selection.rs`,
+  `.clinerules/40-command-first.md` -> *allowed direct writes*): `NodeSelection` holds the `selected`
+  set and the `hovered` id, and they have different owners. `selected` is application state - the
+  overlay draws it, the console records it - so only the command bus writes it, through `select
+  [node <id>... [add|remove|toggle] | clear]` and `Effect::Selection(BTreeSet<NodeId>)`; the
+  dispatcher also **prunes** it after every model change, undo and redo, so no id outlives its node.
+  `hovered` is a pointer transient written by `select_tool` every frame, like a widget's hover flag:
+  it is **latched** while `UiPointerCapture` holds the pointer, because reaching a panel means leaving
+  the viewport and the highlight the user just made is what the panel is about. A tool in hand owns the
+  viewport (the select tool is exactly the mode of "no tool armed"), and a held button is a drag, not a
+  hover. The tool owns no behaviour: a click queues the line the user could have typed (`select node
+  <id>`, `Shift`+click `select node <id> toggle`, empty view `select clear`), and a press/release pair
+  further apart than `CLICK_TOLERANCE` is the camera's.
+- **Picking a node is screen-space** (`select_tool`, no `bevy_picking` and no ray against a sphere): every
+  node is projected with `OrbitCamera::project` / `project_radius`, and the node nearest the pointer wins
+  among those whose marker covers it - or `PICK_RADIUS` (8 pt) for a marker smaller than that, so a
+  marker hidden by `nodes size 0` stays reachable. Two overlapping markers resolve to the nearest to the
+  camera, which is the one the user can see. `project` builds its matrix from the *pose*
+  (`view_from_world` + `write_projection`), not from the camera's propagated `GlobalTransform`, for the
+  same reason the grid does: the render of this frame uses that pose, so a ring lands on its marker
+  instead of trailing it by a frame. It also gives the picker and the overlay one implementation, and
+  both are pure and pinned by tests (behind the camera, minimised viewport, perspective vs parallel).
+- **The selection overlay is an egui layer, not geometry** (`src/ui/node_labels.rs`): a ring around each
+  selected node (2 pt) and around the hovered one (1.2 pt), plus the **id** of each selected node above it -
+  `bevy_text`/`bevy_ui` are not enabled, so 3D text is impossible and an overlay is the only cheap way to
+  print the number. Every circle reads its own **extra diameter and colour** from `NodeDisplay`
+  (`nodes hover|selection diameter|color`): the radius is the marker's on-screen radius plus half that
+  extra diameter, so a circle keeps its distance from the node at any zoom, and the stroke width is what
+  tells hover from selection when both use one colour. The id has **no plate behind it** - it is lettered
+  in the selection colour, so the viewport shows through. It paints into a `LayerId` on
+  `Order::Background` with a clip rect of the band `PanelBands::view_area` leaves free (the same band the
+  gizmo anchors in), so no ring or id can be painted over the console, the tool bar or the table; a
+  node behind the camera or its centre outside that band is skipped. It is drawn after the panels and
+  before the dialogs, carries no response, queues no command and asks for no redraw - the hover does
+  (`select_tool` requests one when the hovered id changes).
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

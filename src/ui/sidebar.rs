@@ -19,11 +19,15 @@ use super::chrome;
 use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    FontSettings, GuiColors, NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool,
-    SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab,
-    clamp_sidebar_width,
+    FontSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX,
+    NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN,
+    SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
-use crate::command::{CommandRequest, node_color_command, node_size_command, sidebar_tab_command};
+use crate::command::{
+    CommandRequest, node_color_command, node_hover_color_command, node_hover_diameter_command,
+    node_selection_color_command, node_selection_diameter_command, node_size_command,
+    sidebar_tab_command,
+};
 use crate::i18n::{Language, Translations};
 
 /// Id of the root ui the bar is built in.
@@ -97,6 +101,20 @@ const NODE_SIZE_STEP: f64 = 0.1;
 
 /// Unit suffix of the size field: the value it holds is in centimetres.
 const NODE_SIZE_UNIT: &str = " cm";
+
+/// The widest marker size the size field ever shows, with its unit.
+///
+/// The row that holds it is measured from this, so stacking it early is never wrong.
+const WIDEST_SIZE: &str = "10.0 cm";
+
+/// Points a drag of a circle-diameter field adds or removes per point.
+const NODE_DIAMETER_STEP: f64 = 0.1;
+
+/// Unit suffix of a circle-diameter field: the value it holds is in points.
+const NODE_DIAMETER_UNIT: &str = " pt";
+
+/// The widest circle diameter a field ever shows, with its unit.
+const WIDEST_DIAMETER: &str = "40.0 pt";
 
 /// Corner radius of an icon button of a frame, in egui points.
 const FRAME_ICON_ROUNDING: u8 = 4;
@@ -232,9 +250,31 @@ struct NodeFrameModes {
     table: bool,
 }
 
+/// The values the `Nodes` frame is editing, kept across the frames of a gesture.
+///
+/// egui writes into a `DragValue` only on the frames it is dragged and a colour picker
+/// only while it is open, so a value in flight has to live outside the resource: at rest
+/// every draft is `None` and its control follows the applied value again - which is how a
+/// `nodes …` line typed in the console reaches a field.
+#[derive(Debug, Default)]
+struct NodeDrafts {
+    /// Marker diameter, in centimetres.
+    size: Option<f32>,
+    /// Colour every marker is painted with.
+    color: Option<egui::Color32>,
+    /// Extra diameter of the hover circle, in points.
+    hover_diameter: Option<f32>,
+    /// Colour of the hover circle.
+    hover_color: Option<egui::Color32>,
+    /// Extra diameter of the selection circle, in points.
+    selection_diameter: Option<f32>,
+    /// Colour of the selection circle and of the id beside a selected node.
+    selection_color: Option<egui::Color32>,
+}
+
 /// Transient widget state of the bar: the width a command asked for, the rectangle
 /// the last layout pass reported, which frames of the `geometry` pane are open and the
-/// marker size and colour the `Nodes` frame is editing.
+/// marker and circle values the `Nodes` frame is editing.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SidebarPanel {
     /// Width the bar should enforce on the next layout pass.
@@ -244,20 +284,8 @@ pub(crate) struct SidebarPanel {
     rect: Option<egui::Rect>,
     /// Frames of the `geometry` pane, open or closed.
     frames: GeometryFrames,
-    /// Marker size the `Nodes` frame's field is being edited to, in centimetres.
-    ///
-    /// `None` while the field is at rest, so it follows `NodeDisplay` - which is how a
-    /// `nodes size` line typed in the console reaches it. While the field is in a
-    /// gesture the draft holds the value instead: egui writes into a `DragValue`'s value
-    /// only on the frames it is dragged, so the release frame would otherwise see the
-    /// value the field was *seeded* with.
-    node_size: Option<f32>,
-    /// Node colour the `Nodes` frame's swatch is picking, while it is picking it.
-    ///
-    /// `None` while the swatch is at rest, exactly like [`Self::node_size`]: the picker
-    /// is a gesture of its own, and the colour reaches the display - as one
-    /// `nodes color` line - only once the pointer is up.
-    node_color: Option<egui::Color32>,
+    /// Values the `Nodes` frame's controls are editing, while they are editing them.
+    node_style: NodeDrafts,
 }
 
 impl SidebarPanel {
@@ -321,8 +349,7 @@ pub(crate) fn sidebar_panel(
         panel.rect = None;
         // A gesture cannot outlive the bar: the fields start from the applied values
         // when the bar comes back.
-        panel.node_size = None;
-        panel.node_color = None;
+        panel.node_style = NodeDrafts::default();
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -399,12 +426,11 @@ pub(crate) fn sidebar_panel(
     // The lines the controls of the pane queue: a commit is one command, so they are
     // collected here and sent after the pass.
     let mut queued: Vec<String> = Vec::new();
-    // One mutable view of the panel for this pass: the two drafts of the `Nodes` frame
-    // borrow two fields at once, which `ResMut`'s deref cannot hand out separately.
+    // One mutable view of the panel for this pass: the drafts of the `Nodes` frame are
+    // borrowed field by field, which `ResMut`'s deref cannot hand out separately.
     let panel = &mut *panel;
     let frames = panel.frames;
-    let node_size = &mut panel.node_size;
-    let node_color = &mut panel.node_color;
+    let node_style = &mut panel.node_style;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
         // content is narrower than the panel reports a smaller rect than it
@@ -445,8 +471,7 @@ pub(crate) fn sidebar_panel(
                                 tool: *tool,
                                 table: *table,
                                 nodes: *nodes,
-                                node_size,
-                                node_color,
+                                node_style,
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
@@ -572,12 +597,10 @@ struct PaneData<'a> {
     tool: NodeTool,
     /// Whether the node table is open.
     table: NodeTableLayout,
-    /// How large the node markers are drawn.
+    /// How the node markers and their highlight circles are drawn.
     nodes: NodeDisplay,
-    /// Marker size the `Nodes` frame's field is editing, kept across frames of a gesture.
-    node_size: &'a mut Option<f32>,
-    /// Node colour the `Nodes` frame's swatch is picking, kept across frames of a gesture.
-    node_color: &'a mut Option<egui::Color32>,
+    /// Values the `Nodes` frame's controls are editing, kept across the frames of a gesture.
+    node_style: &'a mut NodeDrafts,
     /// Translated chrome.
     t: &'a Translations,
     /// The chrome colours.
@@ -645,11 +668,11 @@ fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<Geometr
 /// Draws the controls of the `Nodes` frame and queues the command one stands for.
 ///
 /// The frame holds its two icon buttons - mode read-outs, lit while their mode is on, with
-/// their translated name as hover text - and one `Style` group: a size field and a colour
-/// swatch on the same row, because both describe the same thing, the glyph every node is
-/// drawn as. The field is the diameter in centimetres and the swatch is the one colour
-/// **every** node is painted with. A click, a committed field or a released pick only
-/// queues the command the user could have typed.
+/// their translated name as hover text - and one `Style` group of three rows: the marker
+/// every node is drawn as (its diameter and its colour), the circle drawn around the node
+/// under the pointer, and the circle drawn around a selected node (each with its extra
+/// diameter and its colour). A click, a committed field or a released pick only queues the
+/// command the user could have typed.
 fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = NodeFrameModes {
         tool: pane.tool.armed,
@@ -673,72 +696,193 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands.push(icon.command().to_owned());
     }
 
-    // One group, one row: the title names what the two controls describe - the glyph a node
-    // is drawn as - and they share a line, since size and colour apply to every node at
-    // once. The title takes the frame body's text colour (`chrome::collapsible` sets it),
+    // One `Style` group, one title, three rows - the marker, the hover circle, the
+    // selection circle. Every row is measured before it is drawn, so a bar too narrow to
+    // hold both controls of a row stacks them instead of clipping one away behind the frame
+    // edge. The title takes the frame body's text colour (`chrome::collapsible` sets it),
     // never `RichText::strong()`, which would paint the drag edge colour.
-    //
-    // The row is measured before it is drawn: a bar too narrow to hold both controls puts
-    // the colour under the size instead of clipping the swatch away behind the frame edge.
     ui.add_space(FRAME_FIELD_GAP);
     ui.label(t.nodes_frame_style);
     ui.add_space(FRAME_FIELD_GAP);
-    if ui.available_width() < style_row_width(ui, t) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-            size_control(ui, pane.node_size, nodes.size(), t, pane.commands);
-        });
-        ui.add_space(FRAME_FIELD_GAP);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-            color_control(ui, pane.node_color, nodes.color(), t, pane.commands);
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-            size_control(ui, pane.node_size, nodes.size(), t, pane.commands);
-            ui.add_space(FRAME_FIELD_GAP);
-            color_control(ui, pane.node_color, nodes.color(), t, pane.commands);
-        });
+
+    // The marker every node is drawn as.
+    let marker_width = row_width(
+        ui,
+        [t.nodes_frame_size, t.nodes_frame_color],
+        [field_width(ui, WIDEST_SIZE), swatch_width(ui)],
+    );
+    style_row(
+        ui,
+        marker_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.node_style.size,
+                nodes.size(),
+                marker_size_control(t.nodes_frame_size),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.node_style.color,
+                nodes.color(),
+                t.nodes_frame_color,
+                node_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
+    // The circle around the node under the pointer, then the one around a selected node:
+    // both read `Over diameter:` and `Color:`, so the group reads down as marker, hover,
+    // selection.
+    let circle_width = row_width(
+        ui,
+        [t.nodes_frame_over_diameter, t.nodes_frame_color],
+        [field_width(ui, WIDEST_DIAMETER), swatch_width(ui)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.nodes_frame_hover);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        circle_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.node_style.hover_diameter,
+                nodes.hover_diameter(),
+                circle_diameter_control(t.nodes_frame_over_diameter, node_hover_diameter_command),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.node_style.hover_color,
+                nodes.hover_color(),
+                t.nodes_frame_color,
+                node_hover_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.nodes_frame_selected);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        circle_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.node_style.selection_diameter,
+                nodes.selection_diameter(),
+                circle_diameter_control(
+                    t.nodes_frame_over_diameter,
+                    node_selection_diameter_command,
+                ),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.node_style.selection_color,
+                nodes.selection_color(),
+                t.nodes_frame_color,
+                node_selection_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+}
+
+/// How a numeric control of the `Style` group reads and commits.
+#[derive(Debug, Clone, Copy)]
+struct NumberControl<'a> {
+    /// Label drawn in front of the field.
+    label: &'a str,
+    /// Unit printed after the value.
+    suffix: &'a str,
+    /// Units added or removed per point of drag.
+    step: f64,
+    /// Smallest value the field accepts.
+    min: f32,
+    /// Largest value the field accepts.
+    max: f32,
+    /// The line a committed value queues.
+    command: fn(f32) -> String,
+}
+
+/// The marker diameter field: centimetres, `0 … 10`.
+fn marker_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_SIZE_UNIT,
+        step: NODE_SIZE_STEP,
+        min: NODE_SIZE_MIN,
+        max: NODE_SIZE_MAX,
+        command: node_size_command,
     }
 }
 
-/// The `Size:` control of the `Style` group: the label and the marker diameter.
+/// The `Over diameter:` field of a circle row: points, `0 … 40`.
+fn circle_diameter_control(
+    label: &'static str,
+    command: fn(f32) -> String,
+) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: HIGHLIGHT_DIAMETER_MIN,
+        max: HIGHLIGHT_DIAMETER_MAX,
+        command,
+    }
+}
+
+/// Draws the label and the field of a numeric control.
 ///
-/// The field edits a draft, not the applied size: `DragValue` writes into its value only on
+/// The field edits a draft, not the applied value: `DragValue` writes into its value only on
 /// the frames it is dragged, so the release frame - the one that commits - would otherwise
 /// carry the value the field was seeded with. One gesture is one command: a dragged or typed
 /// value reaches the display when the gesture ends, so the console records a single
-/// `nodes size` line.
-fn size_control(
+/// `nodes …` line.
+fn number_control(
     ui: &mut egui::Ui,
     draft: &mut Option<f32>,
     applied: f32,
-    t: &Translations,
+    control: NumberControl<'_>,
     commands: &mut Vec<String>,
 ) {
-    ui.label(t.nodes_frame_size);
-    let mut size = draft.unwrap_or(applied);
+    ui.label(control.label);
+    let mut value = draft.unwrap_or(applied);
     let response = ui.add(
-        egui::DragValue::new(&mut size)
-            .speed(NODE_SIZE_STEP)
-            .range(NODE_SIZE_MIN..=NODE_SIZE_MAX)
+        egui::DragValue::new(&mut value)
+            .speed(control.step)
+            .range(control.min..=control.max)
             .max_decimals(1)
-            .suffix(NODE_SIZE_UNIT),
+            .suffix(control.suffix),
     );
     if response.dragged() || response.has_focus() {
-        *draft = Some(size);
+        *draft = Some(value);
     } else if response.drag_stopped() || response.lost_focus() {
         *draft = None;
-        commands.push(node_size_command(size));
+        commands.push((control.command)(value));
     } else {
         // At rest the field follows the applied value again.
         *draft = None;
     }
 }
 
-/// The `Color:` control of the `Style` group: the label and the swatch every node is painted
-/// with.
+/// Draws a labelled colour swatch of the `Style` group.
 ///
 /// The picker edits a draft too - it writes the colour while it is open - and the colour only
 /// becomes a command once the pointer is up (`color_commit`), so a whole pick is one line.
@@ -746,10 +890,11 @@ fn color_control(
     ui: &mut egui::Ui,
     draft: &mut Option<egui::Color32>,
     applied: egui::Color32,
-    t: &Translations,
+    label: &str,
+    command: fn(egui::Color32) -> String,
     commands: &mut Vec<String>,
 ) {
-    ui.label(t.nodes_frame_color);
+    ui.label(label);
     let mut color = draft.unwrap_or(applied);
     let response = egui::widgets::color_picker::color_edit_button_srgba(
         ui,
@@ -760,50 +905,93 @@ fn color_control(
         *draft = Some(color);
     }
     let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
-    if let Some(line) = color_commit(draft, pointer_down) {
+    if let Some(line) = color_commit(draft, pointer_down, command) {
         commands.push(line);
     }
 }
 
-/// Width the `Style` row needs to hold both controls on one line, in egui points.
+/// Draws one row of the `Style` group: two controls on a single line, or one under the
+/// other when the bar is too narrow for both.
+///
+/// `first` and `second` each draw a label and its control and receive the queue of lines to
+/// push into; `needed` is what the two of them take on one line ([`row_width`]).
+fn style_row(
+    ui: &mut egui::Ui,
+    needed: f32,
+    mut first: impl FnMut(&mut egui::Ui, &mut Vec<String>),
+    mut second: impl FnMut(&mut egui::Ui, &mut Vec<String>),
+    commands: &mut Vec<String>,
+) {
+    if ui.available_width() < needed {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            first(ui, commands);
+        });
+        ui.add_space(FRAME_FIELD_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            second(ui, commands);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            first(ui, commands);
+            ui.add_space(FRAME_FIELD_GAP);
+            second(ui, commands);
+        });
+    }
+}
+
+/// Width the two labelled controls of a row need on one line, in egui points.
 ///
 /// Measured from the font in use, not guessed: a larger menu font needs a wider bar before
-/// the row is drawn as one line, and a bar narrower than this stacks the two controls rather
-/// than clipping the swatch. The size field is taken at its widest reading - two digits, the
-/// decimal and the unit - which over-estimates a little, and stacking early is harmless.
-fn style_row_width(ui: &egui::Ui, t: &Translations) -> f32 {
-    /// The widest number the size field ever shows, with its unit.
-    const WIDEST_SIZE: &str = "10.0 cm";
-
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let width = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
-            .size()
-            .x
-    };
-    let field = width(WIDEST_SIZE).max(ui.spacing().interact_size.x);
-    let swatch = ui.spacing().interact_size.y;
-    width(t.nodes_frame_size)
-        + width(t.nodes_frame_color)
-        + field
-        + swatch
+/// the controls share a line, and a bar narrower than this stacks them rather than clipping
+/// the second one away behind the frame edge. A field is taken at its widest reading, which
+/// over-estimates a little - stacking early is harmless.
+fn row_width(ui: &egui::Ui, labels: [&str; 2], fields: [f32; 2]) -> f32 {
+    label_width(ui, labels[0])
+        + label_width(ui, labels[1])
+        + fields[0]
+        + fields[1]
         // One gap between each label and its control, plus the gap between the two groups.
         + 3.0 * FRAME_ICON_SPACING
         + FRAME_FIELD_GAP
+}
+
+/// Width `text` takes at the body font size, in egui points.
+fn label_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+        .size()
+        .x
+}
+
+/// Width a value field needs, taken at its widest reading.
+fn field_width(ui: &egui::Ui, widest: &str) -> f32 {
+    label_width(ui, widest).max(ui.spacing().interact_size.x)
+}
+
+/// Side of a colour swatch, in egui points.
+fn swatch_width(ui: &egui::Ui) -> f32 {
+    ui.spacing().interact_size.y
 }
 
 /// The line a colour pick queues, or `None` while the picker's gesture is still running.
 ///
 /// A picker is a drag of its own: the colour reaches the display when the pointer is up, so
 /// a whole pick is one command and one log line. `draft` holds the colour across the frames
-/// of the gesture - the same rule as the size field, which cannot be seeded from the
+/// of the gesture - the same rule as a number field, which cannot be seeded from the
 /// resource on the release frame either.
-fn color_commit(draft: &mut Option<egui::Color32>, pointer_down: bool) -> Option<String> {
+fn color_commit(
+    draft: &mut Option<egui::Color32>,
+    pointer_down: bool,
+    command: fn(egui::Color32) -> String,
+) -> Option<String> {
     if pointer_down {
         return None;
     }
-    draft.take().map(node_color_command)
+    draft.take().map(command)
 }
 
 /// Draws one icon-only control of a frame and returns whether it was clicked.
@@ -1274,8 +1462,7 @@ mod tests {
         };
         let t = Language::default().translations();
         let mut commands = Vec::new();
-        let mut node_size = None;
-        let mut node_color = None;
+        let mut node_style = NodeDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
             let mut pane = PaneData {
@@ -1283,8 +1470,7 @@ mod tests {
                 tool: NodeTool::default(),
                 table: NodeTableLayout::default(),
                 nodes,
-                node_size: &mut node_size,
-                node_color: &mut node_color,
+                node_style: &mut node_style,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -1313,8 +1499,7 @@ mod tests {
         };
         let t = Language::default().translations();
         let mut commands = Vec::new();
-        let mut node_size = None;
-        let mut node_color = None;
+        let mut node_style = NodeDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
@@ -1323,8 +1508,7 @@ mod tests {
                 tool: NodeTool::default(),
                 table: NodeTableLayout::default(),
                 nodes: NodeDisplay::default(),
-                node_size: &mut node_size,
-                node_color: &mut node_color,
+                node_style: &mut node_style,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -1380,16 +1564,26 @@ mod tests {
 
     #[test]
     fn the_nodes_frame_names_its_style_group_and_controls() {
-        // The group is titled, and both controls of its row are named: the size in
-        // centimetres and the one colour every marker is drawn with.
+        // The group is titled, and every control of its three rows is named: the marker
+        // size in centimetres, the colour every marker is drawn with, and the extra
+        // diameter and colour of each highlight circle.
         let t = Language::default().translations();
-        let labels = [t.nodes_frame_style, t.nodes_frame_size, t.nodes_frame_color];
+        let labels = [
+            t.nodes_frame_style,
+            t.nodes_frame_size,
+            t.nodes_frame_color,
+            t.nodes_frame_hover,
+            t.nodes_frame_selected,
+            t.nodes_frame_over_diameter,
+        ];
         for label in labels {
             assert!(!label.is_empty(), "a style control has no name: {labels:?}");
+            assert_eq!(
+                labels.iter().filter(|other| **other == label).count(),
+                1,
+                "`{label}` names two controls: {labels:?}"
+            );
         }
-        assert_ne!(t.nodes_frame_style, t.nodes_frame_size);
-        assert_ne!(t.nodes_frame_style, t.nodes_frame_color);
-        assert_ne!(t.nodes_frame_size, t.nodes_frame_color);
 
         let captions = pane_captions(SidebarTab::Geometry, GeometryFrames::default());
         for label in labels {
@@ -1399,13 +1593,39 @@ mod tests {
             );
         }
 
-        // The three are told apart in every language.
+        // ... and they are told apart in every language.
         for language in Language::ALL {
             let t = language.translations();
-            assert!(!t.nodes_frame_style.is_empty(), "{language:?}");
+            for label in [
+                t.nodes_frame_style,
+                t.nodes_frame_size,
+                t.nodes_frame_color,
+                t.nodes_frame_hover,
+                t.nodes_frame_selected,
+                t.nodes_frame_over_diameter,
+            ] {
+                assert!(!label.is_empty(), "{language:?}");
+            }
             assert_ne!(t.nodes_frame_style, t.nodes_frame_size, "{language:?}");
             assert_ne!(t.nodes_frame_style, t.nodes_frame_color, "{language:?}");
+            assert_ne!(t.nodes_frame_hover, t.nodes_frame_selected, "{language:?}");
         }
+    }
+
+    #[test]
+    fn the_style_group_reads_marker_then_hover_then_selection() {
+        let t = Language::default().translations();
+        let painted = nodes_frame_captions(272.0);
+
+        // The three rows follow one another: the marker, the circle around the hovered
+        // node, the circle around a selected one - each with its own title.
+        let style = caption_at(&painted, t.nodes_frame_style);
+        let size = caption_at(&painted, t.nodes_frame_size);
+        let hover = caption_at(&painted, t.nodes_frame_hover);
+        let selected = caption_at(&painted, t.nodes_frame_selected);
+        assert!(style.y < size.y, "the marker row is not under the title");
+        assert!(size.y < hover.y, "the hover row is not under the marker");
+        assert!(hover.y < selected.y, "the selection row is not last");
     }
 
     #[test]
@@ -1458,14 +1678,14 @@ mod tests {
     fn a_colour_pick_reaches_the_display_once_the_pointer_is_up() {
         // Nothing picked: nothing queued.
         let mut draft = None;
-        assert_eq!(color_commit(&mut draft, false), None);
+        assert_eq!(color_commit(&mut draft, false, node_color_command), None);
 
         // The picker writes its colour on the frames it is dragged, and that is not yet
         // a command - one pick is one line, sent on the release.
         let green = egui::Color32::from_rgb(0x00, 0xFF, 0x00);
         draft = Some(green);
         assert_eq!(
-            color_commit(&mut draft, true),
+            color_commit(&mut draft, true, node_color_command),
             None,
             "a running gesture is not a command"
         );
@@ -1477,33 +1697,49 @@ mod tests {
 
         // The release queues the very line the user could have typed.
         assert_eq!(
-            color_commit(&mut draft, false),
+            color_commit(&mut draft, false, node_color_command),
             Some("nodes color #00FF00".to_owned())
         );
         // The draft is spent, so the frames after the pick queue nothing more.
         assert_eq!(draft, None);
-        assert_eq!(color_commit(&mut draft, false), None);
+        assert_eq!(color_commit(&mut draft, false, node_color_command), None);
+
+        // Each swatch of the group queues the line of the thing it paints.
+        let mut draft = Some(egui::Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(
+            color_commit(&mut draft, false, node_hover_color_command),
+            Some("nodes hover color #123456".to_owned())
+        );
+        let mut draft = Some(egui::Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(
+            color_commit(&mut draft, false, node_selection_color_command),
+            Some("nodes selection color #123456".to_owned())
+        );
     }
 
-    /// State of the headless drag simulation of the `Nodes` frame's size field.
+    /// State of the headless drag simulation of one number field of the `Nodes` frame.
     struct SizeField {
         ctx: egui::Context,
         screen: egui::Rect,
-        /// The draft the pane keeps while the field is in a gesture.
-        node_size: Option<f32>,
-        /// Lines the field queued.
+        /// The drafts the pane keeps while a control is in a gesture.
+        node_style: NodeDrafts,
+        /// Lines the frame queued.
         commands: Vec<String>,
-        /// Centre of the field, taken from the number it paints.
+        /// Which number of the group is driven: `0` the marker size, `1` the hover
+        /// diameter, `2` the selection diameter.
+        which: usize,
+        /// Centre of that field, taken from the number it paints.
         centre: Option<egui::Pos2>,
     }
 
     impl SizeField {
-        fn new() -> Self {
+        fn new(which: usize) -> Self {
             Self {
                 ctx: egui::Context::default(),
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0)),
-                node_size: None,
+                node_style: NodeDrafts::default(),
                 commands: Vec::new(),
+                which,
                 centre: None,
             }
         }
@@ -1516,10 +1752,8 @@ mod tests {
                 ..Default::default()
             };
             let t = Language::default().translations();
-            let node_size = &mut self.node_size;
+            let node_style = &mut self.node_style;
             let commands = &mut self.commands;
-            let mut node_color = None;
-            let mut centre = None;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
@@ -1527,8 +1761,7 @@ mod tests {
                     tool: NodeTool::default(),
                     table: NodeTableLayout::default(),
                     nodes: NodeDisplay::default(),
-                    node_size,
-                    node_color: &mut node_color,
+                    node_style,
                     t,
                     colors: GuiColors::default(),
                     commands,
@@ -1537,23 +1770,26 @@ mod tests {
             });
             // The delta belongs to a renderer this test does not have.
             output.textures_delta.clear();
-            // The field writes its number as text, so that is where it is on screen.
+            // Every field writes its number as text, so the `which`-th one is where that
+            // field is on screen.
+            let mut seen = 0;
             for clipped in &output.shapes {
                 if let egui::Shape::Text(text) = &clipped.shape
                     && text.galley.text().trim().parse::<f32>().is_ok()
                 {
-                    centre = Some(text.pos + text.galley.size() * 0.5);
+                    if seen == self.which {
+                        self.centre = Some(text.pos + text.galley.size() * 0.5);
+                        break;
+                    }
+                    seen += 1;
                 }
-            }
-            if centre.is_some() {
-                self.centre = centre;
             }
         }
     }
 
     #[test]
     fn dragging_the_size_field_queues_the_dragged_value_once() {
-        let mut field = SizeField::new();
+        let mut field = SizeField::new(0);
         field.frame(Vec::new());
         let centre = field.centre.expect("the field painted no value");
 
@@ -1592,6 +1828,49 @@ mod tests {
             (size - 6.0).abs() < 0.6,
             "the drag queued {line}, not ~6 cm"
         );
+    }
+
+    #[test]
+    fn dragging_a_circle_field_queues_the_line_of_its_own_circle() {
+        // The second and third numbers of the group are the extra diameters of the hover
+        // and the selection circle: each field commits its own line, in points.
+        for (which, prefix) in [
+            (1, "nodes hover diameter "),
+            (2, "nodes selection diameter "),
+        ] {
+            let mut field = SizeField::new(which);
+            field.frame(Vec::new());
+            let centre = field
+                .centre
+                .unwrap_or_else(|| panic!("field {which} painted no value"));
+
+            // Drag 30 points to the right: a tenth of a point per point.
+            field.frame(vec![moved(centre)]);
+            field.frame(vec![button(centre, true)]);
+            let end = centre + egui::vec2(30.0, 0.0);
+            for step in 1..=3 {
+                field.frame(vec![moved(centre + egui::vec2(10.0 * step as f32, 0.0))]);
+            }
+            field.frame(vec![button(end, false)]);
+
+            assert_eq!(
+                field.commands.len(),
+                1,
+                "the release queues one line: {:?}",
+                field.commands
+            );
+            let line = &field.commands[0];
+            let diameter: f32 = line
+                .strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("field {which} queues `{prefix}`, not {line}"))
+                .parse()
+                .expect("the line carries a number");
+            // 6 pt and 10 pt are the defaults, and the drag adds 3 pt to one of them.
+            assert!(
+                (diameter - 9.0).abs() < 0.6 || (diameter - 13.0).abs() < 0.6,
+                "the drag queued {line}"
+            );
+        }
     }
 
     #[test]

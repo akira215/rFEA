@@ -15,30 +15,33 @@
 //! only place that writes them. Commands therefore stay pure and testable, and
 //! the log stays honest - what the console shows is what actually happened.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bevy::ecs::system::SystemParam;
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
+    GuiColors, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
     SidebarLayout, SidebarTab, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
-use crate::model::{Model, ModelEdit};
+use crate::model::units::format_length;
+use crate::model::{Model, ModelEdit, NodeId};
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
+use crate::ui::move_nodes_dialog::MoveNodesDialog;
 use crate::ui::node_table::NodeTablePanel;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
-use crate::viewport::{ViewAxis, ViewProjection};
+use crate::viewport::{NodeSelection, ViewAxis, ViewProjection};
 
 mod builtin;
 mod history;
@@ -212,6 +215,8 @@ pub(crate) enum Effect {
     Units(UnitSettings),
     /// Arm or disarm a modelling tool of the 3D view.
     Tool(NodeTool),
+    /// Replace the nodes selected in the 3D view.
+    Selection(BTreeSet<NodeId>),
     /// Change the model; the change is recorded on the undo history under `label`.
     Model {
         /// The reversible change to apply.
@@ -237,6 +242,8 @@ pub(crate) enum Effect {
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
     OpenUnitsDialog,
+    /// Open the dialog that moves the selected nodes by a typed offset.
+    OpenMoveNodesDialog,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -412,8 +419,7 @@ pub(crate) fn gizmo_commands(gizmo: GizmoSettings) -> [String; 2] {
 /// offers - so a dragged value and a typed one produce the same line, and the console
 /// log and `docs/commands.md` show the same number.
 pub(crate) fn node_size_command(size: f32) -> String {
-    let size = (size * 10.0).round() / 10.0;
-    format!("nodes size {size}")
+    format!("nodes size {}", tenths(size))
 }
 
 /// The command that paints every node marker with `color`.
@@ -424,15 +430,103 @@ pub(crate) fn node_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("nodes color {}", crate::app::settings::format_hex(color))
 }
 
-/// The commands that would restore `display`: the marker size, then its colour.
+/// The command that sets how much larger than the marker the hover circle is drawn, in
+/// points.
+///
+/// Rounded to a tenth of a point, like the marker size, so the field, the log and the
+/// settings file agree on the same number.
+pub(crate) fn node_hover_diameter_command(diameter: f32) -> String {
+    format!("nodes hover diameter {}", tenths(diameter))
+}
+
+/// The command that paints the hover circle with `color`.
+pub(crate) fn node_hover_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "nodes hover color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that sets how much larger than the marker the selection circle is drawn,
+/// in points.
+pub(crate) fn node_selection_diameter_command(diameter: f32) -> String {
+    format!("nodes selection diameter {}", tenths(diameter))
+}
+
+/// The command that paints the selection circle - and the id of a selected node - with
+/// `color`.
+pub(crate) fn node_selection_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "nodes selection color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// `value` rounded to a tenth, the resolution the `Nodes` frame's fields offer.
+fn tenths(value: f32) -> f32 {
+    (value * 10.0).round() / 10.0
+}
+
+/// The commands that would restore the hover circle: its extra diameter, then its colour.
+pub(crate) fn node_hover_commands(display: NodeDisplay) -> [String; 2] {
+    [
+        node_hover_diameter_command(display.hover_diameter()),
+        node_hover_color_command(display.hover_color()),
+    ]
+}
+
+/// The commands that would restore the selection circle: its extra diameter, then its
+/// colour (which the id of a selected node is lettered with too).
+pub(crate) fn node_selection_commands(display: NodeDisplay) -> [String; 2] {
+    [
+        node_selection_diameter_command(display.selection_diameter()),
+        node_selection_color_command(display.selection_color()),
+    ]
+}
+
+/// The commands that would restore `display`: the marker, then its two highlight circles.
 ///
 /// Like [`gizmo_commands`], these are the lines the console prints, so the log always
 /// contains the exact commands that reproduce what the viewport draws.
-pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 2] {
+pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 6] {
+    let [hover_diameter, hover_color] = node_hover_commands(display);
+    let [selection_diameter, selection_color] = node_selection_commands(display);
     [
         node_size_command(display.size()),
         node_color_command(display.color()),
+        hover_diameter,
+        hover_color,
+        selection_diameter,
+        selection_color,
     ]
+}
+
+/// The command that moves node `id` to `position`, in the project unit.
+///
+/// Built from metres, so the dialog that moves a whole selection and the node table that
+/// moves one cell write the same line for the same target: the console log then holds the
+/// exact command that reproduces the move.
+pub(crate) fn node_move_command(id: NodeId, position: DVec3, unit: LengthUnit) -> String {
+    format!(
+        "model node move {} {} {} {}",
+        id,
+        format_length(unit, position.x),
+        format_length(unit, position.y),
+        format_length(unit, position.z)
+    )
+}
+
+/// The command that restores `selected`, the nodes selected in the 3D view.
+///
+/// The line a click queues is the shortest form (`select node 3`), while this one is the
+/// canonical description of the whole selection: replaying it selects exactly these
+/// nodes again, and `select clear` is what an empty selection prints.
+pub(crate) fn selection_command(selected: &BTreeSet<NodeId>) -> String {
+    if selected.is_empty() {
+        return "select clear".to_owned();
+    }
+    let ids: Vec<String> = selected.iter().map(NodeId::to_string).collect();
+    format!("select node {}", ids.join(" "))
 }
 
 /// The command that selects `mode`, the projection of the 3D view.
@@ -559,6 +653,8 @@ pub(crate) struct CommandTargets<'w> {
     units: ResMut<'w, UnitSettings>,
     /// The structure being edited; every change to it is recorded on the history.
     model: ResMut<'w, Model>,
+    /// The nodes selected in the 3D view.
+    selection: ResMut<'w, NodeSelection>,
     /// The undo and redo stacks of the model.
     history: ResMut<'w, History>,
     /// Projection of the 3D view.
@@ -594,6 +690,7 @@ pub(crate) fn dispatch_commands(
     mut help: ResMut<HelpDialog>,
     mut files: ResMut<SettingsFileDialog>,
     mut units_dialog: ResMut<UnitsDialog>,
+    mut move_dialog: ResMut<MoveNodesDialog>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
     mut aligns: MessageWriter<AlignCamera>,
@@ -628,6 +725,7 @@ pub(crate) fn dispatch_commands(
             units: *targets.units,
             projection: *targets.projection,
             model: &targets.model,
+            selection: targets.selection.clone(),
             settings: SettingsPaths {
                 folder: folder.as_deref(),
                 current: current.as_deref(),
@@ -650,18 +748,24 @@ pub(crate) fn dispatch_commands(
                 Effect::Snap(next) => *targets.snap = next,
                 Effect::Tool(next) => *targets.tool = next,
                 Effect::Units(next) => *targets.units = next,
-                Effect::Model { edit, label } => apply_model_edit(
-                    &mut targets.model,
-                    &mut targets.history,
-                    edit,
-                    label,
-                    &mut lines,
-                ),
+                Effect::Selection(next) => targets.selection.replace(next),
+                Effect::Model { edit, label } => {
+                    apply_model_edit(
+                        &mut targets.model,
+                        &mut targets.history,
+                        edit,
+                        label,
+                        &mut lines,
+                    );
+                    prune_selection(&targets.model, &mut targets.selection);
+                }
                 Effect::Undo => {
                     apply_undo(&mut targets.model, &mut targets.history, &mut lines);
+                    prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Redo => {
                     apply_redo(&mut targets.model, &mut targets.history, &mut lines);
+                    prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
@@ -703,6 +807,7 @@ pub(crate) fn dispatch_commands(
                 ),
                 Effect::OpenHelpDialog => help.open(),
                 Effect::OpenUnitsDialog => units_dialog.open(*targets.units),
+                Effect::OpenMoveNodesDialog => move_dialog.open(&targets.selection),
                 Effect::FocusConsole => panel.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
@@ -838,6 +943,15 @@ fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>
             format!("{} was not redone: {error}", entry.label),
         )),
     }
+}
+
+/// Keeps the selection to the nodes the model still holds.
+///
+/// Called after every change to the model - a command, an undo, a redo - because the
+/// selection is what the overlays draw: an id the model no longer holds would be a ring
+/// around nothing, or a `select node 9` line that fails when it is replayed.
+fn prune_selection(model: &Model, selection: &mut NodeSelection) {
+    selection.retain_existing(model);
 }
 
 /// Opens the settings file dialog, or says why there is no layout to browse.
@@ -1032,6 +1146,7 @@ mod tests {
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model: empty_model(),
+            selection: NodeSelection::default(),
             settings: SettingsPaths::default(),
             registry,
         }
@@ -1393,44 +1508,53 @@ mod tests {
     }
 
     #[test]
-    fn nodes_commands_reproduce_the_marker_size_and_colour() {
+    fn nodes_commands_reproduce_the_markers_and_both_circles() {
         assert_eq!(
             nodes_commands(NodeDisplay::default()),
-            ["nodes size 10", "nodes color #F2A01E"]
+            [
+                "nodes size 10",
+                "nodes color #F2A01E",
+                "nodes hover diameter 6",
+                "nodes hover color #F6C16C",
+                "nodes selection diameter 10",
+                "nodes selection color #FFFFFF",
+            ]
         );
 
         // A size finer than the field offers is echoed at the resolution it stores, and
         // an out-of-range one is echoed clamped - the line always reproduces the value.
-        let display = |size: f32, color: bevy_egui::egui::Color32| NodeDisplay { size, color };
-        assert_eq!(
-            nodes_commands(display(
-                3.333,
-                bevy_egui::egui::Color32::from_rgb(0x12, 0xAB, 0xEF)
-            )),
-            ["nodes size 3.3", "nodes color #12ABEF"]
-        );
-        assert_eq!(
-            nodes_commands(display(
-                40.0,
-                bevy_egui::egui::Color32::from_rgb(0, 0xFF, 0)
-            )),
-            ["nodes size 10", "nodes color #00FF00"]
-        );
+        let display = |size: f32, color: bevy_egui::egui::Color32| NodeDisplay {
+            size,
+            color,
+            ..NodeDisplay::default()
+        };
+        let fine = nodes_commands(display(
+            3.333,
+            bevy_egui::egui::Color32::from_rgb(0x12, 0xAB, 0xEF),
+        ));
+        assert_eq!(&fine[..2], ["nodes size 3.3", "nodes color #12ABEF"]);
+        let clamped = nodes_commands(display(
+            40.0,
+            bevy_egui::egui::Color32::from_rgb(0, 0xFF, 0),
+        ));
+        assert_eq!(&clamped[..2], ["nodes size 10", "nodes color #00FF00"]);
 
-        // ... and running the lines again applies the same size and colour.
+        // ... and replaying the six lines rebuilds the same display from the defaults.
         let registry = CommandRegistry::default();
-        let expected = bevy_egui::egui::Color32::from_rgb(0x11, 0x22, 0x33);
-        for line in nodes_commands(display(2.5, expected)) {
-            let (_, effects) = run_line(&registry, &line, &context(&registry));
-            assert_eq!(effects.len(), 1, "{line}");
-            let [Effect::Nodes(restored)] = effects.as_slice() else {
+        let expected = display(2.5, bevy_egui::egui::Color32::from_rgb(0x11, 0x22, 0x33));
+        let mut replay = NodeDisplay::default();
+        for line in nodes_commands(expected) {
+            let context = CommandContext {
+                nodes: replay,
+                ..context(&registry)
+            };
+            let (_, effects) = run_line(&registry, &line, &context);
+            let [Effect::Nodes(next)] = effects.as_slice() else {
                 panic!("`{line}` does not restore the node display");
             };
-            match line.as_str() {
-                line if line.starts_with("nodes size") => assert_eq!(restored.size(), 2.5),
-                _ => assert_eq!(restored.color(), expected),
-            }
+            replay = *next;
         }
+        assert_eq!(replay, expected);
     }
 
     #[test]

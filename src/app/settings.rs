@@ -1062,7 +1062,28 @@ pub(crate) const NODE_SIZE_DEFAULT: f32 = 10.0;
 /// without competing with the red `X` / green `Y` axis lines.
 pub(crate) const NODE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF2, 0xA0, 0x1E);
 
-/// How the node markers are drawn.
+/// Smallest extra diameter a highlight circle may be drawn with, in points.
+pub(crate) const HIGHLIGHT_DIAMETER_MIN: f32 = 0.0;
+
+/// Largest extra diameter a highlight circle may be drawn with, in points.
+pub(crate) const HIGHLIGHT_DIAMETER_MAX: f32 = 40.0;
+
+/// Extra diameter the circle around a hovered node starts with, in points.
+pub(crate) const HOVER_DIAMETER_DEFAULT: f32 = 6.0;
+
+/// Colour the circle around a hovered node starts with.
+///
+/// The default node colour mixed 35 % towards white (the gizmo's `brighten`), so the
+/// circle reads as the same node, lit up - what a hover means.
+pub(crate) const HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF6, 0xC1, 0x6C);
+
+/// Extra diameter the circle around a selected node starts with, in points.
+pub(crate) const SELECTION_DIAMETER_DEFAULT: f32 = 10.0;
+
+/// Colour the circle around a selected node - and the id beside it - starts with.
+pub(crate) const SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
+
+/// How the node markers and their highlight circles are drawn.
 ///
 /// `size` is the **diameter** of the sphere a node is drawn as, in centimetres - the
 /// unit the node table shows its coordinates in, so the two read together - and `color`
@@ -1070,6 +1091,13 @@ pub(crate) const NODE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF2, 0xA0, 0x1
 /// not project state: the model carries neither, so `nodes size 4` / `nodes color
 /// #00FF00` and the fields of the `Nodes` frame mean the same thing, and they are
 /// stored per user in the `[nodes]` table of the settings file.
+///
+/// The two highlight circles are preferences for the same reason: `hover_diameter` and
+/// `selection_diameter` are how much **larger than the marker** the circle is drawn, in
+/// points of screen, and their colours are the circle - and, for the selection, the id
+/// beside it. The extra diameter is added to the marker's own size on screen, so a circle
+/// follows the marker through a zoom instead of drifting off it; `0` puts it on the
+/// marker itself.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct NodeDisplay {
@@ -1083,22 +1111,48 @@ pub(crate) struct NodeDisplay {
     /// draw every marker of an older settings file invisibly instead of amber.
     #[serde(with = "hex_color", default = "node_color_default")]
     pub(crate) color: Color32,
+    /// Extra diameter of the hover circle, in points, kept inside
+    /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
+    pub(crate) hover_diameter: f32,
+    /// Colour of the hover circle.
+    #[serde(with = "hex_color", default = "hover_color_default")]
+    pub(crate) hover_color: Color32,
+    /// Extra diameter of the selection circle, in points, kept inside
+    /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
+    pub(crate) selection_diameter: f32,
+    /// Colour of the selection circle and of the id beside a selected node.
+    #[serde(with = "hex_color", default = "selection_color_default")]
+    pub(crate) selection_color: Color32,
 }
 
-/// The colour a settings file without a `color` key is drawn with.
+/// The marker colour a settings file without a `color` key is drawn with.
 fn node_color_default() -> Color32 {
     NODE_COLOR_DEFAULT
 }
 
+/// The hover colour a settings file without a `hover_color` key is drawn with.
+fn hover_color_default() -> Color32 {
+    HOVER_COLOR_DEFAULT
+}
+
+/// The selection colour a settings file without a `selection_color` key is drawn with.
+fn selection_color_default() -> Color32 {
+    SELECTION_COLOR_DEFAULT
+}
+
 impl NodeDisplay {
-    /// The size floored and capped into the allowed range, and the colour unchanged.
+    /// Every value floored and capped into its allowed range, the colours unchanged.
     ///
-    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so each
     /// value is clamped whenever it is read, set or applied.
     pub(crate) fn clamped(self) -> Self {
         Self {
             size: clamp_node_size(self.size),
             color: self.color,
+            hover_diameter: clamp_highlight_diameter(self.hover_diameter),
+            hover_color: self.hover_color,
+            selection_diameter: clamp_highlight_diameter(self.selection_diameter),
+            selection_color: self.selection_color,
         }
     }
 
@@ -1112,6 +1166,26 @@ impl NodeDisplay {
         self.color
     }
 
+    /// Extra diameter of the hover circle, in points, inside the allowed range.
+    pub(crate) fn hover_diameter(self) -> f32 {
+        self.clamped().hover_diameter
+    }
+
+    /// Colour of the circle around a hovered node.
+    pub(crate) fn hover_color(self) -> Color32 {
+        self.hover_color
+    }
+
+    /// Extra diameter of the selection circle, in points, inside the allowed range.
+    pub(crate) fn selection_diameter(self) -> f32 {
+        self.clamped().selection_diameter
+    }
+
+    /// Colour of the circle around a selected node, and of the id beside it.
+    pub(crate) fn selection_color(self) -> Color32 {
+        self.selection_color
+    }
+
     /// Radius of the sphere a node is drawn as, in world units (metres).
     ///
     /// A model unit is a metre, so the centimetre diameter is converted and halved:
@@ -1122,13 +1196,34 @@ impl NodeDisplay {
 }
 
 impl Default for NodeDisplay {
-    /// The design default: a marker the user can see at the default camera distance,
-    /// in the colour nodes have always been drawn with.
+    /// The design default: a marker the user can see at the default camera distance, in
+    /// the colour nodes have always been drawn with, and two circles that read at a
+    /// glance - the hover one close to the marker in its lit-up colour, the selection one
+    /// a step further out in white.
     fn default() -> Self {
         Self {
             size: NODE_SIZE_DEFAULT,
             color: NODE_COLOR_DEFAULT,
+            hover_diameter: HOVER_DIAMETER_DEFAULT,
+            hover_color: HOVER_COLOR_DEFAULT,
+            selection_diameter: SELECTION_DIAMETER_DEFAULT,
+            selection_color: SELECTION_COLOR_DEFAULT,
         }
+    }
+}
+
+/// `diameter` floored and capped into
+/// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`HIGHLIGHT_DIAMETER_MIN`] - the circle sits on the marker - instead of poisoning the
+/// whole setting. Unlike a size, no circle has a "more sensible" value than another, so the
+/// fallback is the same for both of them.
+pub(crate) fn clamp_highlight_diameter(diameter: f32) -> f32 {
+    if diameter.is_finite() {
+        diameter.clamp(HIGHLIGHT_DIAMETER_MIN, HIGHLIGHT_DIAMETER_MAX)
+    } else {
+        HIGHLIGHT_DIAMETER_MIN
     }
 }
 
@@ -2275,8 +2370,53 @@ mod tests {
         let green = NodeDisplay {
             size: 10_000.0,
             color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            ..default
         };
         assert_eq!(green.clamped().color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+    }
+
+    #[test]
+    fn the_highlight_circles_default_and_clamp_their_extra_diameter() {
+        let default = NodeDisplay::default();
+        assert_eq!(default.hover_diameter(), HOVER_DIAMETER_DEFAULT);
+        assert_eq!(default.hover_color(), HOVER_COLOR_DEFAULT);
+        assert_eq!(default.selection_diameter(), SELECTION_DIAMETER_DEFAULT);
+        assert_eq!(default.selection_color(), SELECTION_COLOR_DEFAULT);
+        // The hover circle starts on the node's own colour, lit up.
+        assert_eq!(default.color(), NODE_COLOR_DEFAULT);
+
+        // Out-of-range diameters are pulled back into the range, and `0` is allowed: the
+        // circle then sits on the marker itself.
+        let circle = |hover: f32, selection: f32| NodeDisplay {
+            hover_diameter: hover,
+            selection_diameter: selection,
+            ..default
+        };
+        assert_eq!(circle(-8.0, -8.0).hover_diameter(), HIGHLIGHT_DIAMETER_MIN);
+        assert_eq!(
+            circle(-8.0, -8.0).selection_diameter(),
+            HIGHLIGHT_DIAMETER_MIN
+        );
+        assert_eq!(circle(0.0, 0.0).selection_diameter(), 0.0);
+        assert_eq!(
+            circle(999.0, 999.0).hover_diameter(),
+            HIGHLIGHT_DIAMETER_MAX
+        );
+        assert_eq!(
+            circle(999.0, 999.0).selection_diameter(),
+            HIGHLIGHT_DIAMETER_MAX
+        );
+
+        // A non-finite value falls back to the minimum instead of poisoning the setting:
+        // the circle then sits on the marker, which is a legal state.
+        let corrupt = circle(f32::NAN, f32::NAN).clamped();
+        assert_eq!(corrupt.hover_diameter(), HIGHLIGHT_DIAMETER_MIN);
+        assert_eq!(corrupt.selection_diameter(), HIGHLIGHT_DIAMETER_MIN);
+        assert_eq!(corrupt.size(), NODE_SIZE_DEFAULT);
+        assert_eq!(
+            circle(f32::INFINITY, 0.0).hover_diameter(),
+            HIGHLIGHT_DIAMETER_MIN
+        );
     }
 
     #[test]

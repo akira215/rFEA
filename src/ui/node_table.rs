@@ -33,6 +33,7 @@ use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
 use crate::model::units::{format_length, from_metres, to_metres};
 use crate::model::{Model, Node, NodeId};
+use crate::viewport::NodeSelection;
 
 /// Id of the root ui the panel is built in.
 const ROOT_UI_ID: &str = "rfea_node_table_root";
@@ -90,6 +91,13 @@ const ROW_HEIGHT: f32 = 21.0;
 /// Derived from the surface the table sits on, never a literal colour: the stripes are
 /// the well's foreground laid over the well's fill.
 const STRIPE_ALPHA: f32 = 0.06;
+
+/// Alpha the **highlighted** surface is laid over the well with to light the row under the
+/// pointer.
+///
+/// The band is purposefully weaker than the chosen line (`selection.bg_fill`, the same surface
+/// at full strength), so "the pointer is on this row" never reads as "this row is selected".
+const HOVER_ALPHA: f32 = 0.55;
 
 /// The pending edition of one node row.
 ///
@@ -152,6 +160,9 @@ pub(crate) struct NodeTablePanel {
     add_at: DVec3,
     /// The cells the user picked, in the order they were picked.
     selection: Vec<Cell>,
+    /// The node whose row the pointer was over in the last pass, so the row can light its
+    /// band *before* its cells exist (`egui_extras` dresses the cells added after the flag).
+    hovered_row: Option<NodeId>,
 }
 
 impl NodeTablePanel {
@@ -169,13 +180,19 @@ impl NodeTablePanel {
     }
 }
 
-/// What the table draws from: the model, the display unit, the rows in flight and the
-/// commands a commit queues.
+/// What the table draws from: the model, the selection of the 3D view, the display unit, the
+/// rows in flight and the commands a commit queues.
 struct TableData<'a> {
     /// The model the rows list.
     model: &'a Model,
     /// Display unit of the project.
     units: UnitSettings,
+    /// The nodes selected in the 3D view: their rows are the chosen ones.
+    selected: &'a NodeSelection,
+    /// The row the pointer was over in the last pass - and where this pass records the row it
+    /// is over now. The panel keeps it between passes, because a row has to know it is hovered
+    /// *before* its cells exist.
+    hovered_row: &'a mut Option<NodeId>,
     /// Seed position of the next node, in metres.
     add_at: &'a mut DVec3,
     /// The rows an edit is in flight for.
@@ -205,6 +222,7 @@ pub(crate) fn node_table_panel(
     mut layout: ResMut<NodeTableLayout>,
     model: Res<Model>,
     units: Res<UnitSettings>,
+    selected: Res<NodeSelection>,
     sidebar_layout: Res<SidebarLayout>,
     sidebar: Res<SidebarPanel>,
     mut panel: ResMut<NodeTablePanel>,
@@ -248,11 +266,14 @@ pub(crate) fn node_table_panel(
         add_at,
         apply_width,
         selection,
+        hovered_row,
         ..
     } = &mut *panel;
     let mut data = TableData {
         model: &model,
         units: *units,
+        selected: &selected,
+        hovered_row,
         add_at,
         drafts,
         selection,
@@ -460,21 +481,44 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     let drafts = &mut *data.drafts;
     let add_at = &mut *data.add_at;
     let selection = &mut *data.selection;
-    // `Ctrl` (or `Shift`) adds a cell to the selection instead of replacing it.
-    let additive = ui
-        .ctx()
-        .input(|input| input.modifiers.command || input.modifiers.shift);
+    // The row the pointer was over in the *last* pass: a cell has to know it belongs to that
+    // row before it exists (`set_hovered` dresses the cells added after it), so the band is one
+    // pass behind the hit test - the same lag egui's own hover has.
+    let hovered = *data.hovered_row;
+    *data.hovered_row = None;
+    // `Ctrl` (or `Shift`) adds a cell to the picked set instead of replacing it, and `Shift`
+    // alone is what adds a *node* to the selection - the one the 3D view shares, so both
+    // views are picked with the same gesture.
+    let modifiers = ui.ctx().input(|input| input.modifiers);
+    let additive = modifiers.command || modifiers.shift;
+    let shift = modifiers.shift;
 
     let visuals = ui.visuals_mut();
     visuals.faint_bg_color = chrome::foregrounds(colors.background_intermediate)
         .idle
         .gamma_multiply(STRIPE_ALPHA);
-    // The **highlighted** surface of the colour scheme is the background of a chosen thing:
-    // it fills a picked cell (see `picked_cell_style`) and the text selection while a value
-    // is being typed. The table's own `selected` row flag is *not* used for it - egui_extras
-    // paints a flat rectangle over the whole cell and forces the cell text to
-    // `selection.stroke.color`, which is what made a picked value disappear.
+    // The row under the pointer: the sheet reports the row the pointer is over at the end of a
+    // pass and `set_hovered` fills its cells with `widgets.hovered.bg_fill` on the next one (a
+    // *chosen* row keeps its chosen colour). The theme's own value is a shade of its grey, which
+    // disappears into this well, so the band is a tint of the scheme's highlighted surface - the
+    // chosen line, weaker.
+    visuals.widgets.hovered.bg_fill = colors.background_highlighted.gamma_multiply(HOVER_ALPHA);
+    // The panel installs the **drag edge colour** on `widgets.hovered/active.fg_stroke` so egui
+    // paints its resizable edge with it - and a control inside the panel would letter itself with
+    // that colour while the pointer is on it (a plain `Label`, a `Button`'s text, a `DragValue`'s
+    // number). Inside the table the lettering never changes with the pointer: hovering lights a
+    // *background*, nothing else.
+    let resting = visuals.widgets.inactive.fg_stroke;
+    visuals.widgets.hovered.fg_stroke = resting;
+    visuals.widgets.active.fg_stroke = resting;
+    // The **highlighted** surface of the colour scheme is the background of a chosen thing.
+    // A row whose node is selected in the 3D view is chosen with it (`row.set_selected`),
+    // which fills every cell of the row with `selection.bg_fill`; a picked **cell** is lit
+    // by `picked_cell_style` instead, because the row flag would fill the whole cell and
+    // hide the field it is about.
+    let chosen = chrome::foregrounds(colors.background_highlighted);
     visuals.selection.bg_fill = colors.background_highlighted;
+    visuals.selection.stroke = egui::Stroke::new(1.0, chosen.strong);
 
     let mut builder = TableBuilder::new(ui)
         .id_salt(TABLE_ID)
@@ -489,12 +533,17 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     }
 
     let mut context = RowContext {
+        model: data.model,
         unit,
         drafts,
         selection,
+        selected: data.selected,
+        hovered,
+        next_hovered: &mut *data.hovered_row,
         commands,
         t,
         additive,
+        shift,
         colors,
     };
     builder
@@ -534,18 +583,29 @@ fn header_cells(row: &mut TableRow<'_, '_>) {
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
+    /// The model the rows read, and the positions a fill starts from.
+    model: &'a Model,
     /// Display unit of the project.
     unit: LengthUnit,
     /// The rows an edit is in flight for.
     drafts: &'a mut HashMap<NodeId, NodeDraft>,
     /// The cells the user picked.
     selection: &'a mut Vec<Cell>,
+    /// The nodes selected in the 3D view: their rows are the chosen ones.
+    selected: &'a NodeSelection,
+    /// The row the pointer was over in the last pass.
+    hovered: Option<NodeId>,
+    /// Where this pass records the row the pointer is over now.
+    next_hovered: &'a mut Option<NodeId>,
     /// Lines a control queued during this pass.
     commands: &'a mut Vec<String>,
     /// Translated chrome.
     t: &'a Translations,
-    /// Whether a click adds to the selection (`Ctrl`/`Shift`) instead of replacing it.
+    /// Whether a click adds to the picked cells (`Ctrl`/`Shift`) instead of replacing them.
     additive: bool,
+    /// Whether `Shift` is held: the modifier of the **node** selection, which is the one the
+    /// 3D view shares.
+    shift: bool,
     /// The chrome colours.
     colors: GuiColors,
 }
@@ -555,16 +615,46 @@ struct RowContext<'a> {
 /// The id is the model's, so it is read-only. A coordinate cell can be clicked (a plain
 /// click picks that cell, `Ctrl`/`Shift` adds or drops one), and a value entered in a
 /// picked cell fills **every** picked cell of its column - the model is updated with one
-/// `model node move` line per node the fill touched. The colour is not a row: every node
-/// is drawn with the one colour of the `Nodes` frame (`nodes color`).
+/// `model node move` line per node the fill touched. When the edited row is one of the nodes
+/// **selected in the 3D view**, the value is also written into that same column of every
+/// selected node: the selection is the subject of the edit (`filled_column`). The colour is
+/// not a row: every node is drawn with the one colour of the `Nodes` frame (`nodes color`).
 fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_>) {
     let id = node.id;
     let unit = context.unit;
     let t = context.t;
 
+    // The row of a node the 3D view has selected is the chosen line of the sheet: picking in
+    // one view is picking in both, and the table is the precise read-out of that selection.
+    row.set_selected(context.selected.contains(id));
+    // The band of the row under the pointer: like the chosen line it has to be set before the
+    // cells exist, so the flag comes from the last pass and this pass reports the current one
+    // back at the end of the row.
+    row.set_hovered(context.hovered == Some(id));
+
+    let mut hovered = false;
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
-            ui.label(id.to_string());
+            // The id is the row's selection handle: a click selects the node - in the sheet
+            // *and* in the 3D view, because both read the one `NodeSelection` - and `Shift`
+            // adds it to the selection, or drops it when it is already in. The queued line is
+            // the one the user could have typed, so the console records the pick like any
+            // other action.
+            let label = egui::Label::new(id.to_string())
+                .selectable(false)
+                .sense(egui::Sense::click());
+            let response = ui.add(label);
+            // The label is the widget under the pointer here, not the cell around it.
+            hovered |= response.hovered();
+            if response.clicked() {
+                let line = if context.shift {
+                    format!("select node {id} toggle")
+                } else {
+                    format!("select node {id}")
+                };
+                context.commands.push(line);
+            }
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
         });
     });
 
@@ -606,10 +696,14 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
                 // A click anywhere else in the cell still starts the edit: the cell is
                 // clickable and focuses the field (`request_focus` below).
                 let response = ui.add(number(&mut value));
+                // The field is the widget under the pointer over a number; the cell around it
+                // is the one under the pointer in its padding (see below).
+                hovered |= response.hovered();
                 written = to_metres(unit, value);
                 set_axis(&mut draft.position, axis_index, written);
                 value_response = Some(response);
             });
+            hovered |= cell_response.hovered();
             let Some(response) = value_response else {
                 continue;
             };
@@ -626,13 +720,15 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
             }
         }
 
-        row.col(|ui| {
+        let (_, delete_response) = row.col(|ui| {
             let delete = ui.add(egui::Button::new("×").small());
+            hovered |= delete.hovered();
             if delete.clicked() {
                 context.commands.push(format!("model node delete {id}"));
             }
             delete.on_hover_text(t.button_delete);
         });
+        hovered |= delete_response.hovered();
     }
 
     for axis_index in edits.clicked {
@@ -651,23 +747,27 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
         // A gesture that ends without changing the value - a click that only moves the
         // focus from one cell to the next - is not an edit: nothing to record, and
         // nothing to fill.
-        let Some((changed, position)) = context.drafts.get(&id).map(|draft| {
-            (
-                axis(draft.position, axis_index) != axis(draft.source.position, axis_index),
-                draft.position,
-            )
-        }) else {
-            continue;
-        };
+        let changed = context.drafts.get(&id).is_some_and(|draft| {
+            axis(draft.position, axis_index) != axis(draft.source.position, axis_index)
+        });
         if !changed {
             continue;
         }
-        if context.selection.len() > 1 && context.selection.contains(&cell) {
-            let lines = fill_selection(context.selection, context.drafts, value, unit);
-            context.commands.extend(lines);
-            continue;
-        }
-        context.commands.push(move_command(id, position, unit));
+        let lines = filled_column(
+            cell,
+            value,
+            context.unit,
+            context.model,
+            context.selection,
+            context.selected,
+            context.drafts,
+        );
+        context.commands.extend(lines);
+    }
+
+    // Report the row the pointer is over now: its band is painted on the next pass.
+    if hovered {
+        *context.next_hovered = Some(id);
     }
 }
 
@@ -715,37 +815,97 @@ fn toggle_cell(selection: &mut Vec<Cell>, cell: Cell, additive: bool) {
     }
 }
 
-/// Writes `value` (in metres) into every picked cell, and returns one `model node move`
-/// line per node the fill changed, in selection order.
+/// Writes the value committed in `cell` where it belongs, and returns one `model node move`
+/// line per node it moves, in the order the targets were collected.
 ///
-/// The model decides which nodes still have to move: the cell that was typed into already
-/// carries the value in its draft, and a node the model already holds there is left alone,
-/// so a fill over a mixed selection only touches the nodes it really moves - and each of
-/// them gets exactly one line, like a single-cell move.
-fn fill_selection(
-    selection: &[Cell],
-    drafts: &mut HashMap<NodeId, NodeDraft>,
+/// Two rules fill a column, and they can name the same node - so every node is written
+/// **once**, with one line like a single-cell move:
+///
+/// - every **picked cell** of the sheet takes the value in *its own* column - the
+///   spreadsheet fill, whatever node a row holds;
+/// - every node **selected in the 3D view** takes the value of the *edited* column when the
+///   edited row is one of them, keeping its own other coordinates: the selection is the
+///   subject of the edit, so typing one `x` sets that `x` on all of them.
+///
+/// The model decides which nodes still have to move: a node it already holds the value of is
+/// left alone, so a fill over a mixed selection only touches the nodes it really moves.
+fn filled_column(
+    cell: Cell,
     value: f64,
     unit: LengthUnit,
+    model: &Model,
+    picks: &[Cell],
+    selected: &NodeSelection,
+    drafts: &mut HashMap<NodeId, NodeDraft>,
 ) -> Vec<String> {
-    let mut touched: Vec<NodeId> = Vec::new();
-    for cell in selection.iter().filter(|cell| cell.axis < 3) {
-        let Some(draft) = drafts.get_mut(&cell.node) else {
-            continue;
-        };
-        if axis(draft.source.position, cell.axis) != value && !touched.contains(&cell.node) {
-            touched.push(cell.node);
-        }
-        set_axis(&mut draft.position, cell.axis, value);
+    // The writes the fill asks for: a picked cell names its own column, the 3D selection names
+    // the column that was edited.
+    let mut orders: Vec<(NodeId, usize, f64)> = Vec::new();
+    if picks.contains(&cell) {
+        orders.extend(
+            picks
+                .iter()
+                .filter(|picked| picked.axis < 3)
+                .map(|picked| (picked.node, picked.axis, value)),
+        );
+    }
+    // One selected node is not a fan-out: its own row carries the edit already.
+    if selected.len() > 1 && selected.contains(cell.node) {
+        orders.extend(selected.iter().map(|node| (node, cell.axis, value)));
+    }
+    if orders.is_empty() {
+        orders.push((cell.node, cell.axis, value));
     }
 
-    touched
-        .into_iter()
-        .filter_map(|node| {
-            let draft = drafts.get_mut(&node)?;
-            Some(move_command(node, draft.position, unit))
-        })
-        .collect()
+    // Where every target ends up: a node named twice (a picked cell of one column and the
+    // selection of another) still gets one position, so one line.
+    let mut targets: Vec<(NodeId, DVec3)> = Vec::new();
+    for (node, axis_index, value) in orders {
+        let index = match targets.iter().position(|(target, _)| *target == node) {
+            Some(index) => index,
+            None => {
+                let Some(position) = start_of(node, model, drafts) else {
+                    // The node was deleted while its row was on the screen.
+                    continue;
+                };
+                targets.push((node, position));
+                targets.len().saturating_sub(1)
+            }
+        };
+        if let Some((_, position)) = targets.get_mut(index) {
+            set_axis(position, axis_index, value);
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (node, position) in targets {
+        // The row shows what its line is about to write, while its source keeps the model's
+        // position: that is what stops a row from being refreshed back mid-command.
+        if let Some(draft) = drafts.get_mut(&node) {
+            draft.position = position;
+        }
+        let unmoved = model
+            .node(node)
+            .is_some_and(|current| current.position == position);
+        if unmoved {
+            continue;
+        }
+        lines.push(move_command(node, position, unit));
+    }
+    lines
+}
+
+/// The position a fill starts `node` from: the value its row is holding while that edit is on
+/// its way to the model, and the model's own position otherwise.
+///
+/// A draft that is *not* in flight is deliberately ignored - a row scrolled out of view holds
+/// a draft that can be any age, and a stale position would undo whatever moved the node
+/// meanwhile.
+fn start_of(node: NodeId, model: &Model, drafts: &HashMap<NodeId, NodeDraft>) -> Option<DVec3> {
+    match drafts.get(&node) {
+        Some(draft) if draft.position != draft.source.position => Some(draft.position),
+        _ => model.node(node).map(|found| found.position),
+    }
 }
 
 /// A coordinate cell: a drag value in the project unit, no prefix (the header row names
@@ -852,10 +1012,14 @@ mod tests {
         let mut selection = Vec::new();
         let mut add_at = DVec3::ZERO;
         let mut commands = Vec::new();
+        let nothing = NodeSelection::default();
+        let mut hovered_row = None;
         let mut output = ctx.run_ui(input, |ui| {
             let mut data = TableData {
                 model,
                 units,
+                selected: &nothing,
+                hovered_row: &mut hovered_row,
                 add_at: &mut add_at,
                 drafts: &mut drafts,
                 selection: &mut selection,
@@ -1002,10 +1166,14 @@ mod tests {
         let mut selection = Vec::new();
         let mut add_at = DVec3::ZERO;
         let mut commands = Vec::new();
+        let nothing = NodeSelection::default();
+        let mut hovered_row = None;
         let mut output = ctx.run_ui(input, |ui| {
             let mut data = TableData {
                 model,
                 units: UnitSettings::default(),
+                selected: &nothing,
+                hovered_row: &mut hovered_row,
                 add_at: &mut add_at,
                 drafts: &mut drafts,
                 selection: &mut selection,
@@ -1083,6 +1251,10 @@ mod tests {
         model: Model,
         drafts: HashMap<NodeId, NodeDraft>,
         selection: Vec<Cell>,
+        /// The nodes selected in the 3D view, whose rows the sheet chooses.
+        selected: NodeSelection,
+        /// The node whose row the pointer was over in the last pass.
+        hovered_row: Option<NodeId>,
         /// The chrome colours the pass is drawn with.
         colors: GuiColors,
         /// Every line the pass queued, over the whole simulation.
@@ -1093,6 +1265,10 @@ mod tests {
         glyphs: Vec<(String, egui::Color32)>,
         /// The rounded plate of a picked cell, from the last pass.
         pill: Option<(egui::Rect, egui::CornerRadius)>,
+        /// The filled bands of the last pass - the chosen rows.
+        bands: Vec<egui::Rect>,
+        /// The bands of the row under the pointer, from the last pass.
+        hover_bands: Vec<egui::Rect>,
     }
 
     impl Sheet {
@@ -1103,11 +1279,15 @@ mod tests {
                 model,
                 drafts: HashMap::new(),
                 selection: Vec::new(),
+                selected: NodeSelection::default(),
+                hovered_row: None,
                 colors: GuiColors::default(),
                 commands: Vec::new(),
                 captions: Vec::new(),
                 glyphs: Vec::new(),
                 pill: None,
+                bands: Vec::new(),
+                hover_bands: Vec::new(),
             }
         }
 
@@ -1123,6 +1303,8 @@ mod tests {
             let model = &self.model;
             let drafts = &mut self.drafts;
             let selection = &mut self.selection;
+            let selected = &self.selected;
+            let hovered_row = &mut self.hovered_row;
             let colors = self.colors;
             let t = Language::English.translations();
             let mut add_at = DVec3::ZERO;
@@ -1132,6 +1314,8 @@ mod tests {
                 let mut data = TableData {
                     model,
                     units: UnitSettings::default(),
+                    selected,
+                    hovered_row,
                     add_at: &mut add_at,
                     drafts,
                     selection,
@@ -1151,25 +1335,40 @@ mod tests {
             output.textures_delta.clear();
             let mut glyphs = Vec::new();
             let mut pill = None;
+            let mut bands = Vec::new();
+            let mut hover_bands = Vec::new();
             let highlight = colors.background_highlighted;
+            let hover = highlight.gamma_multiply(HOVER_ALPHA);
             for clipped in &output.shapes {
                 match &clipped.shape {
                     egui::Shape::Text(text) => {
                         captions.push((text.galley.text().to_owned(), text.pos));
                         for section in &text.galley.job.sections {
-                            let color = text.override_text_color.unwrap_or(section.format.color);
+                            // A galley built by a widget carries `PLACEHOLDER` until it is
+                            // painted, and the colour that reaches the screen is the fallback -
+                            // so that is the one a test has to read.
+                            let explicit = (section.format.color != egui::Color32::PLACEHOLDER)
+                                .then_some(section.format.color);
+                            let color = text
+                                .override_text_color
+                                .or(explicit)
+                                .unwrap_or(text.fallback_color);
                             glyphs.push((text.galley.text().to_owned(), color));
                         }
                     }
                     egui::Shape::Rect(rect) if rect.fill == highlight => {
+                        bands.push(rect.rect);
                         pill.get_or_insert((rect.rect, rect.corner_radius));
                     }
+                    egui::Shape::Rect(rect) if rect.fill == hover => hover_bands.push(rect.rect),
                     _ => {}
                 }
             }
             self.captions = captions;
             self.glyphs = glyphs;
             self.pill = pill;
+            self.bands = bands;
+            self.hover_bands = hover_bands;
             self.commands.extend(commands);
         }
 
@@ -1195,6 +1394,23 @@ mod tests {
             self.frame(vec![click_at(pos, false, modifiers)]);
             // The click is resolved on the frame after the release in egui's immediate
             // mode, so the modifier is still held there.
+            self.frame(Vec::new());
+            self.frame(vec![egui::Event::ModifiersChanged(
+                egui::Modifiers::default(),
+            )]);
+        }
+
+        /// A click on the id cell of `id`, with `Shift` held when `shift` is set.
+        fn click_id(&mut self, id: u64, shift: bool) {
+            let pos = self.cell(&id.to_string());
+            let modifiers = egui::Modifiers {
+                shift,
+                ..Default::default()
+            };
+            self.frame(vec![egui::Event::ModifiersChanged(modifiers), moved(pos)]);
+            self.frame(vec![click_at(pos, true, modifiers)]);
+            self.frame(vec![click_at(pos, false, modifiers)]);
+            // The click is resolved on the frame after the release in egui's immediate mode.
             self.frame(Vec::new());
             self.frame(vec![egui::Event::ModifiersChanged(
                 egui::Modifiers::default(),
@@ -1235,6 +1451,108 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_node_id_selects_it_in_both_views_and_shift_adds_to_the_selection() {
+        let mut sheet = Sheet::new(model_with(&[(1, 1.0), (2, 2.5), (3, 4.0)]));
+        // The sheet lays itself out on the first pass.
+        sheet.frame(Vec::new());
+
+        // A click on the id replaces the selection with that node alone. The line is the one
+        // the bus takes, so the ring in the 3D view and the chosen row here follow it together.
+        sheet.click_id(2, false);
+        assert_eq!(sheet.commands, ["select node 2"]);
+        // The id is a selection handle, not an edit: no cell was picked and nothing moved.
+        assert!(sheet.selection.is_empty(), "{:?}", sheet.selection);
+
+        // `Shift` adds it - or drops it when it is already in, which is what the toggle says.
+        sheet.click_id(3, true);
+        assert_eq!(sheet.commands, ["select node 2", "select node 3 toggle"]);
+    }
+
+    /// The colour the sheet painted the text `glyph` with.
+    fn glyph_colour(sheet: &Sheet, glyph: &str) -> egui::Color32 {
+        sheet
+            .glyphs
+            .iter()
+            .find(|(text, _)| text == glyph)
+            .map(|(_, color)| *color)
+            .unwrap_or_else(|| panic!("`{glyph}` is not painted: {:?}", sheet.glyphs))
+    }
+
+    #[test]
+    fn hovering_a_row_lights_its_band_and_leaves_the_id_lettering_alone() {
+        let colors = GuiColors::default();
+        let mut sheet = Sheet::new(model_with(&[(1, 1.0), (2, 2.5)]));
+        // The sheet lays itself out on the first pass.
+        sheet.frame(Vec::new());
+        sheet.frame(Vec::new());
+
+        // At rest no row is lit, and the id carries the panel's own text colour.
+        assert!(sheet.hover_bands.is_empty(), "{:?}", sheet.hover_bands);
+        let resting = glyph_colour(&sheet, "2");
+
+        // Pointing at the id cell lights the **band** of that row: one fill per column. egui
+        // hit-tests against the last pass and the sheet keeps the hovered row for the *next*
+        // one, so the band appears two passes after the pointer arrives.
+        let at = sheet.cell("2");
+        sheet.frame(vec![moved(at)]);
+        sheet.frame(Vec::new());
+        sheet.frame(Vec::new());
+        assert_eq!(sheet.hover_bands.len(), COLUMNS, "{:?}", sheet.hover_bands);
+        let mut tops: Vec<i32> = sheet
+            .hover_bands
+            .iter()
+            .map(|band| band.min.y.round() as i32)
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        assert_eq!(tops.len(), 1, "the lit cells are not one row");
+
+        // ... and the id keeps its letters. `widgets.hovered/active.fg_stroke` carries the
+        // **drag edge colour** (the panel paints its resizable edge with it), and a control
+        // that lettered itself with it would flash that colour under the pointer.
+        assert_eq!(glyph_colour(&sheet, "2"), resting);
+        assert_ne!(glyph_colour(&sheet, "2"), colors.drag_edge);
+    }
+
+    #[test]
+    fn a_node_selected_in_the_3d_view_is_chosen_in_the_sheet() {
+        let mut sheet = Sheet::new(model_with(&[(1, 1.0), (2, 2.5), (3, 4.0)]));
+        // The sheet lays itself out on the first pass.
+        sheet.frame(Vec::new());
+
+        // Nothing selected in the 3D view: no row is chosen.
+        assert!(sheet.bands.is_empty(), "a row is chosen: {:?}", sheet.bands);
+
+        // The viewport selects the first and the last node: their rows take the highlighted
+        // surface, and the one the viewport left out keeps the plain sheet.
+        sheet
+            .selected
+            .replace([NodeId::new(1), NodeId::new(3)].into_iter().collect());
+        sheet.frame(Vec::new());
+        assert!(!sheet.bands.is_empty(), "no row was chosen");
+
+        // One band per column of each chosen row - the whole line, cell by cell - so two
+        // chosen rows paint twice the columns.
+        assert_eq!(sheet.bands.len(), 2 * COLUMNS, "{:?}", sheet.bands);
+        let mut tops: Vec<i32> = sheet
+            .bands
+            .iter()
+            .map(|band| band.min.y.round() as i32)
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        assert_eq!(tops.len(), 2, "the chosen rows are not two: {tops:?}");
+        // ... and they are more than one row apart, so the node between them is the one the
+        // viewport left out: had its row been chosen too, a third top would sit between the
+        // two.
+        let gap = (tops[1] - tops[0]) as f32;
+        assert!(
+            gap > 1.5 * ROW_HEIGHT,
+            "the chosen rows are only {gap} points apart, so they are adjacent"
+        );
+    }
+
+    #[test]
     fn a_value_typed_into_a_picked_cell_fills_the_picked_cells() {
         let model = model_with(&[(1, 1.0), (2, 2.0)]);
         let mut sheet = Sheet::new(model);
@@ -1265,18 +1583,8 @@ mod tests {
             2,
             "a plain click dropped the picked cells"
         );
-        println!("focus after click: {:?}", sheet.ctx.memory(|m| m.focused()));
 
         sheet.type_value("7");
-        println!(
-            "focus after typing: {:?} drafts {:?}",
-            sheet.ctx.memory(|m| m.focused()),
-            sheet
-                .drafts
-                .iter()
-                .map(|(id, draft)| (*id, draft.position.x))
-                .collect::<Vec<_>>()
-        );
         assert_eq!(sheet.x_of(1), Some(7.0), "the typed cell is not 7");
         assert_eq!(
             sheet.x_of(2),
@@ -1290,6 +1598,50 @@ mod tests {
                 sheet.commands
             );
         }
+    }
+
+    #[test]
+    fn a_value_typed_into_a_selected_row_moves_every_selected_node() {
+        let mut sheet = Sheet::new(model_with(&[(1, 1.0), (2, 2.0), (3, 3.0)]));
+        // The 3D view selected the first and the last node; node 2 was left out.
+        sheet
+            .selected
+            .replace([NodeId::new(1), NodeId::new(3)].into_iter().collect());
+        sheet.frame(Vec::new());
+        sheet.frame(Vec::new());
+
+        // Type into the `x` of one of the selected rows.
+        let first = sheet.cell("1.00");
+        sheet.click(first, false);
+        sheet.type_value("7");
+
+        assert_eq!(sheet.x_of(1), Some(7.0), "the typed cell is not 7");
+        assert_eq!(
+            sheet.x_of(3),
+            Some(7.0),
+            "the rest of the selection did not take the value: {:?}",
+            sheet.commands
+        );
+        assert_eq!(
+            sheet.x_of(2),
+            Some(2.0),
+            "a node that is not selected moved"
+        );
+        for line in ["model node move 1 7 0 0", "model node move 3 7 0 0"] {
+            assert!(
+                sheet.commands.iter().any(|queued| queued == line),
+                "`{line}` is missing from {:?}",
+                sheet.commands
+            );
+        }
+        assert!(
+            !sheet
+                .commands
+                .iter()
+                .any(|queued| queued == "model node move 2 7 0 0"),
+            "the node outside the selection moved: {:?}",
+            sheet.commands
+        );
     }
 
     #[test]
@@ -1383,12 +1735,14 @@ mod tests {
         for node in model.nodes() {
             drafts.insert(node.id, NodeDraft::of(node));
         }
+        let nothing = NodeSelection::default();
         // The `x` cells of both nodes, plus the `y` cell of the first one.
-        let selection = [
-            Cell {
-                node: NodeId::new(1),
-                axis: 0,
-            },
+        let first = Cell {
+            node: NodeId::new(1),
+            axis: 0,
+        };
+        let picks = [
+            first,
             Cell {
                 node: NodeId::new(2),
                 axis: 0,
@@ -1398,8 +1752,20 @@ mod tests {
                 axis: 1,
             },
         ];
+        // The row of the first node carries the value the field wrote, like a live DragValue.
+        if let Some(draft) = drafts.get_mut(&NodeId::new(1)) {
+            draft.position.x = 5.0;
+        }
 
-        let lines = fill_selection(&selection, &mut drafts, 5.0, LengthUnit::Meter);
+        let lines = filled_column(
+            first,
+            5.0,
+            LengthUnit::Meter,
+            &model,
+            &picks,
+            &nothing,
+            &mut drafts,
+        );
         assert_eq!(
             lines,
             ["model node move 1 5 5 0", "model node move 2 5 0 0"],
@@ -1417,19 +1783,44 @@ mod tests {
         assert_eq!(drafts[&NodeId::new(2)].position.y, 0.0, "y was not picked");
 
         // Once the model has taken the fill, the same fill has nothing left to do.
-        for id in [1, 2] {
-            let draft = drafts
-                .get_mut(&NodeId::new(id))
-                .expect("both rows have a draft");
-            draft.source = Node::new(NodeId::new(id), draft.position);
+        let mut taken = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(5.0, 5.0, 0.0)),
+            (2, DVec3::new(5.0, 0.0, 0.0)),
+        ] {
+            taken
+                .apply(&ModelEdit::Add(Node::new(NodeId::new(id), position)))
+                .expect("the test model takes a node");
         }
-        assert!(fill_selection(&selection, &mut drafts, 5.0, LengthUnit::Meter).is_empty());
+        let mut settled = drafts.clone();
+        for (id, draft) in settled.iter_mut() {
+            draft.source = Node::new(*id, draft.position);
+        }
+        assert!(
+            filled_column(
+                first,
+                5.0,
+                LengthUnit::Meter,
+                &taken,
+                &picks,
+                &nothing,
+                &mut settled
+            )
+            .is_empty()
+        );
         // The unit applies: the same metre reads as 1000 in a project in millimetres.
-        let lines = fill_selection(
-            &selection,
-            &mut drafts,
+        let mut fresh: HashMap<NodeId, NodeDraft> = model
+            .nodes()
+            .map(|node| (node.id, NodeDraft::of(node)))
+            .collect();
+        let lines = filled_column(
+            first,
             to_metres(LengthUnit::Millimeter, 1000.0),
             LengthUnit::Millimeter,
+            &model,
+            &picks,
+            &nothing,
+            &mut fresh,
         );
         assert_eq!(
             lines,
@@ -1438,6 +1829,129 @@ mod tests {
                 "model node move 2 1000 0 0"
             ]
         );
+    }
+
+    #[test]
+    fn every_selected_node_takes_the_value_typed_into_a_selected_row() {
+        let mut model = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(1.0, 0.0, 0.0)),
+            (2, DVec3::new(2.0, 2.5, 0.0)),
+            (3, DVec3::new(3.0, 0.0, -4.0)),
+            (4, DVec3::new(7.0, 9.0, 0.0)),
+        ] {
+            model
+                .apply(&ModelEdit::Add(Node::new(NodeId::new(id), position)))
+                .expect("the test model takes a node");
+        }
+        let fresh = || -> HashMap<NodeId, NodeDraft> {
+            model
+                .nodes()
+                .map(|node| (node.id, NodeDraft::of(node)))
+                .collect()
+        };
+        // Nodes 1, 2 and 4 are selected in the 3D view; node 3 is not.
+        let mut selected = NodeSelection::default();
+        selected.replace(
+            [NodeId::new(1), NodeId::new(2), NodeId::new(4)]
+                .into_iter()
+                .collect(),
+        );
+        let mut drafts = fresh();
+        let edited = Cell {
+            node: NodeId::new(1),
+            axis: 0,
+        };
+        // The field of the edited row has already written the value into its draft.
+        if let Some(draft) = drafts.get_mut(&NodeId::new(1)) {
+            draft.position.x = 7.0;
+        }
+
+        let lines = filled_column(
+            edited,
+            7.0,
+            LengthUnit::Meter,
+            &model,
+            &[],
+            &selected,
+            &mut drafts,
+        );
+        // One line per selected node, each keeping its own `y` and `z`; node 4 is left out
+        // because it already sits at that `x` - the model decides, not the selection.
+        assert_eq!(
+            lines,
+            ["model node move 1 7 0 0", "model node move 2 7 2.5 0"],
+            "the typed `x` did not reach the selection"
+        );
+        assert_eq!(drafts[&NodeId::new(2)].position.x, 7.0);
+        assert_eq!(drafts[&NodeId::new(2)].position.y, 2.5, "`y` moved too");
+        assert_eq!(
+            drafts[&NodeId::new(3)].position.x,
+            3.0,
+            "an unselected node moved"
+        );
+    }
+
+    #[test]
+    fn a_row_outside_the_selection_edits_only_itself() {
+        let mut model = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(1.0, 0.0, 0.0)),
+            (3, DVec3::new(3.0, 0.0, -4.0)),
+        ] {
+            model
+                .apply(&ModelEdit::Add(Node::new(NodeId::new(id), position)))
+                .expect("the test model takes a node");
+        }
+        let fresh = || -> HashMap<NodeId, NodeDraft> {
+            model
+                .nodes()
+                .map(|node| (node.id, NodeDraft::of(node)))
+                .collect()
+        };
+        let mut selected = NodeSelection::default();
+        selected.replace([NodeId::new(1)].into_iter().collect());
+
+        // Node 3 is not selected: its `z` moves (typed into its own row) and node 1 stays put.
+        let mut drafts = fresh();
+        let alone = Cell {
+            node: NodeId::new(3),
+            axis: 2,
+        };
+        if let Some(draft) = drafts.get_mut(&NodeId::new(3)) {
+            draft.position.z = -5.0;
+        }
+        let lines = filled_column(
+            alone,
+            -5.0,
+            LengthUnit::Meter,
+            &model,
+            &[],
+            &selected,
+            &mut drafts,
+        );
+        assert_eq!(lines, ["model node move 3 3 0 -5"]);
+        assert_eq!(drafts[&NodeId::new(1)].position.z, 0.0);
+
+        // One selected node is not a fan-out either: its own row carries the edit already.
+        let mut drafts = fresh();
+        let y_of_one = Cell {
+            node: NodeId::new(1),
+            axis: 1,
+        };
+        if let Some(draft) = drafts.get_mut(&NodeId::new(1)) {
+            draft.position.y = 1.5;
+        }
+        let lines = filled_column(
+            y_of_one,
+            1.5,
+            LengthUnit::Meter,
+            &model,
+            &[],
+            &selected,
+            &mut drafts,
+        );
+        assert_eq!(lines, ["model node move 1 1 1.5 0"]);
     }
 
     #[test]
@@ -1548,10 +2062,14 @@ mod tests {
             let mut add_at = DVec3::ZERO;
             let mut commands = Vec::new();
             let t = Language::English.translations();
+            let nothing = NodeSelection::default();
+            let mut hovered_row = None;
             let mut output = self.ctx.run_ui(input, |ui| {
                 let mut data = TableData {
                     model: &model,
                     units: UnitSettings::default(),
+                    selected: &nothing,
+                    hovered_row: &mut hovered_row,
                     add_at: &mut add_at,
                     drafts: &mut drafts,
                     selection: &mut selection,

@@ -236,6 +236,19 @@ pub(crate) struct OrbitCamera {
     pitch: f32,
 }
 
+/// Where a point of the world lands on screen.
+///
+/// Screen positions are in egui points measured from the top-left corner of the
+/// viewport the projection was built for - the space the pointer lives in, so a
+/// picking test and a painted overlay agree to the point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScreenPoint {
+    /// Position in points, from the top-left corner of the viewport.
+    pub(crate) position: Vec2,
+    /// Distance from the camera along the view direction; negative behind it.
+    pub(crate) depth: f32,
+}
+
 impl OrbitCamera {
     /// Creates a camera orbiting `focus` at `radius`, given `yaw` and `pitch`.
     ///
@@ -342,6 +355,66 @@ impl OrbitCamera {
         let mut transform = Transform::default();
         self.write_transform(&mut transform);
         transform.to_matrix().inverse()
+    }
+
+    /// The clip-from-world matrix of this pose for a viewport of `size` points.
+    ///
+    /// The size is floored at one point: `Projection::update` panics on a `0 x 0`
+    /// viewport, which a minimized window really produces.
+    fn clip_from_world(&self, size: Vec2, mode: ViewProjection) -> Mat4 {
+        let mut projection = Projection::default();
+        self.write_projection(mode, &mut projection);
+        projection.update(size.x.max(1.0), size.y.max(1.0));
+        projection.get_clip_from_view() * self.view_from_world()
+    }
+
+    /// Where `world` is drawn in a viewport of `size` points, or `None` when it is
+    /// behind the camera.
+    ///
+    /// Built from the parametric pose rather than from the camera's propagated
+    /// transform, exactly like [`Self::view_from_world`]: a screen-space overlay -
+    /// the selection rings and the id tags of the nodes - then lands on the frame
+    /// being rendered instead of trailing it by one.
+    pub(crate) fn project(
+        &self,
+        world: Vec3,
+        size: Vec2,
+        mode: ViewProjection,
+    ) -> Option<ScreenPoint> {
+        let view = self.view_from_world() * world.extend(1.0);
+        let depth = -view.z;
+        if depth <= 0.0 {
+            return None;
+        }
+        let clip = self.clip_from_world(size, mode) * world.extend(1.0);
+        if clip.w.abs() <= f32::EPSILON {
+            return None;
+        }
+        let ndc = Vec2::new(clip.x / clip.w, clip.y / clip.w);
+        Some(ScreenPoint {
+            // Clip space has `+Y` up, a screen has it down.
+            position: Vec2::new((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y),
+            depth,
+        })
+    }
+
+    /// The radius a sphere of `world_radius` around `world` covers on screen, in
+    /// points.
+    ///
+    /// Measured by projecting the two ends of a radius along the camera's right
+    /// axis, which is exact in both projections and at any field of view - a marker
+    /// therefore hits what it looks like it covers, whatever the zoom.
+    pub(crate) fn project_radius(
+        &self,
+        world: Vec3,
+        world_radius: f32,
+        size: Vec2,
+        mode: ViewProjection,
+    ) -> Option<f32> {
+        let (right, _, _) = self.basis();
+        let centre = self.project(world, size, mode)?;
+        let edge = self.project(world + right * world_radius, size, mode)?;
+        Some(centre.position.distance(edge.position))
     }
 
     /// Writes the chosen `mode` into the camera projection, keeping the framing.
@@ -796,6 +869,119 @@ mod tests {
                 "{axis:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_point_at_the_focus_projects_to_the_centre_of_the_view() {
+        let orbit = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let point = orbit
+            .project(orbit.focus, size, ViewProjection::Perspective)
+            .expect("the focus is in front of the camera");
+
+        assert!(
+            point.position.distance(Vec2::new(400.0, 300.0)) < 1e-3,
+            "the focus landed at {:?}",
+            point.position
+        );
+        // The focus is exactly one orbit radius away from the camera.
+        assert!((point.depth - orbit.radius).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_camera_basis_says_where_an_offset_point_projects() {
+        let orbit = OrbitCamera::new(Vec3::ZERO, 10.0, 0.0, 0.0);
+        let size = Vec2::new(100.0, 100.0);
+        let (right, up, _) = orbit.basis();
+        let project = |world| {
+            orbit
+                .project(world, size, ViewProjection::Perspective)
+                .expect("in front of the camera")
+                .position
+        };
+
+        let centre = project(Vec3::ZERO);
+        // The camera's right is the screen's right, and its up is the screen's up -
+        // where the screen's `y` grows downwards.
+        assert!(project(right).x > centre.x + 1.0);
+        assert!(project(up).y < centre.y - 1.0);
+        assert!(project(-right).x < centre.x - 1.0);
+    }
+
+    #[test]
+    fn a_point_behind_the_camera_has_no_screen_position() {
+        let orbit = OrbitCamera::default_pose();
+        let (_, _, forward) = orbit.basis();
+        let size = Vec2::new(100.0, 100.0);
+
+        // `forward` points from the camera towards the focus, so stepping back
+        // along it leaves the view.
+        assert_eq!(
+            orbit.project(
+                orbit.position() - forward,
+                size,
+                ViewProjection::Perspective
+            ),
+            None
+        );
+        // The camera itself is not in front of itself.
+        assert_eq!(
+            orbit.project(orbit.position(), size, ViewProjection::Perspective),
+            None
+        );
+        // Nor is it behind an orthographic view, where the matrix has no `w` to say so.
+        assert_eq!(
+            orbit.project(orbit.position() - forward, size, ViewProjection::Parallel),
+            None
+        );
+    }
+
+    #[test]
+    fn a_marker_covers_less_screen_when_the_camera_moves_away() {
+        let size = Vec2::new(400.0, 400.0);
+        let radius = 0.05;
+        let near = OrbitCamera::new(Vec3::ZERO, 5.0, 0.0, 0.0)
+            .project_radius(Vec3::ZERO, radius, size, ViewProjection::Perspective)
+            .expect("in front of the camera");
+        let far = OrbitCamera::new(Vec3::ZERO, 20.0, 0.0, 0.0)
+            .project_radius(Vec3::ZERO, radius, size, ViewProjection::Perspective)
+            .expect("in front of the camera");
+
+        // Four times the distance, four times less screen (a perspective view).
+        assert!(near > far * 3.0, "{near} vs {far}");
+        assert!(far > 0.0);
+    }
+
+    #[test]
+    fn the_parallel_view_keeps_a_marker_the_same_size_at_any_distance() {
+        let orbit = OrbitCamera::new(Vec3::ZERO, 10.0, 0.0, 0.0);
+        let size = Vec2::new(400.0, 400.0);
+        let at_focus = orbit
+            .project_radius(Vec3::ZERO, 0.5, size, ViewProjection::Parallel)
+            .expect("in front of the camera");
+        let nearer = orbit
+            .project_radius(
+                Vec3::new(0.0, 0.0, -4.0),
+                0.5,
+                size,
+                ViewProjection::Parallel,
+            )
+            .expect("in front of the camera");
+
+        // An orthographic view is scaled by its fixed vertical extent alone.
+        assert!((at_focus - nearer).abs() < 1e-3, "{at_focus} vs {nearer}");
+    }
+
+    #[test]
+    fn a_minimised_viewport_does_not_panic() {
+        let orbit = OrbitCamera::default_pose();
+        // `Projection::update` panics on a `0 x 0` viewport; the helper floors it.
+        assert!(
+            orbit
+                .project(orbit.focus, Vec2::ZERO, ViewProjection::Perspective)
+                .is_some(),
+            "a zero-sized view still has to project instead of panicking"
+        );
     }
 
     #[test]

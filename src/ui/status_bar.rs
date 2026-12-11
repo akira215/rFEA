@@ -19,6 +19,7 @@ use crate::app::input::UiPointerCapture;
 use crate::app::settings::{FontSettings, GuiColors, NodeTool, SnapSettings};
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
+use crate::viewport::NodeSelection;
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_status_bar_root";
@@ -103,6 +104,7 @@ pub(crate) fn status_bar(
     language: Res<Language>,
     snap: Res<SnapSettings>,
     tool: Res<NodeTool>,
+    selection: Res<NodeSelection>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -113,7 +115,15 @@ pub(crate) fn status_bar(
     // Only the tooltip is translated; the command a click queues stays English.
     let t = language.translations();
 
-    let (clicked, bar) = draw_status_bar(&ctx, status_height(*fonts), *snap, *tool, t, *colors);
+    let (clicked, bar) = draw_status_bar(
+        &ctx,
+        status_height(*fonts),
+        *snap,
+        *tool,
+        selection.len(),
+        t,
+        *colors,
+    );
     if let Some(icon) = clicked {
         requests.write(CommandRequest::new(icon.command()));
     }
@@ -126,8 +136,8 @@ pub(crate) fn status_bar(
     capture.capture(hovered);
 }
 
-/// The line the bar shows on its left edge: the tool in the user's hand, or `Ready`
-/// while none is armed.
+/// The line the bar shows on its left edge: the tool in the user's hand, or `Select`
+/// while none is armed - the mode of the pointer when no tool is.
 ///
 /// Every editing tool contributes its own line here, so the strip always answers "what
 /// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*).
@@ -135,7 +145,20 @@ fn active_tool_text(tool: NodeTool, t: &Translations) -> &'static str {
     if tool.armed {
         t.status_creating_node
     } else {
-        t.status_ready
+        t.status_select
+    }
+}
+
+/// The read-out of the selection: how many objects are selected, or `None` while none
+/// is.
+///
+/// A read-out, not a control: it shows what the command bus put in `NodeSelection` and
+/// nothing else. It disappears with the selection, so an empty bar stays bare.
+fn selection_text(selected: usize, t: &Translations) -> Option<String> {
+    match selected {
+        0 => None,
+        1 => Some(format!("1 {}", t.status_selected_one)),
+        count => Some(format!("{count} {}", t.status_selected)),
     }
 }
 
@@ -150,6 +173,7 @@ fn draw_status_bar(
     height: f32,
     snap: SnapSettings,
     tool: NodeTool,
+    selected: usize,
     t: &Translations,
     colors: GuiColors,
 ) -> (Option<StatusIcon>, egui::Rect) {
@@ -186,9 +210,19 @@ fn draw_status_bar(
                 }
                 // In the room the controls left, laid out from the left edge.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    // A read-out, not selectable text: dragging it must not take the
+                    // Read-outs, not selectable text: dragging them must not take the
                     // pointer from the camera.
                     ui.add(egui::Label::new(active_tool_text(tool, t)).selectable(false));
+                    // How many objects are selected, quieter than the tool in hand, and
+                    // absent while the selection is empty.
+                    if let Some(count) = selection_text(selected, t) {
+                        ui.add_space(ICON_SPACING * 2.0);
+                        let idle = chrome::foregrounds(colors.background_frame).idle;
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(count).color(idle))
+                                .selectable(false),
+                        );
+                    }
                 });
             });
         });
@@ -281,6 +315,17 @@ mod tests {
         snap: SnapSettings,
         tool: NodeTool,
     ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
+        pass_selected(ctx, events, snap, tool, 0)
+    }
+
+    /// One headless pass of the bar with a given tool in hand and `selected` objects.
+    fn pass_selected(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        snap: SnapSettings,
+        tool: NodeTool,
+        selected: usize,
+    ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -292,7 +337,8 @@ mod tests {
         let mut hit = None;
         let mut strip = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(input, |ui| {
-            let (clicked, rect) = draw_status_bar(ui.ctx(), height, snap, tool, t, colors);
+            let (clicked, rect) =
+                draw_status_bar(ui.ctx(), height, snap, tool, selected, t, colors);
             hit = clicked;
             strip = rect;
         });
@@ -529,7 +575,7 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Language::English.translations();
 
-        // No tool: the strip says it is ready.
+        // No tool: the strip says the pointer selects.
         let (_, _, shapes) = pass_with(
             &ctx,
             Vec::new(),
@@ -537,15 +583,15 @@ mod tests {
             NodeTool::default(),
         );
         let lines = captions(&shapes);
-        let (ready, ready_at) = lines
+        let (selecting, selecting_at) = lines
             .iter()
-            .find(|(text, _)| text == t.status_ready)
-            .unwrap_or_else(|| panic!("no ready line in {lines:?}"));
-        assert_eq!(ready, t.status_ready);
+            .find(|(text, _)| text == t.status_select)
+            .unwrap_or_else(|| panic!("no select line in {lines:?}"));
+        assert_eq!(selecting, t.status_select);
         // ... on the left edge of the strip, well clear of the icons on the right.
         assert!(
-            ready_at.x < 120.0 && ready_at.x > SCREEN.min.x,
-            "the read-out is not on the left edge: {ready_at:?}"
+            selecting_at.x < 120.0 && selecting_at.x > SCREEN.min.x,
+            "the read-out is not on the left edge: {selecting_at:?}"
         );
 
         // The node tool armed: the same place says what the next click will do.
@@ -562,8 +608,8 @@ mod tests {
             "the tool line is not on the left edge: {creating_at:?}"
         );
         assert!(
-            !lines.iter().any(|(text, _)| text == t.status_ready),
-            "a tool in hand still says it is ready: {lines:?}"
+            !lines.iter().any(|(text, _)| text == t.status_select),
+            "a tool in hand still says the pointer selects: {lines:?}"
         );
     }
 
@@ -586,10 +632,76 @@ mod tests {
         }
         // The English lines are the documented ones.
         let t = Language::English.translations();
-        assert_eq!(active_tool_text(NodeTool::default(), t), "Ready");
+        assert_eq!(active_tool_text(NodeTool::default(), t), "Select");
         assert_eq!(
             active_tool_text(NodeTool { armed: true }, t),
             "Creating Node"
         );
+    }
+
+    #[test]
+    fn the_selection_read_out_counts_the_selected_objects() {
+        // Nothing selected: nothing is said about a selection.
+        let en = Language::English.translations();
+        assert_eq!(selection_text(0, en), None);
+        assert_eq!(selection_text(1, en).as_deref(), Some("1 selected"));
+        assert_eq!(selection_text(7, en).as_deref(), Some("7 selected"));
+
+        // The singular and the plural are translated on their own.
+        let fr = Language::French.translations();
+        assert_eq!(selection_text(1, fr).as_deref(), Some("1 sélectionné"));
+        assert_eq!(selection_text(4, fr).as_deref(), Some("4 sélectionnés"));
+        for language in Language::ALL {
+            let t = language.translations();
+            assert!(!t.status_selected_one.is_empty(), "{language:?}");
+            assert!(!t.status_selected.is_empty(), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_bar_shows_the_count_right_of_the_tool_in_hand() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+
+        // An empty selection paints no count at all.
+        let (_, _, shapes) = pass_selected(
+            &ctx,
+            Vec::new(),
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+        );
+        let lines = captions(&shapes);
+        assert!(
+            !lines.iter().any(|(text, _)| text.contains("selected")),
+            "an empty selection is counted: {lines:?}"
+        );
+
+        // One, then several: the count follows the tool read-out on the left edge.
+        for selected in [1_usize, 3] {
+            let expected = format!("{selected} selected");
+            let (_, _, shapes) = pass_selected(
+                &ctx,
+                Vec::new(),
+                SnapSettings::default(),
+                NodeTool::default(),
+                selected,
+            );
+            let lines = captions(&shapes);
+            let tool_at = lines
+                .iter()
+                .find(|(text, _)| text == t.status_select)
+                .unwrap_or_else(|| panic!("no tool line in {lines:?}"))
+                .1;
+            let (count, count_at) = lines
+                .iter()
+                .find(|(text, _)| *text == expected)
+                .unwrap_or_else(|| panic!("no `{expected}` line in {lines:?}"));
+            assert_eq!(count, &expected);
+            assert!(
+                count_at.x > tool_at.x && count_at.x < 120.0,
+                "the count is not beside the tool read-out: {count_at:?} vs {tool_at:?}"
+            );
+        }
     }
 }

@@ -323,8 +323,9 @@ fn view_area(
     area
 }
 
-/// `color` mixed 35 % towards white, for a hovered ball and its spoke.
-fn brighten(color: egui::Color32) -> egui::Color32 {
+/// `color` mixed 35 % towards white, for a hovered thing - a gizmo ball and its spoke, or
+/// the ring of the node under the pointer.
+pub(crate) fn brighten(color: egui::Color32) -> egui::Color32 {
     let mix = |channel: u8| {
         let channel = u16::from(channel);
         (channel + (255 - channel) * 35 / 100) as u8
@@ -480,6 +481,32 @@ pub(crate) struct PanelBands<'w> {
     table: Res<'w, NodeTablePanel>,
 }
 
+impl PanelBands<'_> {
+    /// The part of the window the 3D view really shows, as the panels were laid out
+    /// in this pass.
+    ///
+    /// One implementation for every overlay that has to stay clear of the chrome - the
+    /// orientation gizmo and the node rings - so a new overlay cannot drift from the
+    /// band the others use.
+    pub(crate) fn view_area(&self, viewport: egui::Rect, fonts: FontSettings) -> egui::Rect {
+        let band = self
+            .sidebar
+            .rect()
+            .filter(|_| self.sidebar_layout.visible)
+            .map(|rect| (self.sidebar_layout.side, rect));
+        let area = view_area(
+            viewport,
+            fonts,
+            *self.console_layout,
+            self.console.rect(),
+            band,
+        );
+        // The node table is another left band, drawn after the bar.
+        let table = self.table.rect().filter(|_| self.table_layout.visible);
+        super::sidebar::clear_of(SidebarSide::Left, table.is_some(), table, area)
+    }
+}
+
 /// Draws the orientation gizmo and routes its pointer to the camera.
 ///
 /// This is the one place a view click becomes an orbit drag without a command, in
@@ -508,24 +535,10 @@ pub(crate) fn orientation_gizmo(
     };
     let t = language.translations();
 
-    // The gizmo lives in the free part of the 3D view, and never grows past it.
-    // The docked panels are excluded: the tool bar's column, the console and the node
-    // table.
-    let band = bands
-        .sidebar
-        .rect()
-        .filter(|_| bands.sidebar_layout.visible)
-        .map(|rect| (bands.sidebar_layout.side, rect));
-    let area = view_area(
-        ctx.viewport_rect(),
-        *fonts,
-        *bands.console_layout,
-        bands.console.rect(),
-        band,
-    );
-    // The node table is another left band: the gizmo stays clear of it too.
-    let table_band = bands.table.rect().filter(|_| bands.table_layout.visible);
-    let area = super::sidebar::clear_of(SidebarSide::Left, table_band.is_some(), table_band, area);
+    // The gizmo lives in the free part of the 3D view, and never grows past it: the
+    // docked panels - the tool bar's column, the console and the node table - are
+    // excluded.
+    let area = bands.view_area(ctx.viewport_rect(), *fonts);
     let size = settings.size().min(area.width()).min(area.height());
     if size < MIN_DRAW_SIZE {
         return;
@@ -654,8 +667,9 @@ pub(crate) fn orientation_gizmo(
 ///
 /// egui builds a popup's frame and its widgets from the **global** style, which a
 /// widget's own style cannot reach, so the caller swaps this in for the duration
-/// of the popup instead of styling the area that owns the response.
-fn context_menu_style(base: &egui::Style, menu: MenuSettings) -> egui::Style {
+/// of the popup instead of styling the area that owns the response. The gizmo's menu
+/// and the node menu share it.
+pub(crate) fn context_menu_style(base: &egui::Style, menu: MenuSettings) -> egui::Style {
     let mut style = base.clone();
     let background = menu.background;
 

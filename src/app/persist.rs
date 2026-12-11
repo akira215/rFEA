@@ -1518,10 +1518,14 @@ mod tests {
                 width: 380.0,
             },
             // Not the default: the round-trip test compares the whole struct, so this is
-            // what proves the marker size and colour are persisted.
+            // what proves the marker size, its colour and both highlight circles persist.
             nodes: NodeDisplay {
                 size: 2.5,
                 color: Color32::from_rgb(0x00, 0xFF, 0x80),
+                hover_diameter: 8.0,
+                hover_color: Color32::from_rgb(0x10, 0x20, 0x30),
+                selection_diameter: 18.0,
+                selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
             },
             fonts: FontSettings {
                 menu: 22.0,
