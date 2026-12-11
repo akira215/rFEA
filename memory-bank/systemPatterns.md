@@ -61,7 +61,8 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            radius popup on a right click (SnapPopup: position, value in flight, rect)
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
-                           highlight line, id and orientation tick for every selected beam, and the
+                           highlight line and id for every selected beam plus its **local frame**
+                           (`x` along the member, `y`/`z` turned by the orientation angle), and the
                            beam being drawn (egui painter on the background layer, projected with
                            `OrbitCamera::project`, clipped to the band the panels leave)
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
@@ -618,9 +619,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   node behind the camera or its centre outside that band is skipped. It is drawn after the panels and
   before the dialogs, carries no response, queues no command and asks for no redraw - the hover does
   (`select_tool` requests one when the hovered id changes). The same pass paints the beam preview
-  (`BeamTool::pending` → `cursor`) and the ring around the node the beam tool is **snapped to**
+  (`BeamTool::pending` → `cursor`), the ring around the node the beam tool is **snapped to**
   (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the tool, not of
   `Selection`, because the pointer owns it and it is not a pick.
+- **A selected beam carries its local frame** (`Beam::local_axes`, `local_frame` in the overlay):
+  three arrows whose origin is the projected **start** node - `x` = the member's axis, `y` =
+  `reference_axis` (the line the orientation angle turns) and `z = x × y`, so the frame stands
+  upright at zero orientation and the angle rotates it **about x**. Each axis is `LOCAL_AXIS` (34 pt)
+  projected on `camera.basis()` (`axis_offset`), so it is a fixed screen size, foreshortened by the
+  view, and one pointing at the camera collapses instead of lying about the depth. The axes take
+  `gizmo::frame_color(0..2)` - the corner gizmo's fixed red/green/blue - a dot in the selection
+  colour marks the origin, and a hovered beam gets no frame. It is drawn **after** the node rings so
+  a selected start node never covers it. This replaced the old orientation "tick", which drew the
+  same reference axis across the member's middle.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

@@ -85,10 +85,24 @@ const LETTER_REST: egui::Color32 = egui::Color32::from_rgb(20, 20, 20);
 /// The three axes keep their Blender colours, so the letters are recognisable at a
 /// glance on any background.
 fn axis_color(axis: ViewAxis) -> egui::Color32 {
-    match axis {
-        ViewAxis::PosX | ViewAxis::NegX => egui::Color32::from_rgb(226, 64, 84),
-        ViewAxis::PosY | ViewAxis::NegY => egui::Color32::from_rgb(120, 200, 80),
-        ViewAxis::PosZ | ViewAxis::NegZ => egui::Color32::from_rgb(58, 132, 220),
+    let index = match axis {
+        ViewAxis::PosX | ViewAxis::NegX => 0,
+        ViewAxis::PosY | ViewAxis::NegY => 1,
+        ViewAxis::PosZ | ViewAxis::NegZ => 2,
+    };
+    frame_color(index)
+}
+
+/// Colour of one axis of a **local** frame, `0` = x, `1` = y, `2` = z.
+///
+/// The same fixed palette the corner gizmo paints the world axes with, so a member's local
+/// frame and the orientation gizmo can never disagree about what red, green and blue mean.
+/// Anything outside `0 … 2` falls back to the first colour, which keeps the painter total.
+pub(crate) fn frame_color(index: usize) -> egui::Color32 {
+    match index {
+        1 => egui::Color32::from_rgb(120, 200, 80),
+        2 => egui::Color32::from_rgb(58, 132, 220),
+        _ => egui::Color32::from_rgb(226, 64, 84),
     }
 }
 
@@ -924,6 +938,17 @@ mod tests {
         // The three axes keep three distinct colours.
         assert_ne!(axis_color(ViewAxis::PosX), axis_color(ViewAxis::PosY));
         assert_ne!(axis_color(ViewAxis::PosY), axis_color(ViewAxis::PosZ));
+    }
+
+    #[test]
+    fn a_local_frame_reads_the_same_palette_as_the_world_axes() {
+        // A member's local `x`, `y` and `z` take the very colours the corner gizmo gives the
+        // world axes, so "red is the first axis" holds in both frames.
+        assert_eq!(frame_color(0), axis_color(ViewAxis::PosX));
+        assert_eq!(frame_color(1), axis_color(ViewAxis::PosY));
+        assert_eq!(frame_color(2), axis_color(ViewAxis::PosZ));
+        // The painter is total: an index outside the frame still gets a colour.
+        assert_eq!(frame_color(9), frame_color(0));
     }
 
     #[test]

@@ -2,8 +2,10 @@
 //! 3D view.
 //!
 //! A ring and an id mark every selected **node**, a thicker line and an id mark every
-//! selected **beam**, and the beam being drawn is previewed as a line from the point the
-//! first click landed on to the point the next one would use.
+//! selected **beam**, the beam being drawn is previewed as a line from the point the first
+//! click landed on to the point the next one would use, and every selected beam carries its
+//! **local frame** - three arrows from its start node: `x` along the member, `y` the
+//! reference axis the orientation angle turns and `z` normal to both, standing up at zero.
 //!
 //! It is an egui overlay on the background layer, like the orientation gizmo, and for the
 //! same reasons: the text is crisp at any DPI without loading a font asset, nothing has to
@@ -19,7 +21,7 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::gizmo::PanelBands;
+use super::gizmo::{PanelBands, frame_color};
 use crate::app::settings::{BeamDisplay, BeamTool, FontSettings, NodeDisplay};
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 use crate::viewport::{OrbitCamera, Selection, ViewProjection, world, world_of};
@@ -53,6 +55,30 @@ const MIN_BEAM_WIDTH: f32 = 1.0;
 
 /// Width of the line previewing the beam being drawn, in points.
 const PREVIEW_WIDTH: f32 = 1.6;
+
+/// Length of one axis of a beam's local frame, in points.
+///
+/// A fixed screen length, so the frame reads the same at any zoom - the angle it shows is a
+/// direction, not a measurement.
+const LOCAL_AXIS: f32 = 34.0;
+
+/// Stroke width of an axis of a local frame, in points.
+const LOCAL_AXIS_WIDTH: f32 = 1.6;
+
+/// Length of the arrowhead of an axis, in points.
+const LOCAL_ARROW: f32 = 7.0;
+
+/// Half-angle of an arrowhead, in radians.
+const LOCAL_ARROW_ANGLE: f32 = 0.45;
+
+/// Radius of the dot on the origin of a local frame, in points.
+const LOCAL_ORIGIN_DOT: f32 = 2.0;
+
+/// Shortest axis that is still drawn, in points.
+///
+/// An axis pointing at the viewer projects onto its origin; there is nothing to draw then,
+/// and a stroke shorter than this would only smear the dot.
+const MIN_AXIS_LENGTH: f32 = 0.5;
 
 /// How a node's ring marks it.
 ///
@@ -159,6 +185,18 @@ impl Span {
     fn middle(self) -> egui::Pos2 {
         self.start + (self.end - self.start) * 0.5
     }
+}
+
+/// The local frame of one selected beam, as the overlay draws it.
+///
+/// `x` runs from the start node towards the end node, `y` is the reference axis the
+/// orientation angle turns and `z = x × y` closes the frame - see [`Beam::local_axes`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalFrame {
+    /// The start node of the member, where the three axes meet, in points.
+    origin: egui::Pos2,
+    /// The tips of `x`, `y` and `z`, in that order, in points.
+    tips: [egui::Pos2; 3],
 }
 
 /// Where the overlay projects into.
@@ -276,6 +314,17 @@ pub(crate) fn selection_overlay(
         draw(&painter, node, Emphasis::Hovered, camera, look);
     }
 
+    // The local frame of every selected beam, drawn after the rings so a selected start node
+    // never covers the axes: `x` along the member, `y` the reference axis the orientation
+    // angle turns and `z` normal to both, so `z` stands up at zero orientation.
+    for id in selection.iter_beams() {
+        if let Some(beam) = model.beam(id)
+            && let Some(frame) = local_frame(beam, &model, camera, look)
+        {
+            draw_local_frame(&painter, frame, look);
+        }
+    }
+
     // The beam being drawn: from the point the first click landed on to the point the next
     // click would use - which is what the tool is about to turn into a member.
     if let (Some(from), Some(to)) = (tool.pending, tool.cursor) {
@@ -327,35 +376,67 @@ fn draw_beam(
             line.color(look.beams),
             look,
         );
-        // The orientation of the section: a tick across the middle of the member, along
-        // the local reference axis the angle turns.
-        if let Some((start, end)) = tick(beam, model, camera, look) {
-            painter.line_segment(
-                [start, end],
-                egui::Stroke::new(width.max(MIN_BEAM_WIDTH), line.color(look.beams)),
-            );
-        }
     }
 }
 
-/// The local reference axis of `beam` drawn across its middle, in points.
+/// The local frame of `beam`, or `None` when its start node is behind the camera or its
+/// origin is outside the band the 3D view keeps.
 ///
-/// It is as long as the member is thick, so the orientation reads at any zoom; a beam with
-/// no length has no axis, and gets no tick.
-fn tick(
-    beam: &Beam,
-    model: &Model,
-    camera: &OrbitCamera,
-    look: Look,
-) -> Option<(egui::Pos2, egui::Pos2)> {
+/// The frame is `x` along the member, `y` the reference axis the orientation angle turns and
+/// `z = x × y`, all projected on the camera basis at a fixed screen length - so an axis
+/// pointing at the viewer collapses onto the origin instead of lying about the depth.
+fn local_frame(beam: &Beam, model: &Model, camera: &OrbitCamera, look: Look) -> Option<LocalFrame> {
     let (from, to) = model.beam_ends(beam)?;
     let axis = Beam::axis(from, to)?;
-    let reference = beam.reference_axis(axis);
-    let middle = (from + to) * 0.5;
-    let half = reference * f64::from(look.beams.radius()).max(f64::EPSILON);
-    let start = camera.project(world(middle - half), look.screen.size(), look.mode)?;
-    let end = camera.project(world(middle + half), look.screen.size(), look.mode)?;
-    Some((look.screen.at(start.position), look.screen.at(end.position)))
+    let origin = camera.project(world(from), look.screen.size(), look.mode)?;
+    let origin = look.screen.at(origin.position);
+    if !look.screen.area.contains(origin) {
+        return None;
+    }
+    let (y, z) = beam.local_axes(axis);
+    let tips = [axis, y, z].map(|direction| origin + axis_offset(camera, direction, LOCAL_AXIS));
+    Some(LocalFrame { origin, tips })
+}
+
+/// Offset of the tip of a world direction from the origin, in points.
+///
+/// The direction is dotted against the camera's right and up vectors - the corner gizmo's
+/// projection - so the frame is foreshortened by the view and never scaled by the member's
+/// distance or its length.
+fn axis_offset(camera: &OrbitCamera, direction: DVec3, length: f32) -> egui::Vec2 {
+    let (right, up, _) = camera.basis();
+    let direction = world(direction);
+    // Clip space has `+Y` up, a screen has it down.
+    egui::vec2(direction.dot(right), -direction.dot(up)) * length
+}
+
+/// Draws `frame`: a dot on its origin and one arrow per axis, in the fixed axis palette.
+fn draw_local_frame(painter: &egui::Painter, frame: LocalFrame, look: Look) {
+    painter.circle_filled(frame.origin, LOCAL_ORIGIN_DOT, look.beams.selection_color());
+    for (index, tip) in frame.tips.into_iter().enumerate() {
+        paint_arrow(painter, frame.origin, tip, frame_color(index));
+    }
+}
+
+/// Draws one arrow from `origin` to `tip`, with a two-stroke head at its end.
+fn paint_arrow(painter: &egui::Painter, origin: egui::Pos2, tip: egui::Pos2, color: egui::Color32) {
+    let along = tip - origin;
+    let length = along.length();
+    if length < MIN_AXIS_LENGTH {
+        return;
+    }
+    let stroke = egui::Stroke::new(LOCAL_AXIS_WIDTH, color);
+    painter.line_segment([origin, tip], stroke);
+
+    // The head: two strokes of `LOCAL_ARROW` back from the tip, at ±`LOCAL_ARROW_ANGLE`.
+    let back = along / length;
+    let wing = LOCAL_ARROW.min(length);
+    let (sin, cos) = LOCAL_ARROW_ANGLE.sin_cos();
+    for side in [-1.0, 1.0] {
+        let (sin, cos) = (sin * side, cos);
+        let arm = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+        painter.line_segment([tip, tip - arm * wing], stroke);
+    }
 }
 
 /// Draws the hover ring around the node the beam tool is snapped to, at `point`.
@@ -547,6 +628,24 @@ mod tests {
             (1, DVec3::new(0.0, 0.0, 0.9)),
             (2, DVec3::new(0.0, 2.0, 0.9)),
         ] {
+            model
+                .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
+                .expect("the id is free");
+        }
+        model
+            .apply(&ModelEdit::AddBeam(Beam::between(
+                BeamId::new(1),
+                NodeId::new(1),
+                NodeId::new(2),
+            )))
+            .expect("both ends exist");
+        model
+    }
+
+    /// A model with a vertical member from the origin up to `(0, 0, 2)`.
+    fn model_with_a_vertical_beam() -> Model {
+        let mut model = Model::default();
+        for (id, position) in [(1, DVec3::ZERO), (2, DVec3::new(0.0, 0.0, 2.0))] {
             model
                 .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
                 .expect("the id is free");
@@ -761,9 +860,10 @@ mod tests {
 
         let shapes =
             painted(|painter| draw_beam(painter, beam, Line::Selected, &model, &camera, look));
-        // Two lines - the member and one across it for its orientation, and still no ring.
+        // One line - the member itself. Its local frame is a pass of its own, drawn after the
+        // node rings so a selected start node never covers it.
         let segments = segments(&shapes);
-        assert_eq!(segments.len(), 2, "the member and its orientation tick");
+        assert_eq!(segments.len(), 1, "the member line");
         for (points, stroke) in &segments {
             assert_eq!(points.len(), 2);
             // ... in the selection colour, at least as wide as the setting asks ...
@@ -792,5 +892,118 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].1.color, look.beams.hover_color());
         assert!(texts(&shapes).is_empty(), "a hover is not a selection");
+    }
+
+    #[test]
+    fn a_world_direction_is_projected_on_the_camera_basis() {
+        let camera = OrbitCamera::default_pose();
+        let (right, up, forward) = camera.basis();
+        let offset = |direction: Vec3| axis_offset(&camera, direction.as_dvec3(), LOCAL_AXIS);
+
+        // Along the camera's own right vector the tip is a full axis to the right ...
+        let along_right = offset(right);
+        assert!((along_right.x - LOCAL_AXIS).abs() < 1e-3, "{along_right:?}");
+        assert!(along_right.y.abs() < 1e-3, "{along_right:?}");
+        // ... along its up vector it goes up the screen, whose `y` grows downwards ...
+        let along_up = offset(up);
+        assert!(along_up.x.abs() < 1e-3, "{along_up:?}");
+        assert!((along_up.y + LOCAL_AXIS).abs() < 1e-3, "{along_up:?}");
+        // ... and straight at the viewer it collapses onto the origin.
+        assert!(offset(forward).length() < 1e-3);
+    }
+
+    #[test]
+    fn the_local_frame_starts_on_the_start_node_with_x_along_the_member() {
+        let model = model_with_a_vertical_beam();
+        let camera = OrbitCamera::default_pose();
+        let look = look();
+        let beam = model.beam(BeamId::new(1)).expect("the beam exists");
+
+        let frame = local_frame(beam, &model, &camera, look).expect("on screen");
+        // The origin is the start node, drawn where the camera draws it.
+        let start = camera
+            .project(world(DVec3::ZERO), look.screen.size(), look.mode)
+            .expect("in front of the camera");
+        assert_eq!(frame.origin, look.screen.at(start.position));
+
+        // `x` runs from the start towards the end - up the screen for a vertical member -
+        // foreshortened by the view, so it is at most one whole axis long.
+        let along = frame.tips[0] - frame.origin;
+        assert!(along.y < 0.0, "x does not run towards the end: {along:?}");
+        assert!(
+            (1.0..=LOCAL_AXIS + 1e-3).contains(&along.length()),
+            "{along:?}"
+        );
+        // Every axis of the frame is drawn, and `y` and `z` are not the same line.
+        for tip in frame.tips {
+            assert!((tip - frame.origin).length() > 1.0, "{tip:?}");
+        }
+        assert_ne!(frame.tips[1], frame.tips[2]);
+    }
+
+    #[test]
+    fn a_selected_beam_carries_its_local_frame_in_the_axis_colours() {
+        let model = model_with_a_vertical_beam();
+        let camera = OrbitCamera::default_pose();
+        let look = look();
+        let beam = model.beam(BeamId::new(1)).expect("the beam exists");
+        let frame = local_frame(beam, &model, &camera, look).expect("on screen");
+
+        let shapes = painted(|painter| {
+            draw_beam(painter, beam, Line::Selected, &model, &camera, look);
+            draw_local_frame(painter, frame, look);
+        });
+        // The member first, then three arrows of a stroke and a two-stroke head each.
+        let segments = segments(&shapes);
+        assert_eq!(segments.len(), 1 + 3 * 3, "the member and its three axes");
+        assert_eq!(segments[0].1.color, look.beams.selection_color());
+        for (index, color) in [0_usize, 1, 2].map(frame_color).into_iter().enumerate() {
+            let drawn = segments[1 + index * 3..4 + index * 3]
+                .iter()
+                .filter(|(_, stroke)| stroke.color == color)
+                .count();
+            assert_eq!(drawn, 3, "axis {index} is not drawn in its colour");
+        }
+        // A dot marks the origin, in the selection colour, and nothing is lettered there.
+        let dots = shapes
+            .iter()
+            .filter(|shape| {
+                matches!(shape, egui::Shape::Circle(circle)
+                    if circle.fill == look.beams.selection_color())
+            })
+            .count();
+        assert_eq!(dots, 1, "the origin dot");
+        // ... the only text is the id of the member, at its middle.
+        assert_eq!(texts(&shapes).len(), 1);
+    }
+
+    #[test]
+    fn an_axis_pointing_at_the_viewer_paints_nothing() {
+        let at = egui::pos2(100.0, 120.0);
+        let tip = at + egui::vec2(LOCAL_AXIS, 0.0);
+        let color = frame_color(0);
+
+        // An axis that collapsed onto its origin is a dot, and a dot is not an arrow.
+        let collapsed = painted(|painter| {
+            paint_arrow(painter, at, at + egui::vec2(0.1, 0.0), color);
+        });
+        assert!(
+            segments(&collapsed).is_empty(),
+            "a collapsed axis was drawn"
+        );
+
+        // A whole axis is one stroke from the origin to the tip, and a head hanging off the
+        // tip: two wings of `LOCAL_ARROW`, back along the shaft.
+        let arrow = painted(|painter| paint_arrow(painter, at, tip, color));
+        let drawn = segments(&arrow);
+        assert_eq!(drawn.len(), 3, "an arrow is a shaft and two head strokes");
+        assert!(drawn.iter().all(|(_, stroke)| stroke.color == color));
+        assert_eq!(drawn[0].0, [at, tip]);
+        for (points, _) in &drawn[1..] {
+            assert_eq!(points[0], tip, "a head stroke does not start on the tip");
+            let wing = points[1] - tip;
+            assert!((wing.length() - LOCAL_ARROW).abs() < 1e-3, "{wing:?}");
+            assert!(wing.x < 0.0, "a wing does not point back: {wing:?}");
+        }
     }
 }

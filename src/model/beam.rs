@@ -126,6 +126,21 @@ impl Beam {
     pub(crate) fn reference_axis(&self, axis: DVec3) -> DVec3 {
         DQuat::from_axis_angle(axis, self.orientation) * horizontal_axis(axis)
     }
+
+    /// The frame a selected member's local gizmo draws, for a beam running along `axis`.
+    ///
+    /// It returns `(y, z)`: `x` is `axis` itself (start towards end), `y` is
+    /// [`Self::reference_axis`] - the line the orientation angle turns - and `z = x × y`
+    /// closes the right-handed frame. At zero orientation `y` is horizontal and `z` stands
+    /// up, so the frame starts upright and the angle rotates **about x**, which is why a
+    /// quarter turn swings `z` down to the horizontal.
+    ///
+    /// A vertical member has no horizontal normal, so it starts from the same fallback
+    /// [`Self::reference_axis`] uses (`y` along `+X`, and therefore `z` along `+Y`).
+    pub(crate) fn local_axes(&self, axis: DVec3) -> (DVec3, DVec3) {
+        let y = self.reference_axis(axis);
+        (y, axis.cross(y))
+    }
 }
 
 /// The horizontal direction normal to `axis` - the line the orientation angle starts from.
@@ -225,5 +240,59 @@ mod tests {
         // Straight up: every horizontal direction is normal to it, so the reference is `+X`.
         let reference = beam.reference_axis(DVec3::Z);
         assert!((reference - DVec3::X).length() < 1e-12, "{reference:?}");
+    }
+
+    #[test]
+    fn the_local_frame_is_right_handed_and_starts_upright() {
+        let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2));
+        // A member along `+X`: `y` is the horizontal normal and `z` closes the frame, so a
+        // zero orientation stands the frame up.
+        let (y, z) = beam.local_axes(DVec3::X);
+        assert!((y - DVec3::Y).length() < 1e-12, "{y:?}");
+        assert!((z - DVec3::Z).length() < 1e-12, "{z:?}");
+        // Right-handed: `x × y = z`, and every axis is a unit vector normal to the others.
+        assert!((DVec3::X.cross(y) - z).length() < 1e-12);
+        assert!((DVec3::X.dot(y)).abs() < 1e-12 && (DVec3::X.dot(z)).abs() < 1e-12);
+        assert!((y.dot(z)).abs() < 1e-12);
+        // It is the same line the orientation angle turns.
+        assert!((y - beam.reference_axis(DVec3::X)).length() < 1e-12);
+    }
+
+    #[test]
+    fn a_slanted_member_keeps_its_local_frame_in_the_vertical_plane() {
+        let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2));
+        let axis = DVec3::new(0.6, 0.0, 0.8);
+        let (y, z) = beam.local_axes(axis);
+        // `y` is horizontal (the normal `Z × x`), and `z` is `x × y`: it leans back along the
+        // member instead of standing straight up, and it has no `y` component.
+        assert!((y - DVec3::Y).length() < 1e-12, "{y:?}");
+        assert!(z.y.abs() < 1e-12, "{z:?}");
+        assert!(z.z > 0.0, "{z:?}");
+        assert!((axis.dot(z)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_orientation_angle_turns_the_frame_about_the_member() {
+        let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2))
+            .with_orientation(FRAC_PI_2);
+        // A quarter turn about `+X` swings the upright `z` down to `-Y` - and leaves `x` where
+        // it is, because the member does not move.
+        let (y, z) = beam.local_axes(DVec3::X);
+        assert!((y - DVec3::Z).length() < 1e-12, "{y:?}");
+        assert!((z + DVec3::Y).length() < 1e-12, "{z:?}");
+        assert!((DVec3::X.cross(y) - z).length() < 1e-12);
+    }
+
+    #[test]
+    fn a_vertical_member_starts_from_the_fallback_frame() {
+        let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2));
+        // Straight up there is no horizontal normal: like the reference axis, the frame falls
+        // back to `+X`, so `z` is horizontal instead of vertical.
+        for axis in [DVec3::Z, DVec3::NEG_Z] {
+            let (y, z) = beam.local_axes(axis);
+            assert!((y - DVec3::X).length() < 1e-12, "{axis:?}: {y:?}");
+            assert!((axis.cross(y) - z).length() < 1e-12, "{axis:?}");
+            assert!((z.length() - 1.0).abs() < 1e-12, "{axis:?}: {z:?}");
+        }
     }
 }

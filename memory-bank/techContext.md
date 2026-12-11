@@ -111,8 +111,11 @@ cargo add <crate>                                  # add deps; never hand-edit v
   read their extra diameter and colour from `NodeDisplay` (`nodes hover|selection diameter|color`); the
   radius is the marker's on-screen radius plus half that extra diameter. A beam's highlight is a
   `line_segment` (`Shape::LineSegment`, *not* `Shape::Path`) whose width is the member's on-screen width
-  plus the `beams hover|selection width`, and a selected beam also gets its id at the midpoint and a tick
-  along its orientation. Headless paint tests read `ctx.run_ui(..).shapes` (`Shape::Circle`,
+  plus the `beams hover|selection width`, and a selected beam also gets its id at the midpoint and its
+  **local frame**: three arrows from its start node (`x` along the member, `y` the reference axis the
+  orientation angle turns, `z = x × y`), each 34 pt of screen projected on `camera.basis()` so it is
+  foreshortened by the view, in the same fixed x/y/z palette as the corner gizmo (`gizmo::frame_color`).
+  Headless paint tests read `ctx.run_ui(..).shapes` (`Shape::Circle`,
   `Shape::Rect`, `Shape::Text`, `Shape::LineSegment`) exactly like the gizmo's - and `PathStroke` is not
   `Copy`, so a test that inspects a stroke must borrow it.
 - **The status bar's idle read-out is `Select`** (`status_select`), not `Ready`: the pointer is in the
