@@ -87,27 +87,34 @@ cargo add <crate>                                  # add deps; never hand-edit v
   `GlobalTransform` read is documented as one frame late. `Projection::update` **panics on a 0 x 0
   viewport** (a minimized window), so `project` floors the size at one point; `get_clip_from_view` needs
   the `CameraProjection` trait, which `bevy::prelude` already brings (no explicit import).
-- **A brand-new `egui::Area` is painted from the *second* pass on**: the first pass only lays it out, so a
-  headless paint test of an area-based overlay (`node_menu::draw_menu`, the gizmo) needs a warm-up frame
-  before it can read the text or click an item - and `egui::Context::run_ui` runs the multi-pass loop for
-  you. A hand-rolled popup is `egui::Area::new(id).order(Order::Foreground).fixed_pos(..)` +
-  `egui::Frame::menu(ui.style())`, with `gizmo::context_menu_style` swapped into the *global* style for the
-  pass (and restored right after) so the user's contextual-menu colours, opacity and font size apply.
+- **A brand-new `egui::Area` is painted from the *second* pass on**: the first pass only lays it out, so
+  its reported rect is still the area's default position *and* `output.shapes` holds none of its drawing -
+  a headless paint test of an area-based overlay (`selection_menu::draw_menu`, the gizmo, the status bar's
+  radius popup) needs a warm-up frame before it can read the text, the rect or click an item; and
+  `egui::Context::run_ui` runs the multi-pass loop for you. A hand-rolled popup is
+  `egui::Area::new(id).order(Order::Foreground).fixed_pos(..)` +
+  `egui::Frame::menu(ui.style())` (or `Frame::popup`), with `gizmo::context_menu_style` swapped into the
+  *global* style for the pass (and restored right after) so the user's contextual-menu colours, opacity and
+  font size apply.
 - **`bevy_picking`/`mesh_picking` are enabled but unused**: the node markers are picked in screen space
   (a 10 cm sphere at 9 m is a couple of points wide, which a mesh ray has no tolerance for), so a new
   picking feature should not reach for them without measuring that first.
-- **`CommandContext` is `Clone`, not `Copy`**: it carries the whole `NodeSelection` by value (a
-  `BTreeSet`, so the `toggle` form can compute its answer); the model stays borrowed (`&'a Model`). Struct
+- **`CommandContext` is `Clone`, not `Copy`**: it carries the whole `Selection` by value (two `BTreeSet`s,
+  so the `toggle` form can compute its answer); the model stays borrowed (`&'a Model`). Struct
   update (`CommandContext { selection, ..context_of(..) }`) still works because the base is an owned
   rvalue; every handler takes `&CommandContext`.
 - **The selection overlay paints through a `LayerId`, not a widget**: `ctx.layer_painter(LayerId::new(
-  Order::Background, ..)).with_clip_rect(area)` plus `Painter::{circle_stroke, layout_no_wrap,
-  galley(pos, galley, fallback_color)}`. `bevy_text`/`bevy_ui` are **not** in the Bevy feature list, so
-  there is no 3D text: an egui overlay is the only way to print a node id over the viewport, and the id is
-  painted with **no background** (no `rect_filled` - the viewport shows through). The rings read their
-  extra diameter and colour from `NodeDisplay` (`nodes hover|selection diameter|color`); the radius is the
-  marker's on-screen radius plus half that extra diameter. Headless paint tests read
-  `ctx.run_ui(..).shapes` (`Shape::Circle`, `Shape::Rect`, `Shape::Text`) exactly like the gizmo's.
+  Order::Background, ..)).with_clip_rect(area)` plus `Painter::{circle_stroke, line_segment,
+  layout_no_wrap, galley(pos, galley, fallback_color)}`. `bevy_text`/`bevy_ui` are **not** in the Bevy
+  feature list, so there is no 3D text: an egui overlay is the only way to print an id over the viewport,
+  and the id is painted with **no background** (no `rect_filled` - the viewport shows through). The rings
+  read their extra diameter and colour from `NodeDisplay` (`nodes hover|selection diameter|color`); the
+  radius is the marker's on-screen radius plus half that extra diameter. A beam's highlight is a
+  `line_segment` (`Shape::LineSegment`, *not* `Shape::Path`) whose width is the member's on-screen width
+  plus the `beams hover|selection width`, and a selected beam also gets its id at the midpoint and a tick
+  along its orientation. Headless paint tests read `ctx.run_ui(..).shapes` (`Shape::Circle`,
+  `Shape::Rect`, `Shape::Text`, `Shape::LineSegment`) exactly like the gizmo's - and `PathStroke` is not
+  `Copy`, so a test that inspects a stroke must borrow it.
 - **The status bar's idle read-out is `Select`** (`status_select`), not `Ready`: the pointer is in the
   select mode whenever no tool is armed, so the strip names that mode instead of a neutral word.
 

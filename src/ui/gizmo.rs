@@ -19,14 +19,15 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings, MenuSettings,
-    NodeTableLayout, SidebarLayout, SidebarSide,
+    BeamTableLayout, ConsoleLayout, DockSide, FontSettings, GizmoCorner, GizmoSettings,
+    MenuSettings, NodeTableLayout, SidebarLayout, SidebarSide,
 };
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::Language;
 use crate::viewport::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 
 use super::app_bar::bar_height;
+use super::beam_table::BeamTablePanel;
 use super::console::ConsolePanel;
 use super::node_table::NodeTablePanel;
 use super::sidebar::SidebarPanel;
@@ -479,6 +480,10 @@ pub(crate) struct PanelBands<'w> {
     table_layout: Res<'w, NodeTableLayout>,
     /// The rectangle the node table reported.
     table: Res<'w, NodeTablePanel>,
+    /// Whether the beam table is shown.
+    beam_table_layout: Res<'w, BeamTableLayout>,
+    /// The rectangle the beam table reported.
+    beam_table: Res<'w, BeamTablePanel>,
 }
 
 impl PanelBands<'_> {
@@ -503,7 +508,13 @@ impl PanelBands<'_> {
         );
         // The node table is another left band, drawn after the bar.
         let table = self.table.rect().filter(|_| self.table_layout.visible);
-        super::sidebar::clear_of(SidebarSide::Left, table.is_some(), table, area)
+        let area = super::sidebar::clear_of(SidebarSide::Left, table.is_some(), table, area);
+        // ... and the beam table shares that band, one of the two being shown at a time.
+        let beam_table = self
+            .beam_table
+            .rect()
+            .filter(|_| self.beam_table_layout.visible);
+        super::sidebar::clear_of(SidebarSide::Left, beam_table.is_some(), beam_table, area)
     }
 }
 

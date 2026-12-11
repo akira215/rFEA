@@ -1,35 +1,37 @@
-//! Node selection in the 3D view: what the pointer is on, and what the user picked.
+//! Selection in the 3D view: what the pointer is on, and what the user picked.
 //!
 //! Selection is **view** state - the model carries neither a selection nor an
 //! appearance of its own, so nothing here is undoable and nothing is written to the
 //! project. It has two halves, and they have different owners:
 //!
-//! - `selected` is application state: the overlay draws it and the console records it,
-//!   so it changes only through the command bus (`select node …`), of which
+//! - `nodes` and `beams` are application state: the overlay draws them and the console
+//!   records them, so they change only through the command bus (`select …`), of which
 //!   `dispatch_commands` is the single writer.
-//! - `hovered` is a pointer transient, written here every frame, like a widget's hover
-//!   flag (`.clinerules/40-command-first.md`, *allowed direct writes*). It is **latched**
-//!   while the UI owns the pointer: reaching a panel leaves the viewport, and the node
-//!   the user just pointed at is what the highlight - and the panel - is about.
+//! - `hovered_node` and `hovered_beam` are pointer transients, written here every frame,
+//!   like a widget's hover flag (`.clinerules/40-command-first.md`, *allowed direct
+//!   writes*). They are **latched** while the UI owns the pointer: reaching a panel
+//!   leaves the viewport, and the object the user just pointed at is what the highlight -
+//!   and the panel - is about.
 //!
-//! The picking is screen-space: every node is projected with
-//! [`OrbitCamera::project`], and the node nearest the pointer wins among those it is
-//! inside - the radius the marker covers on screen, or [`PICK_RADIUS`] for a marker
-//! smaller than that. Two overlapping markers resolve to the one nearest the camera,
-//! which is the one the user can see. No picking pass and no ray against a sphere: a
-//! 10 cm marker is a couple of points wide, which a mesh raycast cannot hit reliably.
+//! The picking is screen-space: every node is projected with [`OrbitCamera::project`],
+//! and every beam as the segment between its two ends. A node wins over a beam when the
+//! pointer covers both, because a node is the handle every member hangs from; among
+//! several nodes the one nearest the camera wins, which is the one the user can see. No
+//! picking pass and no ray against a mesh: a 10 cm marker is a couple of points wide,
+//! which a mesh raycast cannot hit reliably.
 
 use std::collections::BTreeSet;
 
 use bevy::input::mouse::MouseButton;
+use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy_egui::input::EguiWantsInput;
 
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{NodeDisplay, NodeTool};
+use crate::app::settings::{BeamDisplay, BeamTool, NodeDisplay, NodeTool};
 use crate::command::CommandRequest;
-use crate::model::{Model, Node, NodeId};
+use crate::model::{BeamId, Model, Node, NodeId};
 
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 
@@ -40,79 +42,149 @@ use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 /// that orbits with the left button.
 const CLICK_TOLERANCE: f32 = 4.0;
 
-/// Smallest radius a marker can be hit with, in points.
+/// Smallest radius a marker or a beam can be hit with, in points.
 ///
 /// A marker shrinks with the distance (`nodes size` is centimetres), and a node the
-/// user can see has to stay clickable even when it is a couple of points wide.
+/// user can see has to stay clickable even when it is a couple of points wide; a beam
+/// drawn thin gets the same floor, so a member stays reachable at any zoom.
 const PICK_RADIUS: f32 = 8.0;
 
-/// The nodes selected in the 3D view, and the one the pointer is on.
+/// Which kind of object was picked last.
 ///
-/// `selected` is written by the command bus only; `hovered` by [`select_tool`] only -
-/// see the module documentation. A node can be both: the overlay then paints it as
-/// selected, since that is the stronger state.
-#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NodeSelection {
-    /// The nodes the user picked, in id order.
-    selected: BTreeSet<NodeId>,
-    /// The node the pointer is on, `None` over the empty view.
-    hovered: Option<NodeId>,
+/// The sheets of the model share one left band, so the one that is open follows what the
+/// user just picked: a beam brings the beam table up, a node brings the node table back.
+/// It is view state like the sets themselves, written by the `select` command only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Focus {
+    /// A node was picked last.
+    #[default]
+    Node,
+    /// A beam was picked last.
+    Beam,
 }
 
-impl NodeSelection {
+/// The nodes and the beams selected in the 3D view, and the ones the pointer is on.
+///
+/// `nodes` and `beams` are written by the command bus only; the two hover fields by
+/// [`select_tool`] only - see the module documentation. An object can be both hovered and
+/// selected: the overlay then paints it as selected, since that is the stronger state.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Selection {
+    /// The nodes the user picked, in id order.
+    nodes: BTreeSet<NodeId>,
+    /// The beams the user picked, in id order.
+    beams: BTreeSet<BeamId>,
+    /// The node the pointer is on, `None` over the empty view.
+    hovered_node: Option<NodeId>,
+    /// The beam the pointer is on, `None` while no member is under it.
+    hovered_beam: Option<BeamId>,
+    /// Which kind was picked last - what the open sheet follows.
+    focus: Focus,
+}
+
+impl Selection {
     /// The selected nodes, in id order.
-    pub(crate) fn selected(&self) -> &BTreeSet<NodeId> {
-        &self.selected
+    pub(crate) fn nodes(&self) -> &BTreeSet<NodeId> {
+        &self.nodes
     }
 
-    /// The node the pointer is on, if any.
-    pub(crate) fn hovered(&self) -> Option<NodeId> {
-        self.hovered
+    /// The selected beams, in id order.
+    pub(crate) fn beams(&self) -> &BTreeSet<BeamId> {
+        &self.beams
     }
 
     /// Every selected node, in id order.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.selected.iter().copied()
+    pub(crate) fn iter_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.nodes.iter().copied()
+    }
+
+    /// Every selected beam, in id order.
+    pub(crate) fn iter_beams(&self) -> impl Iterator<Item = BeamId> + '_ {
+        self.beams.iter().copied()
+    }
+
+    /// The node the pointer is on, if any.
+    pub(crate) fn hovered_node(&self) -> Option<NodeId> {
+        self.hovered_node
+    }
+
+    /// The beam the pointer is on, if any.
+    pub(crate) fn hovered_beam(&self) -> Option<BeamId> {
+        self.hovered_beam
     }
 
     /// Whether the user has selected nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.selected.is_empty()
+        self.nodes.is_empty() && self.beams.is_empty()
     }
 
     /// How many nodes are selected.
-    pub(crate) fn len(&self) -> usize {
-        self.selected.len()
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
-    /// Whether `id` is selected.
-    pub(crate) fn contains(&self, id: NodeId) -> bool {
-        self.selected.contains(&id)
+    /// How many beams are selected.
+    pub(crate) fn beam_count(&self) -> usize {
+        self.beams.len()
     }
 
-    /// Replaces the selected set, leaving the pointer-owned hover alone.
-    pub(crate) fn replace(&mut self, selected: BTreeSet<NodeId>) {
-        self.selected = selected;
+    /// Whether node `id` is selected.
+    pub(crate) fn contains_node(&self, id: NodeId) -> bool {
+        self.nodes.contains(&id)
+    }
+
+    /// Whether beam `id` is selected.
+    pub(crate) fn contains_beam(&self, id: BeamId) -> bool {
+        self.beams.contains(&id)
+    }
+
+    /// Replaces the selected sets, leaving the pointer-owned hovers alone.
+    pub(crate) fn replace(&mut self, nodes: BTreeSet<NodeId>, beams: BTreeSet<BeamId>) {
+        self.nodes = nodes;
+        self.beams = beams;
+    }
+
+    /// The kind of object that was picked last.
+    pub(crate) fn focus(&self) -> Focus {
+        self.focus
+    }
+
+    /// Records the kind of object the last pick named.
+    pub(crate) fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
     }
 
     /// Records the node under the pointer; reports whether that changed.
-    pub(crate) fn set_hovered(&mut self, hovered: Option<NodeId>) -> bool {
-        if self.hovered == hovered {
+    pub(crate) fn set_hovered_node(&mut self, hovered: Option<NodeId>) -> bool {
+        if self.hovered_node == hovered {
             return false;
         }
-        self.hovered = hovered;
+        self.hovered_node = hovered;
         true
     }
 
-    /// Drops every node the model no longer holds.
+    /// Records the beam under the pointer; reports whether that changed.
+    pub(crate) fn set_hovered_beam(&mut self, hovered: Option<BeamId>) -> bool {
+        if self.hovered_beam == hovered {
+            return false;
+        }
+        self.hovered_beam = hovered;
+        true
+    }
+
+    /// Drops every node and beam the model no longer holds.
     ///
     /// Called by the dispatcher after each change to the model, so the selection can
-    /// never name a node that is gone - deleted by a command, or left unused by an
+    /// never name an object that is gone - deleted by a command, or left unused by an
     /// undone addition.
     pub(crate) fn retain_existing(&mut self, model: &Model) {
-        self.selected.retain(|id| model.node(*id).is_some());
-        if self.hovered.is_some_and(|id| model.node(id).is_none()) {
-            self.hovered = None;
+        self.nodes.retain(|id| model.node(*id).is_some());
+        self.beams.retain(|id| model.beam(*id).is_some());
+        if self.hovered_node.is_some_and(|id| model.node(id).is_none()) {
+            self.hovered_node = None;
+        }
+        if self.hovered_beam.is_some_and(|id| model.beam(id).is_none()) {
+            self.hovered_beam = None;
         }
     }
 }
@@ -122,22 +194,49 @@ pub(crate) struct NodeSelectPlugin;
 
 impl Plugin for NodeSelectPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<NodeSelection>()
+        app.init_resource::<Selection>()
             // The picking projects with the camera pose, so it runs after the camera
             // has been derived from `OrbitCamera` this frame.
             .add_systems(Update, select_tool.after(sync_camera));
     }
 }
 
-/// Highlights the node under the pointer and turns a click on one into a `select` line.
+/// What the pointer is on: a node, or the beam under it when it covers no node.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Pick {
+    /// The node the pointer covers, if any.
+    node: Option<NodeId>,
+    /// The beam the pointer covers, while no node is under it.
+    beam: Option<BeamId>,
+}
+
+impl Pick {
+    /// The line a click on this queues, or `None` when the pointer is on nothing.
+    ///
+    /// A node always wins over a beam: a member is attached to its nodes, so the nodes
+    /// are the handles a click has to reach.
+    fn selection_line(self, toggle: bool) -> Option<String> {
+        match (self.node, self.beam) {
+            (Some(id), _) if toggle => Some(format!("select node {id} toggle")),
+            (Some(id), _) => Some(format!("select node {id}")),
+            (None, Some(id)) if toggle => Some(format!("select beam {id} toggle")),
+            (None, Some(id)) => Some(format!("select beam {id}")),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Highlights the node or the beam under the pointer and turns a click on one into a
+/// `select` line.
 ///
-/// The tool owns no behaviour: a click queues the very command the user could type, so
-/// a click and a typed `select node 3` are one action and one log line. What it does own
-/// is the aiming - which node the pointer is over - and the hover, which is a pointer
+/// The tool owns no behaviour: a click queues the very command the user could type, so a
+/// click and a typed `select node 3` are one action and one log line. What it does own is
+/// the aiming - which object the pointer is over - and the hover, which is a pointer
 /// transient and is therefore written here directly.
 #[allow(clippy::too_many_arguments)]
 fn select_tool(
     tool: Res<NodeTool>,
+    beam_tool: Res<BeamTool>,
     capture: Res<UiPointerCapture>,
     egui_wants: Res<EguiWantsInput>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -146,19 +245,25 @@ fn select_tool(
     cameras: Query<&OrbitCamera>,
     model: Res<Model>,
     display: Res<NodeDisplay>,
+    beams: Res<BeamDisplay>,
     projection: Res<ViewProjection>,
-    mut selection: ResMut<NodeSelection>,
+    mut selection: ResMut<Selection>,
     mut press: Local<Option<Vec2>>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    // A tool in hand owns the viewport: the select tool is exactly the mode of "no tool
+    // armed", whichever tool that is.
+    let armed = tool.armed || beam_tool.armed;
     let Ok(window) = windows.single() else {
         return;
     };
     let Some(pointer) = window.cursor_position() else {
         *press = None;
         // The pointer left the window, so it left the view: nothing stays highlighted.
-        if selection.set_hovered(None) {
+        let node = selection.set_hovered_node(None);
+        let beam = selection.set_hovered_beam(None);
+        if node || beam {
             redraw.write(RequestRedraw);
         }
         return;
@@ -175,19 +280,25 @@ fn select_tool(
     // sits half outside the panel it resizes.
     let over_ui = capture.over_ui() || egui_wants.wants_pointer_input();
     let pressed = buttons.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle]);
-    let picked = if tool.armed || over_ui || pressed {
-        None
+    let picked = if armed || over_ui || pressed {
+        Pick::default()
     } else {
-        pick_node(&model, *display, camera, size, mode, pointer)
+        pick(&model, *display, *beams, camera, size, mode, pointer)
     };
-    let next = hover_after(tool.armed, over_ui, pressed, selection.hovered(), picked);
-    if selection.set_hovered(next) {
+    let current = Pick {
+        node: selection.hovered_node(),
+        beam: selection.hovered_beam(),
+    };
+    let next = hover_after(armed, over_ui, pressed, current, picked);
+    let node = selection.set_hovered_node(next.node);
+    let beam = selection.set_hovered_beam(next.beam);
+    if node || beam {
         redraw.write(RequestRedraw);
     }
 
     if buttons.just_pressed(MouseButton::Left) {
         // A press the UI took, or one that belongs to a tool, is not a select gesture.
-        *press = (!over_ui && !tool.armed).then_some(pointer);
+        *press = (!over_ui && !armed).then_some(pointer);
     }
     if !buttons.just_released(MouseButton::Left) {
         return;
@@ -195,17 +306,18 @@ fn select_tool(
     let Some(start) = press.take() else {
         return;
     };
-    if tool.armed || over_ui || start.distance(pointer) > CLICK_TOLERANCE {
+    if armed || over_ui || start.distance(pointer) > CLICK_TOLERANCE {
         return;
     }
 
-    // `Shift` adds the node to the selection - or drops it, when it is already in. A drag
-    // is a camera gesture in every navigation style, so a `Shift` click never moves the
-    // view.
+    // `Shift` adds the object to the selection - or drops it, when it is already in. A
+    // drag is a camera gesture in every navigation style, so a `Shift` click never moves
+    // the view.
     let additive = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let line = match pick_node(&model, *display, camera, size, mode, pointer) {
-        Some(id) if additive => format!("select node {id} toggle"),
-        Some(id) => format!("select node {id}"),
+    let line = match pick(&model, *display, *beams, camera, size, mode, pointer)
+        .selection_line(additive)
+    {
+        Some(line) => line,
         // A click on the empty view clears the selection, and logs nothing while there
         // is nothing to clear.
         None if !selection.is_empty() => "select clear".to_owned(),
@@ -218,17 +330,11 @@ fn select_tool(
 ///
 /// A tool in hand owns the viewport, so nothing is highlighted. While the UI holds the
 /// pointer the previous value is kept: the pointer has to leave the viewport to reach a
-/// panel, and dropping the highlight on the way would drop the very node the panel is
+/// panel, and dropping the highlight on the way would drop the very object the panel is
 /// about. A held button is a drag, not a hover.
-fn hover_after(
-    armed: bool,
-    over_ui: bool,
-    pressed: bool,
-    current: Option<NodeId>,
-    picked: Option<NodeId>,
-) -> Option<NodeId> {
+fn hover_after(armed: bool, over_ui: bool, pressed: bool, current: Pick, picked: Pick) -> Pick {
     if armed {
-        None
+        Pick::default()
     } else if over_ui || pressed {
         current
     } else {
@@ -277,7 +383,7 @@ fn projected_markers<'a>(
 }
 
 /// The node under `pointer`, if any.
-fn pick_node(
+pub(super) fn pick_node(
     model: &Model,
     display: NodeDisplay,
     camera: &OrbitCamera,
@@ -291,6 +397,40 @@ fn pick_node(
     )
 }
 
+/// The node the pointer snaps to: the nearest marker within `radius` points of it.
+///
+/// This is the node-snap picker of the beam tool (`snap node on`). A marker captures the
+/// pointer within its own on-screen radius **or** the user's radius, whichever is larger, so a
+/// node the user can see is always snappable and the radius widens the zone around it. Two
+/// overlapping markers resolve to the one nearest the camera, like [`pick_node`].
+pub(crate) fn snap_node(
+    model: &Model,
+    display: NodeDisplay,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    radius: f32,
+) -> Option<NodeId> {
+    let mut best: Option<(NodeId, f32)> = None;
+    for node in model.nodes() {
+        let world = world_of(node);
+        let Some(centre) = camera.project(world, size, mode) else {
+            continue;
+        };
+        let drawn = camera
+            .project_radius(world, display.radius(), size, mode)
+            .unwrap_or_default();
+        if centre.position.distance(pointer) > drawn.max(radius) {
+            continue;
+        }
+        if best.is_none_or(|(_, depth)| centre.depth < depth) {
+            best = Some((node.id, centre.depth));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
 /// The marker `pointer` hits: the one nearest the camera of those it is inside.
 fn nearest_marker(markers: impl Iterator<Item = ProjectedMarker>, pointer: Vec2) -> Option<NodeId> {
     markers
@@ -299,13 +439,109 @@ fn nearest_marker(markers: impl Iterator<Item = ProjectedMarker>, pointer: Vec2)
         .map(|marker| marker.id)
 }
 
+/// One beam as the pointer sees it: the segment between its two ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ProjectedBeam {
+    /// The beam it stands for.
+    id: BeamId,
+    /// Screen position of the start node, in points from the top-left of the viewport.
+    start: Vec2,
+    /// Screen position of the end node.
+    end: Vec2,
+    /// Distance from the camera of the nearer end, so the closest member wins.
+    depth: f32,
+    /// Half-width the beam may be hit with, in points.
+    width: f32,
+}
+
+/// Every beam of `model` as the pointer sees it, in id order.
+///
+/// A beam with an end behind the camera has no segment to be hit on, so it is skipped;
+/// an iterator, like [`projected_markers`], because the tool runs on every pointer move.
+fn projected_beams<'a>(
+    model: &'a Model,
+    display: BeamDisplay,
+    camera: &'a OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+) -> impl Iterator<Item = ProjectedBeam> + 'a {
+    model.beams().filter_map(move |beam| {
+        let (from, to) = model.beam_ends(beam)?;
+        let start = camera.project(world(from), size, mode)?;
+        let end = camera.project(world(to), size, mode)?;
+        // A beam is hit within the width it is drawn with, with the same floor as a
+        // marker so a thin member stays reachable.
+        let radius = camera
+            .project_radius(world(from), display.radius(), size, mode)
+            .unwrap_or_default()
+            .max(PICK_RADIUS);
+        Some(ProjectedBeam {
+            id: beam.id,
+            start: start.position,
+            end: end.position,
+            depth: start.depth.min(end.depth),
+            width: radius,
+        })
+    })
+}
+
+/// The beam under `pointer`, if any.
+fn pick_beam(
+    model: &Model,
+    display: BeamDisplay,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+) -> Option<BeamId> {
+    projected_beams(model, display, camera, size, mode)
+        .filter(|beam| distance_to_segment(pointer, beam.start, beam.end) <= beam.width)
+        .min_by(|a, b| a.depth.total_cmp(&b.depth))
+        .map(|beam| beam.id)
+}
+
+/// What the pointer is on: the node it covers, or failing that the beam under it.
+fn pick(
+    model: &Model,
+    nodes: NodeDisplay,
+    beams: BeamDisplay,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+) -> Pick {
+    if let Some(node) = pick_node(model, nodes, camera, size, mode, pointer) {
+        return Pick {
+            node: Some(node),
+            beam: None,
+        };
+    }
+    Pick {
+        node: None,
+        beam: pick_beam(model, beams, camera, size, mode, pointer),
+    }
+}
+
+/// Distance from `point` to the segment `a`..`b`, in points.
+fn distance_to_segment(point: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let along = b - a;
+    let length_squared = along.length_squared();
+    if length_squared <= f32::EPSILON {
+        // A beam whose two ends sit on the same pixel is a point.
+        return point.distance(a);
+    }
+    let position = ((point - a).dot(along) / length_squared).clamp(0.0, 1.0);
+    point.distance(a + along * position)
+}
+
+/// Where a position of the model is drawn, in world units (metres).
+pub(crate) fn world(position: DVec3) -> Vec3 {
+    Vec3::new(position.x as f32, position.y as f32, position.z as f32)
+}
+
 /// Where a node is drawn, in world units (metres).
 pub(crate) fn world_of(node: &Node) -> Vec3 {
-    Vec3::new(
-        node.position.x as f32,
-        node.position.y as f32,
-        node.position.z as f32,
-    )
+    world(node.position)
 }
 
 #[cfg(test)]
@@ -313,6 +549,7 @@ mod tests {
     use bevy::math::DVec3;
 
     use super::*;
+    use crate::model::Beam;
     use crate::model::ModelEdit;
 
     /// A model holding one node per `(id, position)` pair.
@@ -323,6 +560,19 @@ mod tests {
                 .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
                 .expect("the id is free");
         }
+        model
+    }
+
+    /// A model with nodes 1 and 2 and the beam that joins them.
+    fn model_with_a_beam() -> Model {
+        let mut model = model_with([(1, DVec3::ZERO), (2, DVec3::new(0.0, 2.0, 0.0))]);
+        model
+            .apply(&ModelEdit::AddBeam(Beam::between(
+                BeamId::new(1),
+                NodeId::new(1),
+                NodeId::new(2),
+            )))
+            .expect("both ends exist");
         model
     }
 
@@ -473,46 +723,235 @@ mod tests {
     }
 
     #[test]
-    fn the_hover_is_latched_while_the_ui_owns_the_pointer() {
-        let node = Some(NodeId::new(3));
-        // A free view picks whatever is under the pointer.
+    fn the_snap_radius_widens_the_zone_around_a_marker() {
+        let model = model_with([
+            (1, DVec3::new(0.0, 0.0, 0.0)),
+            (2, DVec3::new(0.0, 2.0, 0.0)),
+        ]);
+        let camera = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let snap = |pointer, radius| {
+            snap_node(
+                &model,
+                NodeDisplay::default(),
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                pointer,
+                radius,
+            )
+        };
+
+        // A point well below node 1, outside the marker and outside the pick radius.
+        let away = centre_of(&model, &camera, 1) + Vec2::new(0.0, -40.0);
         assert_eq!(
-            hover_after(false, false, false, Some(NodeId::new(1)), node),
-            node
+            pick_node(
+                &model,
+                NodeDisplay::default(),
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                away
+            ),
+            None,
+            "the pick radius already reached that far"
         );
-        assert_eq!(hover_after(false, false, false, node, None), None);
-        // Over a panel, and while a button is down, the last hover is kept.
-        assert_eq!(hover_after(false, true, false, node, None), node);
-        assert_eq!(hover_after(false, false, true, node, None), node);
-        // A tool in hand owns the viewport: nothing is highlighted.
-        assert_eq!(hover_after(true, false, false, node, node), None);
+        // The user's radius is what brings the node into reach ...
+        assert_eq!(snap(away, 41.0), Some(NodeId::new(1)));
+        // ... and a radius that stops short of it leaves the ground point alone.
+        assert_eq!(snap(away, 20.0), None);
+        // A node is always snappable on its own marker, whatever the radius is.
+        assert_eq!(
+            snap(centre_of(&model, &camera, 1), 1.0),
+            Some(NodeId::new(1))
+        );
+        assert_eq!(
+            snap(centre_of(&model, &camera, 2), 1.0),
+            Some(NodeId::new(2))
+        );
     }
 
     #[test]
-    fn a_selection_of_a_deleted_node_is_pruned() {
-        let model = model_with([(1, DVec3::ZERO), (2, DVec3::new(1.0, 0.0, 0.0))]);
-        let mut selection = NodeSelection::default();
-        selection.replace([NodeId::new(1), NodeId::new(2)].into_iter().collect());
-        selection.set_hovered(Some(NodeId::new(2)));
+    fn the_hover_is_latched_while_the_ui_owns_the_pointer() {
+        let node = Pick {
+            node: Some(NodeId::new(3)),
+            beam: None,
+        };
+        // A free view picks whatever is under the pointer.
+        assert_eq!(
+            hover_after(
+                false,
+                false,
+                false,
+                Pick {
+                    node: Some(NodeId::new(1)),
+                    beam: None,
+                },
+                node
+            ),
+            node
+        );
+        assert_eq!(
+            hover_after(false, false, false, node, Pick::default()),
+            Pick::default()
+        );
+        // Over a panel, and while a button is down, the last hover is kept.
+        assert_eq!(hover_after(false, true, false, node, Pick::default()), node);
+        assert_eq!(hover_after(false, false, true, node, Pick::default()), node);
+        // A tool in hand owns the viewport: nothing is highlighted.
+        assert_eq!(hover_after(true, false, false, node, node), Pick::default());
+    }
 
-        // Both still exist: nothing is dropped.
+    #[test]
+    fn a_selection_of_a_deleted_object_is_pruned() {
+        let model = model_with_a_beam();
+        let mut selection = Selection::default();
+        selection.replace(
+            [NodeId::new(1), NodeId::new(2)].into_iter().collect(),
+            [BeamId::new(1)].into_iter().collect(),
+        );
+        assert!(selection.set_hovered_node(Some(NodeId::new(2))));
+        assert!(selection.set_hovered_beam(Some(BeamId::new(1))));
+        assert_eq!(selection.node_count() + selection.beam_count(), 3);
+
+        // Everything still exists: nothing is dropped.
         selection.retain_existing(&model);
-        assert!(selection.contains(NodeId::new(1)));
-        assert_eq!(selection.hovered(), Some(NodeId::new(2)));
+        assert!(selection.contains_node(NodeId::new(1)));
+        assert!(selection.contains_beam(BeamId::new(1)));
+        assert_eq!(selection.hovered_node(), Some(NodeId::new(2)));
+        assert_eq!(selection.hovered_beam(), Some(BeamId::new(1)));
 
         // An empty model keeps neither.
         selection.retain_existing(&Model::default());
         assert!(selection.is_empty());
-        assert_eq!(selection.hovered(), None);
-        assert_eq!(selection.iter().count(), 0);
+        assert_eq!(selection.hovered_node(), None);
+        assert_eq!(selection.hovered_beam(), None);
+        assert_eq!(selection.iter_nodes().count(), 0);
+        assert_eq!(selection.iter_beams().count(), 0);
     }
 
     #[test]
     fn the_hover_reports_its_changes_once() {
-        let mut selection = NodeSelection::default();
-        assert!(!selection.set_hovered(None));
-        assert!(selection.set_hovered(Some(NodeId::new(1))));
-        assert!(!selection.set_hovered(Some(NodeId::new(1))));
-        assert!(selection.set_hovered(None));
+        let mut selection = Selection::default();
+        assert!(!selection.set_hovered_node(None));
+        assert!(selection.set_hovered_node(Some(NodeId::new(1))));
+        assert!(!selection.set_hovered_node(Some(NodeId::new(1))));
+        assert!(selection.set_hovered_node(None));
+
+        assert!(!selection.set_hovered_beam(None));
+        assert!(selection.set_hovered_beam(Some(BeamId::new(2))));
+        assert!(!selection.set_hovered_beam(Some(BeamId::new(2))));
+        assert!(selection.set_hovered_beam(None));
+    }
+
+    #[test]
+    fn a_click_on_a_beam_queues_the_beam_line() {
+        let beam = Pick {
+            node: None,
+            beam: Some(BeamId::new(4)),
+        };
+        assert_eq!(beam.selection_line(false).as_deref(), Some("select beam 4"));
+        assert_eq!(
+            beam.selection_line(true).as_deref(),
+            Some("select beam 4 toggle")
+        );
+        // Nothing under the pointer queues nothing; the click then clears.
+        assert_eq!(Pick::default().selection_line(false), None);
+    }
+
+    #[test]
+    fn a_node_wins_over_the_beam_that_hangs_from_it() {
+        let both = Pick {
+            node: Some(NodeId::new(2)),
+            beam: Some(BeamId::new(4)),
+        };
+        assert_eq!(both.selection_line(false).as_deref(), Some("select node 2"));
+        assert_eq!(
+            both.selection_line(true).as_deref(),
+            Some("select node 2 toggle")
+        );
+    }
+
+    #[test]
+    fn the_distance_to_a_segment_is_measured_to_the_nearest_point() {
+        let a = Vec2::new(0.0, 0.0);
+        let b = Vec2::new(10.0, 0.0);
+        assert!((distance_to_segment(Vec2::new(5.0, 3.0), a, b) - 3.0).abs() < 1e-6);
+        // Beyond the ends the distance is to the end itself.
+        assert!((distance_to_segment(Vec2::new(-4.0, 3.0), a, b) - 5.0).abs() < 1e-6);
+        assert!((distance_to_segment(Vec2::new(14.0, 3.0), a, b) - 5.0).abs() < 1e-6);
+        // A segment collapsed to a point behaves like one.
+        assert!((distance_to_segment(Vec2::new(3.0, 4.0), a, a) - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_beam_is_picked_along_the_line_between_its_two_ends() {
+        let model = model_with_a_beam();
+        let camera = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let start = centre_of(&model, &camera, 1);
+        let end = centre_of(&model, &camera, 2);
+        let middle = start + (end - start) * 0.5;
+        let nodes = NodeDisplay::default();
+        let beams = BeamDisplay::default();
+
+        // Halfway along the member the pointer is on the beam ...
+        assert_eq!(
+            pick_beam(
+                &model,
+                beams,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                middle
+            ),
+            Some(BeamId::new(1))
+        );
+        assert_eq!(
+            pick(
+                &model,
+                nodes,
+                beams,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                middle
+            ),
+            Pick {
+                node: None,
+                beam: Some(BeamId::new(1)),
+            }
+        );
+
+        // ... well off the line it is empty ...
+        let off = middle + Vec2::new(80.0, 80.0);
+        assert_eq!(
+            pick_beam(
+                &model,
+                beams,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                off
+            ),
+            None
+        );
+
+        // ... and at an end the node is what a click gets.
+        assert_eq!(
+            pick(
+                &model,
+                nodes,
+                beams,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                start
+            ),
+            Pick {
+                node: Some(NodeId::new(1)),
+                beam: None,
+            }
+        );
     }
 }

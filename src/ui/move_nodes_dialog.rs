@@ -21,7 +21,7 @@ use crate::command::{CommandRequest, node_move_command};
 use crate::i18n::Language;
 use crate::model::units::to_metres;
 use crate::model::{Model, NodeId};
-use crate::viewport::NodeSelection;
+use crate::viewport::Selection;
 
 use super::chrome;
 use super::modal_drag;
@@ -62,11 +62,11 @@ pub(crate) struct MoveNodesDialog {
 
 impl MoveNodesDialog {
     /// Opens the dialog on the nodes selected right now, with a zero offset.
-    pub(crate) fn open(&mut self, selection: &NodeSelection) {
+    pub(crate) fn open(&mut self, selection: &Selection) {
         self.open = true;
         self.offset = egui::Vec2::ZERO;
         self.grab = None;
-        self.nodes = selection.iter().collect();
+        self.nodes = selection.iter_nodes().collect();
         self.delta = [0.0; 3];
     }
 
@@ -242,9 +242,12 @@ mod tests {
     }
 
     /// A selection of the given node ids.
-    fn selected(ids: &[u64]) -> NodeSelection {
-        let mut selection = NodeSelection::default();
-        selection.replace(ids.iter().copied().map(NodeId::new).collect());
+    fn selected(ids: &[u64]) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            ids.iter().copied().map(NodeId::new).collect(),
+            Default::default(),
+        );
         selection
     }
 

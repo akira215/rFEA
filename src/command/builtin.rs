@@ -4,26 +4,28 @@
 //! [`CommandContext`] snapshot: nothing here touches a Bevy resource, which keeps
 //! the whole command set unit-testable.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use bevy::math::DVec3;
 
 use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
-use super::{CommandError, Effect};
+use super::{BeamHighlight, CommandError, Effect};
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BackgroundTheme, DockSide, FONT_SIZE_DEFAULT, FontSettings,
-    ForceUnit, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings,
-    GuiColors, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
-    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, UnitSettings, clamp_font_size,
+    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, BeamTableLayout, DockSide,
+    FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings, GradientDirection,
+    GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings, NavigationStyle,
+    NodeDisplay, NodeTableLayout, SidebarLayout, SidebarSide, SidebarTab, SnapSettings,
+    UnitSettings, clamp_beam_size, clamp_beam_table_width, clamp_beam_width, clamp_font_size,
     clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
     clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_node_table_width,
-    clamp_sidebar_width,
+    clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
-use crate::model::units::{format_length, parse_length};
-use crate::model::{ModelEdit, Node, NodeId};
-use crate::viewport::{ViewAxis, ViewProjection};
+use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
+use crate::model::{Beam, BeamId, Model, ModelEdit, Node, NodeId};
+use crate::viewport::{Focus, ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
@@ -43,15 +45,24 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
 /// Usage line of the `nodetable` command.
 const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
 
+/// Usage line of the `beamtable` command.
+const BEAMTABLE_USAGE: &str = "beamtable [show|hide|toggle | width <points>]";
+
 /// Usage line of the `nodes` command.
 const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
                            hover [diameter <points> | color <#rrggbb>] | \
                            selection [diameter <points> | color <#rrggbb>]]";
 
-/// Usage line of the `select` command.
-const SELECT_USAGE: &str = "select [node <id>... [add|remove|toggle] | clear]";
+/// Usage line of the `beams` command.
+const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | \
+                           hover [width <points> | color <#rrggbb>] | \
+                           selection [width <points> | color <#rrggbb>]]";
 
-/// The modifiers a `select node …` line may end with.
+/// Usage line of the `select` command.
+const SELECT_USAGE: &str =
+    "select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear";
+
+/// The modifiers a `select …` line may end with.
 const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 
 /// Usage line of the `font` command.
@@ -80,20 +91,29 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
                           fade <units> | color <minor|major> <#rrggbb> | reset]";
 
 /// Usage line of the `snap` command.
-const SNAP_USAGE: &str = "snap [grid [on|off|toggle]]";
+const SNAP_USAGE: &str = "snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
 /// Usage line of the `model` command.
 const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] | \
-                           delete <id> | tool [on|off|toggle]]";
+                           delete <id> | tool [on|off|toggle]] | \
+                           model beam [list | add <start> <end> | \
+                           add <x1> <y1> <z1> <x2> <y2> <z2> | \
+                           orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]]";
 
 /// What `model node move` with no node says while nothing is selected.
 const NO_SELECTION_TO_MOVE: &str = "no nodes are selected - select the nodes to move first";
 
+/// What `model beam orientation` with no beam says while no beam is selected.
+const NO_SELECTION_TO_ORIENT: &str = "no beams are selected - select the beams to orient first";
+
 /// What `model node list` prints while the model holds no node.
 const NO_NODES: &str = "no nodes in the model";
+
+/// What `model beam list` prints while the model holds no beam.
+const NO_BEAMS: &str = "no beams in the model";
 
 /// Usage line of the `undo` command.
 const UNDO_USAGE: &str = "undo";
@@ -161,6 +181,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             run: nodetable,
         },
         CommandSpec {
+            name: "beamtable",
+            usage: BEAMTABLE_USAGE,
+            summary: "Show, hide or resize the beam table.",
+            scope: Scope::View,
+            run: beamtable,
+        },
+        CommandSpec {
             name: "nodes",
             usage: NODES_USAGE,
             summary: "Print or change how the node markers are drawn: their size and colour.",
@@ -168,9 +195,16 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             run: nodes,
         },
         CommandSpec {
+            name: "beams",
+            usage: BEAMS_USAGE,
+            summary: "Print or change how the beams are drawn: their size, colour and highlights.",
+            scope: Scope::View,
+            run: beams,
+        },
+        CommandSpec {
             name: "select",
             usage: SELECT_USAGE,
-            summary: "Print or change the nodes selected in the 3D view.",
+            summary: "Print or change the nodes and beams selected in the 3D view.",
             scope: Scope::View,
             run: select,
         },
@@ -248,8 +282,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "model",
             usage: MODEL_USAGE,
-            summary: "Print, create, move or delete the nodes of the model, or arm the node \
-                      tool.",
+            summary: "Print, create, move, orient or delete the nodes and beams of the model, \
+                      or arm a modelling tool.",
             scope: Scope::Model,
             run: model,
         },
@@ -544,6 +578,62 @@ fn describe_node_table(layout: NodeTableLayout) -> CommandOutcome {
     outcome
 }
 
+/// `beamtable [show|hide|toggle | width <points>]`: prints or changes the beam table.
+///
+/// The table is a docked panel, so this is **view** state: the verb prints the commands
+/// that reproduce it, the `Beams` frame of the tool sidedock queues the toggle with its
+/// icon, arming the beam tool opens it, and dragging the panel's edge writes the same
+/// width. The two sheets share the left band of the window, so showing one puts the other
+/// down - a rule the dispatcher applies, in one place.
+fn beamtable(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let mut layout = context.beam_table;
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_beam_table(layout));
+    };
+    let rest = &args[1..];
+
+    match subcommand {
+        "show" | "hide" | "toggle" => {
+            no_more_args(rest, BEAMTABLE_USAGE)?;
+            layout.visible = match subcommand {
+                "show" => true,
+                "hide" => false,
+                _ => !layout.visible,
+            };
+            let state = if layout.visible { "visible" } else { "hidden" };
+            Ok(
+                CommandOutcome::text(format!("beamtable {state}"))
+                    .effect(Effect::BeamTable(layout)),
+            )
+        }
+        "width" => {
+            let [size] = rest else {
+                return Err(usage(BEAMTABLE_USAGE));
+            };
+            layout.width = clamp_beam_table_width(parse_size(size)?);
+            // A width only makes sense for a table the user can see.
+            layout.visible = true;
+            Ok(
+                CommandOutcome::text(format!("beamtable width {} points", layout.width()))
+                    .effect(Effect::BeamTable(layout)),
+            )
+        }
+        _ => Err(usage(BEAMTABLE_USAGE)),
+    }
+}
+
+/// Prints the beam table layout as the commands that would set it again.
+fn describe_beam_table(layout: BeamTableLayout) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::beam_table_commands(layout) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
 /// `nodes [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or
 /// changes how the nodes and their highlight circles are drawn.
 ///
@@ -596,6 +686,133 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
         _ => return Err(usage(NODES_USAGE)),
     };
     Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
+}
+
+/// `beams [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or
+/// changes how the beams and their highlight lines are drawn.
+///
+/// A beam is drawn as a cylinder in the **one** colour of the display, so - like a node -
+/// neither its thickness nor its colour belongs to the model: both are view settings
+/// stored per user in `[beams]`, and the fields of the `Beams` frame queue the very lines
+/// the user could have typed.
+///
+/// The line drawn over a hovered and over a selected beam reads the same way: `beams
+/// hover|selection` prints the pair, and `… width <points>` / `… color <#rrggbb>` sets one
+/// of them.
+fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut display = context.beams.clamped();
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_beam_display(display));
+    };
+    let rest = &args[1..];
+
+    let line = match subcommand {
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            display.size = parse_beam_size(size)?;
+            super::beam_size_command(display.size())
+        }
+        "color" => {
+            let [color] = rest else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            display.color = parse_color(color)?;
+            super::beam_color_command(display.color())
+        }
+        "hover" | "selection" => {
+            let highlight = if subcommand == "hover" {
+                BeamHighlight::Hover
+            } else {
+                BeamHighlight::Selection
+            };
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the line without an attribute only asks for its pair.
+                return Ok(describe_beam_highlight(display, highlight));
+            };
+            let [value] = value else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            match attribute.as_str() {
+                "width" => {
+                    let width = parse_beam_width(value)?;
+                    match highlight {
+                        BeamHighlight::Hover => display.hover_width = width,
+                        BeamHighlight::Selection => display.selection_width = width,
+                    }
+                    super::beam_width_command(highlight, highlight.width(display))
+                }
+                "color" => {
+                    let color = parse_color(value)?;
+                    match highlight {
+                        BeamHighlight::Hover => display.hover_color = color,
+                        BeamHighlight::Selection => display.selection_color = color,
+                    }
+                    super::beam_highlight_color_command(highlight, highlight.color(display))
+                }
+                _ => return Err(usage(BEAMS_USAGE)),
+            }
+        }
+        _ => return Err(usage(BEAMS_USAGE)),
+    };
+    Ok(CommandOutcome::text(line).effect(Effect::Beams(display)))
+}
+
+/// Prints how the beams are drawn as the commands that would set it again.
+fn describe_beam_display(display: BeamDisplay) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::beams_commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Prints one highlight line of the beams as the two commands that set it again.
+fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> CommandOutcome {
+    CommandOutcome::default()
+        .line(super::beam_width_command(
+            highlight,
+            highlight.width(display),
+        ))
+        .line(super::beam_highlight_color_command(
+            highlight,
+            highlight.color(display),
+        ))
+}
+
+/// Parses a beam diameter in centimetres, clamped into the allowed range.
+///
+/// The value is rounded to a tenth of a centimetre - the resolution the field of the
+/// `Beams` frame offers - so the line the command prints reproduces exactly what it
+/// stored, whatever the user typed.
+fn parse_beam_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in centimetres",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_beam_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the extra width of a beam highlight line, in points, rounded to a tenth.
+fn parse_beam_width(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a width in points",
+    };
+    match text.parse::<f32>() {
+        Ok(width) if width.is_finite() => {
+            let width = clamp_beam_width(width);
+            Ok((width * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// Which of the two highlight circles a `nodes hover …` / `nodes selection …` form edits.
@@ -676,66 +893,141 @@ fn describe_circle(display: NodeDisplay, circle: Circle) -> CommandOutcome {
     outcome
 }
 
-/// `select [node <id>... [add|remove|toggle] | clear]`: prints or changes the nodes
-/// selected in the 3D view.
+/// `select [node <id>…] [beam <id>…] [add|remove|toggle] | select clear`: prints or
+/// changes the objects selected in the 3D view.
 ///
 /// Selection is **view** state - the model says nothing about it - so nothing here is
 /// undoable and nothing is written to the project. Every form prints the selection it
-/// produced as one canonical line (`select node 1 3`, or `select clear`), which is what
-/// a replay of the log would set again. The `toggle` form is what a `Shift`+click queues:
-/// the widget never decides whether a click adds or drops a node, the selection does.
+/// produced as one canonical line (`select node 1 3 beam 2`, or `select clear`), which a
+/// replay of the log would set again. Every id has to exist: naming one the model does not
+/// hold fails the whole line.
+///
+/// The `toggle` form is what a `Shift`+click queues, so the widget never decides whether a
+/// click adds or drops an object - the selection does. `add`, `remove` and `toggle` leave
+/// the objects of the *other* kind alone; a form with no mode replaces the whole
+/// selection with what it names.
 fn select(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
-    let mut selected = context.selection.selected().clone();
+    let current = &context.selection;
     let Some(target) = args.first().map(String::as_str) else {
-        return Ok(CommandOutcome::text(super::selection_command(&selected)));
+        return Ok(CommandOutcome::text(super::selection_command(current)));
     };
 
-    match target {
-        "clear" => {
-            no_more_args(&args[1..], SELECT_USAGE)?;
-            selected.clear();
-        }
-        "node" => {
-            let rest = &args[1..];
-            // The ids come first and the mode, if any, is the last word.
-            let (ids, mode) = match rest.split_last() {
-                Some((last, ids)) if SELECT_MODES.contains(&last.as_str()) => {
-                    (ids, Some(last.as_str()))
-                }
-                Some(_) => (rest, None),
-                None => return Err(usage(SELECT_USAGE)),
-            };
-            if ids.is_empty() {
-                return Err(usage(SELECT_USAGE));
-            }
-            // Every id has to exist: naming one the model does not hold fails the whole
-            // line, like every other command that names a node.
-            let mut named = Vec::with_capacity(ids.len());
-            for id in ids {
-                named.push(existing_node(context, id)?.id);
-            }
-
-            match mode {
-                Some("add") => selected.extend(named),
-                Some("remove") => selected.retain(|id| !named.contains(id)),
-                Some("toggle") => {
-                    for id in named {
-                        if !selected.remove(&id) {
-                            selected.insert(id);
-                        }
-                    }
-                }
-                // `SELECT_MODES` is the only set of words that gets here, so this arm
-                // is unreachable until one is added without a branch.
-                Some(_) => return Err(usage(SELECT_USAGE)),
-                None => selected = named.into_iter().collect(),
-            }
-        }
-        _ => return Err(usage(SELECT_USAGE)),
+    if target == "clear" {
+        no_more_args(&args[1..], SELECT_USAGE)?;
+        let mut cleared = current.clone();
+        cleared.replace(BTreeSet::new(), BTreeSet::new());
+        return Ok(CommandOutcome::text(super::selection_command(&cleared))
+            .effect(Effect::Selection(cleared)));
     }
 
+    // The mode, if any, is the last word.
+    let (rest, mode) = match args.split_last() {
+        Some((last, rest)) if SELECT_MODES.contains(&last.as_str()) => (rest, Some(last.as_str())),
+        Some(_) => (args, None),
+        None => return Err(usage(SELECT_USAGE)),
+    };
+    let NamedSelection {
+        nodes: named_nodes,
+        beams: named_beams,
+        focus,
+    } = parse_selection_groups(context, rest)?;
+
+    let mut nodes = current.nodes().clone();
+    let mut beams = current.beams().clone();
+    match mode {
+        Some("add") => {
+            nodes.extend(named_nodes);
+            beams.extend(named_beams);
+        }
+        Some("remove") => {
+            nodes.retain(|id| !named_nodes.contains(id));
+            beams.retain(|id| !named_beams.contains(id));
+        }
+        Some("toggle") => {
+            for id in named_nodes {
+                if !nodes.remove(&id) {
+                    nodes.insert(id);
+                }
+            }
+            for id in named_beams {
+                if !beams.remove(&id) {
+                    beams.insert(id);
+                }
+            }
+        }
+        // `SELECT_MODES` is the only set of words that gets here, so this arm is
+        // unreachable until one is added without a branch.
+        Some(_) => return Err(usage(SELECT_USAGE)),
+        None => {
+            nodes = named_nodes.into_iter().collect();
+            beams = named_beams.into_iter().collect();
+        }
+    }
+
+    let mut selected = current.clone();
+    selected.replace(nodes, beams);
+    // The kind the line named last is what the open sheet follows.
+    if let Some(focus) = focus {
+        selected.set_focus(focus);
+    }
     Ok(CommandOutcome::text(super::selection_command(&selected))
         .effect(Effect::Selection(selected)))
+}
+
+/// What a `select` line names: its two id groups and the kind of its **last group**.
+struct NamedSelection {
+    /// The nodes the line names, in the order it names them.
+    nodes: Vec<NodeId>,
+    /// The beams the line names, in the order it names them.
+    beams: Vec<BeamId>,
+    /// The kind of the last group of the line, `None` while it named none.
+    focus: Option<Focus>,
+}
+
+/// The node and beam ids a `select` line names, in the order the line names them, and the
+/// kind of the **last group** it named.
+///
+/// The line is a run of groups - `node 1 2` and `beam 3` - because a selection can hold
+/// both kinds at once, which is what the status bar reports as `multiple items`. The last
+/// group is the last thing the user picked, so it is what the open sheet follows.
+fn parse_selection_groups(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<NamedSelection, CommandError> {
+    let mut nodes = Vec::new();
+    let mut beams = Vec::new();
+    let mut target: Option<&str> = None;
+    let mut focus = None;
+    for arg in args {
+        match arg.as_str() {
+            "node" => {
+                target = Some("node");
+                focus = Some(Focus::Node);
+                continue;
+            }
+            "beam" => {
+                target = Some("beam");
+                focus = Some(Focus::Beam);
+                continue;
+            }
+            _ => {}
+        }
+        match target {
+            Some("node") => nodes.push(existing_node(context, arg)?.id),
+            Some("beam") => beams.push(existing_beam(context, arg)?.id),
+            // An id belongs to a group: the `node` or `beam` word in front of it is part
+            // of the syntax, so a bare number is a usage error rather than a guess.
+            _ => return Err(usage(SELECT_USAGE)),
+        }
+    }
+    if nodes.is_empty() && beams.is_empty() {
+        return Err(usage(SELECT_USAGE));
+    }
+    Ok(NamedSelection {
+        nodes,
+        beams,
+        focus,
+    })
 }
 
 /// Parses a node marker diameter in centimetres, clamped into the allowed range.
@@ -1336,17 +1628,20 @@ fn parse_grid_fade(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// `snap [grid [on|off|toggle]]`: prints or changes the snapping modes.
+/// `snap [grid|node [on|off|toggle]]` / `snap node radius <points>`: prints or changes the
+/// snapping modes.
 ///
-/// `grid` is the only target today: it makes the editing tools land on the nodes of
-/// the ground grid. Nothing snaps yet - the tools that do arrive with `model/` - so
-/// the command records the mode and prints the line that reproduces it; the status
-/// bar's first icon queues `snap grid toggle` and is the GUI control of this verb.
+/// `grid` makes the editing tools land on the nodes of the ground grid; `node` makes the
+/// **beam tool** capture the node under the pointer instead of the ground, so a member ends
+/// exactly on a node, and `radius` is how close the pointer has to be to that node's marker,
+/// in screen points. Nothing here touches the model, so it is not on the undo history; the
+/// status bar's two icons and the radius popup are the GUI controls of this verb.
 fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(target) = args.first() else {
         return Ok(describe_snap(context.snap));
     };
-    if !target.eq_ignore_ascii_case("grid") {
+    let grid = target.eq_ignore_ascii_case("grid");
+    if !grid && !target.eq_ignore_ascii_case("node") {
         return Err(usage(SNAP_USAGE));
     }
     let rest = &args[1..];
@@ -1354,16 +1649,55 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
         // Naming the target without an action only asks for its state.
         return Ok(describe_snap(context.snap));
     };
-    no_more_args(&rest[1..], SNAP_USAGE)?;
 
-    let mut settings = context.snap;
-    settings.grid = match action.as_str() {
-        "on" => true,
-        "off" => false,
-        "toggle" => !settings.grid,
-        _ => return Err(usage(SNAP_USAGE)),
-    };
+    let mut settings = context.snap.clamped();
+    if grid {
+        no_more_args(&rest[1..], SNAP_USAGE)?;
+        settings.grid =
+            flip(&action.to_lowercase(), settings.grid).ok_or_else(|| usage(SNAP_USAGE))?;
+    } else {
+        match action.as_str() {
+            "radius" => {
+                let [value] = &rest[1..] else {
+                    return Err(usage(SNAP_USAGE));
+                };
+                settings.radius = parse_snap_radius(value)?;
+            }
+            _ => {
+                no_more_args(&rest[1..], SNAP_USAGE)?;
+                settings.node =
+                    flip(&action.to_lowercase(), settings.node).ok_or_else(|| usage(SNAP_USAGE))?;
+            }
+        }
+    }
     Ok(describe_snap(settings).effect(Effect::Snap(settings)))
+}
+
+/// The mode `action` asks for: `on`, `off`, the opposite of `current` for `toggle`, or
+/// `None` for a word that is not one of the three.
+fn flip(action: &str, current: bool) -> Option<bool> {
+    match action {
+        "on" => Some(true),
+        "off" => Some(false),
+        "toggle" => Some(!current),
+        _ => None,
+    }
+}
+
+/// Parses a node-snap radius in points, clamped into the allowed range and rounded to a
+/// tenth, so the line the command prints reproduces what it stored.
+fn parse_snap_radius(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a radius in points",
+    };
+    match text.parse::<f32>() {
+        Ok(radius) if radius.is_finite() => {
+            let radius = clamp_snap_radius(radius);
+            Ok((radius * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// Prints `settings` as the commands that would set the snapping modes again.
@@ -1439,35 +1773,55 @@ fn describe_units(settings: UnitSettings) -> CommandOutcome {
     outcome
 }
 
-/// `model node [list|add|move|delete|tool]`: prints or changes the nodes of the model.
+/// `model node|beam …`: prints or changes the nodes and beams of the model.
 ///
-/// Every form that changes the model returns one `Effect::Model`, carrying the
-/// change and the line it printed: the dispatcher applies it and records it on the
-/// undo history, so `undo` reverts exactly this change and names it the same way.
-/// The reading forms (`model`, `model node`, `model node list`) change nothing.
+/// Every form that changes the model returns one `Effect::Model`, carrying the change and
+/// the line it printed: the dispatcher applies it and records it on the undo history, so
+/// `undo` reverts exactly this change and names it the same way. A change that touches
+/// several records - the nodes a beam needs, or the beams a deleted node carried - travels
+/// as one `ModelEdit::Batch`, so it is still one line and one undo entry.
+///
+/// The reading forms (`model`, `model node`, `model node list`, `model beam`, `model beam
+/// list`) change nothing.
 fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(target) = args.first() else {
-        return Ok(describe_nodes(context));
+        return Ok(describe_model(context));
     };
-    if !target.eq_ignore_ascii_case("node") {
-        return Err(usage(MODEL_USAGE));
-    }
     let rest = &args[1..];
-    let Some(subcommand) = rest.first().map(String::as_str) else {
-        // Naming the target without an action only asks for the nodes.
-        return Ok(describe_nodes(context));
-    };
-    match subcommand {
-        "list" => {
-            no_more_args(&rest[1..], MODEL_USAGE)?;
-            Ok(describe_nodes(context))
-        }
-        "add" => add_node(context, &rest[1..]),
-        "move" => move_node(context, &rest[1..]),
-        "delete" => delete_node(context, &rest[1..]),
-        "tool" => node_tool(context, &rest[1..]),
-        _ => Err(usage(MODEL_USAGE)),
+    if target.eq_ignore_ascii_case("node") {
+        let Some(subcommand) = rest.first().map(String::as_str) else {
+            // Naming the target without an action only asks for the nodes.
+            return Ok(describe_nodes(context));
+        };
+        return match subcommand {
+            "list" => {
+                no_more_args(&rest[1..], MODEL_USAGE)?;
+                Ok(describe_nodes(context))
+            }
+            "add" => add_node(context, &rest[1..]),
+            "move" => move_node(context, &rest[1..]),
+            "delete" => delete_node(context, &rest[1..]),
+            "tool" => node_tool(context, &rest[1..]),
+            _ => Err(usage(MODEL_USAGE)),
+        };
     }
+    if target.eq_ignore_ascii_case("beam") {
+        let Some(subcommand) = rest.first().map(String::as_str) else {
+            return Ok(describe_beams(context));
+        };
+        return match subcommand {
+            "list" => {
+                no_more_args(&rest[1..], MODEL_USAGE)?;
+                Ok(describe_beams(context))
+            }
+            "add" => add_beam(context, &rest[1..]),
+            "orientation" => orient_beam(context, &rest[1..]),
+            "delete" => delete_beam(context, &rest[1..]),
+            "tool" => beam_tool(context, &rest[1..]),
+            _ => Err(usage(MODEL_USAGE)),
+        };
+    }
+    Err(usage(MODEL_USAGE))
 }
 
 /// `model node add <x> <y> <z>`: creates a node and returns it.
@@ -1526,7 +1880,11 @@ fn move_node(
     }))
 }
 
-/// `model node delete <id>`: deletes an existing node.
+/// `model node delete <id>`: deletes an existing node, and the beams attached to it.
+///
+/// A beam always keeps one node at each end, so a node cannot go without its members: the
+/// command sends one batch - the beams first, the node last - which is one log line and one
+/// undo entry, and `undo` puts the node back with every beam it carried.
 fn delete_node(
     context: &CommandContext<'_>,
     args: &[String],
@@ -1535,9 +1893,17 @@ fn delete_node(
         return Err(usage(MODEL_USAGE));
     };
     let node = existing_node(context, id)?.clone();
-    let line = format!("node {} deleted", node.id);
+    let attached: Vec<Beam> = context.model.beams_of(node.id).cloned().collect();
+    let line = match attached.len() {
+        0 => format!("node {} deleted", node.id),
+        1 => format!("node {} deleted with 1 beam", node.id),
+        count => format!("node {} deleted with {count} beams", node.id),
+    };
+
+    let mut edits: Vec<ModelEdit> = attached.into_iter().map(ModelEdit::RemoveBeam).collect();
+    edits.push(ModelEdit::Remove(node));
     Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
-        edit: ModelEdit::Remove(node),
+        edit: ModelEdit::Batch(edits),
         label: line,
     }))
 }
@@ -1568,6 +1934,187 @@ fn node_tool(
     Ok(CommandOutcome::text(format!("model node tool {state}")).effect(Effect::Tool(tool)))
 }
 
+/// `model beam add …`: creates a beam between two nodes, or between two points.
+///
+/// The two forms mean the same thing - one member from one end to the other - and both
+/// keep the model's invariant: **a beam always has one node at each end**. The id form
+/// connects two nodes that exist; the coordinate form takes a point for each end and
+/// resolves it to the node already there, or creates one, so a beam drawn in the 3D view
+/// whose end lands on nothing is still attached at both ends.
+///
+/// The nodes a beam needs and the beam itself travel as one batch: one line, one undo
+/// entry, and `undo` takes the member and the nodes it created back together.
+fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut edits: Vec<ModelEdit> = Vec::new();
+    let (start, end) = match args.len() {
+        2 => (
+            existing_node(context, &args[0])?.id,
+            existing_node(context, &args[1])?.id,
+        ),
+        6 => {
+            let from = parse_position(context.units.length, [&args[0], &args[1], &args[2]])?;
+            let to = parse_position(context.units.length, [&args[3], &args[4], &args[5]])?;
+            let mut next = context.model.next_id().get();
+            (
+                resolve_end(context.model, from, &mut edits, &mut next),
+                resolve_end(context.model, to, &mut edits, &mut next),
+            )
+        }
+        _ => return Err(usage(MODEL_USAGE)),
+    };
+    if start == end {
+        return Err(CommandError::InvalidValue {
+            value: args.join(" "),
+            expected: "two different ends for the beam",
+        });
+    }
+
+    let beam = Beam::new(context.model.next_beam_id(), start, end, 0.0);
+    // The nodes the beam needed are announced first, so the log says what was created.
+    let mut outcome = CommandOutcome::default();
+    for edit in &edits {
+        if let ModelEdit::Add(node) = edit {
+            outcome = outcome.line(format!(
+                "node {} added at {}",
+                node.id,
+                format_position(context.units.length, node.position)
+            ));
+        }
+    }
+    let line = format!(
+        "beam {} added between node {} and node {}",
+        beam.id, start, end
+    );
+    edits.push(ModelEdit::AddBeam(beam));
+    Ok(outcome.line(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::Batch(edits),
+        label: line,
+    }))
+}
+
+/// The node at `position`: the one the model holds there, one this same batch created, or
+/// a new one - which is what keeps a beam's ends attached.
+fn resolve_end(
+    model: &Model,
+    position: DVec3,
+    edits: &mut Vec<ModelEdit>,
+    next: &mut u64,
+) -> NodeId {
+    if let Some(node) = model.node_at(position) {
+        return node.id;
+    }
+    // A node this batch already created sits here as well: two ends at one point are one
+    // node - and the beam between them is refused, since it would have no length.
+    if let Some(id) = edits.iter().find_map(|edit| match edit {
+        ModelEdit::Add(node) if node.position == position => Some(node.id),
+        _ => None,
+    }) {
+        return id;
+    }
+    let id = NodeId::new(*next);
+    *next += 1;
+    edits.push(ModelEdit::Add(Node::new(id, position)));
+    id
+}
+
+/// `model beam orientation [<id> <angle>]`: turns a beam, or opens the dialog for the
+/// selection.
+///
+/// The angle is typed in the project's angle unit and stored in radians. The bare form is
+/// the line the context menu's `Orientation…` queues: the dialog asks for one angle and
+/// sends one `model beam orientation` line per selected beam, so a menu item and a typed
+/// line are the same action.
+fn orient_beam(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, angle] = args else {
+        if args.is_empty() {
+            if context.selection.beams().is_empty() {
+                return Err(CommandError::Unavailable(NO_SELECTION_TO_ORIENT));
+            }
+            return Ok(CommandOutcome::text("opened the Beam orientation dialog")
+                .effect(Effect::OpenBeamOrientationDialog));
+        }
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_beam(context, id)?.clone();
+    let radians =
+        parse_angle(context.units.angle, angle).ok_or_else(|| CommandError::InvalidValue {
+            value: angle.clone(),
+            expected: "an angle in the project angle unit",
+        })?;
+    let after = before.with_orientation(radians);
+    let line = format!(
+        "beam {} turned to {} {}",
+        after.id,
+        format_angle(context.units.angle, after.orientation),
+        context.units.angle.name()
+    );
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateBeam { before, after },
+        label: line,
+    }))
+}
+
+/// `model beam delete <id>`: deletes an existing beam.
+///
+/// The nodes it connected stay: a beam never owns them, and another member may be attached
+/// to either of them.
+fn delete_beam(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let beam = existing_beam(context, id)?.clone();
+    let line = format!("beam {} deleted", beam.id);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::RemoveBeam(beam),
+        label: line,
+    }))
+}
+
+/// `model beam tool [on|off|toggle]`: prints or arms the beam tool.
+///
+/// Arming it puts the node tool down (one tool is ever in hand) and brings the beam table
+/// up, which is what the user is about to fill. The tool itself lives in the viewport: two
+/// clicks queue the `model beam add` line the user could have typed.
+fn beam_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let mut tool = context.beam_tool;
+    match args {
+        [] => {}
+        [action] => {
+            tool.armed = match action.as_str() {
+                "on" => true,
+                "off" => false,
+                "toggle" => !tool.armed,
+                _ => return Err(usage(MODEL_USAGE)),
+            };
+            // The point a beam is being drawn from belongs to the tool: arming it or
+            // putting it down starts a fresh member.
+            tool.pending = None;
+            tool.cursor = None;
+            tool.snap = None;
+        }
+        _ => return Err(usage(MODEL_USAGE)),
+    }
+    let state = if tool.armed { "on" } else { "off" };
+    let mut outcome =
+        CommandOutcome::text(format!("model beam tool {state}")).effect(Effect::BeamTool(tool));
+    if tool.armed {
+        // Creating beams is what the table is for.
+        let mut table = context.beam_table;
+        table.visible = true;
+        outcome = outcome.effect(Effect::BeamTable(table));
+    }
+    Ok(outcome)
+}
+
 /// The node a command names, or the `invalid value` error that lists the ids.
 fn existing_node<'a>(
     context: &'a CommandContext<'_>,
@@ -1579,6 +2126,19 @@ fn existing_node<'a>(
     };
     let id = NodeId::parse(text).ok_or_else(invalid)?;
     context.model.node(id).ok_or_else(invalid)
+}
+
+/// The beam a command names, or the `invalid value` error that lists the ids.
+fn existing_beam<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a Beam, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "the id of an existing beam",
+    };
+    let id = BeamId::parse(text).ok_or_else(invalid)?;
+    context.model.beam(id).ok_or_else(invalid)
 }
 
 /// Parses three coordinates, typed in `unit`, into a position in metres.
@@ -1602,10 +2162,10 @@ fn format_position(unit: LengthUnit, position: DVec3) -> String {
     )
 }
 
-/// Prints every node of the model, in id order, as `node 1 at (1, 2, 0) #FFB300`.
+/// Prints every node of the model, in id order, as `node 1 at (1, 2, 0)`.
 fn describe_nodes(context: &CommandContext<'_>) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
-    if context.model.is_empty() {
+    if context.model.nodes().next().is_none() {
         return outcome.line(NO_NODES);
     }
     for node in context.model.nodes() {
@@ -1614,6 +2174,43 @@ fn describe_nodes(context: &CommandContext<'_>) -> CommandOutcome {
             node.id,
             format_position(context.units.length, node.position)
         ));
+    }
+    outcome
+}
+
+/// Prints every beam of the model, in id order, as
+/// `beam 1 node 2 -> node 3, orientation 0 rad`.
+fn describe_beams(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    if context.model.beams().next().is_none() {
+        return outcome.line(NO_BEAMS);
+    }
+    for beam in context.model.beams() {
+        outcome = outcome.line(beam_line(context, beam));
+    }
+    outcome
+}
+
+/// One beam as the console prints it.
+fn beam_line(context: &CommandContext<'_>, beam: &Beam) -> String {
+    format!(
+        "beam {} node {} -> node {}, orientation {} {}",
+        beam.id,
+        beam.start,
+        beam.end,
+        format_angle(context.units.angle, beam.orientation),
+        context.units.angle.name()
+    )
+}
+
+/// Prints the whole model: the nodes and then the beams.
+fn describe_model(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = describe_nodes(context);
+    if context.model.beams().next().is_none() {
+        return outcome.line(NO_BEAMS);
+    }
+    for beam in context.model.beams() {
+        outcome = outcome.line(beam_line(context, beam));
     }
     outcome
 }
@@ -1698,19 +2295,19 @@ fn settings_target(paths: SettingsPaths<'_>, text: &str) -> Result<PathBuf, Comm
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::path::Path;
 
     use super::*;
     use crate::app::settings::{
-        ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
+        BeamTool, ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
         GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_DEFAULT, GRID_SCALE_MAX,
         GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
         MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
+    use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
     use crate::command::registry::CommandRegistry;
     use crate::model::Model;
-    use crate::viewport::NodeSelection;
+    use crate::viewport::Selection;
     use bevy_egui::egui::Color32;
 
     use crate::app::settings::NodeTool;
@@ -1758,10 +2355,13 @@ mod tests {
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
             tool: NodeTool::default(),
+            beam_tool: BeamTool::default(),
+            beams: BeamDisplay::default(),
+            beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model,
-            selection: NodeSelection::default(),
+            selection: Selection::default(),
             settings: SettingsPaths::default(),
             registry,
         }
@@ -3110,23 +3710,31 @@ mod tests {
     #[test]
     fn snap_prints_the_current_modes_and_changes_nothing() {
         let outcome = run("snap", &[]).unwrap();
-        assert_eq!(outcome.lines, ["snap grid off"]);
+        assert_eq!(
+            outcome.lines,
+            ["snap grid off", "snap node off", "snap node radius 12"]
+        );
         assert!(outcome.effects.is_empty(), "printing must change nothing");
 
-        // Naming the target without an action only asks for its state.
-        let asked = run("snap", &["grid"]).unwrap();
-        assert_eq!(asked.lines, ["snap grid off"]);
-        assert!(asked.effects.is_empty());
+        // Naming a target without an action only asks for its state - the whole state, so
+        // one line of the read-out is never taken for the whole of it.
+        for target in ["grid", "node"] {
+            let asked = run("snap", &[target]).unwrap();
+            assert_eq!(asked.lines.len(), 3, "{target}");
+            assert!(asked.effects.is_empty(), "{target}");
+        }
     }
 
     #[test]
     fn snap_turns_the_grid_snapping_mode_on_and_off() {
         let on = run("snap", &["grid", "on"]).unwrap();
-        assert_eq!(on.lines, ["snap grid on"]);
+        assert_eq!(
+            on.lines,
+            ["snap grid on", "snap node off", "snap node radius 12"]
+        );
         assert!(snap_of(on).grid);
 
         let off = run("snap", &["grid", "off"]).unwrap();
-        assert_eq!(off.lines, ["snap grid off"]);
         assert!(!snap_of(off).grid);
 
         // The mode starts switched off, so a `toggle` - the line the status bar
@@ -3136,15 +3744,57 @@ mod tests {
     }
 
     #[test]
+    fn snap_turns_the_node_snapping_mode_on_and_off() {
+        // The second status bar icon queues `snap node toggle`.
+        assert!(!SnapSettings::default().node);
+        let toggled = snap_of(run("snap", &["node", "toggle"]).unwrap());
+        assert!(toggled.node);
+        // ... and it leaves the grid mode alone.
+        assert!(!toggled.grid);
+
+        assert!(snap_of(run("snap", &["node", "on"]).unwrap()).node);
+        assert!(!snap_of(run("snap", &["node", "off"]).unwrap()).node);
+    }
+
+    #[test]
+    fn snap_sets_the_node_capture_radius_in_points() {
+        let set = snap_of(run("snap", &["node", "radius", "24"]).unwrap());
+        assert!((set.radius - 24.0).abs() < f32::EPSILON);
+        // Setting the radius does not switch the mode.
+        assert!(!set.node);
+
+        // Out of range values are clamped into the allowed band, and the line echoes what
+        // was stored, so it reproduces the same state.
+        let small = run("snap", &["node", "radius", "0.1"]).unwrap();
+        assert!((snap_of(small).radius - SNAP_RADIUS_MIN).abs() < f32::EPSILON);
+        let big = run("snap", &["node", "radius", "999"]).unwrap();
+        assert_eq!(big.lines[2], "snap node radius 60");
+        assert!((snap_of(big).radius - SNAP_RADIUS_MAX).abs() < f32::EPSILON);
+
+        // A fraction keeps a tenth, which is the precision the reference documents.
+        let rounded = run("snap", &["node", "radius", "12.34"]).unwrap();
+        assert_eq!(rounded.lines[2], "snap node radius 12.3");
+    }
+
+    #[test]
     fn snap_rejects_bad_arguments() {
         for args in [
             vec!["object"],
             vec!["grid", "sideways"],
             vec!["grid", "on", "extra"],
+            vec!["grid", "radius", "12"],
             vec!["on"],
+            // The node mode has a `radius` sub-command, and nothing else.
+            vec!["node", "radius"],
+            vec!["node", "radius", "12", "extra"],
+            vec!["node", "radius", "wide"],
+            vec!["node", "sideways"],
         ] {
             assert!(run("snap", &args).is_err(), "accepted {args:?}");
         }
+        // A radius that is not a number names what was expected.
+        let error = run("snap", &["node", "radius", "wide"]).unwrap_err();
+        assert!(error.to_string().contains("a radius in points"), "{error}");
     }
 
     /// The contextual menu appearance an outcome applies.
@@ -3399,14 +4049,151 @@ mod tests {
         assert_eq!(only_effect(outcome), Effect::OpenMoveNodesDialog);
     }
 
+    /// A model holding nodes 1 and 2 and the beam that joins them.
+    fn model_with_a_beam() -> Model {
+        let mut model = model_with_two_nodes();
+        model
+            .apply(&ModelEdit::AddBeam(Beam::between(
+                BeamId::new(1),
+                NodeId::new(1),
+                NodeId::new(2),
+            )))
+            .expect("both ends exist");
+        model
+    }
+
+    #[test]
+    fn model_beam_add_connects_two_existing_nodes() {
+        let model = model_with_two_nodes();
+        let outcome = run_with_model("model", &["beam", "add", "1", "2"], &model).unwrap();
+        assert_eq!(outcome.lines, ["beam 1 added between node 1 and node 2"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "beam 1 added between node 1 and node 2");
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("`add` did not send a batch");
+        };
+        let [ModelEdit::AddBeam(beam)] = edits.as_slice() else {
+            panic!("`add` did not add a beam: {edits:?}");
+        };
+        assert_eq!(beam.start, NodeId::new(1));
+        assert_eq!(beam.end, NodeId::new(2));
+        assert_eq!(beam.orientation, 0.0);
+    }
+
+    #[test]
+    fn model_beam_add_gives_a_free_end_the_node_it_needs() {
+        let model = model_with_a_node();
+        // One end lands on node 1, the other on nothing: the command creates that node, so
+        // the beam is attached at both ends.
+        let outcome = run_with_model(
+            "model",
+            &["beam", "add", "1", "2", "0", "4", "2", "0"],
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "node 2 added at (4, 2, 0)",
+                "beam 1 added between node 1 and node 2"
+            ]
+        );
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("the nodes and the beam travel together");
+        };
+        // The nodes come first, so applying the batch in order attaches the beam to them.
+        assert!(matches!(edits.first(), Some(ModelEdit::Add(_))));
+        assert!(matches!(edits.last(), Some(ModelEdit::AddBeam(_))));
+    }
+
+    #[test]
+    fn model_beam_add_refuses_a_missing_node_and_a_loop() {
+        let model = model_with_a_node();
+        let error = run_with_model("model", &["beam", "add", "1", "7"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing node"),
+            "{error}"
+        );
+        let error = run_with_model("model", &["beam", "add", "1", "1"], &model).unwrap_err();
+        assert!(error.to_string().contains("two different ends"), "{error}");
+    }
+
+    #[test]
+    fn model_beam_orientation_turns_a_beam_or_opens_the_dialog() {
+        let model = model_with_a_beam();
+        let outcome =
+            run_with_model("model", &["beam", "orientation", "1", "0.5"], &model).unwrap();
+        assert_eq!(outcome.lines, ["beam 1 turned to 0.5 rad"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateBeam { before, after } = edit else {
+            panic!("`orientation` did not update a beam");
+        };
+        assert_eq!(before.orientation, 0.0);
+        assert_eq!(after.orientation, 0.5);
+
+        // The bare form needs a beam selection; with one it opens the dialog.
+        let error = run_with_model("model", &["beam", "orientation"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains(NO_SELECTION_TO_ORIENT),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn model_beam_delete_leaves_its_nodes_and_lists_the_beams() {
+        let model = model_with_a_beam();
+        assert_eq!(
+            run_with_model("model", &["beam", "list"], &model)
+                .unwrap()
+                .lines,
+            ["beam 1 node 1 -> node 2, orientation 0 rad"]
+        );
+        let outcome = run_with_model("model", &["beam", "delete", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["beam 1 deleted"]);
+        let (edit, _) = model_change(outcome);
+        assert!(matches!(edit, ModelEdit::RemoveBeam(_)));
+    }
+
+    #[test]
+    fn model_beam_tool_arms_the_tool_and_opens_the_table() {
+        let outcome = run("model", &["beam", "tool", "on"]).unwrap();
+        assert_eq!(outcome.lines, ["model beam tool on"]);
+        // One tool in hand, and the table the user is about to fill.
+        assert!(matches!(outcome.effects[0], Effect::BeamTool(_)));
+        assert!(matches!(outcome.effects[1], Effect::BeamTable(_)));
+        // Putting it down only moves the tool.
+        let outcome = run("model", &["beam", "tool", "off"]).unwrap();
+        assert_eq!(outcome.lines, ["model beam tool off"]);
+        assert_eq!(outcome.effects.len(), 1);
+    }
+
+    #[test]
+    fn model_node_delete_reports_the_beams_it_takes() {
+        let model = model_with_a_beam();
+        let outcome = run_with_model("model", &["node", "delete", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 deleted with 1 beam"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("the node and its beam travel together");
+        };
+        assert!(matches!(edits.first(), Some(ModelEdit::RemoveBeam(_))));
+        assert_eq!(edits.len(), 2);
+    }
+
     #[test]
     fn model_deletes_a_node_with_the_record_that_was_there() {
         let model = model_with_a_node();
         let outcome = run_with_model("model", &["node", "delete", "1"], &model).unwrap();
         assert_eq!(outcome.lines, ["node 1 deleted"]);
         let (edit, _) = model_change(outcome);
-        let ModelEdit::Remove(node) = edit else {
-            panic!("`delete` did not remove a node");
+        // One batch, because a node cannot go without the beams attached to it - this node
+        // carries none.
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("`delete` did not send a batch");
+        };
+        let [ModelEdit::Remove(node)] = edits.as_slice() else {
+            panic!("`delete` did not remove a node: {edits:?}");
         };
         assert_eq!(node.id, NodeId::new(1));
         assert_eq!(node.position, DVec3::new(1.0, 2.0, 0.0));
@@ -3414,9 +4201,12 @@ mod tests {
 
     #[test]
     fn model_lists_the_nodes_in_id_order_and_says_when_there_are_none() {
-        assert_eq!(run("model", &[]).unwrap().lines, [NO_NODES]);
+        // The whole model lists its nodes and then its beams.
+        assert_eq!(run("model", &[]).unwrap().lines, [NO_NODES, NO_BEAMS]);
         assert_eq!(run("model", &["node"]).unwrap().lines, [NO_NODES]);
         assert_eq!(run("model", &["node", "list"]).unwrap().lines, [NO_NODES]);
+        assert_eq!(run("model", &["beam"]).unwrap().lines, [NO_BEAMS]);
+        assert_eq!(run("model", &["beam", "list"]).unwrap().lines, [NO_BEAMS]);
         // Reading the model changes nothing.
         assert!(run("model", &["node", "list"]).unwrap().effects.is_empty());
 
@@ -3574,9 +4364,12 @@ mod tests {
     }
 
     /// A selection of the given node ids.
-    fn selected(ids: &[u64]) -> NodeSelection {
-        let mut selection = NodeSelection::default();
-        selection.replace(ids.iter().copied().map(NodeId::new).collect());
+    fn selected(ids: &[u64]) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            ids.iter().copied().map(NodeId::new).collect(),
+            Default::default(),
+        );
         selection
     }
 
@@ -3584,7 +4377,7 @@ mod tests {
     fn run_select(
         args: &[&str],
         model: &Model,
-        selection: NodeSelection,
+        selection: Selection,
     ) -> Result<CommandOutcome, CommandError> {
         let registry = CommandRegistry::default();
         let context = CommandContext {
@@ -3612,11 +4405,16 @@ mod tests {
     }
 
     /// The selection an outcome applies.
-    fn selection_of(outcome: CommandOutcome) -> BTreeSet<NodeId> {
+    fn selection_of(outcome: CommandOutcome) -> Selection {
         match only_effect(outcome) {
             Effect::Selection(selected) => selected,
             other => panic!("unexpected effect {other:?}"),
         }
+    }
+
+    /// The node ids an outcome selects, in id order.
+    fn selected_nodes(outcome: CommandOutcome) -> Vec<NodeId> {
+        selection_of(outcome).iter_nodes().collect()
     }
 
     #[test]
@@ -3624,9 +4422,7 @@ mod tests {
         let model = model_with_two_nodes();
 
         assert_eq!(
-            run_select(&[], &model, NodeSelection::default())
-                .unwrap()
-                .lines,
+            run_select(&[], &model, Selection::default()).unwrap().lines,
             ["select clear"]
         );
         // The ids are printed in id order, whatever order they were picked in.
@@ -3639,7 +4435,7 @@ mod tests {
     #[test]
     fn select_replaces_adds_removes_toggles_and_clears() {
         let model = model_with_two_nodes();
-        let ids = |outcome: CommandOutcome| selection_of(outcome).into_iter().collect::<Vec<_>>();
+        let ids = selected_nodes;
 
         // A plain click replaces the selection.
         let replace = run_select(&["node", "2"], &model, selected(&[1])).unwrap();
@@ -3682,16 +4478,200 @@ mod tests {
             vec!["clear", "now"],
         ] {
             assert!(
-                run_select(&args, &model, NodeSelection::default()).is_err(),
+                run_select(&args, &model, Selection::default()).is_err(),
                 "accepted {args:?}"
             );
         }
 
         // An id the model does not hold names what was expected.
-        let error = run_select(&["node", "9"], &model, NodeSelection::default()).unwrap_err();
+        let error = run_select(&["node", "9"], &model, Selection::default()).unwrap_err();
         assert!(
             error.to_string().contains("the id of an existing node"),
             "{error}"
         );
+    }
+
+    /// A selection of the given beam ids.
+    fn selected_beams(ids: &[u64]) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            Default::default(),
+            ids.iter().copied().map(BeamId::new).collect(),
+        );
+        selection
+    }
+
+    /// Runs `select` with `args` against `model` and a given `selection`.
+    fn run_select_beams(
+        args: &[&str],
+        model: &Model,
+        selection: Selection,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            selection,
+            ..context_of(&registry, model)
+        };
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (registry.find("select").expect("registered").run)(&context, &args)
+    }
+
+    #[test]
+    fn select_names_beams_and_nodes_together() {
+        let model = model_with_a_beam();
+        // One canonical line holds both groups, so replaying it restores the selection.
+        let mut selection = selected(&[1, 2]);
+        selection.replace(
+            [NodeId::new(1), NodeId::new(2)].into_iter().collect(),
+            [BeamId::new(1)].into_iter().collect(),
+        );
+        let mixed = run_select_beams(&[], &model, selection).unwrap();
+        assert_eq!(mixed.lines, ["select node 1 2 beam 1"]);
+
+        // Naming a beam selects it, and replacing drops the other kind.
+        let beams = run_select_beams(&["beam", "1"], &model, selected(&[1, 2])).unwrap();
+        assert_eq!(beams.lines, ["select beam 1"]);
+        let effect = selection_of(beams);
+        assert_eq!(effect.node_count(), 0);
+        assert_eq!(effect.iter_beams().collect::<Vec<_>>(), [BeamId::new(1)]);
+
+        // `add` keeps the group it does not name, `toggle` flips one.
+        let added = run_select_beams(&["beam", "1", "add"], &model, selected(&[2])).unwrap();
+        assert_eq!(added.lines, ["select node 2 beam 1"]);
+        let toggled =
+            run_select_beams(&["beam", "1", "toggle"], &model, selected_beams(&[1])).unwrap();
+        assert_eq!(toggled.lines, ["select clear"]);
+
+        // A bare id has no group, and an id the model does not hold names what was expected.
+        let error = run_select_beams(&["1"], &model, Selection::default()).unwrap_err();
+        assert!(error.to_string().contains("usage:"), "{error}");
+        let error = run_select_beams(&["beam", "9"], &model, Selection::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing beam"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn select_records_the_kind_it_named_last() {
+        let model = model_with_a_beam();
+
+        // The last group of a line is the last thing the user picked, so it is what the open
+        // sheet follows.
+        let beams = run_select_beams(&["beam", "1"], &model, Selection::default()).unwrap();
+        assert_eq!(selection_of(beams).focus(), Focus::Beam);
+        let nodes = run_select_beams(&["node", "1"], &model, selected_beams(&[1])).unwrap();
+        assert_eq!(selection_of(nodes).focus(), Focus::Node);
+
+        // Both kinds in one line: the group named last wins, whichever order they come in.
+        let nodes_then_beams =
+            run_select_beams(&["node", "1", "beam", "1"], &model, Selection::default()).unwrap();
+        assert_eq!(selection_of(nodes_then_beams).focus(), Focus::Beam);
+        let beams_then_nodes =
+            run_select_beams(&["beam", "1", "node", "2"], &model, Selection::default()).unwrap();
+        assert_eq!(selection_of(beams_then_nodes).focus(), Focus::Node);
+
+        // Reading the selection prints it and changes nothing; clearing it keeps the kind.
+        // Only a pick moves it, so a cleared selection cannot pull a sheet back open.
+        let mut reading = Selection::default();
+        reading.set_focus(Focus::Beam);
+        assert_eq!(
+            run_select_beams(&[], &model, reading.clone())
+                .unwrap()
+                .lines,
+            ["select clear"]
+        );
+        assert_eq!(
+            selection_of(run_select_beams(&["clear"], &model, reading).unwrap()).focus(),
+            Focus::Beam
+        );
+    }
+
+    #[test]
+    fn beams_prints_and_sets_the_display() {
+        // The bare form prints the six canonical lines, size first.
+        assert_eq!(
+            run("beams", &[]).unwrap().lines,
+            [
+                "beams size 2",
+                "beams color #545496",
+                "beams hover width 1",
+                "beams hover color #9090BB",
+                "beams selection width 2",
+                "beams selection color #FFFFFF",
+            ]
+        );
+        // Every form prints the line it stored, and returns one effect.
+        for (args, line) in [
+            (vec!["size", "12.5"], "beams size 12.5"),
+            (vec!["color", "#102030"], "beams color #102030"),
+            (vec!["hover", "width", "3"], "beams hover width 3"),
+            (
+                vec!["hover", "color", "#204060"],
+                "beams hover color #204060",
+            ),
+            (vec!["selection", "width", "4"], "beams selection width 4"),
+            (
+                vec!["selection", "color", "#405060"],
+                "beams selection color #405060",
+            ),
+        ] {
+            let outcome = run("beams", &args).unwrap();
+            assert_eq!(outcome.lines, [line], "{args:?}");
+            assert!(matches!(only_effect(outcome), Effect::Beams(_)), "{args:?}");
+        }
+        // One highlight line alone prints its pair.
+        assert_eq!(
+            run("beams", &["hover"]).unwrap().lines,
+            ["beams hover width 1", "beams hover color #9090BB"]
+        );
+        // Out-of-range values are clamped, and junk is refused.
+        assert_eq!(
+            run("beams", &["size", "999"]).unwrap().lines,
+            ["beams size 50"]
+        );
+        for args in [
+            vec!["size"],
+            vec!["size", "big"],
+            vec!["color", "green"],
+            vec!["hover", "diameter", "3"],
+            vec!["width", "3"],
+            vec!["hover", "width"],
+        ] {
+            assert!(run("beams", &args).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn beamtable_shows_hides_and_resizes() {
+        assert_eq!(
+            run("beamtable", &[]).unwrap().lines,
+            ["beamtable hide", "beamtable width 360"]
+        );
+        assert_eq!(
+            run("beamtable", &["show"]).unwrap().lines,
+            ["beamtable visible"]
+        );
+        assert_eq!(
+            run("beamtable", &["toggle"]).unwrap().lines,
+            ["beamtable visible"]
+        );
+        // A width shows the table and prints the width it stored.
+        let outcome = run("beamtable", &["width", "480"]).unwrap();
+        assert_eq!(outcome.lines, ["beamtable width 480 points"]);
+        let Effect::BeamTable(layout) = only_effect(outcome) else {
+            panic!("`width` did not resize the beam table");
+        };
+        assert!(layout.visible);
+        assert_eq!(layout.width, 480.0);
+        // A width below the usable minimum is clamped, and junk is refused.
+        let outcome = run("beamtable", &["width", "10"]).unwrap();
+        let Effect::BeamTable(layout) = only_effect(outcome) else {
+            panic!("`width` did not resize the beam table");
+        };
+        assert_eq!(layout.width, 200.0);
+        for args in [vec!["width"], vec!["width", "wide"], vec!["open"]] {
+            assert!(run("beamtable", &args).is_err(), "accepted {args:?}");
+        }
     }
 }

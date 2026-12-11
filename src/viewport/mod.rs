@@ -6,6 +6,8 @@
 //! shows.
 
 mod background;
+mod beam_tool;
+mod beams;
 mod grid;
 mod node_tool;
 mod nodes;
@@ -15,6 +17,8 @@ mod selection;
 use bevy::prelude::*;
 
 use background::BackgroundPlugin;
+use beam_tool::BeamToolPlugin;
+use beams::BeamMarkersPlugin;
 use grid::GridPlugin;
 use node_tool::NodeToolPlugin;
 use nodes::NodeMarkersPlugin;
@@ -22,7 +26,7 @@ use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera,
 use selection::NodeSelectPlugin;
 
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
-pub(crate) use selection::{NodeSelection, world_of};
+pub(crate) use selection::{Focus, Selection, world, world_of};
 
 /// Registers the viewport background, the ground grid, the scene derived from the
 /// model, the modelling tools, its lighting and the camera controls.
@@ -34,7 +38,9 @@ impl Plugin for ViewportPlugin {
             BackgroundPlugin,
             GridPlugin,
             NodeMarkersPlugin,
+            BeamMarkersPlugin,
             NodeToolPlugin,
+            BeamToolPlugin,
             NodeSelectPlugin,
         ))
         .init_resource::<ViewProjection>()

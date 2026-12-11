@@ -16,29 +16,34 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
                            keep_awake_while_the_pointer_is_down, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
-                           NodeTableLayout = the docked node table; NodeDisplay = how the node
-                           markers are drawn: size (cm, 0…10) and the one colour every node gets;
-                           UnitSettings = project display
-                           units and SnapSettings/NodeTool = snapping mode and armed tool (the last
-                           three session-only, not persisted)
+                           NodeTableLayout / BeamTableLayout = the two docked sheets (one band),
+                           NodeDisplay / BeamDisplay = how the markers and the members are drawn
+                           (size, colour, hover/selection emphasis),
+                           UnitSettings = project display units, SnapSettings and the two armed tools
+                           NodeTool / BeamTool (the last three session-only, not persisted)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
-                           dispatch_commands (the only writer), canonical-line helpers, COMMAND_REFERENCE
-src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour
+                           CommandPanels, dispatch_commands (the only writer), canonical-line
+                           helpers, COMMAND_REFERENCE
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes,
+                           beams, the two tables, the two tools, the two dialogs)
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
                            command printed + the ModelEdit that made it)
-src/model/mod.rs           Model resource (nodes by id + the next id), apply/invert of a ModelEdit,
-                           ModelError, ModelPlugin
-src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position,
-                           no colour: one `nodes color` paints them all)
-src/model/edit.rs          ModelEdit (Add/Remove/Update) and its exact inverse
-src/model/units.rs         length boundary: metres <-> project unit, parsing, zero-trimmed formatting
+src/model/mod.rs           Model resource (nodes and beams by id + the two next-id counters),
+                           apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin
+src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
+src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, and its orientation: a
+                           rotation about its own axis in radians, measured from the horizontal)
+src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-or-nothing Batch)
+                           and its exact inverse
+src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
+                           zero-trimmed formatting
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer,
                            escape_tool (Esc puts the armed editing tool down through its own command,
                            else queues `select clear`)
@@ -48,32 +53,40 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
-                           edge (`Select` / `Creating Node`, active_tool_text), the project's display
-                           units on its right edge (`Unit: m | rad | kN` - a click queues `units dialog`)
-                           and the icon-only controls after that one - StatusIcon::GridSnap queues
-                           `snap grid toggle`
+                           edge (`Select` / `Creating Node` / `Creating Beam`, active_tool_text), the
+                           selection count beside it (`3 nodes`, `2 beams`, `5 multiple items`), the
+                           project's display units on its right edge (`Unit: m | rad | kN`) and the
+                           icon-only controls after that one - StatusIcon::GridSnap queues
+                           `snap grid toggle`, StatusIcon::NodeSnap `snap node toggle` and opens the
+                           radius popup on a right click (SnapPopup: position, value in flight, rect)
 src/ui/console.rs          docked console: log, prompt, edge drag
-src/ui/node_labels.rs      the node overlay: a ring around the node under the pointer and around every
-                           selected node, and the id tag of each selected one (egui `Area` on the
-                           background layer, projected with `OrbitCamera::project`, clipped to the band
-                           the panels leave)
+src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
+                           highlight line, id and orientation tick for every selected beam, and the
+                           beam being drawn (egui painter on the background layer, projected with
+                           `OrbitCamera::project`, clipped to the band the panels leave)
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
                            (sticky header, stripes, hover band tracked by the panel) over the model's
                            nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
                            command per committed gesture, never per frame; no colour column (one colour
                            paints them all)
+src/ui/beam_table.rs       docked beam table (`beamtable`): the same sheet idiom over the model's beams -
+                           id, the two (read-only) ends, an editable orientation, delete, and a `+` row
+                           that joins two typed node ids; it shares the node table's band
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
-                           pane, widget-owned), NodeFrameIcon (the nodes/table icons of the `Nodes`
-                           frame) + its marker-size field and colour swatch, clear_of (the band the
-                           console, the table and the gizmo stay clear of)
+                           pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
+                           `Beams` frames) with their marker/member size and colour swatches, clear_of
+                           (the band the console, the two tables and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes by a typed offset - one
                            `model node move` per node on OK, queued from the positions of that moment
-src/ui/node_menu.rs        the node context menu: right-clicking the 3D view while something is selected
-                           (`Delete` = one `model node delete` per node, `Move…` = `model node move`);
-                           NodeMenu (where it is open), drawn with the contextual-menu look
+src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
+                           angle - one `model beam orientation` per beam the angle really turns
+src/ui/selection_menu.rs   the selection context menu: right-clicking the 3D view while something is
+                           selected - three shapes (nodes, beams, mixed) whose items only queue
+                           commands (`Delete`, `Move…`, `Orientation…`); SelectionMenu (where it is
+                           open), drawn with the contextual-menu look
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset); the navigation table row and the
@@ -82,7 +95,7 @@ src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/
                            draggable via modal_drag; OK queues the `units …` lines)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
 src/ui/gizmo.rs            orientation gizmo overlay + context-menu style; PanelBands::view_area (the
-                           band the 3D view keeps, shared with the node overlay)
+                           band the 3D view keeps, shared with the selection overlay)
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
 src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), plugin chain, camera
@@ -93,18 +106,27 @@ src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
 src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (one unlit sphere per
                            node in the one `NodeDisplay` colour, rebuilt on change)
+src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
+                           beam, between the positions of its two nodes, rebuilt on change)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
-                           preview, and the `model node add` line a click queues
+                           preview, and the `model node add` line a click queues (ground_point,
+                           snap_point and scale_of are shared with the beam tool)
+src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - two clicks (a node captured by `snap node`,
+                           at its exact position, or a ground point), the preview kept in `BeamTool`
+                           (`pending`/`cursor`/`snap`), and the `model beam add` line the second click
+                           queues
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
-                           screen-space picking, the latched hover, and the `select node`/`select clear`
-                           lines a click queues; NodeSelection (selected set + hovered id)
+                           screen-space node and beam picking, the latched hover, the
+                           `select node|beam`/`select clear` lines a click queues, the `snap_node`
+                           picker of the beam tool; Selection (the two selected sets, the two hovered
+                           ids, and the Focus the open sheet follows)
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
-Planned, no files yet: members, materials, sections, supports and loads (the rest of `model/`),
+Planned, no files yet: materials, sections, supports and loads (the rest of `model/`),
 `solver/` assembly + solve + post-processing, `plugin/` script/module host, and `io/` project
-(de)serialization and import/export - the nodes, and the model itself, are session-only until `io/`
-lands.
+(de)serialization and import/export - the nodes, the beams, and the model itself, are session-only
+until `io/` lands.
 
 `docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
 embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
@@ -209,6 +231,16 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     view has no answer and places nothing), snaps it to `GridSettings::scale` when `SnapSettings::grid`
     is on, shows the point with a translucent ghost, and queues the `model node add` line the user
     could have typed. It ignores a captured pointer (`UiPointerCapture`) and a dragged pointer.
+  - the **beam tool** (`src/viewport/beam_tool.rs`) has two layers of snapping, and they answer two
+    different questions: `SnapSettings::grid` rounds the *ground point* the pointer falls on (shared
+    with the node tool: `ground_point`/`snap_point`/`scale_of`), while `SnapSettings::node` makes
+    `selection::snap_node` capture an existing **node** whose marker lies within `snap.node_radius()`
+    points of the pointer - so a member ends exactly on a node instead of creating a twin, and the
+    ground point is not consulted at all. The tool keeps the captured position in `BeamTool::snap`, and
+    the overlay rings it **from the moment the tool is armed** - the first end is marked before it is
+    placed, so the magnet is visible and usable for the first click too; only the preview line waits
+    for the first point (`transients`, one owner per transient: `pending` from the click pass,
+    `cursor`/`snap` from the aiming pass). With the mode off it always uses the ground point.
   - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
     tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
     armed tool), never by writing the armed flag - so the log records the escape like any other action.
@@ -307,9 +339,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
   projection (not persisted). `SidebarLayout` owns the docked tool bar's side, tab, width and
   visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
-  described above (colours persisted, geometry project-level). `SnapSettings` (`grid`) owns the
-  snapping mode of the editing tools: project state like `UnitSettings`, switched by `snap grid
-  on|off|toggle`, read by the node tool and shown by the status bar's icon. `NodeTool` (`armed`)
+  described above (colours persisted, geometry project-level). `SnapSettings` (`grid`, `node`,
+  `radius`) owns the snapping modes of the editing tools: project state like `UnitSettings`, switched
+  by `snap grid|node on|off|toggle`, with the beam tool's capture radius in points (`snap node
+  radius <points>`, clamped `1 … 60` and rounded to a tenth, no `Eq`), read by the node tool (grid)
+  and the beam tool (node) and shown by the two icons of the status bar. `NodeTool` (`armed`)
   is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
   `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `NodeTableLayout`
   (`visible`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
@@ -416,9 +450,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   left click on it queues `units dialog` - so the section and `Settings ▸ Units…` are one action. The
   icon-only controls follow it (`Layout::right_to_left`) as buttons painted with primitives: a control
   whose mode is on is filled with the dialog colour (the open tab look), a hovered one takes it too, and
-  its translated name is the hover text. `draw_status_bar` returns the *line* a click queued - a
-  `StatusIcon`'s command (`snap grid toggle`) or `units dialog` - never a behaviour, and the bar
-  publishes `UiPointerCapture` like every other panel, so the camera ignores the pointer over it.
+  its translated name is the hover text. `draw_status_bar` returns the *lines* a gesture queued - a
+  `StatusIcon`'s command (`snap grid toggle`, `snap node toggle`), `units dialog`, or a
+  `snap node radius <points>` released by the popup - never a behaviour, and the bar publishes
+  `UiPointerCapture` like every other panel (the popup's own rect included), so the camera ignores the
+  pointer over it. `status_icon` reports an `IconAction` (`None`/`Command`/`Settings(at)`): a **right
+  click** on the node-snap icon opens `SnapPopup` - its own `Area` in the contextual style, one
+  `Radius:` field in points, `Esc` or a click outside closes it, and the value becomes a command only
+  when the gesture ends. egui reports an area's rect (and paints it) from the **second pass** on, so a
+  headless test checks it one pass after the click.
 - **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
   column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
   console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does
@@ -514,19 +554,48 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   no `Column` may remember a width it cannot shrink from (`clip(true)`); and nothing is a `Column::
   remainder` (a column sharing "what is left" cannot be sized against the infinitely wide content ui of
   that shield).
-- **Node selection is view state, and hovering is not a command** (`src/viewport/selection.rs`,
-  `.clinerules/40-command-first.md` -> *allowed direct writes*): `NodeSelection` holds the `selected`
-  set and the `hovered` id, and they have different owners. `selected` is application state - the
-  overlay draws it, the console records it - so only the command bus writes it, through `select
-  [node <id>... [add|remove|toggle] | clear]` and `Effect::Selection(BTreeSet<NodeId>)`; the
-  dispatcher also **prunes** it after every model change, undo and redo, so no id outlives its node.
-  `hovered` is a pointer transient written by `select_tool` every frame, like a widget's hover flag:
-  it is **latched** while `UiPointerCapture` holds the pointer, because reaching a panel means leaving
-  the viewport and the highlight the user just made is what the panel is about. A tool in hand owns the
-  viewport (the select tool is exactly the mode of "no tool armed"), and a held button is a drag, not a
-  hover. The tool owns no behaviour: a click queues the line the user could have typed (`select node
-  <id>`, `Shift`+click `select node <id> toggle`, empty view `select clear`), and a press/release pair
-  further apart than `CLICK_TOLERANCE` is the camera's.
+- **A beam keeps two ends, and the model enforces it** (`src/model/beam.rs`, `Model::apply`): a
+  `Beam` carries its id, the two `NodeId`s it spans and its **orientation** (a rotation about its
+  own axis in radians, measured from the horizontal, positive from start to end), and
+  `AddBeam`/`UpdateBeam` refuse a missing end, a self-loop and a taken id. A node that is the end
+  of a beam may not be removed alone (`NodeInUse`), so `model node delete` sends one
+  `ModelEdit::Batch` - the beams first, the node last - which is one log line and one undo entry;
+  a beam created from two points travels the same way (the nodes it needs, then the beam), and the
+  command resolves each end to the node already at that position. `Batch` is applied in order and
+  rolled back as a whole, and `inverted()` reverses it, so the history stays exact.
+- **Two modelling tools, one hand** (`NodeTool`, `BeamTool`): `model node tool` and `model beam
+  tool` each switch their own flag, the dispatcher clears the other one in the same write, and
+  arming the beam tool also opens the beam table (`Effect::BeamTable`). The select tool is the
+  mode of "no tool armed", so it stays inert while either flag is set (`select_tool`,
+  `escape_tool` has one `… off` line per tool).
+- **One left band, two sheets** (`NodeTableLayout`, `BeamTableLayout`): the node table and the beam
+  table dock to the same edge, so `Effect::NodeTable`/`Effect::BeamTable` hide the other one -
+  the dispatcher is the only place that rule lives, a settings load applies it too, and the console
+  and the gizmo clear **both** bands (`sidebar::clear_of`). The open sheet also **follows the last
+  kind picked**: `Selection::focus` (`Focus::Node|Beam`) is set by `select` from the kind of its
+  **last group**, and the `Effect::Selection` arm flips the two flags through the pure `sheet_for`
+  when that kind changed *and* one of the two sheets is already open - a click never pops a panel the
+  user closed, and neither `select clear` nor a read moves the focus.
+- **The context menu has three shapes** (`src/ui/selection_menu.rs`): `MenuKind::of(&Selection)`
+  picks nodes (`Delete`, `Move…`), beams (`Delete`, `Orientation…`) or mixed (`Delete`, `Move…`) -
+  a mixed selection is the multiple-selection menu, and its `Delete` queues the beams **before** the
+  nodes so a node's cascade never names a beam that is already gone.
+- **Selection is view state, and hovering is not a command** (`src/viewport/selection.rs`,
+  `.clinerules/40-command-first.md` -> *allowed direct writes*): `Selection` holds the two `selected`
+  sets (`nodes`, `beams`) and the two hovered ids, and they have different owners. The sets are
+  application state - the overlay draws them, the console records them - so only the command bus
+  writes them, through `select [node <id>…] [beam <id>…] [add|remove|toggle] | clear` and
+  `Effect::Selection(Selection)`; the dispatcher also **prunes** both after every model change, undo
+  and redo, so no id outlives its object. The hovers are pointer transients written by
+  `select_tool` every frame, like a widget's hover flag: they are **latched** while
+  `UiPointerCapture` holds the pointer, because reaching a panel means leaving the viewport and the
+  highlight the user just made is what the panel is about. A tool in hand owns the viewport (the
+  select tool is exactly the mode of "no tool armed"), and a held button is a drag, not a hover. The
+  tool owns no behaviour: a click queues the line the user could have typed (`select node <id>`,
+  `select beam <id>`, `Shift`+click the `toggle` form, empty view `select clear`), a **node wins over
+  the beam it belongs to**, and a press/release pair further apart than `CLICK_TOLERANCE` is the
+  camera's. Beams are picked in screen space too: the distance from the pointer to the projected
+  segment, within the on-screen width of the member.
 - **Picking a node is screen-space** (`select_tool`, no `bevy_picking` and no ray against a sphere): every
   node is projected with `OrbitCamera::project` / `project_radius`, and the node nearest the pointer wins
   among those whose marker covers it - or `PICK_RADIUS` (8 pt) for a marker smaller than that, so a
@@ -536,7 +605,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   same reason the grid does: the render of this frame uses that pose, so a ring lands on its marker
   instead of trailing it by a frame. It also gives the picker and the overlay one implementation, and
   both are pure and pinned by tests (behind the camera, minimised viewport, perspective vs parallel).
-- **The selection overlay is an egui layer, not geometry** (`src/ui/node_labels.rs`): a ring around each
+- **The selection overlay is an egui layer, not geometry** (`src/ui/selection_overlay.rs`): a ring around each
   selected node (2 pt) and around the hovered one (1.2 pt), plus the **id** of each selected node above it -
   `bevy_text`/`bevy_ui` are not enabled, so 3D text is impossible and an overlay is the only cheap way to
   print the number. Every circle reads its own **extra diameter and colour** from `NodeDisplay`
@@ -548,7 +617,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   gizmo anchors in), so no ring or id can be painted over the console, the tool bar or the table; a
   node behind the camera or its centre outside that band is skipped. It is drawn after the panels and
   before the dialogs, carries no response, queues no command and asks for no redraw - the hover does
-  (`select_tool` requests one when the hovered id changes).
+  (`select_tool` requests one when the hovered id changes). The same pass paints the beam preview
+  (`BeamTool::pending` → `cursor`) and the ring around the node the beam tool is **snapped to**
+  (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the tool, not of
+  `Selection`, because the pointer owns it and it is not a pick.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

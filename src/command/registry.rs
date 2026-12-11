@@ -7,13 +7,13 @@ use bevy::prelude::*;
 use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
-    ConsoleLayout, FontSettings, GizmoSettings, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SnapSettings,
-    UnitSettings,
+    BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, FontSettings, GizmoSettings,
+    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
+    SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::Model;
-use crate::viewport::{NodeSelection, ViewProjection};
+use crate::viewport::{Selection, ViewProjection};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
@@ -116,6 +116,12 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) snap: SnapSettings,
     /// Which modelling tool is armed in the 3D view.
     pub(crate) tool: NodeTool,
+    /// The beam tool: whether it is armed, and the point a beam is being drawn from.
+    pub(crate) beam_tool: BeamTool,
+    /// How the beams are drawn and highlighted.
+    pub(crate) beams: BeamDisplay,
+    /// Whether the beam table is shown and how wide it is.
+    pub(crate) beam_table: BeamTableLayout,
     /// Display units of the project (length, angle, force).
     pub(crate) units: UnitSettings,
     /// Projection of the 3D view currently applied.
@@ -127,7 +133,7 @@ pub(crate) struct CommandContext<'a> {
     ///
     /// Taken by value, unlike the model: a selection is a handful of ids, and the
     /// `toggle` form has to compute its answer from it.
-    pub(crate) selection: NodeSelection,
+    pub(crate) selection: Selection,
     /// Where the user settings files live.
     pub(crate) settings: SettingsPaths<'a>,
     /// Every registered command, so `help` can list them.

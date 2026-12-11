@@ -244,7 +244,7 @@ fn ground_under_pointer(
 /// A camera above the plane sends its rays down onto it. A view edge-on to the plane,
 /// where the ray is parallel to it, has no answer at all, which is why the tool
 /// refuses it instead of inventing a point.
-fn ground_point(ray: Ray3d) -> Option<Vec3> {
+pub(super) fn ground_point(ray: Ray3d) -> Option<Vec3> {
     // `Dir3` derefs to `Vec3`.
     let direction = *ray.direction;
     if direction.z.abs() < GRAZING {
@@ -255,7 +255,7 @@ fn ground_point(ray: Ray3d) -> Option<Vec3> {
 }
 
 /// The grid cell the snapped point lands on, when snapping is on.
-fn scale_of(grid: &GridSettings, snap: &SnapSettings) -> Option<f32> {
+pub(super) fn scale_of(grid: &GridSettings, snap: &SnapSettings) -> Option<f32> {
     snap.grid.then_some(grid.scale).filter(|scale| *scale > 0.0)
 }
 
@@ -264,7 +264,7 @@ fn scale_of(grid: &GridSettings, snap: &SnapSettings) -> Option<f32> {
 ///
 /// Snapping only moves `x` and `y`: a node this tool places always lies on the plane,
 /// so its height is not something to round.
-fn snap_point(point: Vec3, scale: Option<f32>) -> Vec3 {
+pub(super) fn snap_point(point: Vec3, scale: Option<f32>) -> Vec3 {
     let Some(scale) = scale else {
         return Vec3::new(point.x, point.y, 0.0);
     };
@@ -349,7 +349,13 @@ mod tests {
         let grid = GridSettings::default();
         assert_eq!(scale_of(&grid, &SnapSettings::default()), None);
         assert_eq!(
-            scale_of(&grid, &SnapSettings { grid: true }),
+            scale_of(
+                &grid,
+                &SnapSettings {
+                    grid: true,
+                    ..SnapSettings::default()
+                }
+            ),
             Some(grid.scale)
         );
         // A grid with no cell size is a grid nothing can snap to.
@@ -357,7 +363,16 @@ mod tests {
             scale: 0.0,
             ..GridSettings::default()
         };
-        assert_eq!(scale_of(&flat, &SnapSettings { grid: true }), None);
+        assert_eq!(
+            scale_of(
+                &flat,
+                &SnapSettings {
+                    grid: true,
+                    ..SnapSettings::default()
+                }
+            ),
+            None
+        );
     }
 
     #[test]

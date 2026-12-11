@@ -1,4 +1,4 @@
-//! Lengths where the model meets the user.
+//! Lengths and angles where the model meets the user.
 //!
 //! The model stores SI metres (`f64`); the project's [`LengthUnit`] only decides how
 //! a length is typed on the command line, printed in the console and shown in the
@@ -6,9 +6,12 @@
 //! node from the 3D view and the one typed into the prompt cannot disagree about
 //! what `100` means in a project measured in millimetres.
 //!
+//! Angles work the same way: the model keeps **radians** (a beam's orientation), and
+//! [`AngleUnit`] only decides how the value is typed and printed.
+//!
 //! Nothing here is state: a unit is passed in, a number comes out.
 
-use crate::app::settings::LengthUnit;
+use crate::app::settings::{AngleUnit, LengthUnit};
 
 /// How many metres one `unit` is.
 ///
@@ -44,6 +47,41 @@ pub(crate) fn parse_length(unit: LengthUnit, text: &str) -> Option<f64> {
 /// Formats the length `metres` for a user of `unit`.
 pub(crate) fn format_length(unit: LengthUnit, metres: f64) -> String {
     format_number(from_metres(unit, metres))
+}
+
+/// How many radians one `unit` is.
+///
+/// A degree is the only conversion, and it is not a power of ten: a value converted to
+/// radians and back keeps its printed form to the precision [`format_number`] shows.
+const fn radians_per(unit: AngleUnit) -> f64 {
+    match unit {
+        AngleUnit::Radian => 1.0,
+        AngleUnit::Degree => std::f64::consts::PI / 180.0,
+    }
+}
+
+/// The angle `value`, given in `unit`, in radians.
+pub(crate) fn to_radians(unit: AngleUnit, value: f64) -> f64 {
+    value * radians_per(unit)
+}
+
+/// The angle `radians`, expressed in `unit`.
+pub(crate) fn from_radians(unit: AngleUnit, radians: f64) -> f64 {
+    radians / radians_per(unit)
+}
+
+/// Parses an angle typed in `unit` and returns it in radians.
+///
+/// Returns `None` for anything that is not a finite number, so the command that asked
+/// can report `invalid value` instead of storing a `NaN` orientation.
+pub(crate) fn parse_angle(unit: AngleUnit, text: &str) -> Option<f64> {
+    let value: f64 = text.trim().parse().ok()?;
+    value.is_finite().then(|| to_radians(unit, value))
+}
+
+/// Formats the angle `radians` for a user of `unit`.
+pub(crate) fn format_angle(unit: AngleUnit, radians: f64) -> String {
+    format_number(from_radians(unit, radians))
 }
 
 /// Formats `value` the way coordinates read: at most six decimals, no trailing
@@ -130,5 +168,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_angle_is_stored_in_radians_and_read_in_the_project_unit() {
+        // A quarter turn is `pi / 2` radians or `90` degrees, whichever the project shows.
+        assert!((to_radians(AngleUnit::Degree, 90.0) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((from_radians(AngleUnit::Degree, std::f64::consts::FRAC_PI_2) - 90.0).abs() < 1e-9);
+        assert_eq!(to_radians(AngleUnit::Radian, 0.5), 0.5);
+        assert_eq!(from_radians(AngleUnit::Radian, 0.5), 0.5);
+    }
+
+    #[test]
+    fn an_angle_is_typed_in_the_project_unit() {
+        assert_eq!(parse_angle(AngleUnit::Radian, "0.25"), Some(0.25));
+        assert_eq!(
+            parse_angle(AngleUnit::Degree, " 90 "),
+            Some(std::f64::consts::FRAC_PI_2)
+        );
+        for text in ["", "deg", "NaN", "inf"] {
+            assert_eq!(parse_angle(AngleUnit::Degree, text), None, "{text:?}");
+        }
+        assert_eq!(format_angle(AngleUnit::Radian, 0.5), "0.5");
+        assert_eq!(
+            format_angle(AngleUnit::Degree, std::f64::consts::FRAC_PI_2),
+            "90"
+        );
     }
 }

@@ -14,11 +14,13 @@ use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::NodeTool;
+use crate::app::settings::{BeamTool, NodeTool};
 use crate::command::CommandRequest;
-use crate::viewport::NodeSelection;
+use crate::viewport::Selection;
 
 mod app_bar;
+pub(crate) mod beam_orientation_dialog;
+pub(crate) mod beam_table;
 pub(crate) mod chrome;
 pub(crate) mod console;
 mod fonts;
@@ -26,9 +28,9 @@ pub(crate) mod gizmo;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod move_nodes_dialog;
-pub(crate) mod node_labels;
-pub(crate) mod node_menu;
 pub(crate) mod node_table;
+pub(crate) mod selection_menu;
+pub(crate) mod selection_overlay;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
@@ -36,17 +38,19 @@ pub(crate) mod ui_settings;
 pub(crate) mod units_dialog;
 
 use app_bar::app_bar;
+use beam_orientation_dialog::{BeamOrientationDialog, beam_orientation_dialog};
+use beam_table::{BeamTablePanel, beam_table_panel};
 use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
-use node_labels::node_labels;
-use node_menu::{NodeMenu, node_menu};
 use node_table::{NodeTablePanel, node_table_panel};
+use selection_menu::{SelectionMenu, selection_menu};
+use selection_overlay::selection_overlay;
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
-use status_bar::status_bar;
+use status_bar::{SnapPopup, status_bar};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
 
@@ -61,10 +65,13 @@ impl Plugin for UiPlugin {
             .init_resource::<SettingsFileDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<MoveNodesDialog>()
-            .init_resource::<NodeMenu>()
+            .init_resource::<BeamOrientationDialog>()
+            .init_resource::<SelectionMenu>()
+            .init_resource::<SnapPopup>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
+            .init_resource::<BeamTablePanel>()
             .init_resource::<ViewportGizmo>()
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
@@ -89,25 +96,29 @@ impl Plugin for UiPlugin {
                         status_bar,
                         sidebar_panel,
                         node_table_panel,
+                        // The beam table shares that band, so it is drawn after the node
+                        // table and lays itself out in the room the bar leaves.
+                        beam_table_panel,
                         console_panel,
-                        // The rings and the ids of the selected nodes: an overlay on the
-                        // 3D view, drawn after the panels so it knows the band they left
-                        // and before the dialogs, which must cover it.
-                        node_labels,
+                        // The rings, the ids and the highlight lines of the selection: an
+                        // overlay on the 3D view, drawn after the panels so it knows the
+                        // band they left and before the dialogs, which must cover it.
+                        selection_overlay,
                     )
                         .chain(),
                     (
                         ui_settings_dialog,
                         units_dialog,
                         move_nodes_dialog,
+                        beam_orientation_dialog,
                         help_dialog,
                         settings_file_dialog,
                         capture_modal_pointer,
                         orientation_gizmo,
-                        // The node context menu is drawn last: it must see the pointer the
-                        // panels and the gizmo already claimed, so a right-click on any of
-                        // them never opens it.
-                        node_menu,
+                        // The selection context menu is drawn last: it must see the pointer
+                        // the panels and the gizmo already claimed, so a right-click on any
+                        // of them never opens it.
+                        selection_menu,
                     )
                         .chain(),
                 )
@@ -126,6 +137,9 @@ fn reset_pointer_capture(mut capture: ResMut<UiPointerCapture>) {
 /// Each editing tool has one of these, so putting a tool down is always an action the
 /// user can type as well (`.clinerules/20-bevy.md`, *Editing tools*).
 const NODE_TOOL_ESCAPE: &str = "model node tool off";
+
+/// The command that puts the beam tool down.
+const BEAM_TOOL_ESCAPE: &str = "model beam tool off";
 
 /// The command that empties the selection, which `Esc` queues while no tool is armed.
 const SELECTION_CLEAR: &str = "select clear";
@@ -147,9 +161,11 @@ fn escape_tool(
     picker: Res<SettingsFileDialog>,
     help: Res<HelpDialog>,
     move_nodes: Res<MoveNodesDialog>,
-    menu: Res<NodeMenu>,
+    orientation: Res<BeamOrientationDialog>,
+    menu: Res<SelectionMenu>,
     tool: Res<NodeTool>,
-    selection: Res<NodeSelection>,
+    beam_tool: Res<BeamTool>,
+    selection: Res<Selection>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
@@ -159,14 +175,15 @@ fn escape_tool(
         || units.is_open()
         || picker.is_open()
         || help.is_open()
-        || move_nodes.is_open();
-    // An open node menu answers `Esc` itself (it puts the menu away), so the selection is
-    // left alone - the same reason a dialog owns the key.
+        || move_nodes.is_open()
+        || orientation.is_open();
+    // An open context menu answers `Esc` itself (it puts the menu away), so the selection
+    // is left alone - the same reason a dialog owns the key.
     if ui_owns_keyboard(&egui_wants, dialog_open || menu.is_open()) {
         return;
     }
 
-    for line in escape_commands(*tool, &selection) {
+    for line in escape_commands(*tool, *beam_tool, &selection) {
         requests.write(CommandRequest::new(line));
     }
 }
@@ -185,11 +202,14 @@ fn ui_owns_keyboard(egui_wants: &EguiWantsInput, dialog_open: bool) -> bool {
 /// tool, then the selection.
 fn escape_commands(
     tool: NodeTool,
-    selection: &NodeSelection,
+    beam_tool: BeamTool,
+    selection: &Selection,
 ) -> impl Iterator<Item = &'static str> {
-    let armed = tool.armed.then_some(NODE_TOOL_ESCAPE);
-    let clear = (!tool.armed && !selection.is_empty()).then_some(SELECTION_CLEAR);
-    armed.into_iter().chain(clear)
+    let node = tool.armed.then_some(NODE_TOOL_ESCAPE);
+    let beam = beam_tool.armed.then_some(BEAM_TOOL_ESCAPE);
+    let nothing_in_hand = !tool.armed && !beam_tool.armed;
+    let clear = (nothing_in_hand && !selection.is_empty()).then_some(SELECTION_CLEAR);
+    node.into_iter().chain(beam).chain(clear)
 }
 
 /// A modal owns the whole viewport: the camera must not orbit, pan or zoom behind
@@ -205,6 +225,7 @@ fn capture_modal_pointer(
     picker: Res<SettingsFileDialog>,
     help: Res<HelpDialog>,
     move_nodes: Res<MoveNodesDialog>,
+    orientation: Res<BeamOrientationDialog>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
     capture.capture(
@@ -212,7 +233,8 @@ fn capture_modal_pointer(
             || units.is_open()
             || picker.is_open()
             || help.is_open()
-            || move_nodes.is_open(),
+            || move_nodes.is_open()
+            || orientation.is_open(),
     );
 }
 
@@ -230,6 +252,7 @@ mod tests {
             .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
+            .init_resource::<BeamOrientationDialog>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -244,7 +267,7 @@ mod tests {
     }
 
     /// An app with the escape shortcut and the resources it reads.
-    fn escape_app(tool: NodeTool) -> App {
+    fn escape_app(tool: NodeTool, beam_tool: BeamTool) -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<EguiWantsInput>()
@@ -253,9 +276,11 @@ mod tests {
             .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
-            .init_resource::<NodeMenu>()
-            .init_resource::<NodeSelection>()
+            .init_resource::<BeamOrientationDialog>()
+            .init_resource::<SelectionMenu>()
+            .init_resource::<Selection>()
             .insert_resource(tool)
+            .insert_resource(beam_tool)
             .add_message::<CommandRequest>()
             .add_systems(Update, escape_tool);
         app.update();
@@ -281,7 +306,7 @@ mod tests {
 
     #[test]
     fn escape_puts_the_armed_tool_down_through_its_own_command() {
-        let mut app = escape_app(NodeTool { armed: true });
+        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
         // Nothing is queued until the key is pressed.
         assert!(queued(&mut app).is_empty());
 
@@ -292,15 +317,29 @@ mod tests {
     }
 
     #[test]
+    fn escape_puts_the_beam_tool_down_through_its_own_command() {
+        let mut app = escape_app(
+            NodeTool::default(),
+            BeamTool {
+                armed: true,
+                ..BeamTool::default()
+            },
+        );
+        press_escape(&mut app);
+        assert_eq!(queued(&mut app), [BEAM_TOOL_ESCAPE]);
+        assert_eq!(BEAM_TOOL_ESCAPE, "model beam tool off");
+    }
+
+    #[test]
     fn escape_does_nothing_while_no_tool_is_armed() {
-        let mut app = escape_app(NodeTool::default());
+        let mut app = escape_app(NodeTool::default(), BeamTool::default());
         press_escape(&mut app);
         assert!(queued(&mut app).is_empty());
     }
 
     #[test]
     fn escape_is_inert_while_a_dialog_owns_the_keyboard() {
-        let mut app = escape_app(NodeTool { armed: true });
+        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
         app.world_mut().resource_mut::<HelpDialog>().open();
 
         // `Esc` closes the dialog; it must not put the tool down on the way out.
@@ -318,12 +357,33 @@ mod tests {
     #[test]
     fn every_armed_tool_has_one_escape_line() {
         assert_eq!(
-            escape_commands(NodeTool { armed: true }, &NodeSelection::default())
-                .collect::<Vec<_>>(),
+            escape_commands(
+                NodeTool { armed: true },
+                BeamTool::default(),
+                &Selection::default()
+            )
+            .collect::<Vec<_>>(),
             [NODE_TOOL_ESCAPE]
         );
         assert_eq!(
-            escape_commands(NodeTool { armed: false }, &NodeSelection::default()).count(),
+            escape_commands(
+                NodeTool::default(),
+                BeamTool {
+                    armed: true,
+                    ..BeamTool::default()
+                },
+                &Selection::default()
+            )
+            .collect::<Vec<_>>(),
+            [BEAM_TOOL_ESCAPE]
+        );
+        assert_eq!(
+            escape_commands(
+                NodeTool::default(),
+                BeamTool::default(),
+                &Selection::default()
+            )
+            .count(),
             0,
             "a tool that is not armed and a selection that is empty have nothing to escape"
         );
@@ -331,10 +391,13 @@ mod tests {
 
     #[test]
     fn escape_clears_the_selection_while_no_tool_is_armed() {
-        let mut app = escape_app(NodeTool::default());
-        let mut selection = NodeSelection::default();
-        selection.replace([crate::model::NodeId::new(1)].into_iter().collect());
-        *app.world_mut().resource_mut::<NodeSelection>() = selection;
+        let mut app = escape_app(NodeTool::default(), BeamTool::default());
+        let mut selection = Selection::default();
+        selection.replace(
+            [crate::model::NodeId::new(1)].into_iter().collect(),
+            Default::default(),
+        );
+        *app.world_mut().resource_mut::<Selection>() = selection;
 
         // The shortcut is the command, so the console records the clear like any action.
         press_escape(&mut app);
@@ -344,10 +407,13 @@ mod tests {
 
     #[test]
     fn a_tool_in_hand_escapes_before_the_selection_does() {
-        let mut app = escape_app(NodeTool { armed: true });
-        let mut selection = NodeSelection::default();
-        selection.replace([crate::model::NodeId::new(1)].into_iter().collect());
-        *app.world_mut().resource_mut::<NodeSelection>() = selection;
+        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
+        let mut selection = Selection::default();
+        selection.replace(
+            [crate::model::NodeId::new(1)].into_iter().collect(),
+            Default::default(),
+        );
+        *app.world_mut().resource_mut::<Selection>() = selection;
 
         // One press puts the tool down; the selection is left for the next one.
         press_escape(&mut app);

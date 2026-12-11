@@ -44,12 +44,16 @@ Everything listed here can be typed into the command-line console panel
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
-| Snapping | grid snapping `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
+| Snapping | grid and node snapping `off`, node capture radius `12` points; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
 | Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Select` until a tool is armed, `Creating Node` while it is (see [`model`](#model)) |
+| Beam tool | disarmed; **project** state like the node tool, and the two are mutually exclusive - arming one puts the other down (see [`model`](#model)) |
 | Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
+| Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends and an orientation about its own axis, measured from the horizontal - one colour (`beams color`) paints every member; **project** state - session-only until `io/` saves them (see [`model`](#model)) |
 | Node table | hidden, `320` points wide; **view** state, stored in `current.toml` (see [`nodetable`](#nodetable)) |
+| Beam table | hidden, `360` points wide; **view** state, stored in `current.toml`, and it shares the node table's band - showing one puts the other down (see [`beamtable`](#beamtable)) |
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
 | Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; the hover circle `6` points wider than the marker in `#F6C16C`, the selection circle `10` points wider in `#FFFFFF` (both `0 … 40`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
+| Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -65,8 +69,9 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | status bar, right edge | the display units of the project, e.g. `Unit: m \| rad \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
-| status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode: `snap grid toggle` |
-| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`) or `Select` while none is armed, followed by the number of selected objects (`3 selected`) while the selection is not empty |
+| status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode (`snap grid toggle`), the second the node snapping mode (`snap node toggle`); each is lit while its mode is on |
+| status bar, right click on the node-snap icon | opens its radius popup; the field queues `snap node radius <points>` once the drag or the typed edit ends |
+| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`, `Creating Beam`) or `Select` while none is armed, followed by the selection (`3 nodes`, `2 beams`, or `5 multiple items` while both kinds are picked) |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
@@ -75,23 +80,38 @@ Everything listed here can be typed into the command-line console panel
 | tool sidedock `Nodes` frame, `Style` group, colour swatch | `nodes color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** node at once, and it shares the size field's row (a bar too narrow to hold both stacks them) |
 | tool sidedock `Nodes` frame, `Style` group, `Hover` row | `nodes hover diameter <points>` from the `Over diameter:` field and `nodes hover color <#rrggbb>` from the swatch, each sent once its gesture ends |
 | tool sidedock `Nodes` frame, `Style` group, `Selected` row | `nodes selection diameter <points>` from the `Over diameter:` field and `nodes selection color <#rrggbb>` from the swatch, each sent once its gesture ends |
+| tool sidedock `Beams` frame, beam tool icon | `model beam tool toggle` (lit while the tool is armed; arming it opens the beam table and puts the node tool down) |
+| tool sidedock `Beams` frame, table icon | `beamtable toggle` (lit while the table is open) |
+| tool sidedock `Beams` frame, `Style` group, size field | `beams size <cm>`, sent once when the drag or the typed edit ends |
+| tool sidedock `Beams` frame, `Style` group, colour swatch | `beams color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** beam at once, and it shares the size field's row |
+| tool sidedock `Beams` frame, `Style` group, `Hover` row | `beams hover width <points>` from the `Over width:` field and `beams hover color <#rrggbb>` from the swatch |
+| tool sidedock `Beams` frame, `Style` group, `Selected` row | `beams selection width <points>` from the `Over width:` field and `beams selection color <#rrggbb>` from the swatch |
 | node table, id cell | `select node <id>`, or `select node <id> toggle` with `Shift` held - the same lines the 3D view queues, so the row and the node marker are chosen together |
 | node table, coordinate fields | `model node move <id> <x> <y> <z>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-node selection**, one line per selected node, each keeping its own other two coordinates |
 | node table, picking cells | a click picks a coordinate cell, `Ctrl`/`Shift` adds or drops one, and a click on a picked cell keeps the set; a picked cell lights the rounded plate of its field (`colors set highlighted`, with a derived ring and lettering) instead of painting over the cell; a value entered in a picked cell sends one `model node move <id> <x> <y> <z>` per picked node it moved (a fill) - a click anywhere in a cell starts its edit, and only a value that really changed is a command |
 | node table, column separators | dragged to resize a coordinate column (gesture, remembered for the session); a sheet wider than the panel pans in the well |
-| node table, `×` | `model node delete <id>` |
+| node table, `×` | `model node delete <id>` - which also deletes the beams attached to that node |
 | node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
+| beam table, id cell | `select beam <id>`, or `select beam <id> toggle` with `Shift` held - the same lines the 3D view queues |
+| beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture |
+| beam table, `×` | `model beam delete <id>` (its nodes stay) |
+| beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row |
+| beam table edge drag | the same gesture as the node table's: it writes `BeamTableLayout.width` directly, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
 | node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
 | 3D view, node tool armed, left click | `model node add <x> <y> 0` for the point under the pointer (on the grid while `snap grid` is on) |
-| 3D view, no tool armed, pointer over a node | highlights that node (a pointer transient of the viewport - no command, nothing in the log) |
+| 3D view, beam tool armed, left click | the first click remembers its point, the second one queues `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` for the pair - a point that lands on a node is taken at that node's exact position, and an end with no node gets one |
+| 3D view, no tool armed, pointer over a node or a beam | highlights it (a pointer transient of the viewport - no command, nothing in the log) |
 | 3D view, no tool armed, left click on a node | `select node <id>` - the previous selection is dropped |
-| 3D view, `Shift` + left click on a node | `select node <id> toggle` - adds it, or drops it when it is already selected |
+| 3D view, no tool armed, left click on a beam | `select beam <id>` - the previous selection is dropped; a node under the pointer wins over the beam it belongs to |
+| 3D view, `Shift` + left click on a node or a beam | `select node <id> toggle` / `select beam <id> toggle` - adds it, or drops it when it is already selected |
 | 3D view, no tool armed, left click on the empty view | `select clear` (nothing is logged while nothing is selected) |
-| 3D view, right click while something is selected | opens the node context menu at the pointer |
-| node context menu, `Delete` | one `model node delete <id>` per selected node, in id order |
-| node context menu, `Move…` | `model node move` - opens the **Move nodes** dialog |
+| 3D view, right click while something is selected | opens the context menu at the pointer |
+| context menu, `Delete` | one `model beam delete <id>` per selected beam, then one `model node delete <id>` per selected node, in id order |
+| context menu, `Move…` | `model node move` - opens the **Move nodes** dialog (nodes only, and the multiple selection) |
+| context menu, `Orientation…` | `model beam orientation` - opens the **Beam orientation** dialog (beams only) |
 | Move nodes dialog, `OK` | one `model node move <id> <x> <y> <z>` per selected node that the offset moves, in the project unit |
-| `Esc`, while an editing tool is armed | `model node tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard |
+| Beam orientation dialog, `OK` | one `model beam orientation <id> <angle>` per selected beam the angle turns, in the project angle unit |
+| `Esc`, while an editing tool is armed | `model node tool off` / `model beam tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard |
 | `Esc`, while no tool is armed and something is selected | `select clear` |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
@@ -153,9 +173,9 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 - Also **not** stored: the project's display units (length, angle, force). They describe the model, so
   they belong to the project rather than to the user - they are session state until `io/` saves them
   with the project file (see [`units`](#units)).
-- Also **not** stored: the **nodes** of the model, the snapping mode and the armed tool. They are the
-  project itself, so they are session state until `io/` saves them with the project document (see
-  [`model`](#model) and [`snap`](#snap)).
+- Also **not** stored: the **nodes** of the model, the two snapping modes with their capture radius and the
+  armed tool. They are the project itself, so they are session state until `io/` saves them with the
+  project document (see [`model`](#model) and [`snap`](#snap)).
 - `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
@@ -377,6 +397,40 @@ nodetable [show|hide|toggle | width <points>]
 
 Effect: `NodeTable(NodeTableLayout)`.
 
+### `beamtable`
+
+```
+beamtable [show|hide|toggle | width <points>]
+```
+
+| Sub-command | Arguments | Behaviour |
+|---|---|---|
+| `beamtable` | - | Prints the two canonical commands that reproduce the panel: `beamtable show`/`hide` and `beamtable width …`. |
+| `beamtable show` \| `hide` \| `toggle` | - | Shows, hides or flips the beam table - the docked spreadsheet of the model's beams. |
+| `beamtable width <points>` | positive number of egui points, clamped to `200 … 720` | Width of the panel **and shows it**. |
+
+- The table is docked to the **left edge** of the window, on the same band as the
+  [node table](#nodetable): **showing one puts the other down**, because a window has one
+  left band and two sheets would squeeze the 3D view between them.
+- One row per beam: its id (the model's own number, **read-only**), the ids of the nodes at its
+  two ends (**read-only references**: a beam always has one node at each end), its orientation
+  in the project angle unit (editable) and a `×` button that deletes it. An angle reaches the
+  model when the gesture ends - one `model beam orientation` per drag - so a drag is one log
+  line and one entry on the undo history.
+- The sheet's **last row** (`+`) creates a beam: the start id and the end id typed beside its
+  `Add` button, which sends `model beam add <start> <end>`.
+- Every beam the **3D view** has selected is the **chosen line** of the sheet, and a click on a
+  row's **id** queues `select beam <id>` (`Shift`+click `select beam <id> toggle`) - the same
+  lines the viewport queues, so the two views are one selection.
+- The table is **view state**, stored in the `[beam-table]` table of the active user settings
+  file. The beams it lists are **project** state (see [`model`](#model)).
+- The GUI controls are the table icon of the tool sidedock's `Beams` frame (it queues
+  `beamtable toggle`), arming the beam tool (which opens it) and dragging the panel's edge,
+  which writes the same width and queues `beamtable hide` when it reaches the window edge -
+  exactly like the node table.
+
+Effect: `BeamTable(BeamTableLayout)`.
+
 ### `nodes`
 
 ```
@@ -422,41 +476,77 @@ nodes [size <centimetres> | color <#rrggbb> | hover [diameter <points> | color <
 
 Effect: `Nodes(NodeDisplay)`.
 
-### `select`
+### `beams`
 
 ```
-select [node <id>... [add|remove|toggle] | clear]
+beams [size <centimetres> | color <#rrggbb>
+      | hover [width <points> | color <#rrggbb>]
+      | selection [width <points> | color <#rrggbb>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `select` | Prints the line that restores the selection: `select node 1 3`, or `select clear`. |
-| `select node <id>...` | Selects exactly those nodes, dropping whatever was selected before. |
-| `select node <id>... add` | Adds them to the selection. |
-| `select node <id>... remove` | Drops them from the selection. |
-| `select node <id>... toggle` | Adds each node that is not selected and drops each one that is - what a `Shift`+click queues, so the click and the line mean the same thing. |
-| `select clear` | Empties the selection. |
+| `beams` | Prints the six canonical commands that reproduce how the members and their two highlight lines are drawn: `beams size …`, `beams color …`, then the hover pair and the selection pair. |
+| `beams size <cm>` | Diameter of the cylinder a beam is drawn as, in centimetres; clamped to `0 … 50` and rounded to a tenth. `0` collapses the members, which is how they are hidden. |
+| `beams color <#rrggbb>` | Colour **every** beam is painted with. `#` is optional on input and the line prints it uppercase. |
+| `beams hover` | Prints the two canonical commands of the line drawn over the beam under the pointer: `beams hover width …` then `beams hover color …`. |
+| `beams hover width <points>` | How much **wider than the beam** that line is drawn, in points; clamped to `0 … 20` and rounded to a tenth. |
+| `beams hover color <#rrggbb>` | Colour of that line. |
+| `beams selection` | Prints the two canonical commands of the line drawn over a selected beam - and of the id beside it. |
+| `beams selection width <points>` | Extra width of the selection line, in points, `0 … 20`. |
+| `beams selection color <#rrggbb>` | Colour of the selection line **and** of the id of a selected beam. |
+
+- A beam is drawn as an unlit cylinder between the positions of the two nodes it names, and
+  `size` is how thick that member is while `color` is the one colour of every beam: both apply
+  to the whole model at once, because a beam carries its ends and its orientation and nothing
+  else. The glyph is a unit cylinder scaled per member, so a change costs a rebuild of the
+  scene, not a new mesh.
+- The two highlight lines are the selection overlay (see [`select`](#select)): a line over the
+  member under the pointer and over every selected one, plus the id of each selected beam - and,
+  for a selected beam, a short tick along its orientation. Their **width is how much wider than
+  the member** they are drawn, in screen points, so a line keeps its distance from the beam at
+  any zoom; the id has no background and is lettered in the selection colour.
+- Every value is a **display** preference: the model carries none of them, so nothing here is a
+  `Scope::Model` change and nothing here can be undone. They are stored in the `[beams]` table of
+  the active user settings file as `size`, `color`, `hover_width`, `hover_color`,
+  `selection_width` and `selection_color`; the `Beams` frame of the tool sidedock holds the same
+  values in one titled `Style` group of three rows - the member (`Size:`, `Color:`), the hover
+  line and the selection line (each `Over width:`, `Color:`) - and every row stacks its second
+  control under the first when the bar is too narrow to hold both.
+- Hovering or selecting a beam changes what the viewport **highlights**, never what the `Style`
+  group edits: the values are global.
+
+Effect: `Beams(BeamDisplay)`.
+
+### `select`
+
+```
+select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear
+```
+
+| Form | Behaviour |
+|---|---|
+| `select` | Prints the line that restores the selection: `select node 1 3 beam 2`, or `select clear`. |
+| `select node <id>...` | Selects exactly those nodes, dropping whatever was selected before - beams included. |
+| `select beam <id>...` | Selects exactly those beams, dropping whatever was selected before - nodes included. |
+| `select node <id>... beam <id>...` | Selects both kinds at once: that is the **multiple selection** the status bar counts and the context menu acts on. |
+| `select … add` | Adds the named objects to the selection, leaving the other kind alone. |
+| `select … remove` | Drops the named objects from the selection. |
+| `select … toggle` | Adds each object that is not selected and drops each one that is - what a `Shift`+click queues, so the click and the line mean the same thing. |
+| `select clear` | Empties the selection, nodes and beams together. |
 
 - Selection is **view** state: the model says nothing about it, so nothing here is undoable and nothing is written to the project or to the user settings file.
-- This verb is the only writer of the selection. A click in the 3D view queues exactly these lines: a click on a node sends `select node <id>`, `Shift`+click sends `select node <id> toggle`, and a click on the empty view sends `select clear` (which logs nothing while there is nothing to clear).
-- **Hovering is not a command.** The node under the pointer is highlighted by the viewport, a pointer transient deliberately kept out of the log - it changes with every pixel of the mouse. It is *kept* while the pointer is over a panel, so the highlight the user just made is the one the panel is still about.
-- The **overlay** marks a selected node with a ring and with its **id**, a hovered one with a thinner ring; both circles take their extra diameter and their colour from [`nodes`](#nodes) (`hover diameter|color`, `selection diameter|color`), and the id is lettered in the selection colour **with no background**, so the viewport shows through. A node that is both keeps the selected look. Rings are drawn in screen space on the 3D view, clipped to the band the docked panels leave free, so nothing is painted over the console, the tool bar or the node table. A marker hidden by `nodes size 0` still selects: its ring falls back to a minimum radius.
-- The ids are the numbers [`model node list`](#model) prints. A node the model does not hold fails the whole line with `invalid value "9" - expected the id of an existing node`, and a node that disappears from the model - deleted, or left behind by an undone addition - leaves the selection with it.
-- `Esc` queues `select clear` while no tool is armed; with a tool in hand it puts the tool down first, and
-  while the node context menu is open it closes that menu instead.
-- The **node context menu** is what the selection is for: a right-click on the 3D view opens it with
-  `Delete` (one `model node delete` per selected node) and `Move…` ([`model node move`](#model), the dialog
-  that moves the whole selection by one offset). It closes on its own item, on `Esc`, on a click outside
-  it, or as soon as the selection empties.
-- The **node table** follows the selection, and drives it: the row of every selected node is the chosen
-  line of the sheet, and a click on a row's **id** queues `select node <id>` (`Shift`+click
-  `select node <id> toggle`), so the table is the precise read-out of what was picked in the view - and a
-  place to pick it from, with the same gesture.
-- The node table keeps a picking of its own - of *cells*, not of nodes ([`nodetable`](#nodetable)) - and
-  it is widget state: the two never interfere, and this selection is not what a picked cell means.
-- GUI controls: the 3D view itself (see the bindings table above). The node table's `×` deletes through [`model node delete`](#model), which prunes the selection with the node.
+- This verb is the only writer of the selection. A click in the 3D view queues exactly these lines: a click on a node sends `select node <id>`, a click on a beam sends `select beam <id>` (a node wins when the pointer covers both - it is the handle a member hangs from), `Shift`+click sends the `toggle` form, and a click on the empty view sends `select clear` (which logs nothing while there is nothing to clear).
+- **Hovering is not a command.** The object under the pointer is highlighted by the viewport, a pointer transient deliberately kept out of the log - it changes with every pixel of the mouse. It is *kept* while the pointer is over a panel, so the highlight the user just made is the one the panel is still about.
+- The **overlay** marks a selected node with a ring and its **id**, a hovered one with a thinner ring; a selected beam with a thicker line, its id and a short tick along its orientation, a hovered one with a thinner line. Both take their extra width/diameter and their colour from [`nodes`](#nodes) and [`beams`](#beams). The id is lettered in the selection colour **with no background**, so the viewport shows through. An object that is both keeps the selected look. Everything is drawn in screen space on the 3D view, clipped to the band the docked panels leave free.
+- The ids are the numbers [`model node list`](#model) and [`model beam list`](#model) print. A node or a beam the model does not hold fails the whole line with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`), and an object that disappears from the model - deleted, or left behind by an undone addition - leaves the selection with it.
+- `Esc` queues `select clear` while no tool is armed; with a tool in hand it puts the tool down first, and while the context menu is open it closes that menu instead.
+- The **context menu** is what the selection is for: a right-click on the 3D view opens it, and its items follow what is selected - nodes only: `Delete` and `Move…`; beams only: `Delete` and `Orientation…`; both: the multiple-selection menu, `Delete` and `Move…`. It closes on its own item, on `Esc`, on a click outside it, or as soon as the selection empties.
+- The **node table** and the **beam table** follow the selection, and drive it: the row of every selected object is the chosen line of its sheet, and a click on a row's **id** queues `select node <id>` / `select beam <id>` (`Shift`+click for the `toggle` form).
+- The two sheets **share one left band**, and the open one follows the kind picked last: the selection remembers whether the last group of the line named a `node` or a `beam`, and when that kind changes while one of the two sheets is open, the sheet of the new kind comes up and the other goes down (in the old selection order that is `select node 1 beam 2` → beams, `select beam 1 node 2` → nodes). Neither a `select clear` nor a pick with **both** sheets closed opens anything: the panels stay where the user put them, so a click only ever selects.
+- GUI controls: the 3D view itself, the two sheets (see the bindings table above).
 
-Effect: `Selection(<ids>)`.
+Effect: `Selection(<nodes and beams>)`.
 
 ### `colors`
 
@@ -721,28 +811,41 @@ Effect: `Grid(GridSettings)`.
 ### `snap`
 
 ```
-snap [grid [on|off|toggle]]
+snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `snap` | Prints the canonical command that reproduces the snapping modes: `snap grid on` or `snap grid off`. |
-| `snap grid` | Names the target without changing it - same output as `snap`. |
+| `snap` | Prints the three canonical commands that reproduce the snapping modes: `snap grid on`, `snap node off`, `snap node radius 12`. |
+| `snap grid` \| `snap node` | Names the target without changing it - same output as `snap`. |
 | `snap grid on` \| `off` \| `toggle` | Switches grid snapping on or off; `toggle` flips the mode in use. |
+| `snap node on` \| `off` \| `toggle` | Switches node snapping - the beam tool's capture of a node under the pointer - on or off. |
+| `snap node radius <points>` | How close the pointer has to be to a node's marker to capture it, in points; clamped to `1 … 60` and rounded to a tenth. It sets the radius only: the mode keeps its state. |
 
-- `grid` is the only snapping target today: with it on, the editing tools land on the nodes of the
-  ground grid. The [node tool](#model) is what reads it: a node it places lands on the nearest grid
-  node instead of the exact point under the pointer, and the ghost marker shows where that is before
-  the click. The cell size is [`grid scale`](#grid).
-- The mode is **project** state, not a user setting: it describes the model being edited, so it is
-  **not** written to the live settings file and starts `off` on every launch until `io/` saves it with
+- `grid`: with it on, the editing tools land on the nodes of the ground grid. The [node tool](#model) is
+  what reads it: a node it places lands on the nearest grid node instead of the exact point under the
+  pointer, and the ghost marker shows where that is before the click. The cell size is
+  [`grid scale`](#grid).
+- `node`: with it on, the [beam tool](#model) captures the node under the pointer instead of the ground,
+  so a member ends **exactly** on a node that is already there - which is what the model's
+  "a beam always has one node at each end" needs. The capture zone is the marker's own on-screen radius
+  **or** the radius above, whichever is larger, and the overlay rings the captured node from the moment
+  the tool is armed: the **first** end shows where it will land before it is placed, not only once the
+  member is being drawn. With the mode off the tool always uses the ground point, so a click next to a
+  node creates a node there.
+- Both modes are **project** state, not user settings: they describe the model being edited, so they are
+  **not** written to the live settings file and start off on every launch until `io/` saves them with
   the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
-  and the [units](#units).
-- The GUI control is the **status bar**, the strip along the bottom edge of the window (below the
-  console when it is docked at the bottom, drawn on the **background frame color** like the application
-  bar). Its right edge carries the display units of the project (see [`units`](#units)), and the
-  **first icon** counted in from that section is the grid snapping mode: it is lit while the mode is on
-  and queues `snap grid toggle`, so clicking it and typing that line are the same action. The controls
+  and the [units](#units). The capture radius is project state for the same reason.
+- The GUI controls are the two icons of the **status bar**, the strip along the bottom edge of the
+  window (below the console when it is docked at the bottom, drawn on the **background frame color**
+  like the application bar). Its right edge carries the display units of the project (see
+  [`units`](#units)), and the icons follow it towards the middle: the **first** is grid snapping, the
+  **second** node snapping. Each is lit while its mode is on - the raised dialog surface, like an open
+  tab - and a click queues `snap grid toggle` / `snap node toggle`, so clicking and typing the line are
+  the same action. A **right click** on the node-snap icon opens its radius popup (`Radius:` and one
+  field in points); the field queues one `snap node radius <points>` when the drag or the typed edit
+  ends, `Esc` or a click outside puts the popup away, and the camera never moves behind it. The controls
   are icon-only - the translated name is the hover text, no explanatory prose. The **left edge** of the
   same strip is the read-out of the tool in hand (see [`model`](#model)): `Select` while no editing tool
   is armed.
@@ -783,44 +886,45 @@ Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`di
 ### `model`
 
 ```
-model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] |
-            delete <id> | tool [on|off|toggle]]
+model [node|beam] [list | … ]
+model node  [add <x> <y> <z> | move [<id> <x> <y> <z>] | delete <id> | tool [on|off|toggle]]
+model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
+             | orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `model` \| `model node` \| `model node list` | Prints every node in id order as `node 1 at (1, 2, 0)`, or `no nodes in the model` while there is none. |
+| `model` | Prints the whole model: every node as `node 1 at (1, 2, 0)`, then every beam as `beam 1 node 2 -> node 3, orientation 0 rad`. |
+| `model node` \| `model node list` | Prints every node, in id order, or `no nodes in the model` while there is none. |
 | `model node add <x> <y> <z>` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it. |
-| `model node move <id> <x> <y> <z>` | Moves an existing node. |
-| `model node move` | Opens the **Move nodes** dialog for the selection: `OK` sends one `model node move <id> <x> <y> <z>` per selected node, with the offset typed in the project unit. It fails with `no nodes are selected - select the nodes to move first` while the selection is empty. |
-| `model node delete <id>` | Deletes an existing node. |
+| `model node move <id> <x> <y> <z>` | Moves an existing node - and, with it, every beam attached to it. |
+| `model node move` | Opens the **Move nodes** dialog for the selection: `OK` sends one `model node move <id> <x> <y> <z>` per selected node, with the offset typed in the project unit. It fails with `no nodes are selected - select the nodes to move first` while the selection holds no node. |
+| `model node delete <id>` | Deletes an existing node **and the beams attached to it**, in one change: `node 4 deleted with 2 beams`. |
 | `model node tool [on\|off\|toggle]` | Prints or arms the node tool; the bare form prints `model node tool off` or `… on`. |
+| `model beam` \| `model beam list` | Prints every beam, in id order, or `no beams in the model` while there is none. |
+| `model beam add <start> <end>` | Connects two existing nodes. Both ids must name nodes the model holds, and they must differ. |
+| `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` | Creates a beam between two points: an end that has **no node** gets one, and an end that lands on an existing node reuses it - so a beam always has one node at each end. |
+| `model beam orientation <id> <angle>` | Turns a beam: the angle is typed in the project's angle unit and stored in radians. |
+| `model beam orientation` | Opens the **Beam orientation** dialog for the selection: `OK` sends one `model beam orientation <id> <angle>` per selected beam. It fails with `no beams are selected - select the beams to orient first` while the selection holds no beam. |
+| `model beam delete <id>` | Deletes an existing beam. Its nodes stay: a member never owns them. |
+| `model beam tool [on\|off\|toggle]` | Prints or arms the beam tool; arming it puts the node tool down and opens the beam table. |
 
-- Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`node 3 added at (1, 2, 0)`) and [`undo`](#undo) reverts exactly that change, printing `undid node 3 added at (1, 2, 0)`.
-- Coordinates are typed and printed in the **project length unit** (see [`units`](#units)); the model stores SI metres, so in a project measured in `mm` the line `model node add 1000 0 0` creates the node one metre from the origin.
-- `<id>` is the number `model node list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node`.
-- A node carries its **position and nothing else**: there is no per-node colour and no per-node size. One colour paints every marker and one size scales them all, both set with [`nodes`](#nodes) and stored with the user settings, so two nodes can never disagree about how they look.
-- The **node tool** places nodes with the pointer: while it is armed, a click on the ground plane (`z = 0`) queues the `model node add` line for the point under the cursor, so a click and a typed coordinate are the same action, one log line and one undo entry. A dragging gesture never drops a node (that would be a camera move), a view exactly edge-on to the ground has no point to click, and a ghost marker shows where the next node would land.
-- With [`snap grid on`](#snap) the tool lands on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off it uses the exact point under the pointer.
-- **`Esc` puts the tool down**: the shortcut queues `model node tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
-- Nodes are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
-- GUI controls: the `Nodes` frame of the tool sidedock carries the **node tool** icon, which queues
-  `model node tool toggle`, and the [node table](#nodetable) is where the nodes are listed, edited,
-  created and deleted. A coordinate reaches the model when the gesture ends, so dragging a value is one
-  command and not one per frame. The colour is not a node table control: it is the swatch of the `Nodes`
-  frame, which queues [`nodes color`](#nodes).
-- Right-clicking the 3D view while something is selected opens the **node context menu**
-  (`Delete`, `Move…`): `Delete` queues one `model node delete <id>` per selected node, and `Move…` queues
-  `model node move`, the dialog above. The menu is chrome over the view - it is dismissed by its own item,
-  by `Esc`, by a click outside it, or when the selection empties - and it never opens over a panel, a
-  dialog or the orientation gizmo, which answer their own right-clicks.
-- While the tool is armed the **status bar** names it on its **left edge**: `Creating Node` instead of
-  `Select`. It is the read-out of the tool in hand, so it always answers "what does the next click do?" -
-  and it follows the state the command bus produced, never a separate flag. Beside it, the strip counts
-  the selection (`3 selected`) while it is not empty.
+- Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`beam 3 added between node 1 and node 4`) and [`undo`](#undo) reverts exactly that change, printing `undid …`. A change that touches several records - the nodes a beam needed, the beams a deleted node carried - is **one batch**, so it is still one line and one undo entry, and `undo` takes all of it back at once.
+- Coordinates are typed and printed in the **project length unit** (see [`units`](#units)); angles in the **project angle unit**. The model stores SI metres and radians, so in a project measured in `mm` the line `model node add 1000 0 0` creates the node one metre from the origin.
+- `<id>` is the number `model node list` / `model beam list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`).
+- **A beam always has one node at each end**, and the model enforces it: a beam never names a node that is not there, its two ends must differ, and deleting a node takes its beams with it. That is why a beam created from two points creates the nodes it needs.
+- A beam also carries an **orientation**: the angle between the horizontal and its local reference axis - a rotation about the member's own axis, measured positive from its start towards its end. Nothing consumes it yet; the sections will.
+- A node carries its **position and nothing else**, a beam its ends and its orientation: no per-node or per-beam colour. One display paints every marker (see [`nodes`](#nodes)) and one every member (see [`beams`](#beams)).
+- The **node tool** places nodes with the pointer: while it is armed, a click on the ground plane (`z = 0`) queues the `model node add` line for the point under the cursor. The **beam tool** draws members: while it is armed, the first click remembers a point - a node under the pointer, exactly where it is, or else the ground point - and the second queues `model beam add` for the pair. A dragging gesture never creates anything, a view exactly edge-on to the ground has no point to click, and the overlay previews the beam being drawn.
+- With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so the first end shows where it will land before the click.
+- **`Esc` puts the tool down**: the shortcut queues `model node tool off` or `model beam tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
+- Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies.
+- Nodes and beams are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
+- GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [node table](#nodetable) and the [beam table](#beamtable) are where the objects are listed, created and deleted, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a table control: it is the swatch of the frame, which queues [`nodes color`](#nodes) or [`beams color`](#beams).
+- Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Delete` and `Move…`; beams → `Delete` and `Orientation…`; both → `Delete` and `Move…`. `Delete` queues one `model beam delete` / `model node delete` per selected object - **beams first**, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
+- While a tool is armed the **status bar** names it on its **left edge**: `Creating Node` or `Creating Beam` instead of `Select`. Beside it, the strip counts the selection (`3 nodes`, `2 beams`, or `5 multiple items` when both kinds are picked).
 
-Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` (`tool`), `OpenMoveNodesDialog`
-(`move` with no arguments).
+Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` / `BeamTool(BeamTool)` (`model node tool` / `model beam tool`), `BeamTable(BeamTableLayout)` (arming the beam tool opens the table), `OpenMoveNodesDialog` (`model node move` with no node), `OpenBeamOrientationDialog` (`model beam orientation` with no beam).
 
 ### `settings`
 
@@ -878,7 +982,7 @@ Effect: `Exit`.
 Reserved names, added to the list above only when the owning subsystem lands:
 
 - `file new|open|save|save-as` (needs `io/`)
-- `model member|material|section|support|load …` (the rest of `model/`; the nodes land above)
+- `model member|material|section|support|load …` (the rest of `model/`; the nodes and beams land above)
 - `solver run|results …` (needs `solver/`)
 - `history` (reads the undo stack; the stacks themselves are in `src/command/history.rs`)
 - `script run <file>` (needs the plugin/script host)

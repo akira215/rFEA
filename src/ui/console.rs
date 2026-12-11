@@ -11,13 +11,14 @@ use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
+use super::beam_table::BeamTablePanel;
 use super::node_table::NodeTablePanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings, GuiColors,
-    NodeTableLayout, SidebarLayout, SidebarSide,
+    BeamTableLayout, CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings,
+    GuiColors, NodeTableLayout, SidebarLayout, SidebarSide,
 };
 use crate::command::{CommandLog, CommandRequest, LogKind};
 use crate::i18n::Language;
@@ -172,6 +173,8 @@ pub(crate) fn console_panel(
     sidebar: Res<SidebarPanel>,
     table_layout: Res<NodeTableLayout>,
     table: Res<NodeTablePanel>,
+    beam_table_layout: Res<BeamTableLayout>,
+    beam_table: Res<BeamTablePanel>,
     log: Res<CommandLog>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -210,6 +213,13 @@ pub(crate) fn console_panel(
     );
     // The node table is docked to the left edge, so a docked console gives it room too.
     let strip = sidebar::clear_of(SidebarSide::Left, table_layout.visible, table.rect(), strip);
+    // ... and so is the beam table, which shares that band.
+    let strip = sidebar::clear_of(
+        SidebarSide::Left,
+        beam_table_layout.visible,
+        beam_table.rect(),
+        strip,
+    );
     let dock = layout.dock;
     // A window too small to hold the minimum panel is left to the 3D viewport
     // instead of squeezing a clipped console into it.

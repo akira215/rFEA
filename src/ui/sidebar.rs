@@ -19,14 +19,16 @@ use super::chrome;
 use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    FontSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX,
-    NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN,
-    SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
+    BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX, BEAM_WIDTH_MIN, BeamDisplay, BeamTableLayout,
+    BeamTool, FontSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN,
+    NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION,
+    SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    CommandRequest, node_color_command, node_hover_color_command, node_hover_diameter_command,
-    node_selection_color_command, node_selection_diameter_command, node_size_command,
-    sidebar_tab_command,
+    BeamHighlight, CommandRequest, beam_color_command, beam_highlight_color_command,
+    beam_size_command, beam_width_command, node_color_command, node_hover_color_command,
+    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
+    node_size_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -116,6 +118,12 @@ const NODE_DIAMETER_UNIT: &str = " pt";
 /// The widest circle diameter a field ever shows, with its unit.
 const WIDEST_DIAMETER: &str = "40.0 pt";
 
+/// The widest beam diameter the size field ever shows, with its unit.
+const WIDEST_BEAM_SIZE: &str = "50.0 cm";
+
+/// The widest extra width a beam line field ever shows, with its unit.
+const WIDEST_BEAM_WIDTH: &str = "20.0 pt";
+
 /// Corner radius of an icon button of a frame, in egui points.
 const FRAME_ICON_ROUNDING: u8 = 4;
 
@@ -195,59 +203,75 @@ impl Default for GeometryFrames {
     }
 }
 
-/// The icon-only controls of the `Nodes` frame.
+/// The icon-only controls of a frame of the `geometry` pane.
 ///
-/// Two controls, both a mode: whether the node tool is armed, and whether the node
-/// table is open. Each is lit while its mode is on, its translated name is the hover
-/// text and a click only queues the command the user could type - the frame has no
-/// behaviour of its own.
+/// Each control is a mode: whether a modelling tool is armed, whether a table is open. Each is
+/// lit while its mode is on, its translated name is the hover text and a click only queues the
+/// command the user could type - a frame has no behaviour of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NodeFrameIcon {
+pub(crate) enum FrameIcon {
     /// Arms or disarms the node tool.
-    Tool,
+    NodeTool,
     /// Opens or closes the node table.
-    Table,
+    NodeTable,
+    /// Arms or disarms the beam tool.
+    BeamTool,
+    /// Opens or closes the beam table.
+    BeamTable,
 }
 
-impl NodeFrameIcon {
-    /// Every control, in the order the frame draws them.
-    pub(crate) const ALL: [Self; 2] = [Self::Tool, Self::Table];
+impl FrameIcon {
+    /// The controls of the `Nodes` frame, in the order it draws them.
+    pub(crate) const NODES: [Self; 2] = [Self::NodeTool, Self::NodeTable];
+
+    /// The controls of the `Beams` frame, in the order it draws them.
+    pub(crate) const BEAMS: [Self; 2] = [Self::BeamTool, Self::BeamTable];
 
     /// The command a click queues.
     pub(crate) fn command(self) -> &'static str {
         match self {
-            Self::Tool => "model node tool toggle",
-            Self::Table => "nodetable toggle",
+            Self::NodeTool => "model node tool toggle",
+            Self::NodeTable => "nodetable toggle",
+            Self::BeamTool => "model beam tool toggle",
+            Self::BeamTable => "beamtable toggle",
         }
     }
 
     /// The translated name of the control, drawn as its hover text.
     fn label(self, t: &Translations) -> &'static str {
         match self {
-            Self::Tool => t.nodes_frame_tool,
-            Self::Table => t.nodes_frame_table,
+            Self::NodeTool => t.nodes_frame_tool,
+            Self::NodeTable => t.nodes_frame_table,
+            Self::BeamTool => t.beams_frame_tool,
+            Self::BeamTable => t.beams_frame_table,
         }
     }
 
     /// Whether the mode this icon stands for is on.
-    fn is_on(self, modes: NodeFrameModes) -> bool {
+    fn is_on(self, modes: FrameModes) -> bool {
         match self {
-            Self::Tool => modes.tool,
-            Self::Table => modes.table,
+            Self::NodeTool => modes.node_tool,
+            Self::NodeTable => modes.node_table,
+            Self::BeamTool => modes.beam_tool,
+            Self::BeamTable => modes.beam_table,
         }
     }
 }
 
-/// The state of the two modes the `Nodes` frame shows.
+/// The state of the modes a frame shows.
 ///
-/// The frame is a read-out: it draws the mode each control stands for and queues the
-/// command that flips it, never the mode itself.
+/// A frame is a read-out: it draws the mode each control stands for and queues the command that
+/// flips it, never the mode itself.
 #[derive(Debug, Clone, Copy, Default)]
-struct NodeFrameModes {
+struct FrameModes {
     /// Whether the node tool is armed in the 3D view.
-    tool: bool,
+    node_tool: bool,
     /// Whether the node table is open.
-    table: bool,
+    node_table: bool,
+    /// Whether the beam tool is armed in the 3D view.
+    beam_tool: bool,
+    /// Whether the beam table is open.
+    beam_table: bool,
 }
 
 /// The values the `Nodes` frame is editing, kept across the frames of a gesture.
@@ -272,9 +296,30 @@ struct NodeDrafts {
     selection_color: Option<egui::Color32>,
 }
 
+/// The values the `Beams` frame is editing, kept across the frames of a gesture.
+///
+/// The same rule as [`NodeDrafts`]: egui writes into a `DragValue` only on the frames it is
+/// dragged and a colour picker only while it is open, so a value in flight lives outside the
+/// resource; at rest every draft is `None` and its control follows the applied value again.
+#[derive(Debug, Default)]
+struct BeamDrafts {
+    /// Diameter of a beam, in centimetres.
+    size: Option<f32>,
+    /// Colour every beam is painted with.
+    color: Option<egui::Color32>,
+    /// Extra width of the hover line, in points.
+    hover_width: Option<f32>,
+    /// Colour of the hover line.
+    hover_color: Option<egui::Color32>,
+    /// Extra width of the selection line, in points.
+    selection_width: Option<f32>,
+    /// Colour of the selection line and of the id beside a selected beam.
+    selection_color: Option<egui::Color32>,
+}
+
 /// Transient widget state of the bar: the width a command asked for, the rectangle
 /// the last layout pass reported, which frames of the `geometry` pane are open and the
-/// marker and circle values the `Nodes` frame is editing.
+/// values the `Nodes` and `Beams` frames are editing.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SidebarPanel {
     /// Width the bar should enforce on the next layout pass.
@@ -286,6 +331,8 @@ pub(crate) struct SidebarPanel {
     frames: GeometryFrames,
     /// Values the `Nodes` frame's controls are editing, while they are editing them.
     node_style: NodeDrafts,
+    /// Values the `Beams` frame's controls are editing, while they are editing them.
+    beam_style: BeamDrafts,
 }
 
 impl SidebarPanel {
@@ -338,8 +385,11 @@ pub(crate) fn sidebar_panel(
     fonts: Res<FontSettings>,
     language: Res<Language>,
     tool: Res<NodeTool>,
+    beam_tool: Res<BeamTool>,
     table: Res<NodeTableLayout>,
+    beam_table: Res<BeamTableLayout>,
     nodes: Res<NodeDisplay>,
+    beams: Res<BeamDisplay>,
     mut panel: ResMut<SidebarPanel>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -350,6 +400,7 @@ pub(crate) fn sidebar_panel(
         // A gesture cannot outlive the bar: the fields start from the applied values
         // when the bar comes back.
         panel.node_style = NodeDrafts::default();
+        panel.beam_style = BeamDrafts::default();
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -431,6 +482,7 @@ pub(crate) fn sidebar_panel(
     let panel = &mut *panel;
     let frames = panel.frames;
     let node_style = &mut panel.node_style;
+    let beam_style = &mut panel.beam_style;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
         // content is narrower than the panel reports a smaller rect than it
@@ -469,9 +521,13 @@ pub(crate) fn sidebar_panel(
                             let mut pane = PaneData {
                                 frames,
                                 tool: *tool,
+                                beam_tool: *beam_tool,
                                 table: *table,
+                                beam_table: *beam_table,
                                 nodes: *nodes,
+                                beams: *beams,
                                 node_style,
+                                beam_style,
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
@@ -595,12 +651,20 @@ struct PaneData<'a> {
     frames: GeometryFrames,
     /// Whether the node tool is armed.
     tool: NodeTool,
+    /// Whether the beam tool is armed.
+    beam_tool: BeamTool,
     /// Whether the node table is open.
     table: NodeTableLayout,
+    /// Whether the beam table is open.
+    beam_table: BeamTableLayout,
     /// How the node markers and their highlight circles are drawn.
     nodes: NodeDisplay,
+    /// How the beams and their highlight lines are drawn.
+    beams: BeamDisplay,
     /// Values the `Nodes` frame's controls are editing, kept across the frames of a gesture.
     node_style: &'a mut NodeDrafts,
+    /// Values the `Beams` frame's controls are editing.
+    beam_style: &'a mut BeamDrafts,
     /// Translated chrome.
     t: &'a Translations,
     /// The chrome colours.
@@ -638,8 +702,8 @@ fn tab_content(
 /// Draws the four collapsible frames of the `geometry` pane and returns the frame
 /// whose header was clicked.
 ///
-/// The frames scroll when the bar is shorter than they are. Only `Nodes` has a body
-/// today; the other three are the room their editors will fill.
+/// The frames scroll when the bar is shorter than they are. `Nodes` and `Beams` have a body;
+/// `Helpers` and `Settings` are the room their editors will fill.
 fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<GeometryFrame> {
     let mut toggled = None;
     let frames = pane.frames;
@@ -655,6 +719,8 @@ fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<Geometr
                 if chrome::collapsible(ui, colors, open, title, |body| {
                     if frame == GeometryFrame::Nodes {
                         nodes_frame(body, pane);
+                    } else if frame == GeometryFrame::Beams {
+                        beams_frame(body, pane);
                     }
                 }) {
                     toggled = Some(frame);
@@ -674,9 +740,10 @@ fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<Geometr
 /// diameter and its colour). A click, a committed field or a released pick only queues the
 /// command the user could have typed.
 fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
-    let modes = NodeFrameModes {
-        tool: pane.tool.armed,
-        table: pane.table.visible,
+    let modes = FrameModes {
+        node_tool: pane.tool.armed,
+        node_table: pane.table.visible,
+        ..FrameModes::default()
     };
     let colors = pane.colors;
     let t = pane.t;
@@ -685,7 +752,7 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let mut clicked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-        for icon in NodeFrameIcon::ALL {
+        for icon in FrameIcon::NODES {
             if frame_icon(ui, icon, icon.is_on(modes), t, colors) {
                 clicked = Some(icon);
             }
@@ -804,7 +871,181 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     );
 }
 
-/// How a numeric control of the `Style` group reads and commits.
+/// Draws the controls of the `Beams` frame and queues the command one stands for.
+///
+/// Two icon buttons - the beam tool and the beam table, each a mode read-out - and one `Style`
+/// group of three rows: the member every beam is drawn as (its diameter and its colour), the
+/// line drawn over the beam under the pointer, and the line drawn over a selected beam (each
+/// with its extra width and its colour). A click, a committed field or a released pick only
+/// queues the command the user could have typed.
+fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let modes = FrameModes {
+        beam_tool: pane.beam_tool.armed,
+        beam_table: pane.beam_table.visible,
+        ..FrameModes::default()
+    };
+    let colors = pane.colors;
+    let t = pane.t;
+    let beams = pane.beams;
+
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        for icon in FrameIcon::BEAMS {
+            if frame_icon(ui, icon, icon.is_on(modes), t, colors) {
+                clicked = Some(icon);
+            }
+        }
+    });
+    if let Some(icon) = clicked {
+        pane.commands.push(icon.command().to_owned());
+    }
+
+    // One `Style` group, three rows - the member, the hover line, the selection line. Every row
+    // is measured before it is drawn, so a bar too narrow to hold both controls of a row stacks
+    // them instead of clipping one away behind the frame edge.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.beams_frame_style);
+    ui.add_space(FRAME_FIELD_GAP);
+
+    let member_width = row_width(
+        ui,
+        [t.beams_frame_size, t.beams_frame_color],
+        [field_width(ui, WIDEST_BEAM_SIZE), swatch_width(ui)],
+    );
+    style_row(
+        ui,
+        member_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.size,
+                beams.size(),
+                beam_size_control(t.beams_frame_size),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.beam_style.color,
+                beams.color(),
+                t.beams_frame_color,
+                beam_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
+    // The line over the beam under the pointer, then the one over a selected beam: both read
+    // `Over width:` and `Color:`, so the group reads down as member, hover, selection.
+    let line_width = row_width(
+        ui,
+        [t.beams_frame_over_width, t.beams_frame_color],
+        [field_width(ui, WIDEST_BEAM_WIDTH), swatch_width(ui)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.beams_frame_hover);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        line_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.hover_width,
+                beams.hover_width(),
+                beam_width_control(t.beams_frame_over_width, beam_hover_width_command),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.beam_style.hover_color,
+                beams.hover_color(),
+                t.beams_frame_color,
+                beam_hover_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.beams_frame_selected);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        line_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.selection_width,
+                beams.selection_width(),
+                beam_width_control(t.beams_frame_over_width, beam_selection_width_command),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.beam_style.selection_color,
+                beams.selection_color(),
+                t.beams_frame_color,
+                beam_selection_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+}
+
+/// The beam diameter field: centimetres, `0 … 50`.
+fn beam_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_SIZE_UNIT,
+        step: NODE_SIZE_STEP,
+        min: BEAM_SIZE_MIN,
+        max: BEAM_SIZE_MAX,
+        command: beam_size_command,
+    }
+}
+
+/// The `Over width:` field of a beam line row: points, `0 … 20`.
+fn beam_width_control(label: &'static str, command: fn(f32) -> String) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: BEAM_WIDTH_MIN,
+        max: BEAM_WIDTH_MAX,
+        command,
+    }
+}
+
+/// The extra width of the line over a hovered beam, as a command.
+fn beam_hover_width_command(width: f32) -> String {
+    beam_width_command(BeamHighlight::Hover, width)
+}
+
+/// The extra width of the line over a selected beam, as a command.
+fn beam_selection_width_command(width: f32) -> String {
+    beam_width_command(BeamHighlight::Selection, width)
+}
+
+/// The colour of the line over a hovered beam, as a command.
+fn beam_hover_color_command(color: egui::Color32) -> String {
+    beam_highlight_color_command(BeamHighlight::Hover, color)
+}
+
+/// The colour of the line over a selected beam, as a command.
+fn beam_selection_color_command(color: egui::Color32) -> String {
+    beam_highlight_color_command(BeamHighlight::Selection, color)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NumberControl<'a> {
     /// Label drawn in front of the field.
@@ -1000,7 +1241,7 @@ fn color_commit(
 /// top-level shade under the pointer - so a lit button reads at a glance.
 fn frame_icon(
     ui: &mut egui::Ui,
-    icon: NodeFrameIcon,
+    icon: FrameIcon,
     on: bool,
     t: &Translations,
     colors: GuiColors,
@@ -1032,7 +1273,7 @@ fn frame_icon(
 /// DPI and at any menu font size.
 fn paint_frame_icon(
     painter: &egui::Painter,
-    icon: NodeFrameIcon,
+    icon: FrameIcon,
     glyph: egui::Rect,
     color: egui::Color32,
 ) {
@@ -1040,7 +1281,7 @@ fn paint_frame_icon(
     let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
     let dot = glyph.width() * 0.09;
     match icon {
-        NodeFrameIcon::Tool => {
+        FrameIcon::NodeTool => {
             // A node being placed: a filled point with four ticks aiming at it.
             painter.circle_filled(point(0.50, 0.50), dot * 2.0, color);
             for (from, to) in [
@@ -1052,7 +1293,7 @@ fn paint_frame_icon(
                 painter.line_segment([from, to], stroke);
             }
         }
-        NodeFrameIcon::Table => {
+        FrameIcon::NodeTable => {
             // A spreadsheet: an outlined table with a header row and two columns.
             painter.rect_stroke(
                 glyph.shrink(glyph.width() * 0.04),
@@ -1062,6 +1303,25 @@ fn paint_frame_icon(
             );
             painter.line_segment([point(0.04, 0.30), point(0.96, 0.30)], stroke);
             for x in [0.34_f32, 0.66] {
+                painter.line_segment([point(x, 0.04), point(x, 0.96)], stroke);
+            }
+        }
+        FrameIcon::BeamTool => {
+            // A member being drawn: a line between two points, with the second one open.
+            painter.line_segment([point(0.20, 0.78), point(0.76, 0.24)], stroke);
+            painter.circle_filled(point(0.20, 0.78), dot * 1.5, color);
+            painter.circle_stroke(point(0.78, 0.22), dot * 1.4, stroke);
+        }
+        FrameIcon::BeamTable => {
+            // The beam sheet: an outlined table with a header row and three columns.
+            painter.rect_stroke(
+                glyph.shrink(glyph.width() * 0.04),
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([point(0.04, 0.30), point(0.96, 0.30)], stroke);
+            for x in [0.30_f32, 0.55, 0.80] {
                 painter.line_segment([point(x, 0.04), point(x, 0.96)], stroke);
             }
         }
@@ -1463,14 +1723,19 @@ mod tests {
         let t = Language::default().translations();
         let mut commands = Vec::new();
         let mut node_style = NodeDrafts::default();
+        let mut beam_style = BeamDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
             let mut pane = PaneData {
                 frames,
                 tool: NodeTool::default(),
+                beam_tool: BeamTool::default(),
                 table: NodeTableLayout::default(),
+                beam_table: BeamTableLayout::default(),
                 nodes,
+                beams: BeamDisplay::default(),
                 node_style: &mut node_style,
+                beam_style: &mut beam_style,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -1500,15 +1765,20 @@ mod tests {
         let t = Language::default().translations();
         let mut commands = Vec::new();
         let mut node_style = NodeDrafts::default();
+        let mut beam_style = BeamDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
             let mut pane = PaneData {
                 frames: GeometryFrames::default(),
                 tool: NodeTool::default(),
+                beam_tool: BeamTool::default(),
                 table: NodeTableLayout::default(),
+                beam_table: BeamTableLayout::default(),
                 nodes: NodeDisplay::default(),
+                beams: BeamDisplay::default(),
                 node_style: &mut node_style,
+                beam_style: &mut beam_style,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -1759,9 +2029,13 @@ mod tests {
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     tool: NodeTool::default(),
+                    beam_tool: BeamTool::default(),
                     table: NodeTableLayout::default(),
+                    beam_table: BeamTableLayout::default(),
                     nodes: NodeDisplay::default(),
+                    beams: BeamDisplay::default(),
                     node_style,
+                    beam_style: &mut BeamDrafts::default(),
                     t,
                     colors: GuiColors::default(),
                     commands,
@@ -1903,49 +2177,64 @@ mod tests {
     }
 
     #[test]
-    fn the_nodes_frame_controls_queue_commands_the_user_could_type() {
+    fn a_frame_controls_queue_commands_the_user_could_type() {
         assert_eq!(
-            NodeFrameIcon::ALL,
-            [NodeFrameIcon::Tool, NodeFrameIcon::Table]
+            FrameIcon::NODES,
+            [FrameIcon::NodeTool, FrameIcon::NodeTable]
+        );
+        assert_eq!(
+            FrameIcon::BEAMS,
+            [FrameIcon::BeamTool, FrameIcon::BeamTable]
         );
         // A control, not an implementation: it sends the line the user can type, and
         // that line is the one the command reference documents.
-        assert_eq!(NodeFrameIcon::Tool.command(), "model node tool toggle");
-        assert_eq!(NodeFrameIcon::Table.command(), "nodetable toggle");
+        assert_eq!(FrameIcon::NodeTool.command(), "model node tool toggle");
+        assert_eq!(FrameIcon::NodeTable.command(), "nodetable toggle");
+        assert_eq!(FrameIcon::BeamTool.command(), "model beam tool toggle");
+        assert_eq!(FrameIcon::BeamTable.command(), "beamtable toggle");
 
         // Each shows one mode, and only its own.
-        let off = NodeFrameModes::default();
-        assert!(!NodeFrameIcon::Tool.is_on(off));
-        assert!(!NodeFrameIcon::Table.is_on(off));
-        let tool = NodeFrameModes {
-            tool: true,
-            table: false,
+        let off = FrameModes::default();
+        assert!(!FrameIcon::NodeTool.is_on(off));
+        assert!(!FrameIcon::NodeTable.is_on(off));
+        assert!(!FrameIcon::BeamTool.is_on(off));
+        assert!(!FrameIcon::BeamTable.is_on(off));
+        let tools = FrameModes {
+            node_tool: true,
+            beam_tool: true,
+            ..FrameModes::default()
         };
-        assert!(NodeFrameIcon::Tool.is_on(tool));
-        assert!(!NodeFrameIcon::Table.is_on(tool));
-        let table = NodeFrameModes {
-            tool: false,
-            table: true,
+        assert!(FrameIcon::NodeTool.is_on(tools));
+        assert!(FrameIcon::BeamTool.is_on(tools));
+        assert!(!FrameIcon::NodeTable.is_on(tools));
+        assert!(!FrameIcon::BeamTable.is_on(tools));
+        let tables = FrameModes {
+            node_table: true,
+            beam_table: true,
+            ..FrameModes::default()
         };
-        assert!(NodeFrameIcon::Table.is_on(table));
-        assert!(!NodeFrameIcon::Tool.is_on(table));
+        assert!(FrameIcon::NodeTable.is_on(tables));
+        assert!(FrameIcon::BeamTable.is_on(tables));
+        assert!(!FrameIcon::NodeTool.is_on(tables));
+        assert!(!FrameIcon::BeamTool.is_on(tables));
     }
 
     #[test]
     fn every_frame_control_is_named_in_every_language() {
-        for icon in NodeFrameIcon::ALL {
+        for icon in FrameIcon::NODES.into_iter().chain(FrameIcon::BEAMS) {
             for language in Language::ALL {
                 let label = icon.label(language.translations());
                 assert!(!label.is_empty(), "{icon:?} has no name in {language:?}");
             }
         }
-        // The names are translated chrome, and the two controls are told apart.
+        // The names are translated chrome, and the two frames are told apart.
         let t = Language::default().translations();
         assert_ne!(t.nodes_frame_tool, t.nodes_frame_table);
+        assert_ne!(t.beams_frame_tool, t.beams_frame_table);
     }
 
     /// The points a frame glyph paints, in a headless paint pass.
-    fn frame_glyph(icon: NodeFrameIcon) -> (egui::Rect, Vec<egui::Pos2>) {
+    fn frame_glyph(icon: FrameIcon) -> (egui::Rect, Vec<egui::Pos2>) {
         let ctx = egui::Context::default();
         let box_ = egui::Rect::from_min_size(egui::pos2(4.0, 6.0), egui::Vec2::splat(20.0));
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -1980,7 +2269,7 @@ mod tests {
 
     #[test]
     fn every_frame_glyph_stays_inside_its_box() {
-        for icon in NodeFrameIcon::ALL {
+        for icon in FrameIcon::NODES.into_iter().chain(FrameIcon::BEAMS) {
             let (box_, points) = frame_glyph(icon);
             assert!(!points.is_empty(), "{icon:?} painted nothing");
             let painted = egui::Rect::from_points(&points);

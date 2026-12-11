@@ -15,7 +15,7 @@
 //! only place that writes them. Commands therefore stay pure and testable, and
 //! the log stays honest - what the console shows is what actually happened.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,13 +26,16 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
-    BackgroundMode, ConsoleLayout, FontSettings, GizmoSettings, GridColorTarget, GridSettings,
-    GuiColors, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
-    SidebarLayout, SidebarTab, SnapSettings, UnitSettings,
+    AngleUnit, BackgroundMode, BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, FontSettings,
+    GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
+    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarTab,
+    SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::units::format_length;
-use crate::model::{Model, ModelEdit, NodeId};
+use crate::model::{BeamId, Model, ModelEdit, NodeId};
+use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
+use crate::ui::beam_table::BeamTablePanel;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::move_nodes_dialog::MoveNodesDialog;
@@ -41,7 +44,7 @@ use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
-use crate::viewport::{NodeSelection, ViewAxis, ViewProjection};
+use crate::viewport::{Focus, Selection, ViewAxis, ViewProjection};
 
 mod builtin;
 mod history;
@@ -215,8 +218,12 @@ pub(crate) enum Effect {
     Units(UnitSettings),
     /// Arm or disarm a modelling tool of the 3D view.
     Tool(NodeTool),
-    /// Replace the nodes selected in the 3D view.
-    Selection(BTreeSet<NodeId>),
+    /// Arm or disarm the beam tool.
+    BeamTool(BeamTool),
+    /// Replace the nodes and beams selected in the 3D view.
+    Selection(Selection),
+    /// Replace how the beams are drawn and highlighted.
+    Beams(BeamDisplay),
     /// Change the model; the change is recorded on the undo history under `label`.
     Model {
         /// The reversible change to apply.
@@ -238,12 +245,16 @@ pub(crate) enum Effect {
     Sidebar(SidebarLayout),
     /// Show, hide or resize the node table.
     NodeTable(NodeTableLayout),
+    /// Show, hide or resize the beam table.
+    BeamTable(BeamTableLayout),
     /// Open the `UI Settings…` dialog.
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
     OpenUnitsDialog,
     /// Open the dialog that moves the selected nodes by a typed offset.
     OpenMoveNodesDialog,
+    /// Open the dialog that turns the selected beams to a typed orientation.
+    OpenBeamOrientationDialog,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -516,17 +527,118 @@ pub(crate) fn node_move_command(id: NodeId, position: DVec3, unit: LengthUnit) -
     )
 }
 
-/// The command that restores `selected`, the nodes selected in the 3D view.
+/// The command that restores `selection`, the objects selected in the 3D view.
 ///
 /// The line a click queues is the shortest form (`select node 3`), while this one is the
 /// canonical description of the whole selection: replaying it selects exactly these
-/// nodes again, and `select clear` is what an empty selection prints.
-pub(crate) fn selection_command(selected: &BTreeSet<NodeId>) -> String {
-    if selected.is_empty() {
+/// objects again, and `select clear` is what an empty selection prints.
+pub(crate) fn selection_command(selection: &Selection) -> String {
+    if selection.is_empty() {
         return "select clear".to_owned();
     }
-    let ids: Vec<String> = selected.iter().map(NodeId::to_string).collect();
-    format!("select node {}", ids.join(" "))
+    let mut line = String::from("select");
+    if !selection.nodes().is_empty() {
+        let ids: Vec<String> = selection.iter_nodes().map(|id| id.to_string()).collect();
+        line.push_str(&format!(" node {}", ids.join(" ")));
+    }
+    if !selection.beams().is_empty() {
+        let ids: Vec<String> = selection.iter_beams().map(|id| id.to_string()).collect();
+        line.push_str(&format!(" beam {}", ids.join(" ")));
+    }
+    line
+}
+
+/// The command that sets the thickness the beams are drawn with, in centimetres.
+pub(crate) fn beam_size_command(size: f32) -> String {
+    format!("beams size {}", tenths(size))
+}
+
+/// The command that paints **every** beam with `color`.
+pub(crate) fn beam_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("beams color {}", format_color(color))
+}
+
+/// Which of the two highlight lines a `beams` command is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeamHighlight {
+    /// The line drawn over the beam under the pointer.
+    Hover,
+    /// The line drawn over a selected beam.
+    Selection,
+}
+
+impl BeamHighlight {
+    /// The word the command line uses.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Hover => "hover",
+            Self::Selection => "selection",
+        }
+    }
+
+    /// The extra width this line is drawn with, from `display`.
+    pub(crate) fn width(self, display: BeamDisplay) -> f32 {
+        match self {
+            Self::Hover => display.hover_width(),
+            Self::Selection => display.selection_width(),
+        }
+    }
+
+    /// The colour of this line, from `display`.
+    pub(crate) fn color(self, display: BeamDisplay) -> bevy_egui::egui::Color32 {
+        match self {
+            Self::Hover => display.hover_color(),
+            Self::Selection => display.selection_color(),
+        }
+    }
+}
+
+/// The command that sets how much wider than the beam the `highlight` line is drawn.
+pub(crate) fn beam_width_command(highlight: BeamHighlight, width: f32) -> String {
+    format!("beams {} width {}", highlight.name(), tenths(width))
+}
+
+/// The command that colours the `highlight` line.
+pub(crate) fn beam_highlight_color_command(
+    highlight: BeamHighlight,
+    color: bevy_egui::egui::Color32,
+) -> String {
+    format!("beams {} color {}", highlight.name(), format_color(color))
+}
+
+/// The commands that would restore how the beams are drawn, size first.
+///
+/// Like [`nodes_commands`], these are the lines the console prints and the lines the
+/// fields of the `Beams` frame stand for, so the log always contains the exact commands
+/// that reproduce the display.
+pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 6] {
+    let display = display.clamped();
+    [
+        beam_size_command(display.size()),
+        beam_color_command(display.color()),
+        beam_width_command(BeamHighlight::Hover, display.hover_width()),
+        beam_highlight_color_command(BeamHighlight::Hover, display.hover_color()),
+        beam_width_command(BeamHighlight::Selection, display.selection_width()),
+        beam_highlight_color_command(BeamHighlight::Selection, display.selection_color()),
+    ]
+}
+
+/// The commands that would restore the beam table, visibility first.
+pub(crate) fn beam_table_commands(layout: BeamTableLayout) -> [String; 2] {
+    let layout = layout.clamped();
+    [
+        format!("beamtable {}", if layout.visible { "show" } else { "hide" }),
+        format!("beamtable width {}", layout.width()),
+    ]
+}
+
+/// The command that sets the orientation of beam `id`, in the project angle unit.
+pub(crate) fn beam_orientation_command(id: BeamId, radians: f64, unit: AngleUnit) -> String {
+    format!(
+        "model beam orientation {} {}",
+        id,
+        crate::model::units::format_angle(unit, radians)
+    )
 }
 
 /// The command that selects `mode`, the projection of the 3D view.
@@ -598,16 +710,26 @@ pub(crate) fn grid_commands(grid: GridSettings) -> [String; 6] {
     ]
 }
 
+/// The command that sets the node-snap radius, in points.
+///
+/// The radius field of the status bar and the `snap` command build the same line, so a
+/// gesture and a typed value are one action.
+pub(crate) fn snap_node_radius_command(radius: f32) -> String {
+    format!("snap node radius {}", tenths(radius))
+}
+
 /// The commands that would restore the snapping modes, grid first.
 ///
-/// Like [`grid_commands`], these are the lines the console prints and the command the
-/// status bar's icon queues, so the log always contains the exact line that
-/// reproduces the mode: `snap grid on` or `snap grid off`.
-pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 1] {
-    [format!(
-        "snap grid {}",
-        if snap.grid { "on" } else { "off" }
-    )]
+/// Like [`grid_commands`], these are the lines the console prints and the commands the
+/// status bar's icons and the radius popup queue, so the log always contains the exact
+/// lines that reproduce the modes.
+pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 3] {
+    let snap = snap.clamped();
+    [
+        format!("snap grid {}", if snap.grid { "on" } else { "off" }),
+        format!("snap node {}", if snap.node { "on" } else { "off" }),
+        snap_node_radius_command(snap.node_radius()),
+    ]
 }
 
 /// The commands that would restore the project's display `units`, length first.
@@ -649,12 +771,18 @@ pub(crate) struct CommandTargets<'w> {
     snap: ResMut<'w, SnapSettings>,
     /// Which modelling tool is armed in the 3D view.
     tool: ResMut<'w, NodeTool>,
+    /// The beam tool: armed flag and the point a beam is being drawn from.
+    beam_tool: ResMut<'w, BeamTool>,
+    /// How the beams are drawn and highlighted.
+    beams: ResMut<'w, BeamDisplay>,
+    /// Whether the beam table is shown and how wide it is.
+    beam_table: ResMut<'w, BeamTableLayout>,
     /// Display units of the project (length, angle, force).
     units: ResMut<'w, UnitSettings>,
     /// The structure being edited; every change to it is recorded on the history.
     model: ResMut<'w, Model>,
     /// The nodes selected in the 3D view.
-    selection: ResMut<'w, NodeSelection>,
+    selection: ResMut<'w, Selection>,
     /// The undo and redo stacks of the model.
     history: ResMut<'w, History>,
     /// Projection of the 3D view.
@@ -673,6 +801,35 @@ pub(crate) struct CommandTargets<'w> {
     log: ResMut<'w, CommandLog>,
 }
 
+/// The widgets a command effect can open, resize, focus or fill.
+///
+/// Grouped into one [`SystemParam`] for the same reason [`CommandTargets`] is: the
+/// dispatcher already takes the log, the snapshot, the targets and five message
+/// writers, and a system holds only so many parameters.
+#[derive(SystemParam)]
+pub(crate) struct CommandPanels<'w> {
+    /// The docked console.
+    console: ResMut<'w, ConsolePanel>,
+    /// The docked tool bar.
+    tool_bar: ResMut<'w, SidebarPanel>,
+    /// The docked node table.
+    node_table: ResMut<'w, NodeTablePanel>,
+    /// The docked beam table.
+    beam_table: ResMut<'w, BeamTablePanel>,
+    /// The `UI Settings…` dialog.
+    ui_settings: ResMut<'w, UiSettingsDialog>,
+    /// The command reference dialog.
+    help: ResMut<'w, HelpDialog>,
+    /// The settings file picker.
+    files: ResMut<'w, SettingsFileDialog>,
+    /// The `Units` dialog.
+    units: ResMut<'w, UnitsDialog>,
+    /// The `Move nodes` dialog.
+    move_nodes: ResMut<'w, MoveNodesDialog>,
+    /// The `Beam orientation` dialog.
+    orientation: ResMut<'w, BeamOrientationDialog>,
+}
+
 /// Runs every queued line and applies the effects it produced.
 ///
 /// The parameter list is the system's data flow, and this is deliberately the one
@@ -683,14 +840,7 @@ pub(crate) fn dispatch_commands(
     mut requests: MessageReader<CommandRequest>,
     registry: Res<CommandRegistry>,
     mut targets: CommandTargets,
-    mut panel: ResMut<ConsolePanel>,
-    mut tool_bar: ResMut<SidebarPanel>,
-    mut table: ResMut<NodeTablePanel>,
-    mut dialog: ResMut<UiSettingsDialog>,
-    mut help: ResMut<HelpDialog>,
-    mut files: ResMut<SettingsFileDialog>,
-    mut units_dialog: ResMut<UnitsDialog>,
-    mut move_dialog: ResMut<MoveNodesDialog>,
+    mut panels: CommandPanels,
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
     mut aligns: MessageWriter<AlignCamera>,
@@ -722,6 +872,9 @@ pub(crate) fn dispatch_commands(
             grid: *targets.grid,
             snap: *targets.snap,
             tool: *targets.tool,
+            beam_tool: *targets.beam_tool,
+            beams: *targets.beams,
+            beam_table: *targets.beam_table,
             units: *targets.units,
             projection: *targets.projection,
             model: &targets.model,
@@ -745,10 +898,42 @@ pub(crate) fn dispatch_commands(
                 Effect::Nodes(next) => *targets.nodes = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Grid(next) => *targets.grid = next.clamped(),
-                Effect::Snap(next) => *targets.snap = next,
-                Effect::Tool(next) => *targets.tool = next,
+                Effect::Snap(next) => *targets.snap = next.clamped(),
+                Effect::Tool(next) => {
+                    // One tool is ever in the user's hand.
+                    if next.armed {
+                        targets.beam_tool.armed = false;
+                        targets.beam_tool.pending = None;
+                        targets.beam_tool.cursor = None;
+                        targets.beam_tool.snap = None;
+                    }
+                    *targets.tool = next;
+                }
+                Effect::BeamTool(next) => {
+                    if next.armed {
+                        targets.tool.armed = false;
+                    }
+                    *targets.beam_tool = next;
+                }
+                Effect::Beams(next) => *targets.beams = next.clamped(),
                 Effect::Units(next) => *targets.units = next,
-                Effect::Selection(next) => targets.selection.replace(next),
+                Effect::Selection(next) => {
+                    // The open sheet follows the last thing picked - a beam brings the beam
+                    // table up, a node brings the node table back - and only when one of the
+                    // two is already open: a click never pops a panel the user closed.
+                    let sheet = sheet_for(
+                        targets.selection.focus(),
+                        &next,
+                        targets.node_table.visible,
+                        targets.beam_table.visible,
+                    );
+                    *targets.selection = next;
+                    if let Some(focus) = sheet {
+                        let beams = focus == Focus::Beam;
+                        targets.node_table.visible = !beams;
+                        targets.beam_table.visible = beams;
+                    }
+                }
                 Effect::Model { edit, label } => {
                     apply_model_edit(
                         &mut targets.model,
@@ -775,7 +960,7 @@ pub(crate) fn dispatch_commands(
                     if (next.size - targets.layout.size).abs() > f32::EPSILON {
                         // The panel is the only place that knows how thick it
                         // really is, so a size change travels through it.
-                        panel.request_size(next.size);
+                        panels.console.request_size(next.size);
                     }
                     *targets.layout = next;
                 }
@@ -784,7 +969,7 @@ pub(crate) fn dispatch_commands(
                     if (next.width - targets.sidebar.width()).abs() > f32::EPSILON {
                         // Like the console: only the panel knows how wide the bar
                         // really is, so a width change travels through it.
-                        tool_bar.request_width(next.width);
+                        panels.tool_bar.request_width(next.width);
                     }
                     *targets.sidebar = next;
                 }
@@ -792,11 +977,26 @@ pub(crate) fn dispatch_commands(
                     let next = next.clamped();
                     if (next.width() - targets.node_table.width()).abs() > f32::EPSILON {
                         // Same again: the panel owns the real width of its edge.
-                        table.request_width(next.width());
+                        panels.node_table.request_width(next.width());
+                    }
+                    // The two sheets share the left band of the window: showing one puts
+                    // the other down.
+                    if next.visible {
+                        targets.beam_table.visible = false;
                     }
                     *targets.node_table = next;
                 }
-                Effect::OpenUiSettingsDialog => dialog.open(
+                Effect::BeamTable(next) => {
+                    let next = next.clamped();
+                    if (next.width() - targets.beam_table.width()).abs() > f32::EPSILON {
+                        panels.beam_table.request_width(next.width());
+                    }
+                    if next.visible {
+                        targets.node_table.visible = false;
+                    }
+                    *targets.beam_table = next;
+                }
+                Effect::OpenUiSettingsDialog => panels.ui_settings.open(
                     *targets.colors,
                     *targets.fonts,
                     *targets.language,
@@ -805,10 +1005,15 @@ pub(crate) fn dispatch_commands(
                     *targets.menu,
                     *targets.grid,
                 ),
-                Effect::OpenHelpDialog => help.open(),
-                Effect::OpenUnitsDialog => units_dialog.open(*targets.units),
-                Effect::OpenMoveNodesDialog => move_dialog.open(&targets.selection),
-                Effect::FocusConsole => panel.request_focus(),
+                Effect::OpenHelpDialog => panels.help.open(),
+                Effect::OpenUnitsDialog => panels.units.open(*targets.units),
+                Effect::OpenMoveNodesDialog => panels.move_nodes.open(&targets.selection),
+                Effect::OpenBeamOrientationDialog => {
+                    panels
+                        .orientation
+                        .open(&targets.selection, &targets.model, *targets.units)
+                }
+                Effect::FocusConsole => panels.console.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
                     resets.write(ResetCamera);
@@ -838,7 +1043,7 @@ pub(crate) fn dispatch_commands(
                     },
                     None => open_settings_dialog(
                         &targets.store,
-                        &mut files,
+                        &mut panels.files,
                         SettingsFileDialogMode::Save,
                         &mut lines,
                     ),
@@ -846,13 +1051,7 @@ pub(crate) fn dispatch_commands(
                 Effect::LoadSettings(path) => match path {
                     Some(path) => match targets.store.load_from(path, Instant::now()) {
                         Ok(loaded) => {
-                            apply_loaded_settings(
-                                &mut targets,
-                                &mut panel,
-                                &mut tool_bar,
-                                &mut table,
-                                &mut windows,
-                            );
+                            apply_loaded_settings(&mut targets, &mut panels, &mut windows);
                             lines.push(loaded_line(&loaded, targets.store.current_path()));
                         }
                         Err(error) => lines.push(LogLine::new(
@@ -862,7 +1061,7 @@ pub(crate) fn dispatch_commands(
                     },
                     None => open_settings_dialog(
                         &targets.store,
-                        &mut files,
+                        &mut panels.files,
                         SettingsFileDialogMode::Load,
                         &mut lines,
                     ),
@@ -950,8 +1149,26 @@ fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>
 /// Called after every change to the model - a command, an undo, a redo - because the
 /// selection is what the overlays draw: an id the model no longer holds would be a ring
 /// around nothing, or a `select node 9` line that fails when it is replayed.
-fn prune_selection(model: &Model, selection: &mut NodeSelection) {
+fn prune_selection(model: &Model, selection: &mut Selection) {
     selection.retain_existing(model);
+}
+
+/// The sheet the new selection asks for, or `None` when the sheets stay where they are.
+///
+/// The node table and the beam table share one left band, so the open one follows the last
+/// kind picked - a beam brings the beam table up, a node brings the node table back. It only
+/// switches when the kind changed, something is selected, and **one of the two is already
+/// open**: the panels stay where the user put them, so a click never pops one open.
+fn sheet_for(
+    current: Focus,
+    next: &Selection,
+    node_table: bool,
+    beam_table: bool,
+) -> Option<Focus> {
+    if next.is_empty() || next.focus() == current || !(node_table || beam_table) {
+        return None;
+    }
+    Some(next.focus())
 }
 
 /// Opens the settings file dialog, or says why there is no layout to browse.
@@ -982,9 +1199,7 @@ fn open_settings_dialog(
 /// the only writer, and the store is not allowed to reach into the subsystems.
 fn apply_loaded_settings(
     targets: &mut CommandTargets<'_>,
-    panel: &mut ConsolePanel,
-    tool_bar: &mut SidebarPanel,
-    table: &mut NodeTablePanel,
+    panels: &mut CommandPanels<'_>,
     windows: &mut MessageWriter<ApplyWindow>,
 ) {
     let file = *targets.store.settings();
@@ -995,6 +1210,7 @@ fn apply_loaded_settings(
     *targets.navigation = file.navigation();
     *targets.gizmo = file.gizmo();
     *targets.nodes = file.nodes();
+    *targets.beams = file.beams();
     *targets.menu = file.menu();
     // Only the fading distance and the two greys are user settings: the grid's
     // visibility, cell size and subdivision count describe the project.
@@ -1007,7 +1223,7 @@ fn apply_loaded_settings(
 
     let console = file.console();
     if (console.size - targets.layout.size).abs() > f32::EPSILON {
-        panel.request_size(console.size);
+        panels.console.request_size(console.size);
     }
     *targets.layout = console;
 
@@ -1015,16 +1231,27 @@ fn apply_loaded_settings(
     // a loaded snapshot puts the bar where the file says.
     let sidebar = file.sidebar();
     if (sidebar.width() - targets.sidebar.width()).abs() > f32::EPSILON {
-        tool_bar.request_width(sidebar.width());
+        panels.tool_bar.request_width(sidebar.width());
     }
     *targets.sidebar = sidebar;
 
-    // ... and so is the node table: whether it is open and how wide it is.
+    // The node table tells the file what it holds ...
     let node_table = file.node_table();
     if (node_table.width() - targets.node_table.width()).abs() > f32::EPSILON {
-        table.request_width(node_table.width());
+        panels.node_table.request_width(node_table.width());
     }
     *targets.node_table = node_table;
+
+    // The beam table shares that band, so it comes from the file the same way - and the
+    // same rule applies: the sheet the file shows last is the one on the band.
+    let beam_table = file.beam_table();
+    if (beam_table.width() - targets.beam_table.width()).abs() > f32::EPSILON {
+        panels.beam_table.request_width(beam_table.width());
+    }
+    *targets.beam_table = beam_table;
+    if beam_table.visible {
+        targets.node_table.visible = false;
+    }
 
     // The window belongs to the shell, which applies the geometry in `Last`.
     windows.write(ApplyWindow(file.window()));
@@ -1143,10 +1370,13 @@ mod tests {
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
             tool: NodeTool::default(),
+            beam_tool: BeamTool::default(),
+            beams: BeamDisplay::default(),
+            beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model: empty_model(),
-            selection: NodeSelection::default(),
+            selection: Selection::default(),
             settings: SettingsPaths::default(),
             registry,
         }
@@ -1616,25 +1846,76 @@ mod tests {
 
     #[test]
     fn snap_commands_reproduce_the_current_modes() {
+        // Both modes are switched off to start with, and the radius is the default one.
         assert_eq!(
             snap_commands(SnapSettings::default()),
-            ["snap grid off"],
-            "grid snapping starts switched off"
+            ["snap grid off", "snap node off", "snap node radius 12"],
+            "the snapping modes start switched off"
         );
-        assert_eq!(snap_commands(SnapSettings { grid: true }), ["snap grid on"]);
+        let moved = SnapSettings {
+            grid: true,
+            node: true,
+            radius: 24.0,
+        };
+        assert_eq!(
+            snap_commands(moved),
+            ["snap grid on", "snap node on", "snap node radius 24"]
+        );
+        // An out-of-range radius is echoed clamped, like every other number.
+        let skewed = SnapSettings {
+            radius: 999.0,
+            ..SnapSettings::default()
+        };
+        assert_eq!(snap_commands(skewed)[2], "snap node radius 60");
 
-        // ... and running the line again applies the same mode.
+        // ... and running every line again applies the same modes.
         let registry = CommandRegistry::default();
-        for line in [
-            snap_commands(SnapSettings { grid: true })[0].clone(),
-            snap_commands(SnapSettings::default())[0].clone(),
-        ] {
+        for line in snap_commands(moved) {
             let (_, effects) = run_line(&registry, &line, &context(&registry));
             assert!(
                 matches!(effects.as_slice(), [Effect::Snap(_)]),
                 "`{line}` did not set the snapping mode"
             );
         }
+    }
+
+    /// A selection holding `nodes` nodes and `beams` beams, focused on `focus`.
+    fn selection_of(nodes: usize, beams: usize, focus: Focus) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            (1..=nodes as u64).map(NodeId::new).collect(),
+            (1..=beams as u64).map(BeamId::new).collect(),
+        );
+        selection.set_focus(focus);
+        selection
+    }
+
+    #[test]
+    fn the_open_sheet_follows_the_last_kind_picked() {
+        let nodes_only = selection_of(1, 0, Focus::Node);
+        let beams_only = selection_of(0, 1, Focus::Beam);
+
+        // A beam picked while the node table is open brings the beam table up ...
+        assert_eq!(
+            sheet_for(Focus::Node, &beams_only, true, false),
+            Some(Focus::Beam)
+        );
+        // ... and a node brings the node table back.
+        assert_eq!(
+            sheet_for(Focus::Beam, &nodes_only, false, true),
+            Some(Focus::Node)
+        );
+
+        // With both sheets closed the click only selects: it never pops a panel the user
+        // closed open.
+        assert_eq!(sheet_for(Focus::Node, &beams_only, false, false), None);
+        // Picking the same kind again leaves the sheets where they are.
+        assert_eq!(sheet_for(Focus::Node, &nodes_only, true, false), None);
+        // ... and so does an empty selection.
+        assert_eq!(
+            sheet_for(Focus::Node, &Selection::default(), true, false),
+            None
+        );
     }
 
     #[test]

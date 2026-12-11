@@ -674,6 +674,71 @@ pub(crate) fn clamp_node_table_width(width: f32) -> f32 {
     }
 }
 
+/// Smallest width the beam table can be dragged to, in egui points.
+///
+/// Wide enough for the id, the two ends, the orientation and the delete button of one
+/// row.
+pub(crate) const BEAM_TABLE_WIDTH_MIN: f32 = 200.0;
+
+/// Largest width the beam table can be dragged to, in egui points.
+pub(crate) const BEAM_TABLE_WIDTH_MAX: f32 = 720.0;
+
+/// Width a freshly shown beam table starts with, in egui points.
+pub(crate) const BEAM_TABLE_WIDTH_DEFAULT: f32 = 360.0;
+
+/// Largest fraction of the free view the beam table may take along its axis.
+pub(crate) const BEAM_TABLE_MAX_FRACTION: f32 = 0.7;
+
+/// Whether the beam table is shown and how wide it is.
+///
+/// **View state** like [`NodeTableLayout`], and its twin: the two sheets share the left
+/// band of the window, so showing one puts the other down. Persisted as `[beam-table]`.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct BeamTableLayout {
+    /// Whether the table is shown.
+    pub(crate) visible: bool,
+    /// Width of the panel, in egui points, kept inside
+    /// [`BEAM_TABLE_WIDTH_MIN`]..=[`BEAM_TABLE_WIDTH_MAX`].
+    pub(crate) width: f32,
+}
+
+impl BeamTableLayout {
+    /// The layout with its width floored and capped into the allowed range.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            width: clamp_beam_table_width(self.width),
+            ..self
+        }
+    }
+
+    /// Width of the panel, in egui points, inside the allowed range.
+    pub(crate) fn width(self) -> f32 {
+        self.clamped().width
+    }
+}
+
+impl Default for BeamTableLayout {
+    /// Hidden: the table is opened from the `Beams` frame of the tool sidedock - or by
+    /// arming the beam tool, which is exactly when the user starts creating beams.
+    fn default() -> Self {
+        Self {
+            visible: false,
+            width: BEAM_TABLE_WIDTH_DEFAULT,
+        }
+    }
+}
+
+/// `width` floored and capped into
+/// [`BEAM_TABLE_WIDTH_MIN`]..=[`BEAM_TABLE_WIDTH_MAX`].
+pub(crate) fn clamp_beam_table_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(BEAM_TABLE_WIDTH_MIN, BEAM_TABLE_WIDTH_MAX)
+    } else {
+        BEAM_TABLE_WIDTH_DEFAULT
+    }
+}
+
 /// Smallest font size the user can choose for either text size, in egui points.
 pub(crate) const FONT_SIZE_MIN: f32 = 8.0;
 
@@ -1239,6 +1304,180 @@ pub(crate) fn clamp_node_size(size: f32) -> f32 {
     }
 }
 
+/// Smallest diameter a beam may be drawn with, in centimetres.
+pub(crate) const BEAM_SIZE_MIN: f32 = 0.0;
+
+/// Largest diameter a beam may be drawn with, in centimetres.
+pub(crate) const BEAM_SIZE_MAX: f32 = 50.0;
+
+/// Diameter a beam starts with, in centimetres.
+///
+/// A thin member: a fifth of the node marker, which keeps the nodes the handles the eye
+/// finds first; `0` collapses the beams to nothing, which is how the user hides them.
+pub(crate) const BEAM_SIZE_DEFAULT: f32 = 2.0;
+
+/// Colour every beam is drawn with.
+///
+/// A muted blue-violet: it reads against the grey ground grid and the default background
+/// gradient, and it stands apart from the amber nodes and the red and green axes without
+/// competing with them.
+pub(crate) const BEAM_COLOR_DEFAULT: Color32 = Color32::from_rgb(84, 84, 150);
+
+/// Smallest extra width a beam highlight line may be drawn with, in points.
+pub(crate) const BEAM_WIDTH_MIN: f32 = 0.0;
+
+/// Largest extra width a beam highlight line may be drawn with, in points.
+pub(crate) const BEAM_WIDTH_MAX: f32 = 20.0;
+
+/// Extra width the line over a hovered beam starts with, in points.
+pub(crate) const BEAM_HOVER_WIDTH_DEFAULT: f32 = 1.0;
+
+/// Colour the line over a hovered beam starts with.
+///
+/// The beam colour mixed 35 % towards white - the same rule as the node hover circle - so
+/// the line reads as the member it belongs to, lit up.
+pub(crate) const BEAM_HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x90, 0x90, 0xBB);
+
+/// Extra width the line over a selected beam starts with, in points.
+pub(crate) const BEAM_SELECTION_WIDTH_DEFAULT: f32 = 2.0;
+
+/// Colour the line over a selected beam - and the id beside it - starts with.
+pub(crate) const BEAM_SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
+
+/// How the beams are drawn and highlighted.
+///
+/// `size` is the **diameter** of the member a beam is drawn as, in centimetres, and
+/// `color` is the one colour **every** beam is painted with - the same pair the nodes
+/// have, so `beams size 30` / `beams color #00FF00` and the fields of the `Beams` frame
+/// mean the same thing, and they are stored per user in the `[beams]` table.
+///
+/// The two highlight lines are preferences for the same reason: `hover_width` and
+/// `selection_width` are how much **wider than the beam** the line drawn over it is, in
+/// points of screen, and their colours paint that line (and, for the selection, the id
+/// beside it).
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct BeamDisplay {
+    /// Diameter of a beam, in centimetres, kept inside
+    /// [`BEAM_SIZE_MIN`]..=[`BEAM_SIZE_MAX`].
+    pub(crate) size: f32,
+    /// Colour every beam is painted with.
+    #[serde(with = "hex_color", default = "beam_color_default")]
+    pub(crate) color: Color32,
+    /// Extra width of the hover line, in points, kept inside
+    /// [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
+    pub(crate) hover_width: f32,
+    /// Colour of the hover line.
+    #[serde(with = "hex_color", default = "beam_hover_color_default")]
+    pub(crate) hover_color: Color32,
+    /// Extra width of the selection line, in points, kept inside
+    /// [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
+    pub(crate) selection_width: f32,
+    /// Colour of the selection line and of the id beside a selected beam.
+    #[serde(with = "hex_color", default = "beam_selection_color_default")]
+    pub(crate) selection_color: Color32,
+}
+
+/// The beam colour a settings file without a `color` key is drawn with.
+fn beam_color_default() -> Color32 {
+    BEAM_COLOR_DEFAULT
+}
+
+/// The hover colour a settings file without a `hover_color` key is drawn with.
+fn beam_hover_color_default() -> Color32 {
+    BEAM_HOVER_COLOR_DEFAULT
+}
+
+/// The selection colour a settings file without a `selection_color` key is drawn with.
+fn beam_selection_color_default() -> Color32 {
+    BEAM_SELECTION_COLOR_DEFAULT
+}
+
+impl BeamDisplay {
+    /// Every value floored and capped into its allowed range, the colours unchanged.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            size: clamp_beam_size(self.size),
+            color: self.color,
+            hover_width: clamp_beam_width(self.hover_width),
+            hover_color: self.hover_color,
+            selection_width: clamp_beam_width(self.selection_width),
+            selection_color: self.selection_color,
+        }
+    }
+
+    /// Diameter of a beam, in centimetres, inside the allowed range.
+    pub(crate) fn size(self) -> f32 {
+        self.clamped().size
+    }
+
+    /// Colour every beam is painted with.
+    pub(crate) fn color(self) -> Color32 {
+        self.color
+    }
+
+    /// Extra width of the hover line, in points, inside the allowed range.
+    pub(crate) fn hover_width(self) -> f32 {
+        self.clamped().hover_width
+    }
+
+    /// Colour of the line drawn over a hovered beam.
+    pub(crate) fn hover_color(self) -> Color32 {
+        self.hover_color
+    }
+
+    /// Extra width of the selection line, in points, inside the allowed range.
+    pub(crate) fn selection_width(self) -> f32 {
+        self.clamped().selection_width
+    }
+
+    /// Colour of the line drawn over a selected beam, and of its id.
+    pub(crate) fn selection_color(self) -> Color32 {
+        self.selection_color
+    }
+
+    /// Radius of the cylinder a beam is drawn as, in world units (metres).
+    pub(crate) fn radius(self) -> f32 {
+        self.size() * 0.005
+    }
+}
+
+impl Default for BeamDisplay {
+    /// A thin member in muted blue-violet, with highlight lines that read at a glance - the
+    /// hover one a step brighter, the selection one wider and white.
+    fn default() -> Self {
+        Self {
+            size: BEAM_SIZE_DEFAULT,
+            color: BEAM_COLOR_DEFAULT,
+            hover_width: BEAM_HOVER_WIDTH_DEFAULT,
+            hover_color: BEAM_HOVER_COLOR_DEFAULT,
+            selection_width: BEAM_SELECTION_WIDTH_DEFAULT,
+            selection_color: BEAM_SELECTION_COLOR_DEFAULT,
+        }
+    }
+}
+
+/// `size` floored and capped into [`BEAM_SIZE_MIN`]..=[`BEAM_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`BEAM_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_beam_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(BEAM_SIZE_MIN, BEAM_SIZE_MAX)
+    } else {
+        BEAM_SIZE_DEFAULT
+    }
+}
+
+/// `width` floored and capped into [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
+pub(crate) fn clamp_beam_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(BEAM_WIDTH_MIN, BEAM_WIDTH_MAX)
+    } else {
+        BEAM_WIDTH_MIN
+    }
+}
+
 /// Smallest cell size the ground grid can be set to, in world units.
 pub(crate) const GRID_SCALE_MIN: f32 = 0.001;
 
@@ -1506,34 +1745,123 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
     }
 }
 
-/// Whether the editing tools snap to the ground grid.
+/// Whether the editing tools snap, and how close a node has to be to capture the pointer.
 ///
-/// **Project** state, not a user setting: the snapping mode belongs to the model
-/// being edited, so it lives in the session and will be written by `io/` with the
-/// project file instead of into `current.toml` - the same split [`GridSettings`]
-/// uses for its project-level fields.
+/// **Project** state, not a user setting: the snapping modes belong to the model being
+/// edited, so they live in the session and will be written by `io/` with the project file
+/// instead of into `current.toml` - the same split [`GridSettings`] uses for its
+/// project-level fields.
 ///
-/// The node tool (`crate::viewport::node_tool`) is what reads it: with the mode on,
-/// a node placed in the 3D view lands on the nearest node of the grid. `snap grid
-/// on|off|toggle` and the status bar's first icon change the mode.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// `grid` lands the node tool and the beam tool on the nearest node of the ground grid.
+/// `node` makes the **beam tool** capture a node instead of the ground under the pointer, so
+/// a member ends exactly on a node; `radius` is how close the pointer has to be to that node's
+/// marker, in screen points, and it is what the radius field of the status bar edits.
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SnapSettings {
     /// Whether the tools land on the nodes of the ground grid.
     pub(crate) grid: bool,
+    /// Whether the beam tool snaps to the node under the pointer.
+    pub(crate) node: bool,
+    /// How close the pointer has to be to a node to snap to it, in points, kept inside
+    /// [`SNAP_RADIUS_MIN`]..=[`SNAP_RADIUS_MAX`].
+    pub(crate) radius: f32,
+}
+
+impl SnapSettings {
+    /// Every value pulled back into its allowed range.
+    ///
+    /// A hand-edited project or a mis-parsed argument can hold any number (even `nan`), so
+    /// the radius is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            radius: clamp_snap_radius(self.radius),
+            ..self
+        }
+    }
+
+    /// How close the pointer has to be to a node to snap to it, in points.
+    pub(crate) fn node_radius(self) -> f32 {
+        self.clamped().radius
+    }
+}
+
+impl Default for SnapSettings {
+    /// Both modes off, and a capture radius wide enough to aim at a marker without hunting
+    /// for it.
+    fn default() -> Self {
+        Self {
+            grid: false,
+            node: false,
+            radius: SNAP_RADIUS_DEFAULT,
+        }
+    }
+}
+
+/// Smallest node-snap radius, in points.
+pub(crate) const SNAP_RADIUS_MIN: f32 = 1.0;
+
+/// Largest node-snap radius, in points.
+pub(crate) const SNAP_RADIUS_MAX: f32 = 60.0;
+
+/// Node-snap radius a session starts with, in points.
+pub(crate) const SNAP_RADIUS_DEFAULT: f32 = 12.0;
+
+/// `radius` floored and capped into [`SNAP_RADIUS_MIN`]..=[`SNAP_RADIUS_MAX`].
+///
+/// A non-finite value falls back to [`SNAP_RADIUS_DEFAULT`] instead of poisoning the
+/// snapping mode.
+pub(crate) fn clamp_snap_radius(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius.clamp(SNAP_RADIUS_MIN, SNAP_RADIUS_MAX)
+    } else {
+        SNAP_RADIUS_DEFAULT
+    }
 }
 
 /// Which modelling tool is armed in the 3D view.
 ///
-/// **Project** state like [`SnapSettings`]: which tool is in the user's hand
-/// describes the session being edited, so it is not written to `current.toml`. Only
-/// the node tool exists so far - with it armed, a click on the ground plane creates a
-/// node there (`model node tool on|off|toggle`, bound to the status bar's second
-/// icon) - and the field is a flag rather than an enum because a second tool will
-/// arrive as a sibling field when it lands.
+/// **Project** state like [`SnapSettings`]: which tool is in the user's hand describes
+/// the session being edited, so it is not written to `current.toml`. The node tool
+/// (`crate::viewport::node_tool`) is what reads it: with it armed, a click on the ground
+/// plane creates a node there (`model node tool on|off|toggle`, bound to the `Nodes`
+/// frame's first icon).
+///
+/// Only one tool is ever in the user's hand: arming [`BeamTool`] puts this one down and
+/// the other way round, which the command dispatcher - the single writer - enforces.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct NodeTool {
     /// Whether a click on the ground plane creates a node.
     pub(crate) armed: bool,
+}
+
+/// The second modelling tool: the one that draws beams between two points.
+///
+/// Project state like [`NodeTool`], and its sibling resource: `model beam tool
+/// on|off|toggle` switches it, the beam tool (`crate::viewport::beam_tool`) reads it and
+/// the `Beams` frame's first icon shows it. With it armed, two clicks create a beam - and
+/// a node at any end that has none, so a member always ends on a node.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct BeamTool {
+    /// Whether two clicks on the 3D view create a beam.
+    pub(crate) armed: bool,
+    /// The point the first click of a running beam landed on, in metres.
+    ///
+    /// A pointer transient of the viewport, written by the tool and cleared when the
+    /// beam is created or the tool is put down - never a command and never persisted. The
+    /// overlay reads it to draw the beam being drawn.
+    pub(crate) pending: Option<bevy::math::DVec3>,
+    /// The point the next click would use, while a beam is being drawn, in metres.
+    ///
+    /// The other end of the preview line: the node under the pointer, or the ground point
+    /// under it. Written by the tool every frame and cleared with [`Self::pending`].
+    pub(crate) cursor: Option<bevy::math::DVec3>,
+    /// The node the pointer is snapped to, in metres, while `snap node` is on.
+    ///
+    /// The magnet, and what the overlay rings: it is live as soon as the beam tool is armed -
+    /// before the first click, so the user sees where the member's first end will land - and it
+    /// follows the pointer until the tool is put down. A transient like the two points above,
+    /// written by the tool every frame.
+    pub(crate) snap: Option<bevy::math::DVec3>,
 }
 
 /// Length unit the model is displayed and edited in.
@@ -2623,5 +2951,35 @@ mod tests {
         assert_eq!(units.length, LengthUnit::Meter);
         assert_eq!(units.angle, AngleUnit::Radian);
         assert_eq!(units.force, ForceUnit::KiloNewton);
+    }
+
+    #[test]
+    fn the_snap_radius_is_kept_inside_its_band() {
+        // Both modes start off, with a radius that reaches a marker without hunting for it.
+        let snap = SnapSettings::default();
+        assert!(!snap.grid);
+        assert!(!snap.node);
+        assert_eq!(snap.node_radius(), SNAP_RADIUS_DEFAULT);
+
+        // The band is closed at both ends, and a value inside it is left alone.
+        assert_eq!(clamp_snap_radius(0.0), SNAP_RADIUS_MIN);
+        assert_eq!(clamp_snap_radius(1_000.0), SNAP_RADIUS_MAX);
+        assert_eq!(clamp_snap_radius(12.5), 12.5);
+        // A value that is not a number at all falls back to the default instead of
+        // poisoning the mode.
+        assert_eq!(clamp_snap_radius(f32::NAN), SNAP_RADIUS_DEFAULT);
+        assert_eq!(clamp_snap_radius(f32::INFINITY), SNAP_RADIUS_DEFAULT);
+
+        // `clamped` floors and caps a hand-edited value, and leaves the modes as they are.
+        let skewed = SnapSettings {
+            grid: true,
+            node: true,
+            radius: -4.0,
+        }
+        .clamped();
+        assert!(skewed.grid && skewed.node);
+        assert_eq!(skewed.radius, SNAP_RADIUS_MIN);
+        // Reading the radius never hands out an out-of-range number either.
+        assert_eq!(skewed.node_radius(), SNAP_RADIUS_MIN);
     }
 }

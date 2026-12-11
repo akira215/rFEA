@@ -33,7 +33,7 @@ use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
 use crate::model::units::{format_length, from_metres, to_metres};
 use crate::model::{Model, Node, NodeId};
-use crate::viewport::NodeSelection;
+use crate::viewport::Selection;
 
 /// Id of the root ui the panel is built in.
 const ROOT_UI_ID: &str = "rfea_node_table_root";
@@ -188,7 +188,7 @@ struct TableData<'a> {
     /// Display unit of the project.
     units: UnitSettings,
     /// The nodes selected in the 3D view: their rows are the chosen ones.
-    selected: &'a NodeSelection,
+    selected: &'a Selection,
     /// The row the pointer was over in the last pass - and where this pass records the row it
     /// is over now. The panel keeps it between passes, because a row has to know it is hovered
     /// *before* its cells exist.
@@ -222,7 +222,7 @@ pub(crate) fn node_table_panel(
     mut layout: ResMut<NodeTableLayout>,
     model: Res<Model>,
     units: Res<UnitSettings>,
-    selected: Res<NodeSelection>,
+    selected: Res<Selection>,
     sidebar_layout: Res<SidebarLayout>,
     sidebar: Res<SidebarPanel>,
     mut panel: ResMut<NodeTablePanel>,
@@ -592,7 +592,7 @@ struct RowContext<'a> {
     /// The cells the user picked.
     selection: &'a mut Vec<Cell>,
     /// The nodes selected in the 3D view: their rows are the chosen ones.
-    selected: &'a NodeSelection,
+    selected: &'a Selection,
     /// The row the pointer was over in the last pass.
     hovered: Option<NodeId>,
     /// Where this pass records the row the pointer is over now.
@@ -626,7 +626,7 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
 
     // The row of a node the 3D view has selected is the chosen line of the sheet: picking in
     // one view is picking in both, and the table is the precise read-out of that selection.
-    row.set_selected(context.selected.contains(id));
+    row.set_selected(context.selected.contains_node(id));
     // The band of the row under the pointer: like the chosen line it has to be set before the
     // cells exist, so the flag comes from the last pass and this pass reports the current one
     // back at the end of the row.
@@ -636,7 +636,7 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
             // The id is the row's selection handle: a click selects the node - in the sheet
-            // *and* in the 3D view, because both read the one `NodeSelection` - and `Shift`
+            // *and* in the 3D view, because both read the one `Selection` - and `Shift`
             // adds it to the selection, or drops it when it is already in. The queued line is
             // the one the user could have typed, so the console records the pick like any
             // other action.
@@ -835,7 +835,7 @@ fn filled_column(
     unit: LengthUnit,
     model: &Model,
     picks: &[Cell],
-    selected: &NodeSelection,
+    selected: &Selection,
     drafts: &mut HashMap<NodeId, NodeDraft>,
 ) -> Vec<String> {
     // The writes the fill asks for: a picked cell names its own column, the 3D selection names
@@ -850,8 +850,8 @@ fn filled_column(
         );
     }
     // One selected node is not a fan-out: its own row carries the edit already.
-    if selected.len() > 1 && selected.contains(cell.node) {
-        orders.extend(selected.iter().map(|node| (node, cell.axis, value)));
+    if selected.node_count() > 1 && selected.contains_node(cell.node) {
+        orders.extend(selected.iter_nodes().map(|node| (node, cell.axis, value)));
     }
     if orders.is_empty() {
         orders.push((cell.node, cell.axis, value));
@@ -1012,7 +1012,7 @@ mod tests {
         let mut selection = Vec::new();
         let mut add_at = DVec3::ZERO;
         let mut commands = Vec::new();
-        let nothing = NodeSelection::default();
+        let nothing = Selection::default();
         let mut hovered_row = None;
         let mut output = ctx.run_ui(input, |ui| {
             let mut data = TableData {
@@ -1166,7 +1166,7 @@ mod tests {
         let mut selection = Vec::new();
         let mut add_at = DVec3::ZERO;
         let mut commands = Vec::new();
-        let nothing = NodeSelection::default();
+        let nothing = Selection::default();
         let mut hovered_row = None;
         let mut output = ctx.run_ui(input, |ui| {
             let mut data = TableData {
@@ -1252,7 +1252,7 @@ mod tests {
         drafts: HashMap<NodeId, NodeDraft>,
         selection: Vec<Cell>,
         /// The nodes selected in the 3D view, whose rows the sheet chooses.
-        selected: NodeSelection,
+        selected: Selection,
         /// The node whose row the pointer was over in the last pass.
         hovered_row: Option<NodeId>,
         /// The chrome colours the pass is drawn with.
@@ -1279,7 +1279,7 @@ mod tests {
                 model,
                 drafts: HashMap::new(),
                 selection: Vec::new(),
-                selected: NodeSelection::default(),
+                selected: Selection::default(),
                 hovered_row: None,
                 colors: GuiColors::default(),
                 commands: Vec::new(),
@@ -1525,9 +1525,10 @@ mod tests {
 
         // The viewport selects the first and the last node: their rows take the highlighted
         // surface, and the one the viewport left out keeps the plain sheet.
-        sheet
-            .selected
-            .replace([NodeId::new(1), NodeId::new(3)].into_iter().collect());
+        sheet.selected.replace(
+            [NodeId::new(1), NodeId::new(3)].into_iter().collect(),
+            Default::default(),
+        );
         sheet.frame(Vec::new());
         assert!(!sheet.bands.is_empty(), "no row was chosen");
 
@@ -1604,9 +1605,10 @@ mod tests {
     fn a_value_typed_into_a_selected_row_moves_every_selected_node() {
         let mut sheet = Sheet::new(model_with(&[(1, 1.0), (2, 2.0), (3, 3.0)]));
         // The 3D view selected the first and the last node; node 2 was left out.
-        sheet
-            .selected
-            .replace([NodeId::new(1), NodeId::new(3)].into_iter().collect());
+        sheet.selected.replace(
+            [NodeId::new(1), NodeId::new(3)].into_iter().collect(),
+            Default::default(),
+        );
         sheet.frame(Vec::new());
         sheet.frame(Vec::new());
 
@@ -1735,7 +1737,7 @@ mod tests {
         for node in model.nodes() {
             drafts.insert(node.id, NodeDraft::of(node));
         }
-        let nothing = NodeSelection::default();
+        let nothing = Selection::default();
         // The `x` cells of both nodes, plus the `y` cell of the first one.
         let first = Cell {
             node: NodeId::new(1),
@@ -1851,11 +1853,12 @@ mod tests {
                 .collect()
         };
         // Nodes 1, 2 and 4 are selected in the 3D view; node 3 is not.
-        let mut selected = NodeSelection::default();
+        let mut selected = Selection::default();
         selected.replace(
             [NodeId::new(1), NodeId::new(2), NodeId::new(4)]
                 .into_iter()
                 .collect(),
+            Default::default(),
         );
         let mut drafts = fresh();
         let edited = Cell {
@@ -1909,8 +1912,8 @@ mod tests {
                 .map(|node| (node.id, NodeDraft::of(node)))
                 .collect()
         };
-        let mut selected = NodeSelection::default();
-        selected.replace([NodeId::new(1)].into_iter().collect());
+        let mut selected = Selection::default();
+        selected.replace([NodeId::new(1)].into_iter().collect(), Default::default());
 
         // Node 3 is not selected: its `z` moves (typed into its own row) and node 1 stays put.
         let mut drafts = fresh();
@@ -2062,7 +2065,7 @@ mod tests {
             let mut add_at = DVec3::ZERO;
             let mut commands = Vec::new();
             let t = Language::English.translations();
-            let nothing = NodeSelection::default();
+            let nothing = Selection::default();
             let mut hovered_row = None;
             let mut output = self.ctx.run_ui(input, |ui| {
                 let mut data = TableData {

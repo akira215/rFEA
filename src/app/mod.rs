@@ -31,7 +31,7 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
-use settings::{GridSettings, NodeTool, SnapSettings, UnitSettings};
+use settings::{BeamTool, GridSettings, NodeTool, SnapSettings, UnitSettings};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -87,9 +87,13 @@ impl Plugin for AppShellPlugin {
         let sidebar = store.settings().sidebar();
         // ... and so is the node table: whether it is open and how wide it is.
         let node_table = store.settings().node_table();
+        // The beam table shares that band, so it is a panel layout of the same kind.
+        let beam_table = store.settings().beam_table();
         // How large the node markers are drawn; a display preference, so it is per user
         // like the panel layouts rather than part of the model.
         let nodes = store.settings().nodes();
+        // How the beams are drawn and highlighted, for the same reason.
+        let beams = store.settings().beams();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
@@ -121,9 +125,13 @@ impl Plugin for AppShellPlugin {
             // Whether the node table is open and how wide it is; view state, so it is
             // restored from the settings file like the two panel layouts above.
             .insert_resource(node_table)
+            // ... and the beam table, which shares the same left band of the window.
+            .insert_resource(beam_table)
             // How large the node markers are drawn (a display preference, in
             // centimetres), restored with the panels above.
             .insert_resource(nodes)
+            // How large the beams are drawn, in which colour, and how they are highlighted.
+            .insert_resource(beams)
             // The UI text size the egui layer derives its styles from.
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.
@@ -148,6 +156,8 @@ impl Plugin for AppShellPlugin {
             // Which modelling tool is armed in the 3D view. Project state too: the
             // node tool starts disarmed.
             .insert_resource(NodeTool::default())
+            // ... and the beam tool, the only other one: one tool is ever in hand.
+            .insert_resource(BeamTool::default())
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

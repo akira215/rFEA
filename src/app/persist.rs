@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use bevy::ecs::system::NonSendMarker;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{
     Monitor, PrimaryWindow, WindowCloseRequested, WindowMoved, WindowPosition, WindowResized,
@@ -71,8 +72,9 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
-    ConsoleLayout, FontSettings, GizmoSettings, GridLook, GridSettings, GuiColors, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTableLayout, SidebarLayout,
+    BeamDisplay, BeamTableLayout, ConsoleLayout, FontSettings, GizmoSettings, GridLook,
+    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
+    SidebarLayout,
 };
 use crate::i18n::Language;
 
@@ -528,8 +530,12 @@ pub(crate) struct SettingsFile {
     sidebar: SidebarLayout,
     /// Whether the node table is shown and how wide it is.
     node_table: NodeTableLayout,
+    /// Whether the beam table is shown and how wide it is.
+    beam_table: BeamTableLayout,
     /// How large the node markers are drawn, in centimetres.
     nodes: NodeDisplay,
+    /// How large the beams are drawn, in colour, and how they are highlighted.
+    beams: BeamDisplay,
     /// Size of the UI text.
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
@@ -559,7 +565,9 @@ impl Default for SettingsFile {
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
             node_table: NodeTableLayout::default(),
+            beam_table: BeamTableLayout::default(),
             nodes: NodeDisplay::default(),
+            beams: BeamDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -596,9 +604,19 @@ impl SettingsFile {
         self.node_table
     }
 
+    /// Whether the beam table is shown and how wide it is.
+    pub(crate) fn beam_table(&self) -> BeamTableLayout {
+        self.beam_table
+    }
+
     /// How large the node markers are drawn, in centimetres.
     pub(crate) fn nodes(&self) -> NodeDisplay {
         self.nodes
+    }
+
+    /// How large the beams are drawn, in colour, and how they are highlighted.
+    pub(crate) fn beams(&self) -> BeamDisplay {
+        self.beams
     }
 
     /// Size of the UI text.
@@ -641,6 +659,9 @@ impl SettingsFile {
         self.menu = self.menu.clamped();
         self.sidebar = self.sidebar.clamped();
         self.node_table = self.node_table.clamped();
+        self.beam_table = self.beam_table.clamped();
+        self.nodes = self.nodes.clamped();
+        self.beams = self.beams.clamped();
         self
     }
 }
@@ -766,6 +787,24 @@ impl ConfigStore {
         let node_table = node_table.clamped();
         if self.file.node_table != node_table {
             self.file.node_table = node_table;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the beam table layout, marking the file dirty when it differs.
+    pub(crate) fn set_beam_table(&mut self, beam_table: BeamTableLayout) {
+        let beam_table = beam_table.clamped();
+        if self.file.beam_table != beam_table {
+            self.file.beam_table = beam_table;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces how the beams are drawn, marking the file dirty when it differs.
+    pub(crate) fn set_beams(&mut self, beams: BeamDisplay) {
+        let beams = beams.clamped();
+        if self.file.beams != beams {
+            self.file.beams = beams;
             self.dirty = true;
         }
     }
@@ -1251,6 +1290,41 @@ fn apply_saved_window(
     }
 }
 
+/// Every resource [`capture_settings`] copies into the store.
+///
+/// One [`SystemParam`] because a system only holds so many parameters, and this list
+/// grows with each setting that is persisted; grouping them also keeps the copied set in
+/// one auditable place.
+#[derive(SystemParam)]
+struct PersistedSettings<'w> {
+    /// GUI and console colors.
+    colors: Res<'w, GuiColors>,
+    /// Where the console sits and how thick it is.
+    console: Res<'w, ConsoleLayout>,
+    /// Where the tool bar sits, which tab it shows and how wide it is.
+    sidebar: Res<'w, SidebarLayout>,
+    /// Whether the node table is shown and how wide it is.
+    node_table: Res<'w, NodeTableLayout>,
+    /// Whether the beam table is shown and how wide it is.
+    beam_table: Res<'w, BeamTableLayout>,
+    /// How the node markers are drawn.
+    nodes: Res<'w, NodeDisplay>,
+    /// How the beams are drawn and highlighted.
+    beams: Res<'w, BeamDisplay>,
+    /// Menu and console font sizes.
+    fonts: Res<'w, FontSettings>,
+    /// Interface language.
+    language: Res<'w, Language>,
+    /// Mouse bindings of the 3D view.
+    navigation: Res<'w, NavigationStyle>,
+    /// Corner and size of the orientation gizmo.
+    gizmo: Res<'w, GizmoSettings>,
+    /// Background colour and opacity of the contextual menus.
+    menu: Res<'w, MenuSettings>,
+    /// The ground grid.
+    grid: Res<'w, GridSettings>,
+}
+
 /// Copies the state of every persisted setting into the store.
 ///
 /// Bevy keeps `Window::position` and `Window::resolution` in sync with the real
@@ -1258,60 +1332,55 @@ fn apply_saved_window(
 /// maximized state is the exception: `Window` only carries the *request*, so the
 /// `winit` window is asked - which is why this system is pinned to the main thread
 /// with [`NonSendMarker`].
-#[allow(clippy::too_many_arguments)]
 fn capture_settings(
     mut store: ResMut<ConfigStore>,
-    colors: Res<GuiColors>,
-    console: Res<ConsoleLayout>,
-    sidebar: Res<SidebarLayout>,
-    node_table: Res<NodeTableLayout>,
-    nodes: Res<NodeDisplay>,
-    fonts: Res<FontSettings>,
-    language: Res<Language>,
-    navigation: Res<NavigationStyle>,
-    gizmo: Res<GizmoSettings>,
-    menu: Res<MenuSettings>,
-    grid: Res<GridSettings>,
+    settings: PersistedSettings,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     _main_thread: NonSendMarker,
 ) {
-    if colors.is_changed() {
-        store.set_colors(*colors);
+    if settings.colors.is_changed() {
+        store.set_colors(*settings.colors);
     }
-    if console.is_changed() {
-        store.set_console(*console);
+    if settings.console.is_changed() {
+        store.set_console(*settings.console);
     }
-    if sidebar.is_changed() {
-        store.set_sidebar(*sidebar);
+    if settings.sidebar.is_changed() {
+        store.set_sidebar(*settings.sidebar);
     }
-    if node_table.is_changed() {
-        store.set_node_table(*node_table);
+    if settings.node_table.is_changed() {
+        store.set_node_table(*settings.node_table);
     }
-    if nodes.is_changed() {
-        store.set_nodes(*nodes);
+    if settings.beam_table.is_changed() {
+        store.set_beam_table(*settings.beam_table);
     }
-    if fonts.is_changed() {
-        store.set_fonts(*fonts);
+    if settings.nodes.is_changed() {
+        store.set_nodes(*settings.nodes);
     }
-    if language.is_changed() {
-        store.set_language(*language);
+    if settings.beams.is_changed() {
+        store.set_beams(*settings.beams);
     }
-    if navigation.is_changed() {
-        store.set_navigation(*navigation);
+    if settings.fonts.is_changed() {
+        store.set_fonts(*settings.fonts);
     }
-    if gizmo.is_changed() {
-        store.set_gizmo(*gizmo);
+    if settings.language.is_changed() {
+        store.set_language(*settings.language);
     }
-    if menu.is_changed() {
-        store.set_menu(*menu);
+    if settings.navigation.is_changed() {
+        store.set_navigation(*settings.navigation);
     }
-    if grid.is_changed() {
+    if settings.gizmo.is_changed() {
+        store.set_gizmo(*settings.gizmo);
+    }
+    if settings.menu.is_changed() {
+        store.set_menu(*settings.menu);
+    }
+    if settings.grid.is_changed() {
         // Only the fading distance and the greys are persisted; a cell size, a
         // subdivision or a visibility change is project state and leaves the file
         // untouched.
-        store.set_grid(grid.look());
+        store.set_grid(settings.grid.look());
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -1517,6 +1586,10 @@ mod tests {
                 visible: true,
                 width: 380.0,
             },
+            beam_table: BeamTableLayout {
+                visible: true,
+                width: 420.0,
+            },
             // Not the default: the round-trip test compares the whole struct, so this is
             // what proves the marker size, its colour and both highlight circles persist.
             nodes: NodeDisplay {
@@ -1526,6 +1599,15 @@ mod tests {
                 hover_color: Color32::from_rgb(0x10, 0x20, 0x30),
                 selection_diameter: 18.0,
                 selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
+            },
+            // ... and the same for the beams: thickness, colour and both highlight lines.
+            beams: BeamDisplay {
+                size: 32.0,
+                color: Color32::from_rgb(0x11, 0x22, 0x33),
+                hover_width: 3.0,
+                hover_color: Color32::from_rgb(0x44, 0x55, 0x66),
+                selection_width: 5.0,
+                selection_color: Color32::from_rgb(0x77, 0x88, 0x99),
             },
             fonts: FontSettings {
                 menu: 22.0,
@@ -1690,6 +1772,11 @@ mod tests {
             "[nodes]",
             "size = 2.5",
             "color = \"#00FF80\"",
+            "[beams]",
+            "hover_width = 3.0",
+            "selection_color = \"#778899\"",
+            "[beam-table]",
+            "width = 420.0",
             "[gizmo]",
             "corner = \"bottom-left\"",
             "size = 180.0",

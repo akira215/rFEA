@@ -6,14 +6,18 @@
 //! undo history exact - one model change is one entry carrying the change itself, so
 //! `undo` and `redo` replay edits instead of trying to reconstruct state.
 
-use super::Node;
+use super::{Beam, Node};
 
 /// One reversible change to the model.
 ///
 /// The variants carry the whole record they touch rather than just its id, so an
-/// edit can be replayed from any state: undoing an addition removes the node it
-/// added, undoing a deletion puts the node back exactly as it was, and undoing an
-/// update swaps its two ends.
+/// edit can be replayed from any state: undoing an addition removes the record it
+/// added, undoing a deletion puts it back exactly as it was, and undoing an update
+/// swaps its two ends.
+///
+/// [`Self::Batch`] is how one user action that touches several records stays **one**
+/// entry on the undo history - creating a beam together with the nodes its free ends
+/// need, or deleting a node together with the beams attached to it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ModelEdit {
     /// A node was created.
@@ -27,6 +31,23 @@ pub(crate) enum ModelEdit {
         /// The node as it is after the change.
         after: Node,
     },
+    /// A beam was created.
+    AddBeam(Beam),
+    /// A beam was deleted.
+    RemoveBeam(Beam),
+    /// A beam was edited - its ends or its orientation.
+    UpdateBeam {
+        /// The beam as it was before the change.
+        before: Beam,
+        /// The beam as it is after the change.
+        after: Beam,
+    },
+    /// Several changes that belong to one action.
+    ///
+    /// Applied in order and taken back as a whole: an edit that fails is reported
+    /// after the ones before it have been reverted, so the model never keeps half of
+    /// a batch. Its inverse is the reversed list of the inverse of each edit.
+    Batch(Vec<ModelEdit>),
 }
 
 impl ModelEdit {
@@ -42,6 +63,15 @@ impl ModelEdit {
                 before: after.clone(),
                 after: before.clone(),
             },
+            Self::AddBeam(beam) => Self::RemoveBeam(beam.clone()),
+            Self::RemoveBeam(beam) => Self::AddBeam(beam.clone()),
+            Self::UpdateBeam { before, after } => Self::UpdateBeam {
+                before: after.clone(),
+                after: before.clone(),
+            },
+            Self::Batch(edits) => {
+                Self::Batch(edits.iter().rev().map(ModelEdit::inverted).collect())
+            }
         }
     }
 }
@@ -50,21 +80,33 @@ impl ModelEdit {
 mod tests {
     use bevy::math::DVec3;
 
-    use super::super::NodeId;
+    use super::super::{Beam, BeamId, NodeId};
     use super::*;
 
     fn node(id: u64) -> Node {
         Node::at(NodeId::new(id), DVec3::new(1.0, 2.0, 0.0))
     }
 
+    fn beam(id: u64) -> Beam {
+        Beam::between(BeamId::new(id), NodeId::new(1), NodeId::new(2))
+    }
+
     #[test]
     fn inverting_twice_returns_the_original_edit() {
         let before = node(1);
         let after = before.moved(DVec3::new(3.0, 3.0, 0.0));
+        let turn = beam(4);
         let edits = [
             ModelEdit::Add(node(1)),
             ModelEdit::Remove(node(2)),
             ModelEdit::Update { before, after },
+            ModelEdit::AddBeam(turn.clone()),
+            ModelEdit::RemoveBeam(turn.clone()),
+            ModelEdit::UpdateBeam {
+                before: turn.clone(),
+                after: turn.with_orientation(0.75),
+            },
+            ModelEdit::Batch(vec![ModelEdit::Add(node(7)), ModelEdit::AddBeam(turn)]),
         ];
         for edit in edits {
             let twice = edit.inverted().inverted();
@@ -93,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn an_addition_inverts_to_a_deletion_of_the_same_node() {
+    fn an_addition_inverts_to_a_deletion_of_the_same_record() {
         let node = node(5);
         assert_eq!(
             ModelEdit::Add(node.clone()).inverted(),
@@ -102,6 +144,40 @@ mod tests {
         assert_eq!(
             ModelEdit::Remove(node.clone()).inverted(),
             ModelEdit::Add(node)
+        );
+
+        let beam = beam(2);
+        assert_eq!(
+            ModelEdit::AddBeam(beam.clone()).inverted(),
+            ModelEdit::RemoveBeam(beam.clone())
+        );
+        assert_eq!(
+            ModelEdit::RemoveBeam(beam.clone()).inverted(),
+            ModelEdit::AddBeam(beam)
+        );
+    }
+
+    #[test]
+    fn a_batch_inverts_in_reverse_order() {
+        // The last change of the action is the first one taken back: the beam that was
+        // added after its nodes is removed before them.
+        let batch = ModelEdit::Batch(vec![
+            ModelEdit::Add(node(1)),
+            ModelEdit::Add(node(2)),
+            ModelEdit::AddBeam(beam(3)),
+        ]);
+        assert_eq!(
+            batch.inverted(),
+            ModelEdit::Batch(vec![
+                ModelEdit::RemoveBeam(beam(3)),
+                ModelEdit::Remove(node(2)),
+                ModelEdit::Remove(node(1)),
+            ])
+        );
+        // An empty batch is a no-op that still round-trips.
+        assert_eq!(
+            ModelEdit::Batch(Vec::new()).inverted(),
+            ModelEdit::Batch(Vec::new())
         );
     }
 }

@@ -5,28 +5,37 @@
 //! followed by the icon-only controls that switch a mode on and off.
 //! A control never changes the application itself: it queues the command the user
 //! could have typed, so the control and the console prompt are the same action and the
-//! log stays the truth.
+//! log stays the truth. A control with a setting of its own - the node-snap radius - opens a
+//! small popup on a **right click**, and the popup queues its line the same way.
 //!
 //! The glyphs are painted with egui primitives, like the tool sidedock's: they stay
 //! crisp at any DPI, follow the theme colour and cost no asset loading inside the UI
 //! pass.
 
 use bevy::prelude::*;
+use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::gizmo::context_menu_style;
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{FontSettings, GuiColors, NodeTool, SnapSettings, UnitSettings};
-use crate::command::CommandRequest;
+use crate::app::settings::{
+    BeamTool, FontSettings, GuiColors, MenuSettings, NodeTool, SNAP_RADIUS_MAX, SNAP_RADIUS_MIN,
+    SnapSettings, UnitSettings,
+};
+use crate::command::{CommandRequest, snap_node_radius_command};
 use crate::i18n::{Language, Translations};
-use crate::viewport::NodeSelection;
+use crate::viewport::Selection;
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_status_bar_root";
 
 /// Id of the bottom panel itself, used by egui to persist its layout state.
 const PANEL_ID: &str = "rfea_status_bar";
+
+/// Id of the area the node-snap radius popup is drawn in.
+const POPUP_ID: &str = "rfea_snap_node_popup";
 
 /// Smallest side of an icon button, in egui points.
 const ICON_MIN: f32 = 8.0;
@@ -47,6 +56,9 @@ const GLYPH_STROKE: f32 = 1.2;
 
 /// The command the grid-snap icon queues: the mode it shows, flipped.
 const SNAP_GRID_COMMAND: &str = "snap grid toggle";
+
+/// The command the node-snap icon queues: the mode it shows, flipped.
+const SNAP_NODE_COMMAND: &str = "snap node toggle";
 
 /// The command the display-units section queues: the `Settings ▸ Units…` item, whose
 /// `OK` then sends the three `units …` lines.
@@ -74,16 +86,19 @@ pub(super) fn status_height(fonts: FontSettings) -> f32 {
 pub(crate) enum StatusIcon {
     /// Toggles the grid snapping mode.
     GridSnap,
+    /// Toggles the node snapping mode of the beam tool.
+    NodeSnap,
 }
 
 impl StatusIcon {
     /// Every icon, in the order they are placed from the right edge.
-    pub(crate) const ALL: [Self; 1] = [Self::GridSnap];
+    pub(crate) const ALL: [Self; 2] = [Self::GridSnap, Self::NodeSnap];
 
     /// The command a click queues.
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::GridSnap => SNAP_GRID_COMMAND,
+            Self::NodeSnap => SNAP_NODE_COMMAND,
         }
     }
 
@@ -91,6 +106,7 @@ impl StatusIcon {
     fn label(self, t: &Translations) -> &'static str {
         match self {
             Self::GridSnap => t.status_snap_grid,
+            Self::NodeSnap => t.status_snap_node,
         }
     }
 
@@ -98,8 +114,80 @@ impl StatusIcon {
     fn is_on(self, snap: SnapSettings) -> bool {
         match self {
             Self::GridSnap => snap.grid,
+            Self::NodeSnap => snap.node,
         }
     }
+
+    /// Whether the control has a setting of its own, which a right click opens.
+    fn has_settings(self) -> bool {
+        matches!(self, Self::NodeSnap)
+    }
+}
+
+/// Where the node-snap radius popup is open, and what its field is editing.
+///
+/// Widget-owned transient state: the popup's position and the value in flight live here, are
+/// never persisted, and the value becomes a `snap node radius` line when the gesture ends - the
+/// popup never writes the setting itself.
+#[derive(Resource, Debug)]
+pub(crate) struct SnapPopup {
+    /// Position the popup was opened at; `None` while it is closed.
+    at: Option<egui::Pos2>,
+    /// The radius being typed, in points, while the field is being edited.
+    radius: Option<f32>,
+    /// The rectangle the popup took on the last pass, so the camera ignores it.
+    rect: egui::Rect,
+    /// Whether it was opened this frame: the click that opened it must not close it.
+    fresh: bool,
+}
+
+impl Default for SnapPopup {
+    /// Closed, with no value in flight.
+    fn default() -> Self {
+        Self {
+            at: None,
+            radius: None,
+            rect: egui::Rect::NOTHING,
+            fresh: false,
+        }
+    }
+}
+
+impl SnapPopup {
+    /// Whether the popup is on screen.
+    pub(crate) fn is_open(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Whether `pos` lands on the popup.
+    fn contains(&self, pos: egui::Pos2) -> bool {
+        self.is_open() && self.rect.contains(pos)
+    }
+
+    /// Opens the popup at `position`.
+    fn open(&mut self, position: egui::Pos2) {
+        self.at = Some(position);
+        self.radius = None;
+        self.fresh = true;
+    }
+
+    /// Puts the popup away.
+    fn close(&mut self) {
+        self.at = None;
+        self.radius = None;
+        self.rect = egui::Rect::NOTHING;
+    }
+}
+
+/// What a click on a control asked for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IconAction {
+    /// Nothing was clicked.
+    None,
+    /// A left click: queue this line.
+    Command(&'static str),
+    /// A right click on a control that has settings: open its popup there.
+    Settings(egui::Pos2),
 }
 
 /// Draws the status bar: the active tool on its left edge and the display units plus
@@ -112,10 +200,14 @@ pub(crate) fn status_bar(
     language: Res<Language>,
     snap: Res<SnapSettings>,
     tool: Res<NodeTool>,
-    selection: Res<NodeSelection>,
+    beam_tool: Res<BeamTool>,
+    selection: Res<Selection>,
     units: Res<UnitSettings>,
+    menu: Res<MenuSettings>,
+    mut popup: ResMut<SnapPopup>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -124,26 +216,34 @@ pub(crate) fn status_bar(
     // Only the tooltip and the words around the unit symbols are translated; the
     // command a click queues stays English.
     let t = language.translations();
+    let was_open = popup.is_open();
 
-    let (clicked, bar) = draw_status_bar(
+    let (lines, bar) = draw_status_bar(
         &ctx,
         status_height(*fonts),
         *snap,
         *tool,
-        selection.len(),
+        *beam_tool,
+        selection.node_count(),
+        selection.beam_count(),
         *units,
         t,
         *colors,
+        *menu,
+        &mut popup,
     );
-    if let Some(line) = clicked {
+    for line in lines {
         requests.write(CommandRequest::new(line));
+    }
+    if popup.is_open() != was_open {
+        redraw.write(RequestRedraw);
     }
 
     // The bar sits on top of the 3D viewport, so the camera must not react to
-    // pointers that land on it.
+    // pointers that land on it - or on the popup it opened.
     let hovered = ctx
         .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| bar.contains(pos));
+        .is_some_and(|pos| bar.contains(pos) || popup.contains(pos));
     capture.capture(hovered);
 }
 
@@ -151,10 +251,13 @@ pub(crate) fn status_bar(
 /// while none is armed - the mode of the pointer when no tool is.
 ///
 /// Every editing tool contributes its own line here, so the strip always answers "what
-/// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*).
-fn active_tool_text(tool: NodeTool, t: &Translations) -> &'static str {
+/// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*). Only one
+/// tool is ever in hand, so the two flags never disagree.
+fn active_tool_text(tool: NodeTool, beam_tool: BeamTool, t: &Translations) -> &'static str {
     if tool.armed {
         t.status_creating_node
+    } else if beam_tool.armed {
+        t.status_creating_beam
     } else {
         t.status_select
     }
@@ -163,13 +266,19 @@ fn active_tool_text(tool: NodeTool, t: &Translations) -> &'static str {
 /// The read-out of the selection: how many objects are selected, or `None` while none
 /// is.
 ///
-/// A read-out, not a control: it shows what the command bus put in `NodeSelection` and
-/// nothing else. It disappears with the selection, so an empty bar stays bare.
-fn selection_text(selected: usize, t: &Translations) -> Option<String> {
-    match selected {
-        0 => None,
-        1 => Some(format!("1 {}", t.status_selected_one)),
-        count => Some(format!("{count} {}", t.status_selected)),
+/// A read-out, not a control: it shows what the command bus put in `Selection` and
+/// nothing else. It disappears with the selection, so an empty bar stays bare. One kind of
+/// object is named and counted (`3 nodes`, `2 beams`); a selection that holds both is
+/// reported as the **total** number of `multiple items`, because that is what the context
+/// menu then acts on.
+fn selection_text(nodes: usize, beams: usize, t: &Translations) -> Option<String> {
+    match (nodes, beams) {
+        (0, 0) => None,
+        (1, 0) => Some(format!("1 {}", t.status_selected_node)),
+        (count, 0) => Some(format!("{count} {}", t.status_selected_nodes)),
+        (0, 1) => Some(format!("1 {}", t.status_selected_beam)),
+        (0, count) => Some(format!("{count} {}", t.status_selected_beams)),
+        (nodes, beams) => Some(format!("{} {}", nodes + beams, t.status_selected_items)),
     }
 }
 
@@ -187,7 +296,7 @@ fn units_text(units: UnitSettings, t: &Translations) -> String {
     )
 }
 
-/// Draws the bar into `ctx` and returns the command the user asked for by clicking a
+/// Draws the bar into `ctx` and returns the commands the user asked for by clicking a
 /// control, with the rectangle of the strip it took.
 ///
 /// Split from the system so a headless test can draw it: the bar is the bottom strip
@@ -200,11 +309,15 @@ fn draw_status_bar(
     height: f32,
     snap: SnapSettings,
     tool: NodeTool,
-    selected: usize,
+    beam_tool: BeamTool,
+    nodes: usize,
+    beams: usize,
     units: UnitSettings,
     t: &Translations,
     colors: GuiColors,
-) -> (Option<&'static str>, egui::Rect) {
+    menu: MenuSettings,
+    popup: &mut SnapPopup,
+) -> (Vec<String>, egui::Rect) {
     // The bar is a strip of its own, so it is built in a root ui spanning the window;
     // the bottom panel then reserves its height there, exactly like the application
     // bar does at the top.
@@ -216,8 +329,8 @@ fn draw_status_bar(
             .max_rect(ctx.viewport_rect()),
     );
 
-    // Filled inside the closure, so the caller queues one command per click.
-    let mut clicked: Option<&'static str> = None;
+    // Filled inside the closure, so the caller queues one command per gesture.
+    let mut lines: Vec<String> = Vec::new();
     let response = egui::Panel::bottom(PANEL_ID)
         .exact_size(height)
         .show_separator_line(false)
@@ -235,21 +348,25 @@ fn draw_status_bar(
                 // whole model is measured in reads at the very edge of the window, and the
                 // icon-only controls follow it towards the middle.
                 if units_section(ui, units, t, colors) {
-                    clicked = Some(UNITS_DIALOG_COMMAND);
+                    lines.push(UNITS_DIALOG_COMMAND.to_owned());
                 }
                 for icon in StatusIcon::ALL {
-                    if status_icon(ui, icon, icon.is_on(snap), t, colors) {
-                        clicked = Some(icon.command());
+                    match status_icon(ui, icon, icon.is_on(snap), t, colors) {
+                        IconAction::None => {}
+                        IconAction::Command(line) => lines.push(line.to_owned()),
+                        IconAction::Settings(at) => popup.open(at),
                     }
                 }
                 // In the room the controls left, laid out from the left edge.
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     // Read-outs, not selectable text: dragging them must not take the
                     // pointer from the camera.
-                    ui.add(egui::Label::new(active_tool_text(tool, t)).selectable(false));
+                    ui.add(
+                        egui::Label::new(active_tool_text(tool, beam_tool, t)).selectable(false),
+                    );
                     // How many objects are selected, quieter than the tool in hand, and
                     // absent while the selection is empty.
-                    if let Some(count) = selection_text(selected, t) {
+                    if let Some(count) = selection_text(nodes, beams, t) {
                         ui.add_space(ICON_SPACING * 2.0);
                         let idle = chrome::foregrounds(colors.background_frame).idle;
                         ui.add(
@@ -261,7 +378,11 @@ fn draw_status_bar(
             });
         });
 
-    (clicked, response.response.rect)
+    // The radius popup belongs to the node-snap icon and is drawn over the viewport, above the
+    // bar, so it never resizes the strip.
+    snap_popup(ctx, popup, snap, t, menu, &mut lines);
+
+    (lines, response.response.rect)
 }
 
 /// Draws the display-units section - the three symbols the project is measured in, e.g.
@@ -304,7 +425,7 @@ fn units_section(
     response.clicked()
 }
 
-/// Draws one icon-only control and returns whether it was clicked.
+/// Draws one icon-only control and reports what the user asked for with it.
 ///
 /// A control whose mode is on is drawn the way an open tab is - the raised surface -
 /// so the state reads at a glance; everything else stays flat on the frame colour.
@@ -314,7 +435,7 @@ fn status_icon(
     on: bool,
     t: &Translations,
     colors: GuiColors,
-) -> bool {
+) -> IconAction {
     // The frame margin of the bar already keeps the button off the edges, so it takes
     // the full height the bar leaves for it.
     let side = ui.available_height().max(ICON_MIN);
@@ -336,7 +457,94 @@ fn status_icon(
     let glyph = rect.shrink(side * (1.0 - GLYPH_FRACTION) * 0.5);
     paint_icon(ui.painter(), icon, glyph, color);
     // An icon-only control: the label is the hover text.
-    response.on_hover_text(icon.label(t)).clicked()
+    let response = response.on_hover_text(icon.label(t));
+
+    // A control with a setting of its own opens it on a **right click**, at the pointer, so
+    // the popup appears where the user aimed.
+    if icon.has_settings()
+        && response.secondary_clicked()
+        && let Some(at) = response.interact_pointer_pos()
+    {
+        return IconAction::Settings(at);
+    }
+    if response.clicked() {
+        return IconAction::Command(icon.command());
+    }
+    IconAction::None
+}
+
+/// Suffix of the radius field: the value is in points, like every other screen-space number.
+const RADIUS_SUFFIX: &str = " pt";
+
+/// Draws the node-snap radius popup, and queues the line its field asks for when the gesture
+/// ends.
+///
+/// A widget-owned transient: the field edits [`SnapPopup::radius`] and the release queues one
+/// `snap node radius <points>` line, so the popup and a typed command are the same action.
+/// `Esc`, or a click outside it, puts it away without queueing anything.
+fn snap_popup(
+    ctx: &egui::Context,
+    popup: &mut SnapPopup,
+    snap: SnapSettings,
+    t: &Translations,
+    menu: MenuSettings,
+    lines: &mut Vec<String>,
+) {
+    if popup.at.is_none() {
+        popup.rect = egui::Rect::NOTHING;
+        return;
+    }
+    // The contextual style is swapped in for the duration of the popup and restored after, so
+    // no other egui surface sees it - the same mechanism as the gizmo's menu.
+    let previous = ctx.global_style();
+    let theme = ctx.theme();
+    ctx.set_style_of(theme, context_menu_style(&previous, menu));
+
+    let mut released = None;
+    let area = egui::Area::new(POPUP_ID.into())
+        .order(egui::Order::Foreground)
+        .fixed_pos(popup.at.unwrap_or_default())
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t.label_snap_radius);
+                    let mut radius = popup.radius.unwrap_or(snap.node_radius());
+                    let response = ui.add(
+                        egui::DragValue::new(&mut radius)
+                            .speed(0.1)
+                            .range(SNAP_RADIUS_MIN..=SNAP_RADIUS_MAX)
+                            .max_decimals(1)
+                            .suffix(RADIUS_SUFFIX),
+                    );
+                    if response.dragged() || response.has_focus() {
+                        // The value in flight stays in the popup, so the field does not snap
+                        // back to the applied one under the pointer.
+                        popup.radius = Some(radius);
+                    } else if response.drag_stopped() || response.lost_focus() {
+                        popup.radius = None;
+                        released = Some(radius);
+                    }
+                });
+            });
+        });
+    ctx.set_style_of(theme, previous);
+
+    popup.rect = area.response.rect;
+    if let Some(radius) = released {
+        lines.push(snap_node_radius_command(radius));
+    }
+
+    // `Esc`, or a click that missed the popup, puts it away - the same rule as every other
+    // popup of the shell. The click that opened it is not one of them.
+    let outside = ctx
+        .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+        .is_some_and(|pos| !popup.rect.contains(pos));
+    let dismissed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || (outside && ctx.input(|i| i.pointer.any_click()) && !popup.fresh);
+    popup.fresh = false;
+    if dismissed {
+        popup.close();
+    }
 }
 
 /// Paints the glyph of `icon` inside `glyph`, in `color`.
@@ -359,6 +567,15 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
             painter.circle_stroke(point(0.50, 0.50), dot * 2.6, stroke);
             painter.circle_filled(point(0.50, 0.50), dot * 1.5, color);
         }
+        StatusIcon::NodeSnap => {
+            // A member ending on a node: a vector with its head on a ringed marker, which is
+            // the pair the mode holds together.
+            painter.line_segment([point(0.16, 0.84), point(0.62, 0.38)], stroke);
+            painter.line_segment([point(0.62, 0.38), point(0.44, 0.40)], stroke);
+            painter.line_segment([point(0.62, 0.38), point(0.60, 0.56)], stroke);
+            painter.circle_stroke(point(0.68, 0.32), dot * 2.4, stroke);
+            painter.circle_filled(point(0.68, 0.32), dot * 1.2, color);
+        }
     }
 }
 
@@ -373,13 +590,13 @@ mod tests {
         max: egui::Pos2 { x: 800.0, y: 600.0 },
     };
 
-    /// One headless pass of the bar: the command it reported, the strip it took and the
+    /// One headless pass of the bar: the commands it reported, the strip it took and the
     /// shapes it painted.
     fn pass(
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         snap: SnapSettings,
-    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         pass_with(ctx, events, snap, NodeTool::default())
     }
 
@@ -389,7 +606,7 @@ mod tests {
         events: Vec<egui::Event>,
         snap: SnapSettings,
         tool: NodeTool,
-    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         pass_selected(ctx, events, snap, tool, 0)
     }
 
@@ -400,7 +617,7 @@ mod tests {
         snap: SnapSettings,
         tool: NodeTool,
         selected: usize,
-    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         pass_units(ctx, events, snap, tool, selected, UnitSettings::default())
     }
 
@@ -412,7 +629,29 @@ mod tests {
         tool: NodeTool,
         selected: usize,
         units: UnitSettings,
-    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
+        pass_popup(
+            ctx,
+            events,
+            snap,
+            tool,
+            selected,
+            units,
+            &mut SnapPopup::default(),
+        )
+    }
+
+    /// One headless pass of the bar whose radius popup outlives the pass, so a test can drive
+    /// it across clicks.
+    fn pass_popup(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        snap: SnapSettings,
+        tool: NodeTool,
+        selected: usize,
+        units: UnitSettings,
+        popup: &mut SnapPopup,
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -421,12 +660,24 @@ mod tests {
         let colors = GuiColors::default();
         let t = Language::English.translations();
         let height = status_height(FontSettings::default());
-        let mut hit = None;
+        let mut hit = Vec::new();
         let mut strip = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(input, |ui| {
-            let (clicked, rect) =
-                draw_status_bar(ui.ctx(), height, snap, tool, selected, units, t, colors);
-            hit = clicked;
+            let (lines, rect) = draw_status_bar(
+                ui.ctx(),
+                height,
+                snap,
+                tool,
+                BeamTool::default(),
+                selected,
+                0,
+                units,
+                t,
+                colors,
+                MenuSettings::default(),
+                popup,
+            );
+            hit = lines;
             strip = rect;
         });
         // The delta belongs to a renderer this test does not have.
@@ -508,7 +759,7 @@ mod tests {
             "the bar is not drawn on the frame surface"
         );
         // Nothing was clicked, so no command is due.
-        assert!(clicked.is_none());
+        assert!(clicked.is_empty());
     }
 
     #[test]
@@ -523,7 +774,14 @@ mod tests {
                 egui::Shape::Rect(rect) if rect.fill == colors.background_dialog)),
             "an off control is painted with the raised surface"
         );
-        let (_, _, on) = pass(&ctx, Vec::new(), SnapSettings { grid: true });
+        let (_, _, on) = pass(
+            &ctx,
+            Vec::new(),
+            SnapSettings {
+                grid: true,
+                ..SnapSettings::default()
+            },
+        );
         assert!(
             on.iter().any(|shape| matches!(shape,
                 egui::Shape::Rect(rect) if rect.fill == colors.background_dialog)),
@@ -536,7 +794,10 @@ mod tests {
         let ctx = egui::Context::default();
         // The mode is on, so its button is the only dialog-coloured rect: that is the
         // control a user aims at.
-        let on = SnapSettings { grid: true };
+        let on = SnapSettings {
+            grid: true,
+            ..SnapSettings::default()
+        };
         let (_, _, shapes) = pass(&ctx, Vec::new(), on);
         let target = lit_control(&shapes).expect("the bar drew no lit control");
         // The control sits on the right half of the bar.
@@ -548,17 +809,106 @@ mod tests {
 
         // egui hit-tests against the previous pass, so the pointer needs a warm-up
         // before the press can land.
-        assert_eq!(pass(&ctx, Vec::new(), on).0, None);
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
         pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
         pass(&ctx, vec![button(pos, true)], on);
         let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
         // A click is a command line, never a behaviour of its own.
         assert_eq!(
             hit,
-            Some(StatusIcon::GridSnap.command()),
+            [StatusIcon::GridSnap.command().to_owned()],
             "the click on the first icon was not reported"
         );
-        assert_eq!(hit, Some("snap grid toggle"));
+        assert_eq!(hit, ["snap grid toggle".to_owned()]);
+    }
+
+    /// A secondary-button event at `pos`.
+    fn right_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn a_right_click_on_the_node_snap_icon_opens_its_radius_popup() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        // The node mode is lit, so its button is the only raised control on the bar.
+        let on = SnapSettings {
+            node: true,
+            ..SnapSettings::default()
+        };
+        let mut popup = SnapPopup::default();
+        let run = |events: Vec<egui::Event>, popup: &mut SnapPopup| {
+            pass_popup(
+                &ctx,
+                events,
+                on,
+                NodeTool::default(),
+                0,
+                UnitSettings::default(),
+                popup,
+            )
+        };
+
+        let (_, _, shapes) = run(Vec::new(), &mut popup);
+        let icon = lit_control(&shapes).expect("the bar drew no lit control");
+        let pos = icon.center();
+
+        // A left click is the mode toggle, and it opens nothing.
+        run(Vec::new(), &mut popup);
+        run(vec![egui::Event::PointerMoved(pos)], &mut popup);
+        run(vec![button(pos, true)], &mut popup);
+        let (lines, _, _) = run(vec![button(pos, false)], &mut popup);
+        assert_eq!(lines, [StatusIcon::NodeSnap.command().to_owned()]);
+        assert!(!popup.is_open(), "a left click opened the radius popup");
+
+        // A right click opens it instead: it holds its one field where the pointer is, and
+        // queues nothing of its own. egui only reports an area's rect - and paints it - from
+        // its second pass on, so the checks run after the next one.
+        run(vec![right_button(pos, true)], &mut popup);
+        let (lines, _, _) = run(vec![right_button(pos, false)], &mut popup);
+        assert!(popup.is_open(), "the right click did not open the popup");
+        assert!(lines.is_empty(), "the right click queued {lines:?}");
+        let (_, _, shapes) = run(Vec::new(), &mut popup);
+        // It hangs from the pointer on its left edge, and egui keeps it inside the window - the
+        // icon sits on the bottom edge, so the popup is pushed up over the bar.
+        assert!(
+            (popup.rect.left() - pos.x).abs() <= 1.0,
+            "the popup does not hang from the pointer: {:?} vs {pos:?}",
+            popup.rect
+        );
+        assert!(
+            SCREEN.contains_rect(popup.rect),
+            "the popup left the window: {:?}",
+            popup.rect
+        );
+        let written = captions(&shapes);
+        assert!(
+            written.iter().any(|(text, _)| text == t.label_snap_radius),
+            "the popup did not draw its field: {written:?}"
+        );
+
+        // `Esc` puts it away, and queues nothing.
+        let (lines, _, _) = run(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut popup,
+        );
+        assert!(!popup.is_open(), "Esc did not close the popup");
+        assert!(lines.is_empty(), "closing the popup queued {lines:?}");
+        assert!(
+            !popup.contains(pos),
+            "a closed popup still holds the pointer"
+        );
     }
 
     #[test]
@@ -598,7 +948,10 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Language::English.translations();
         // The snapping mode is on, so the icon is the one lit control on the bar.
-        let on = SnapSettings { grid: true };
+        let on = SnapSettings {
+            grid: true,
+            ..SnapSettings::default()
+        };
 
         let (_, _, shapes) = pass(&ctx, Vec::new(), on);
         let section = text_rect(&shapes, &units_text(UnitSettings::default(), t))
@@ -618,11 +971,11 @@ mod tests {
 
         // A left click opens the dialog through the command the `Settings ▸ Units…`
         // item queues - the same line the user can type.
-        assert_eq!(pass(&ctx, Vec::new(), on).0, None);
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
         pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
         pass(&ctx, vec![button(pos, true)], on);
         let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
-        assert_eq!(hit, Some(UNITS_DIALOG_COMMAND));
+        assert_eq!(hit, [UNITS_DIALOG_COMMAND.to_owned()]);
         assert_eq!(UNITS_DIALOG_COMMAND, "units dialog");
     }
 
@@ -681,18 +1034,40 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_snap_icon_queues_a_typeable_command() {
-        assert_eq!(StatusIcon::ALL, [StatusIcon::GridSnap]);
+    fn the_snap_icons_queue_typeable_commands() {
+        assert_eq!(
+            StatusIcon::ALL,
+            [StatusIcon::GridSnap, StatusIcon::NodeSnap]
+        );
         // An icon is a control, not an implementation: it sends the line the user can
         // type, and that line is the one the command reference documents.
         assert_eq!(StatusIcon::GridSnap.command(), "snap grid toggle");
-        assert!(StatusIcon::GridSnap.command().starts_with("snap"));
+        assert_eq!(StatusIcon::NodeSnap.command(), "snap node toggle");
+        for icon in StatusIcon::ALL {
+            assert!(icon.command().starts_with("snap"), "{icon:?}");
+        }
+        // The node-snap icon carries the radius, so it is the one a right click opens;
+        // the grid mode has nothing more to say.
+        assert!(StatusIcon::NodeSnap.has_settings());
+        assert!(!StatusIcon::GridSnap.has_settings());
     }
 
     #[test]
     fn the_icon_shows_the_mode_the_command_toggles() {
         assert!(!StatusIcon::GridSnap.is_on(SnapSettings::default()));
-        assert!(StatusIcon::GridSnap.is_on(SnapSettings { grid: true }));
+        assert!(!StatusIcon::NodeSnap.is_on(SnapSettings::default()));
+        let grid = SnapSettings {
+            grid: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::GridSnap.is_on(grid));
+        assert!(!StatusIcon::NodeSnap.is_on(grid));
+        let node = SnapSettings {
+            node: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::NodeSnap.is_on(node));
+        assert!(!StatusIcon::GridSnap.is_on(node));
     }
 
     #[test]
@@ -711,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_snap_glyph_stays_inside_its_box() {
+    fn every_snap_glyph_stays_inside_its_box() {
         for icon in StatusIcon::ALL {
             let (box_, points) = glyph(icon);
             assert!(!points.is_empty(), "{icon:?} painted nothing");
@@ -780,25 +1155,47 @@ mod tests {
     fn the_read_out_is_translated_for_every_tool_state() {
         for tool in [NodeTool::default(), NodeTool { armed: true }] {
             for language in Language::ALL {
-                let text = active_tool_text(tool, language.translations());
+                let text = active_tool_text(tool, BeamTool::default(), language.translations());
                 assert!(!text.is_empty(), "{tool:?} has no line in {language:?}");
             }
         }
-        // The two states are told apart, in every language.
+        // The three states are told apart, in every language.
         for language in Language::ALL {
             let t = language.translations();
-            assert_ne!(
-                active_tool_text(NodeTool::default(), t),
-                active_tool_text(NodeTool { armed: true }, t),
-                "{language:?}"
+            let select = active_tool_text(NodeTool::default(), BeamTool::default(), t);
+            let node = active_tool_text(NodeTool { armed: true }, BeamTool::default(), t);
+            let beam = active_tool_text(
+                NodeTool::default(),
+                BeamTool {
+                    armed: true,
+                    ..BeamTool::default()
+                },
+                t,
             );
+            assert_ne!(select, node, "{language:?}");
+            assert_ne!(select, beam, "{language:?}");
+            assert_ne!(node, beam, "{language:?}");
         }
         // The English lines are the documented ones.
         let t = Language::English.translations();
-        assert_eq!(active_tool_text(NodeTool::default(), t), "Select");
         assert_eq!(
-            active_tool_text(NodeTool { armed: true }, t),
+            active_tool_text(NodeTool::default(), BeamTool::default(), t),
+            "Select"
+        );
+        assert_eq!(
+            active_tool_text(NodeTool { armed: true }, BeamTool::default(), t),
             "Creating Node"
+        );
+        assert_eq!(
+            active_tool_text(
+                NodeTool::default(),
+                BeamTool {
+                    armed: true,
+                    ..BeamTool::default()
+                },
+                t
+            ),
+            "Creating Beam"
         );
     }
 
@@ -806,18 +1203,32 @@ mod tests {
     fn the_selection_read_out_counts_the_selected_objects() {
         // Nothing selected: nothing is said about a selection.
         let en = Language::English.translations();
-        assert_eq!(selection_text(0, en), None);
-        assert_eq!(selection_text(1, en).as_deref(), Some("1 selected"));
-        assert_eq!(selection_text(7, en).as_deref(), Some("7 selected"));
+        assert_eq!(selection_text(0, 0, en), None);
+        assert_eq!(selection_text(1, 0, en).as_deref(), Some("1 node"));
+        assert_eq!(selection_text(7, 0, en).as_deref(), Some("7 nodes"));
+        assert_eq!(selection_text(0, 1, en).as_deref(), Some("1 beam"));
+        assert_eq!(selection_text(0, 4, en).as_deref(), Some("4 beams"));
+        // Nodes and beams together are the multiple-selection read-out: the total count.
+        assert_eq!(
+            selection_text(2, 3, en).as_deref(),
+            Some("5 multiple items")
+        );
 
-        // The singular and the plural are translated on their own.
+        // Every word is translated on its own.
         let fr = Language::French.translations();
-        assert_eq!(selection_text(1, fr).as_deref(), Some("1 sélectionné"));
-        assert_eq!(selection_text(4, fr).as_deref(), Some("4 sélectionnés"));
+        assert_eq!(selection_text(1, 0, fr).as_deref(), Some("1 nœud"));
+        assert_eq!(selection_text(4, 0, fr).as_deref(), Some("4 nœuds"));
+        assert_eq!(
+            selection_text(1, 2, fr).as_deref(),
+            Some("3 éléments multiples")
+        );
         for language in Language::ALL {
             let t = language.translations();
-            assert!(!t.status_selected_one.is_empty(), "{language:?}");
-            assert!(!t.status_selected.is_empty(), "{language:?}");
+            assert!(!t.status_selected_node.is_empty(), "{language:?}");
+            assert!(!t.status_selected_nodes.is_empty(), "{language:?}");
+            assert!(!t.status_selected_beam.is_empty(), "{language:?}");
+            assert!(!t.status_selected_beams.is_empty(), "{language:?}");
+            assert!(!t.status_selected_items.is_empty(), "{language:?}");
         }
     }
 
@@ -841,8 +1252,8 @@ mod tests {
         );
 
         // One, then several: the count follows the tool read-out on the left edge.
-        for selected in [1_usize, 3] {
-            let expected = format!("{selected} selected");
+        for (selected, expected) in [(1_usize, "1 node"), (3, "3 nodes")] {
+            let expected = expected.to_owned();
             let (_, _, shapes) = pass_selected(
                 &ctx,
                 Vec::new(),
