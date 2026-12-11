@@ -158,6 +158,7 @@ status_select = "Select"
 status_selected_one = "selected"
 status_selected = "selected"
 status_creating_node = "Creating Node"
+status_units = "Unit:"
 
 button_add = "Add"
 button_delete = "Delete"

@@ -64,7 +64,8 @@ Everything listed here can be typed into the command-line console panel
 | `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
-| status bar icon, counted from the right edge | the first one is the grid snapping mode: `snap grid toggle` |
+| status bar, right edge | the display units of the project, e.g. `Unit: m \| rad \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
+| status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode: `snap grid toggle` |
 | status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`) or `Select` while none is armed, followed by the number of selected objects (`3 selected`) while the selection is not empty |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
@@ -739,11 +740,12 @@ snap [grid [on|off|toggle]]
   and the [units](#units).
 - The GUI control is the **status bar**, the strip along the bottom edge of the window (below the
   console when it is docked at the bottom, drawn on the **background frame color** like the application
-  bar). Its first icon, counted from the right edge, is the grid snapping mode: it is lit while the mode
-  is on and queues `snap grid toggle`, so clicking it and typing that line are the same action. The
-  controls are icon-only - the translated name is the hover text, no explanatory prose. The **left edge**
-  of the same strip is the read-out of the tool in hand (see [`model`](#model)):
-  `Ready` while no editing tool is armed.
+  bar). Its right edge carries the display units of the project (see [`units`](#units)), and the
+  **first icon** counted in from that section is the grid snapping mode: it is lit while the mode is on
+  and queues `snap grid toggle`, so clicking it and typing that line are the same action. The controls
+  are icon-only - the translated name is the hover text, no explanatory prose. The **left edge** of the
+  same strip is the read-out of the tool in hand (see [`model`](#model)): `Select` while no editing tool
+  is armed.
 
 Effect: `Snap(SnapSettings)`.
 
@@ -759,7 +761,7 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
 | `units length <m\|cm\|mm>` | Sets the length unit of the project. |
 | `units angle <deg\|rad>` | Sets the angle unit of the project. |
 | `units force <N\|daN\|kN>` | Sets the force unit of the project. |
-| `units dialog` | Opens the **Units** dialog (the `Settings ▸ Units…` item); its `OK` sends the three `units …` lines. |
+| `units dialog` | Opens the **Units** dialog (the `Settings ▸ Units…` item and the status bar's units section); its `OK` sends the three `units …` lines. |
 
 - Units are **project** state, not user settings: they are **not** written to the live
   settings file and start at their defaults (`m`, `rad`, `kN`) on every launch until
@@ -771,6 +773,10 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
   them is just another `units …` line.
 - Units are edited in their own `Settings ▸ Units…` dialog rather than in a tab of
   [`ui settings`](#ui), because they describe the model, not the user.
+- The **status bar's right edge** reads them back, e.g. `Unit: m | rad | kN`. The section is a
+  control: a left click queues `units dialog`, so it opens the same dialog as `Settings ▸ Units…` and
+  the console records the line like any other action. The symbols stay SI in every language; only the
+  word in front of them is translated.
 
 Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`dialog`).
 

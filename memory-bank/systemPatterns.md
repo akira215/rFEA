@@ -48,8 +48,10 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
-                           edge (`Ready` / `Creating Node`, active_tool_text) and icon-only controls on
-                           the right edge - StatusIcon::GridSnap queues `snap grid toggle`
+                           edge (`Select` / `Creating Node`, active_tool_text), the project's display
+                           units on its right edge (`Unit: m | rad | kN` - a click queues `units dialog`)
+                           and the icon-only controls after that one - StatusIcon::GridSnap queues
+                           `snap grid toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/node_labels.rs      the node overlay: a ring around the node under the pointer and around every
                            selected node, and the id tag of each selected one (egui `Area` on the
@@ -407,12 +409,16 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   the chain is therefore explicit: `sidebar` (a docked column) → `node_table` (the left band, drawn
   after the bar so a left-docked bar keeps its column) → `console`, each applying `sidebar::clear_of` for
   the bands drawn before it. A new docked panel must subtract both strips and clear the same bands.
-  The status bar's **left edge** is the read-out of the tool in hand (`active_tool_text`: `Ready` while
-  none is armed, `Creating Node` while the node tool is), and its icon-only controls are pushed from the
-  right edge (`Layout::right_to_left`) as buttons painted with primitives: a control whose mode is on is
-  filled with the dialog colour (the open tab look), a hovered one takes it too, and its translated name
-  is the hover text. A control only queues a command (`StatusIcon::GridSnap` → `snap grid toggle`), and
-  it publishes `UiPointerCapture` like every other panel, so the camera ignores the pointer over it.
+  The status bar's **left edge** is the read-out of the tool in hand (`active_tool_text`: `Select` while
+  none is armed, `Creating Node` while the node tool is). Its **right edge** carries the display units
+  of the project (`units_text`: `Unit: m | rad | kN`, read from `UnitSettings`; the symbols are SI, only
+  the word in front is translated) drawn as a plate that lights up like a tab under the pointer, and a
+  left click on it queues `units dialog` - so the section and `Settings ▸ Units…` are one action. The
+  icon-only controls follow it (`Layout::right_to_left`) as buttons painted with primitives: a control
+  whose mode is on is filled with the dialog colour (the open tab look), a hovered one takes it too, and
+  its translated name is the hover text. `draw_status_bar` returns the *line* a click queued - a
+  `StatusIcon`'s command (`snap grid toggle`) or `units dialog` - never a behaviour, and the bar
+  publishes `UiPointerCapture` like every other panel, so the camera ignores the pointer over it.
 - **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
   column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
   console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does
@@ -582,8 +588,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `current.toml` - `io/` will persist it with the project file. The `units` command edits it (bare form
   prints the three canonical lines; `units length|angle|force <unit>` sets one family; `units dialog`
   opens the dialog) and the `Settings ▸ Units…` dialog (`src/ui/units_dialog.rs`, draggable via
-  `modal_drag`) queues those same lines on `OK`. The SI symbols are the command tokens, so they are
-  **not** translated (only the dialog's field labels are).
+  `modal_drag`) queues those same lines on `OK`. The status bar reads them back on its right edge
+  (`Unit: m | rad | kN`) and a click there queues `units dialog`, so the read-out is also the shortcut to
+  the dialog. The SI symbols are the command tokens, so they are
+  **not** translated (only the dialog's field labels and the status bar's `Unit:` word are).
 - **Error strategy**: subsystem/lib code returns `Result<T, E>` with `thiserror` enums and
   `?`; only the binary/application boundary uses `anyhow`. No `.unwrap()`/`.expect()`
   outside tests.

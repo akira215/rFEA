@@ -153,6 +153,7 @@ status_select = "Sélection"
 status_selected_one = "sélectionné"
 status_selected = "sélectionnés"
 status_creating_node = "Création de nœud"
+status_units = "Unité :"
 
 button_add = "Ajouter"
 button_delete = "Supprimer"

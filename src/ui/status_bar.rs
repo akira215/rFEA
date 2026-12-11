@@ -1,9 +1,10 @@
 //! Status bar: the strip along the bottom edge of the window.
 //!
 //! It belongs to the chrome - the same frame surface and the same height as the
-//! application bar - and holds the icon-only controls that switch a mode on and off.
+//! application bar - and holds the display units of the project on its right edge,
+//! followed by the icon-only controls that switch a mode on and off.
 //! A control never changes the application itself: it queues the command the user
-//! could have typed, so the icon and the console prompt are the same action and the
+//! could have typed, so the control and the console prompt are the same action and the
 //! log stays the truth.
 //!
 //! The glyphs are painted with egui primitives, like the tool sidedock's: they stay
@@ -16,7 +17,7 @@ use bevy_egui::{EguiContexts, egui};
 use super::app_bar::bar_height;
 use super::chrome;
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{FontSettings, GuiColors, NodeTool, SnapSettings};
+use crate::app::settings::{FontSettings, GuiColors, NodeTool, SnapSettings, UnitSettings};
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
 use crate::viewport::NodeSelection;
@@ -47,6 +48,13 @@ const GLYPH_STROKE: f32 = 1.2;
 /// The command the grid-snap icon queues: the mode it shows, flipped.
 const SNAP_GRID_COMMAND: &str = "snap grid toggle";
 
+/// The command the display-units section queues: the `Settings ▸ Units…` item, whose
+/// `OK` then sends the three `units …` lines.
+const UNITS_DIALOG_COMMAND: &str = "units dialog";
+
+/// Space between the text of a section and the edge of its plate, in egui points.
+const SECTION_PADDING: f32 = 6.0;
+
 /// Height of the status bar for `fonts`, in egui points.
 ///
 /// The two strips of the shell match - the application bar on top, the status bar at
@@ -58,10 +66,10 @@ pub(super) fn status_height(fonts: FontSettings) -> f32 {
 
 /// One icon-only control of the status bar.
 ///
-/// [`Self::ALL`] is the order the icons are placed in, starting from the right edge
-/// of the window, so a new control is added there and painted by [`paint_icon`]. The
-/// translated name is its tooltip and [`Self::command`] is the line a click queues -
-/// the control has no behaviour of its own.
+/// [`Self::ALL`] is the order the icons are placed in, running in from the right edge
+/// of the window after the display-units section, so a new control is added there and
+/// painted by [`paint_icon`]. The translated name is its tooltip and [`Self::command`]
+/// is the line a click queues - the control has no behaviour of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusIcon {
     /// Toggles the grid snapping mode.
@@ -94,8 +102,8 @@ impl StatusIcon {
     }
 }
 
-/// Draws the status bar: the active tool on its left edge and its icon-only controls
-/// on the right.
+/// Draws the status bar: the active tool on its left edge and the display units plus
+/// its icon-only controls on the right.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn status_bar(
     mut contexts: EguiContexts,
@@ -105,6 +113,7 @@ pub(crate) fn status_bar(
     snap: Res<SnapSettings>,
     tool: Res<NodeTool>,
     selection: Res<NodeSelection>,
+    units: Res<UnitSettings>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -112,7 +121,8 @@ pub(crate) fn status_bar(
         return;
     };
     let ctx = ctx.clone();
-    // Only the tooltip is translated; the command a click queues stays English.
+    // Only the tooltip and the words around the unit symbols are translated; the
+    // command a click queues stays English.
     let t = language.translations();
 
     let (clicked, bar) = draw_status_bar(
@@ -121,11 +131,12 @@ pub(crate) fn status_bar(
         *snap,
         *tool,
         selection.len(),
+        *units,
         t,
         *colors,
     );
-    if let Some(icon) = clicked {
-        requests.write(CommandRequest::new(icon.command()));
+    if let Some(line) = clicked {
+        requests.write(CommandRequest::new(line));
     }
 
     // The bar sits on top of the 3D viewport, so the camera must not react to
@@ -162,21 +173,38 @@ fn selection_text(selected: usize, t: &Translations) -> Option<String> {
     }
 }
 
-/// Draws the bar into `ctx` and returns the control that was clicked, with the
-/// rectangle of the strip it took.
+/// The read-out of the project's display units: `Unit: m | rad | kN`.
+///
+/// The word in front belongs to the chrome and is translated; the symbols are SI, so
+/// they are the same in every language - like the ones the `units` command takes.
+fn units_text(units: UnitSettings, t: &Translations) -> String {
+    format!(
+        "{} {} | {} | {}",
+        t.status_units,
+        units.length.name(),
+        units.angle.name(),
+        units.force.name()
+    )
+}
+
+/// Draws the bar into `ctx` and returns the command the user asked for by clicking a
+/// control, with the rectangle of the strip it took.
 ///
 /// Split from the system so a headless test can draw it: the bar is the bottom strip
 /// of the viewport, filled with the chrome frame surface like the application bar at
-/// the top, its read-out on the left edge and its controls on the right.
+/// the top, its read-out on the left edge and, running in from the right edge, the
+/// display units of the project followed by the icon-only controls.
+#[allow(clippy::too_many_arguments)]
 fn draw_status_bar(
     ctx: &egui::Context,
     height: f32,
     snap: SnapSettings,
     tool: NodeTool,
     selected: usize,
+    units: UnitSettings,
     t: &Translations,
     colors: GuiColors,
-) -> (Option<StatusIcon>, egui::Rect) {
+) -> (Option<&'static str>, egui::Rect) {
     // The bar is a strip of its own, so it is built in a root ui spanning the window;
     // the bottom panel then reserves its height there, exactly like the application
     // bar does at the top.
@@ -189,7 +217,7 @@ fn draw_status_bar(
     );
 
     // Filled inside the closure, so the caller queues one command per click.
-    let mut clicked: Option<StatusIcon> = None;
+    let mut clicked: Option<&'static str> = None;
     let response = egui::Panel::bottom(PANEL_ID)
         .exact_size(height)
         .show_separator_line(false)
@@ -203,9 +231,15 @@ fn draw_status_bar(
             // from there; the read-out of the tool in hand runs from the left one.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = ICON_SPACING;
+                // The display units are the outermost element: the frame of reference the
+                // whole model is measured in reads at the very edge of the window, and the
+                // icon-only controls follow it towards the middle.
+                if units_section(ui, units, t, colors) {
+                    clicked = Some(UNITS_DIALOG_COMMAND);
+                }
                 for icon in StatusIcon::ALL {
                     if status_icon(ui, icon, icon.is_on(snap), t, colors) {
-                        clicked = Some(icon);
+                        clicked = Some(icon.command());
                     }
                 }
                 // In the room the controls left, laid out from the left edge.
@@ -228,6 +262,46 @@ fn draw_status_bar(
         });
 
     (clicked, response.response.rect)
+}
+
+/// Draws the display-units section - the three symbols the project is measured in, e.g.
+/// `Unit: m | rad | kN` - and returns whether it was clicked.
+///
+/// A control, not a read-out: it shows the units the command bus applied and a click
+/// queues [`UNITS_DIALOG_COMMAND`], so the section and `Settings ▸ Units…` are the same
+/// action. The plate it is painted on reads like a tab: the frame surface at rest, the
+/// raised one under the pointer.
+fn units_section(
+    ui: &mut egui::Ui,
+    units: UnitSettings,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let text = units_text(units, t);
+    // Measured first, so the plate hugs the text at any menu font size.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        font,
+        chrome::foregrounds(colors.background_frame).strong,
+    );
+    let height = ui.available_height().max(ICON_MIN);
+    let size = egui::vec2(
+        galley.size().x + SECTION_PADDING * 2.0,
+        height.max(galley.size().y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    // The plate lights up like a tab under the pointer, and its lettering is derived
+    // from the surface it ends up on.
+    let fill = chrome::tab_fill(false, response.hovered(), colors);
+    let color = chrome::foregrounds(fill).strong;
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(ICON_ROUNDING), fill);
+    let origin = rect.center() - galley.size() * 0.5;
+    ui.painter()
+        .galley_with_override_text_color(origin, galley, color);
+    response.clicked()
 }
 
 /// Draws one icon-only control and returns whether it was clicked.
@@ -291,6 +365,7 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::settings::{AngleUnit, ForceUnit, LengthUnit};
 
     /// The viewport a headless pass draws the bar into.
     const SCREEN: egui::Rect = egui::Rect {
@@ -298,13 +373,13 @@ mod tests {
         max: egui::Pos2 { x: 800.0, y: 600.0 },
     };
 
-    /// One headless pass of the bar: the control it reported, the strip it took and
-    /// the shapes it painted.
+    /// One headless pass of the bar: the command it reported, the strip it took and the
+    /// shapes it painted.
     fn pass(
         ctx: &egui::Context,
         events: Vec<egui::Event>,
         snap: SnapSettings,
-    ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
         pass_with(ctx, events, snap, NodeTool::default())
     }
 
@@ -314,7 +389,7 @@ mod tests {
         events: Vec<egui::Event>,
         snap: SnapSettings,
         tool: NodeTool,
-    ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
         pass_selected(ctx, events, snap, tool, 0)
     }
 
@@ -325,7 +400,19 @@ mod tests {
         snap: SnapSettings,
         tool: NodeTool,
         selected: usize,
-    ) -> (Option<StatusIcon>, egui::Rect, Vec<egui::Shape>) {
+    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
+        pass_units(ctx, events, snap, tool, selected, UnitSettings::default())
+    }
+
+    /// One headless pass of the bar with the given tool, selection and display units.
+    fn pass_units(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        snap: SnapSettings,
+        tool: NodeTool,
+        selected: usize,
+        units: UnitSettings,
+    ) -> (Option<&'static str>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -338,7 +425,7 @@ mod tests {
         let mut strip = egui::Rect::NOTHING;
         let mut output = ctx.run_ui(input, |ui| {
             let (clicked, rect) =
-                draw_status_bar(ui.ctx(), height, snap, tool, selected, t, colors);
+                draw_status_bar(ui.ctx(), height, snap, tool, selected, units, t, colors);
             hit = clicked;
             strip = rect;
         });
@@ -361,6 +448,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The rectangle the bar painted `text` in.
+    fn text_rect(shapes: &[egui::Shape], text: &str) -> Option<egui::Rect> {
+        shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Text(written) if written.galley.text() == text => Some(
+                egui::Rect::from_min_size(written.pos, written.galley.size()),
+            ),
+            _ => None,
+        })
+    }
+
+    /// The rectangle of the control the bar painted with the raised surface - the one
+    /// lit control on a bar whose pointer is elsewhere.
+    fn lit_control(shapes: &[egui::Shape]) -> Option<egui::Rect> {
+        shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == GuiColors::default().background_dialog => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
     }
 
     /// A primary-button event at `pos`.
@@ -424,22 +532,14 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_grid_snap_icon_reports_that_control() {
+    fn clicking_the_grid_snap_icon_queues_its_command() {
         let ctx = egui::Context::default();
         // The mode is on, so its button is the only dialog-coloured rect: that is the
         // control a user aims at.
         let on = SnapSettings { grid: true };
         let (_, _, shapes) = pass(&ctx, Vec::new(), on);
-        let target = shapes
-            .iter()
-            .find_map(|shape| match shape {
-                egui::Shape::Rect(rect) if rect.fill == GuiColors::default().background_dialog => {
-                    Some(rect.rect)
-                }
-                _ => None,
-            })
-            .expect("the bar drew no lit control");
-        // The control sits on the right edge of the bar.
+        let target = lit_control(&shapes).expect("the bar drew no lit control");
+        // The control sits on the right half of the bar.
         assert!(
             target.min.x > SCREEN.center().x,
             "{target:?} is not on the right"
@@ -452,15 +552,78 @@ mod tests {
         pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
         pass(&ctx, vec![button(pos, true)], on);
         let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        // A click is a command line, never a behaviour of its own.
         assert_eq!(
             hit,
-            Some(StatusIcon::GridSnap),
+            Some(StatusIcon::GridSnap.command()),
             "the click on the first icon was not reported"
         );
+        assert_eq!(hit, Some("snap grid toggle"));
+    }
+
+    #[test]
+    fn the_bar_reads_the_display_units_of_the_project() {
+        let en = Language::English.translations();
         assert_eq!(
-            hit.expect("the click was reported").command(),
-            "snap grid toggle"
+            units_text(UnitSettings::default(), en),
+            "Unit: m | rad | kN",
+            "the read-out is not the units the project is measured in"
         );
+
+        // Every family follows the resource the command bus writes.
+        let millimetres = UnitSettings {
+            length: LengthUnit::Millimeter,
+            angle: AngleUnit::Degree,
+            force: ForceUnit::DecaNewton,
+        };
+        assert_eq!(units_text(millimetres, en), "Unit: mm | deg | daN");
+
+        // The symbols are SI and identical in every language; only the word in front of
+        // them is translated chrome.
+        for language in Language::ALL {
+            let t = language.translations();
+            assert!(!t.status_units.is_empty(), "{language:?}");
+            let text = units_text(millimetres, t);
+            assert!(text.starts_with(t.status_units), "{language:?}: {text}");
+            assert!(text.ends_with("mm | deg | daN"), "{language:?}: {text}");
+        }
+        assert_ne!(
+            Language::English.translations().status_units,
+            Language::French.translations().status_units
+        );
+    }
+
+    #[test]
+    fn the_units_section_is_on_the_right_edge_and_opens_the_units_dialog() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        // The snapping mode is on, so the icon is the one lit control on the bar.
+        let on = SnapSettings { grid: true };
+
+        let (_, _, shapes) = pass(&ctx, Vec::new(), on);
+        let section = text_rect(&shapes, &units_text(UnitSettings::default(), t))
+            .expect("the bar drew no unit read-out");
+        let icon = lit_control(&shapes).expect("the bar drew no lit control");
+        // The section is the outermost element: against the right edge of the window,
+        // with the icon-only controls to its left.
+        assert!(
+            SCREEN.max.x - section.max.x < 24.0,
+            "{section:?} is not on the right edge"
+        );
+        assert!(
+            icon.max.x < section.min.x,
+            "the units section is not the rightmost control: {section:?} vs {icon:?}"
+        );
+        let pos = section.center();
+
+        // A left click opens the dialog through the command the `Settings ▸ Units…`
+        // item queues - the same line the user can type.
+        assert_eq!(pass(&ctx, Vec::new(), on).0, None);
+        pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
+        pass(&ctx, vec![button(pos, true)], on);
+        let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        assert_eq!(hit, Some(UNITS_DIALOG_COMMAND));
+        assert_eq!(UNITS_DIALOG_COMMAND, "units dialog");
     }
 
     /// The points a glyph paints, in a headless paint pass.
