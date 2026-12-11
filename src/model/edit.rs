@@ -20,7 +20,7 @@ pub(crate) enum ModelEdit {
     Add(Node),
     /// A node was deleted.
     Remove(Node),
-    /// A node was moved or painted.
+    /// A node was moved.
     Update {
         /// The node as it was before the change.
         before: Node,
@@ -49,7 +49,6 @@ impl ModelEdit {
 #[cfg(test)]
 mod tests {
     use bevy::math::DVec3;
-    use bevy_egui::egui::Color32;
 
     use super::super::NodeId;
     use super::*;
@@ -75,7 +74,7 @@ mod tests {
         }
         // ... and one inversion swaps the two ends of an update.
         let before = node(4);
-        let after = before.painted(Color32::from_rgb(1, 2, 3));
+        let after = before.moved(DVec3::new(4.0, 5.0, 0.0));
         match (ModelEdit::Update {
             before: before.clone(),
             after: after.clone(),

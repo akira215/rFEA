@@ -23,7 +23,7 @@ use crate::app::settings::{
     SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab,
     clamp_sidebar_width,
 };
-use crate::command::{CommandRequest, node_size_command, sidebar_tab_command};
+use crate::command::{CommandRequest, node_color_command, node_size_command, sidebar_tab_command};
 use crate::i18n::{Language, Translations};
 
 /// Id of the root ui the bar is built in.
@@ -234,7 +234,7 @@ struct NodeFrameModes {
 
 /// Transient widget state of the bar: the width a command asked for, the rectangle
 /// the last layout pass reported, which frames of the `geometry` pane are open and the
-/// marker size the `Nodes` frame's field is editing.
+/// marker size and colour the `Nodes` frame is editing.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct SidebarPanel {
     /// Width the bar should enforce on the next layout pass.
@@ -252,6 +252,12 @@ pub(crate) struct SidebarPanel {
     /// only on the frames it is dragged, so the release frame would otherwise see the
     /// value the field was *seeded* with.
     node_size: Option<f32>,
+    /// Node colour the `Nodes` frame's swatch is picking, while it is picking it.
+    ///
+    /// `None` while the swatch is at rest, exactly like [`Self::node_size`]: the picker
+    /// is a gesture of its own, and the colour reaches the display - as one
+    /// `nodes color` line - only once the pointer is up.
+    node_color: Option<egui::Color32>,
 }
 
 impl SidebarPanel {
@@ -313,9 +319,10 @@ pub(crate) fn sidebar_panel(
 ) {
     if !layout.visible {
         panel.rect = None;
-        // A gesture cannot outlive the bar: the field starts from the applied size when
-        // the bar comes back.
+        // A gesture cannot outlive the bar: the fields start from the applied values
+        // when the bar comes back.
         panel.node_size = None;
+        panel.node_color = None;
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -392,7 +399,12 @@ pub(crate) fn sidebar_panel(
     // The lines the controls of the pane queue: a commit is one command, so they are
     // collected here and sent after the pass.
     let mut queued: Vec<String> = Vec::new();
+    // One mutable view of the panel for this pass: the two drafts of the `Nodes` frame
+    // borrow two fields at once, which `ResMut`'s deref cannot hand out separately.
+    let panel = &mut *panel;
     let frames = panel.frames;
+    let node_size = &mut panel.node_size;
+    let node_color = &mut panel.node_color;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
         // content is narrower than the panel reports a smaller rect than it
@@ -433,7 +445,8 @@ pub(crate) fn sidebar_panel(
                                 tool: *tool,
                                 table: *table,
                                 nodes: *nodes,
-                                node_size: &mut panel.node_size,
+                                node_size,
+                                node_color,
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
@@ -563,6 +576,8 @@ struct PaneData<'a> {
     nodes: NodeDisplay,
     /// Marker size the `Nodes` frame's field is editing, kept across frames of a gesture.
     node_size: &'a mut Option<f32>,
+    /// Node colour the `Nodes` frame's swatch is picking, kept across frames of a gesture.
+    node_color: &'a mut Option<egui::Color32>,
     /// Translated chrome.
     t: &'a Translations,
     /// The chrome colours.
@@ -629,9 +644,11 @@ fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<Geometr
 
 /// Draws the controls of the `Nodes` frame and queues the command one stands for.
 ///
-/// The frame holds two icon buttons and one size field. The buttons are mode read-outs -
-/// lit while their mode is on, their translated name as hover text - and the field is
-/// the display size of the markers in centimetres. A click or a committed field only
+/// The frame holds its two icon buttons - mode read-outs, lit while their mode is on, with
+/// their translated name as hover text - and one `Style` group: a size field and a colour
+/// swatch on the same row, because both describe the same thing, the glyph every node is
+/// drawn as. The field is the diameter in centimetres and the swatch is the one colour
+/// **every** node is painted with. A click, a committed field or a released pick only
 /// queues the command the user could have typed.
 fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = NodeFrameModes {
@@ -656,34 +673,137 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands.push(icon.command().to_owned());
     }
 
+    // One group, one row: the title names what the two controls describe - the glyph a node
+    // is drawn as - and they share a line, since size and colour apply to every node at
+    // once. The title takes the frame body's text colour (`chrome::collapsible` sets it),
+    // never `RichText::strong()`, which would paint the drag edge colour.
+    //
+    // The row is measured before it is drawn: a bar too narrow to hold both controls puts
+    // the colour under the size instead of clipping the swatch away behind the frame edge.
     ui.add_space(FRAME_FIELD_GAP);
-    ui.horizontal(|ui| {
-        ui.label(t.nodes_frame_size);
-        // The field edits a draft, not the applied size: `DragValue` writes into its
-        // value only on the frames it is dragged, so the release frame - the one that
-        // commits - would otherwise carry the value the field was seeded with.
-        let mut size = pane.node_size.unwrap_or_else(|| nodes.size());
-        let response = ui.add(
-            egui::DragValue::new(&mut size)
-                .speed(NODE_SIZE_STEP)
-                .range(NODE_SIZE_MIN..=NODE_SIZE_MAX)
-                .max_decimals(1)
-                .suffix(NODE_SIZE_UNIT),
-        );
-        // One gesture is one command: a dragged or typed value reaches the display when
-        // the gesture ends, so the console records a single `nodes size` line.
-        // One gesture is one command: a dragged or typed value reaches the display when
-        // the gesture ends, so the console records a single `nodes size` line.
-        if response.dragged() || response.has_focus() {
-            *pane.node_size = Some(size);
-        } else if response.drag_stopped() || response.lost_focus() {
-            *pane.node_size = None;
-            pane.commands.push(node_size_command(size));
-        } else {
-            // At rest the field follows the applied value again.
-            *pane.node_size = None;
-        }
-    });
+    ui.label(t.nodes_frame_style);
+    ui.add_space(FRAME_FIELD_GAP);
+    if ui.available_width() < style_row_width(ui, t) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            size_control(ui, pane.node_size, nodes.size(), t, pane.commands);
+        });
+        ui.add_space(FRAME_FIELD_GAP);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            color_control(ui, pane.node_color, nodes.color(), t, pane.commands);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+            size_control(ui, pane.node_size, nodes.size(), t, pane.commands);
+            ui.add_space(FRAME_FIELD_GAP);
+            color_control(ui, pane.node_color, nodes.color(), t, pane.commands);
+        });
+    }
+}
+
+/// The `Size:` control of the `Style` group: the label and the marker diameter.
+///
+/// The field edits a draft, not the applied size: `DragValue` writes into its value only on
+/// the frames it is dragged, so the release frame - the one that commits - would otherwise
+/// carry the value the field was seeded with. One gesture is one command: a dragged or typed
+/// value reaches the display when the gesture ends, so the console records a single
+/// `nodes size` line.
+fn size_control(
+    ui: &mut egui::Ui,
+    draft: &mut Option<f32>,
+    applied: f32,
+    t: &Translations,
+    commands: &mut Vec<String>,
+) {
+    ui.label(t.nodes_frame_size);
+    let mut size = draft.unwrap_or(applied);
+    let response = ui.add(
+        egui::DragValue::new(&mut size)
+            .speed(NODE_SIZE_STEP)
+            .range(NODE_SIZE_MIN..=NODE_SIZE_MAX)
+            .max_decimals(1)
+            .suffix(NODE_SIZE_UNIT),
+    );
+    if response.dragged() || response.has_focus() {
+        *draft = Some(size);
+    } else if response.drag_stopped() || response.lost_focus() {
+        *draft = None;
+        commands.push(node_size_command(size));
+    } else {
+        // At rest the field follows the applied value again.
+        *draft = None;
+    }
+}
+
+/// The `Color:` control of the `Style` group: the label and the swatch every node is painted
+/// with.
+///
+/// The picker edits a draft too - it writes the colour while it is open - and the colour only
+/// becomes a command once the pointer is up (`color_commit`), so a whole pick is one line.
+fn color_control(
+    ui: &mut egui::Ui,
+    draft: &mut Option<egui::Color32>,
+    applied: egui::Color32,
+    t: &Translations,
+    commands: &mut Vec<String>,
+) {
+    ui.label(t.nodes_frame_color);
+    let mut color = draft.unwrap_or(applied);
+    let response = egui::widgets::color_picker::color_edit_button_srgba(
+        ui,
+        &mut color,
+        egui::widgets::color_picker::Alpha::Opaque,
+    );
+    if response.changed() {
+        *draft = Some(color);
+    }
+    let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
+    if let Some(line) = color_commit(draft, pointer_down) {
+        commands.push(line);
+    }
+}
+
+/// Width the `Style` row needs to hold both controls on one line, in egui points.
+///
+/// Measured from the font in use, not guessed: a larger menu font needs a wider bar before
+/// the row is drawn as one line, and a bar narrower than this stacks the two controls rather
+/// than clipping the swatch. The size field is taken at its widest reading - two digits, the
+/// decimal and the unit - which over-estimates a little, and stacking early is harmless.
+fn style_row_width(ui: &egui::Ui, t: &Translations) -> f32 {
+    /// The widest number the size field ever shows, with its unit.
+    const WIDEST_SIZE: &str = "10.0 cm";
+
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let field = width(WIDEST_SIZE).max(ui.spacing().interact_size.x);
+    let swatch = ui.spacing().interact_size.y;
+    width(t.nodes_frame_size)
+        + width(t.nodes_frame_color)
+        + field
+        + swatch
+        // One gap between each label and its control, plus the gap between the two groups.
+        + 3.0 * FRAME_ICON_SPACING
+        + FRAME_FIELD_GAP
+}
+
+/// The line a colour pick queues, or `None` while the picker's gesture is still running.
+///
+/// A picker is a drag of its own: the colour reaches the display when the pointer is up, so
+/// a whole pick is one command and one log line. `draft` holds the colour across the frames
+/// of the gesture - the same rule as the size field, which cannot be seeded from the
+/// resource on the release frame either.
+fn color_commit(draft: &mut Option<egui::Color32>, pointer_down: bool) -> Option<String> {
+    if pointer_down {
+        return None;
+    }
+    draft.take().map(node_color_command)
 }
 
 /// Draws one icon-only control of a frame and returns whether it was clicked.
@@ -1155,6 +1275,7 @@ mod tests {
         let t = Language::default().translations();
         let mut commands = Vec::new();
         let mut node_size = None;
+        let mut node_color = None;
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
             let mut pane = PaneData {
@@ -1163,6 +1284,7 @@ mod tests {
                 table: NodeTableLayout::default(),
                 nodes,
                 node_size: &mut node_size,
+                node_color: &mut node_color,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -1181,6 +1303,55 @@ mod tests {
             .collect()
     }
 
+    /// Every caption the `Nodes` frame paints at `width`, with where it was painted.
+    fn nodes_frame_captions(width: f32) -> Vec<(String, egui::Pos2)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let t = Language::default().translations();
+        let mut commands = Vec::new();
+        let mut node_size = None;
+        let mut node_color = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            let mut pane = PaneData {
+                frames: GeometryFrames::default(),
+                tool: NodeTool::default(),
+                table: NodeTableLayout::default(),
+                nodes: NodeDisplay::default(),
+                node_size: &mut node_size,
+                node_color: &mut node_color,
+                t,
+                colors: GuiColors::default(),
+                commands: &mut commands,
+            };
+            nodes_frame(ui, &mut pane);
+        });
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where the `Nodes` frame painted `text`, or a panic naming what it did paint.
+    fn caption_at(painted: &[(String, egui::Pos2)], text: &str) -> egui::Pos2 {
+        painted
+            .iter()
+            .find(|(caption, _)| caption == text)
+            .map(|(_, pos)| *pos)
+            .unwrap_or_else(|| panic!("`{text}` is not painted: {painted:?}"))
+    }
+
     #[test]
     fn the_nodes_frame_shows_the_applied_marker_size() {
         // The field is a read-out of the preference: the size the viewport draws with,
@@ -1188,7 +1359,10 @@ mod tests {
         let captions = pane_captions_of(
             SidebarTab::Geometry,
             GeometryFrames::default(),
-            NodeDisplay { size: 4.5 },
+            NodeDisplay {
+                size: 4.5,
+                ..NodeDisplay::default()
+            },
         );
         assert!(
             captions.iter().any(|text| text.contains("4.5")),
@@ -1202,6 +1376,113 @@ mod tests {
         // The whole range is offered: `0` hides the markers, `10` is the largest.
         assert_eq!(NODE_SIZE_MIN, 0.0);
         assert_eq!(NODE_SIZE_MAX, 10.0);
+    }
+
+    #[test]
+    fn the_nodes_frame_names_its_style_group_and_controls() {
+        // The group is titled, and both controls of its row are named: the size in
+        // centimetres and the one colour every marker is drawn with.
+        let t = Language::default().translations();
+        let labels = [t.nodes_frame_style, t.nodes_frame_size, t.nodes_frame_color];
+        for label in labels {
+            assert!(!label.is_empty(), "a style control has no name: {labels:?}");
+        }
+        assert_ne!(t.nodes_frame_style, t.nodes_frame_size);
+        assert_ne!(t.nodes_frame_style, t.nodes_frame_color);
+        assert_ne!(t.nodes_frame_size, t.nodes_frame_color);
+
+        let captions = pane_captions(SidebarTab::Geometry, GeometryFrames::default());
+        for label in labels {
+            assert!(
+                captions.iter().any(|text| text == label),
+                "the frame does not paint `{label}`: {captions:?}"
+            );
+        }
+
+        // The three are told apart in every language.
+        for language in Language::ALL {
+            let t = language.translations();
+            assert!(!t.nodes_frame_style.is_empty(), "{language:?}");
+            assert_ne!(t.nodes_frame_style, t.nodes_frame_size, "{language:?}");
+            assert_ne!(t.nodes_frame_style, t.nodes_frame_color, "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_style_title_heads_one_row_that_holds_both_controls() {
+        let t = Language::default().translations();
+        let painted = nodes_frame_captions(272.0);
+
+        // The title sits above the row it names ...
+        let style = caption_at(&painted, t.nodes_frame_style);
+        let size = caption_at(&painted, t.nodes_frame_size);
+        let color = caption_at(&painted, t.nodes_frame_color);
+        assert!(
+            style.y < size.y,
+            "the title is not above its controls: {style:?} vs {size:?}"
+        );
+        // ... and both controls share that one row, the colour right of the size.
+        assert!(
+            (size.y - color.y).abs() < 1.0,
+            "size and colour are not on the same row: {size:?} vs {color:?}"
+        );
+        assert!(
+            color.x > size.x,
+            "the colour control is not right of the size field: {color:?} vs {size:?}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_bar_drops_the_colour_under_the_size_instead_of_clipping_it() {
+        // A bar too narrow for the row keeps both controls: the colour group wraps under
+        // the size one rather than being clipped away behind the frame's edge.
+        let t = Language::default().translations();
+        let painted = nodes_frame_captions(120.0);
+
+        let style = caption_at(&painted, t.nodes_frame_style);
+        let size = caption_at(&painted, t.nodes_frame_size);
+        let color = caption_at(&painted, t.nodes_frame_color);
+        assert!(
+            style.y < size.y,
+            "the title is not above its controls: {style:?} vs {size:?}"
+        );
+        assert!(
+            color.y > size.y,
+            "the colour control did not wrap under the size: {color:?} vs {size:?}"
+        );
+        // ... and it is still inside the width it was given, not clipped by it.
+        assert!(color.x < 120.0, "the colour control was clipped: {color:?}");
+    }
+
+    #[test]
+    fn a_colour_pick_reaches_the_display_once_the_pointer_is_up() {
+        // Nothing picked: nothing queued.
+        let mut draft = None;
+        assert_eq!(color_commit(&mut draft, false), None);
+
+        // The picker writes its colour on the frames it is dragged, and that is not yet
+        // a command - one pick is one line, sent on the release.
+        let green = egui::Color32::from_rgb(0x00, 0xFF, 0x00);
+        draft = Some(green);
+        assert_eq!(
+            color_commit(&mut draft, true),
+            None,
+            "a running gesture is not a command"
+        );
+        assert_eq!(
+            draft,
+            Some(green),
+            "the draft holds the colour across the gesture"
+        );
+
+        // The release queues the very line the user could have typed.
+        assert_eq!(
+            color_commit(&mut draft, false),
+            Some("nodes color #00FF00".to_owned())
+        );
+        // The draft is spent, so the frames after the pick queue nothing more.
+        assert_eq!(draft, None);
+        assert_eq!(color_commit(&mut draft, false), None);
     }
 
     /// State of the headless drag simulation of the `Nodes` frame's size field.
@@ -1237,6 +1518,7 @@ mod tests {
             let t = Language::default().translations();
             let node_size = &mut self.node_size;
             let commands = &mut self.commands;
+            let mut node_color = None;
             let mut centre = None;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
@@ -1246,6 +1528,7 @@ mod tests {
                     table: NodeTableLayout::default(),
                     nodes: NodeDisplay::default(),
                     node_size,
+                    node_color: &mut node_color,
                     t,
                     colors: GuiColors::default(),
                     commands,

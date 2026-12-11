@@ -46,9 +46,9 @@ Everything listed here can be typed into the command-line console panel
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
 | Snapping | grid snapping `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
 | Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Ready` until it is armed, `Creating Node` while it is (see [`model`](#model)) |
-| Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), the default node colour is `#F2A01E`, and the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
+| Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
 | Node table | hidden, `320` points wide; **view** state, stored in `current.toml` (see [`nodetable`](#nodetable)) |
-| Node markers | `10` cm across (range `0 … 10`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
+| Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -69,11 +69,11 @@ Everything listed here can be typed into the command-line console panel
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
 | tool sidedock `Nodes` frame, table icon | `nodetable toggle` (lit while the table is open) |
-| tool sidedock `Nodes` frame, size field | `nodes size <cm>`, sent once when the drag or the typed edit ends - one command per gesture |
+| tool sidedock `Nodes` frame, `Style` group, size field | `nodes size <cm>`, sent once when the drag or the typed edit ends - one command per gesture |
+| tool sidedock `Nodes` frame, `Style` group, colour swatch | `nodes color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** node at once, and it shares the size field's row (a bar too narrow to hold both stacks them) |
 | node table, coordinate fields | `model node move <id> <x> <y> <z>`, sent once when the drag or the typed edit ends - one command per gesture |
 | node table, picking cells | a click picks a coordinate cell, `Ctrl`/`Shift` adds or drops one, and a click on a picked cell keeps the set; a picked cell lights the rounded plate of its field (`colors set highlighted`, with a derived ring and lettering) instead of painting over the cell; a value entered in a picked cell sends one `model node move <id> <x> <y> <z>` per picked node it moved (a fill) - a click anywhere in a cell starts its edit, and only a value that really changed is a command |
 | node table, column separators | dragged to resize a coordinate column (gesture, remembered for the session); a sheet wider than the panel pans in the well |
-| node table, colour swatch | `model node color <id> <#rrggbb>`, sent once the picker's gesture ends |
 | node table, `×` | `model node delete <id>` |
 | node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
 | node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
@@ -128,8 +128,8 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   (`settings: imported … into …`), and the now dead pointer file is deleted.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
   interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
-  visibility, dock, tab and width, the node table's visibility and width, the size the node markers are
-  drawn with, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
+  visibility, dock, tab and width, the node table's visibility and width, the size and colour the node
+  markers are drawn with, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
   text colour and text size, the ground grid's fading distance and two grey levels, the window size and
   position and whether it is maximized. The camera pose, the projection and the console history are
   **not** stored.
@@ -318,12 +318,12 @@ nodetable [show|hide|toggle | width <points>]
   **background intermediate** surface. A left-docked tool bar takes the outer column first, so the
   table hugs the room beside it, and the console and the orientation gizmo keep clear of the table.
 - One row per node: its id (the model's own number, **read-only**), its `x`/`y`/`z` coordinates in the
-  project unit, its colour and a `×` button that deletes it. The sheet's **last row** (`+`) creates a
-  node at the coordinates typed beside its `Add` button. A coordinate or a colour reaches the model when
-  the gesture ends - one `model node move` / `model node color` per drag - so a drag is one log line and
-  one entry on the undo history.
+  project unit and a `×` button that deletes it. The sheet's **last row** (`+`) creates a node at the
+  coordinates typed beside its `Add` button. A coordinate reaches the model when the gesture ends - one
+  `model node move` per drag - so a drag is one log line and one entry on the undo history. The colour is
+  not a row: every node is drawn with the one colour of the `Nodes` frame (see [`nodes`](#nodes)).
 - The sheet is an `egui_extras` table: the centred header row (`#`, `x`, `y`, `z`) stays visible while the
-  rows scroll, every other row is striped, the id, colour and action columns keep their width, and the
+  rows scroll, every other row is striped, the id and action columns keep their width, and the
   three coordinate columns can be **widened or narrowed by dragging their separators**. A sheet wider than
   the panel pans inside the well, so it never pins the panel edge the user drags.
 - A coordinate cell can be **picked**: a click picks it alone, `Ctrl` (or `Shift`) adds a cell or drops
@@ -347,23 +347,27 @@ Effect: `NodeTable(NodeTableLayout)`.
 ### `nodes`
 
 ```
-nodes [size <centimetres>]
+nodes [size <centimetres> | color <#rrggbb>]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `nodes` | Prints the one canonical command that reproduces the marker size. |
+| `nodes` | Prints the two canonical commands that reproduce how the markers are drawn: `nodes size …` then `nodes color …`. |
 | `nodes size <cm>` | Diameter of the sphere a node is drawn as, in centimetres; clamped to `0 … 10` and rounded to a tenth. `0` collapses the markers, which is how they are hidden. |
+| `nodes color <#rrggbb>` | Colour **every** node marker is painted with. `#` is optional on input and the line prints it uppercase. |
 
-- A node is drawn as an unlit sphere in its own colour (`model node color`); `size` is how wide that
-  sphere is, and it applies to every node at once - the glyph is a unit sphere scaled per marker, so a
-  change costs a rebuild of the scene, not a new mesh.
-- The node tool's ghost marker takes the same size, so the point about to be created looks like the node
-  it will become.
-- It is a **display** preference: the model carries no size, so nothing here is a `Scope::Model` change
-  and nothing here can be undone. It is stored in the `[nodes]` table of the active user settings file as
-  `size`; the `Nodes` frame of the tool sidedock holds the same value as a field and sends this command
-  when the gesture ends - one line per drag or typed edit.
+- A node is drawn as an unlit sphere, and `size` is how wide that sphere is while `color` is the one
+  colour of every marker: both apply to the whole model at once, because a node carries its position
+  and nothing else. The glyph is a unit sphere scaled per marker, so a change costs a rebuild of the
+  scene, not a new mesh.
+- The node tool's ghost marker takes the same size and colour, so the point about to be created looks
+  like the node it will become.
+- Both are **display** preferences: the model carries neither, so nothing here is a `Scope::Model`
+  change and nothing here can be undone. They are stored in the `[nodes]` table of the active user
+  settings file as `size` and `color`; the `Nodes` frame of the tool sidedock holds the same values in
+  one titled `Style` group - a size field and a colour swatch on one row, which stacks the swatch under
+  the field when the bar is too narrow to hold both - and sends these commands when
+  the gesture ends: one line per drag, typed edit or pick.
 - A size of `0` keeps the nodes in the model (they are still listed, editable and selectable); it only
   stops drawing them.
 
@@ -689,31 +693,31 @@ Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`di
 ### `model`
 
 ```
-model node [list | add <x> <y> <z> [<#rrggbb>] | move <id> <x> <y> <z> |
-            color <id> <#rrggbb> | delete <id> | tool [on|off|toggle]]
+model node [list | add <x> <y> <z> | move <id> <x> <y> <z> |
+            delete <id> | tool [on|off|toggle]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `model` \| `model node` \| `model node list` | Prints every node in id order as `node 1 at (1, 2, 0) #F2A01E`, or `no nodes in the model` while there is none. |
-| `model node add <x> <y> <z> [<color>]` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it; the colour defaults to `#F2A01E`. |
+| `model` \| `model node` \| `model node list` | Prints every node in id order as `node 1 at (1, 2, 0)`, or `no nodes in the model` while there is none. |
+| `model node add <x> <y> <z>` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it. |
 | `model node move <id> <x> <y> <z>` | Moves an existing node. |
-| `model node color <id> <#rrggbb>` | Repaints an existing node. |
 | `model node delete <id>` | Deletes an existing node. |
 | `model node tool [on\|off\|toggle]` | Prints or arms the node tool; the bare form prints `model node tool off` or `… on`. |
 
 - Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`node 3 added at (1, 2, 0)`) and [`undo`](#undo) reverts exactly that change, printing `undid node 3 added at (1, 2, 0)`.
 - Coordinates are typed and printed in the **project length unit** (see [`units`](#units)); the model stores SI metres, so in a project measured in `mm` the line `model node add 1000 0 0` creates the node one metre from the origin.
 - `<id>` is the number `model node list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node`.
-- `<color>` is the usual `#rrggbb` (`#` optional on input, uppercase on output). It is the colour the node marker is painted with in the 3D view, and it stays until `model node color` changes it.
+- A node carries its **position and nothing else**: there is no per-node colour and no per-node size. One colour paints every marker and one size scales them all, both set with [`nodes`](#nodes) and stored with the user settings, so two nodes can never disagree about how they look.
 - The **node tool** places nodes with the pointer: while it is armed, a click on the ground plane (`z = 0`) queues the `model node add` line for the point under the cursor, so a click and a typed coordinate are the same action, one log line and one undo entry. A dragging gesture never drops a node (that would be a camera move), a view exactly edge-on to the ground has no point to click, and a ghost marker shows where the next node would land.
 - With [`snap grid on`](#snap) the tool lands on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off it uses the exact point under the pointer.
 - **`Esc` puts the tool down**: the shortcut queues `model node tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
 - Nodes are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
 - GUI controls: the `Nodes` frame of the tool sidedock carries the **node tool** icon, which queues
   `model node tool toggle`, and the [node table](#nodetable) is where the nodes are listed, edited,
-  created and deleted. A coordinate or a colour reaches the model when the gesture ends, so dragging a
-  value is one command and not one per frame.
+  created and deleted. A coordinate reaches the model when the gesture ends, so dragging a value is one
+  command and not one per frame. The colour is not a node table control: it is the swatch of the `Nodes`
+  frame, which queues [`nodes color`](#nodes).
 - While the tool is armed the **status bar** names it on its **left edge**: `Creating Node` instead of
   `Ready`. It is the read-out of the tool in hand, so it always answers "what does the next click do?" -
   and it follows the state the command bus produced, never a separate flag.

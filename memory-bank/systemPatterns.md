@@ -16,8 +16,9 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
                            keep_awake_while_the_pointer_is_down, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
-                           NodeTableLayout = the docked node table; NodeDisplay = how large the node
-                           markers are drawn (cm, 0…10); UnitSettings = project display
+                           NodeTableLayout = the docked node table; NodeDisplay = how the node
+                           markers are drawn: size (cm, 0…10) and the one colour every node gets;
+                           UnitSettings = project display
                            units and SnapSettings/NodeTool = snapping mode and armed tool (the last
                            three session-only, not persisted)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
@@ -34,8 +35,8 @@ src/command/history.rs     History: the undo/redo stacks of the model (HistoryEn
                            command printed + the ModelEdit that made it)
 src/model/mod.rs           Model resource (nodes by id + the next id), apply/invert of a ModelEdit,
                            ModelError, ModelPlugin
-src/model/node.rs          NodeId (attributed by the model, never reused), Node (id, SI position,
-                           colour) + the default node colour
+src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position,
+                           no colour: one `nodes color` paints them all)
 src/model/edit.rs          ModelEdit (Add/Remove/Update) and its exact inverse
 src/model/units.rs         length boundary: metres <-> project unit, parsing, zero-trimmed formatting
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer,
@@ -50,14 +51,14 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            the right edge - StatusIcon::GridSnap queues `snap grid toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
-                           (sticky header, stripes) over the model's nodes - id, coordinates, colour,
+                           (sticky header, stripes) over the model's nodes - id, coordinates,
                            delete, add - over per-row NodeDraft copies; one command per committed
-                           gesture, never per frame
+                           gesture, never per frame; no colour column (one colour paints them all)
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), NodeFrameIcon (the nodes/table icons of the `Nodes`
-                           frame) + its marker-size field, clear_of (the band the console, the table and
-                           the gizmo stay clear of)
+                           frame) + its marker-size field and colour swatch, clear_of (the band the
+                           console, the table and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
@@ -76,7 +77,7 @@ src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
 src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (one unlit sphere per
-                           node, rebuilt on change, materials cached per colour)
+                           node in the one `NodeDisplay` colour, rebuilt on change)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
                            preview, and the `model node add` line a click queues
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
@@ -170,12 +171,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     applied only at the boundaries, which is what `src/model/units.rs` is for - the command line, the
     node tool's queued line and the tool pane all convert through it, never by hand;
   - the node marker is a **unit** unlit sphere scaled to `NodeDisplay` (`nodes size`, a 10 cm diameter
-    by default - the 5 cm radius the viewport started with), in the node's own colour, rebuilt wholesale
-    per change with the mesh and the per-colour materials cached, and `NotShadowCaster`; a size of `0`
+    by default - the 5 cm radius the viewport started with) and painted in its **one** colour
+    (`nodes color`, amber `#F2A01E` by default), rebuilt wholesale
+    per change with the mesh and the material cached, and `NotShadowCaster`; a size of `0`
     scales the marker to nothing, which is how the user hides them. The derived
     scene is cheap because a change is rare, never because it is amortized over frames;
   - **a gesture is one command**: the node table keeps a `NodeDraft` per row and commits with
-    `model node move` / `model node color` when the drag or the typed edit ends, and the node tool
+    `model node move` when the drag or the typed edit ends, and the node tool
     queues one `model node add` per click (press and release on the same spot), so one user action is
     one log line and one undo entry. `NodeDraft::source` is the **model state the row was taken from**,
     never "what the row now shows": the refresh follows the model only when the row is *clean* (it
@@ -282,8 +284,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
   `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `NodeTableLayout`
   (`visible`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
-  (`size`, the marker diameter in centimetres, `0 … 10`) is view state as well: the markers are drawn
-  from it, `nodes size` sets it and the field of the `Nodes` frame queues that line. The dialog keeps a
+  (`size`, the marker diameter in centimetres, `0 … 10`, and `color`, the one colour every marker is
+  painted with) is view state as well - **nothing about a node is per-node**: the markers are drawn
+  from it, `nodes size` / `nodes color` set it and the size field and colour swatch of the `Nodes`
+  frame queue those lines. The dialog keeps a
   `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
@@ -419,16 +423,21 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   click; the panel toggles its own flag and writes `RequestRedraw`. Bodies are empty until the `model/`
   editors land, and an open body reserves a minimum height so an empty frame still reads as open. The
   `Nodes` body is the first one filled - two icon buttons, the node tool and the node table, each a
-  mode read-out like the status bar's (`NodeFrameIcon::command()` is what a click queues), plus the
-  marker-size field (a `DragValue` over `NodeDisplay`, `0 … 10` cm, kept in
-  `SidebarPanel::node_size` while the gesture runs, and queuing `nodes size <cm>` when it ends) - while
-  `Beams`, `Helpers` and `Settings` are still empty.
+  mode read-out like the status bar's (`NodeFrameIcon::command()` is what a click queues), plus one
+  titled `Style` group on a single row: the marker-size field (a `DragValue` over `NodeDisplay`,
+  `0 … 10` cm, kept in `SidebarPanel::node_size` while the gesture runs, and queuing `nodes size <cm>`
+  when it ends) and the colour swatch (the `NodeDisplay` colour, kept in `SidebarPanel::node_color` and
+  queuing one `nodes color <#rrggbb>` on the release - the only colour control of the nodes). The row is
+  **measured** (`style_row_width`, from the font in use) before it is drawn, and a bar too narrow to hold
+  both controls stacks the swatch under the field instead of clipping it - `horizontal_wrapped` cannot do
+  that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
+  `Helpers` and `Settings` frames are still empty.
 - **The node table is a docked spreadsheet** (`src/ui/node_table.rs`, `NodeTableLayout`, `nodetable`): a
   left-docked `Panel` on the dialog surface, its sheet an `egui_extras` **`TableBuilder`** in a
-  `chrome::intermediate` well - a centred, sticky header row (`#`, `x`, `y`, `z`, two unlabelled action
-  columns), striped rows, one row per node (the model's id, read-only, three `DragValue`s in the project
-  unit, a colour swatch and a `×` that deletes it) and, as the **sheet's last row**, the `+` row whose
-  `Add` button creates a node at the coordinates typed beside it. The id, colour and action columns are
+  `chrome::intermediate` well - a centred, sticky header row (`#`, `x`, `y`, `z`, one unlabelled action
+  column), striped rows, one row per node (the model's id, read-only, three `DragValue`s in the project
+  unit and a `×` that deletes it) and, as the **sheet's last row**, the `+` row whose
+  `Add` button creates a node at the coordinates typed beside it. The id and action columns are
   fixed, the three coordinate columns are **resizable by their separators** (`range(COORDINATE_MIN ..
   COORDINATE_MAX)`, `clip(true)`), and a sheet wider than the panel pans inside the well. It reads
   `Model` and `UnitSettings` and queues `model node …` lines; the row drafts, the seed coordinates, the

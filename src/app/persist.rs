@@ -1518,8 +1518,11 @@ mod tests {
                 width: 380.0,
             },
             // Not the default: the round-trip test compares the whole struct, so this is
-            // what proves the marker size is persisted.
-            nodes: NodeDisplay { size: 2.5 },
+            // what proves the marker size and colour are persisted.
+            nodes: NodeDisplay {
+                size: 2.5,
+                color: Color32::from_rgb(0x00, 0xFF, 0x80),
+            },
             fonts: FontSettings {
                 menu: 22.0,
                 console: 16.0,
@@ -1682,6 +1685,7 @@ mod tests {
             "navigation = \"maya\"",
             "[nodes]",
             "size = 2.5",
+            "color = \"#00FF80\"",
             "[gizmo]",
             "corner = \"bottom-left\"",
             "size = 180.0",

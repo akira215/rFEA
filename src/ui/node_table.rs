@@ -1,13 +1,15 @@
 //! The node table: the docked spreadsheet of the model's nodes.
 //!
 //! A left-docked panel, opened from the `Nodes` frame of the tool sidedock (or with
-//! `nodetable show`). It lists one row per node - id, coordinates, colour - and lets
-//! the user create and delete nodes; every control only queues the line the user
-//! could have typed, so the click and the command are the same action.
+//! `nodetable show`). It lists one row per node - id and coordinates - and lets the user
+//! create and delete nodes; every control only queues the line the user could have typed,
+//! so the click and the command are the same action.
 //!
-//! It edits **drafts**, not the model: a coordinate reaches the model when the
-//! gesture ends and a colour when the pointer is released, so one drag is one
-//! `model node move` and one entry on the undo history - never one command per frame.
+//! It edits **drafts**, not the model: a coordinate reaches the model when the gesture
+//! ends, so one drag is one `model node move` and one entry on the undo history - never
+//! one command per frame. The colour is not a row and not a draft: every node is drawn
+//! with the one colour of the `Nodes` frame (`nodes color`), which belongs to the
+//! display settings rather than to a node.
 
 use std::collections::HashMap;
 
@@ -25,7 +27,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     FontSettings, GuiColors, LengthUnit, NODE_TABLE_MAX_FRACTION, NODE_TABLE_WIDTH_MIN,
-    NodeTableLayout, SidebarLayout, UnitSettings, clamp_node_table_width, format_hex,
+    NodeTableLayout, SidebarLayout, UnitSettings, clamp_node_table_width,
 };
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
@@ -76,9 +78,6 @@ const COORDINATE_MIN: f32 = 40.0;
 /// the panel edge.
 const COORDINATE_MAX: f32 = 240.0;
 
-/// Width of the colour column, in egui points.
-const SWATCH_WIDTH: f32 = 24.0;
-
 /// Width of the action column - the delete button of a row, the add button of the last
 /// one - in egui points.
 const ACTION_WIDTH: f32 = 44.0;
@@ -104,10 +103,6 @@ struct NodeDraft {
     source: Node,
     /// Position, in metres, as it is being edited.
     position: DVec3,
-    /// Colour, as it is being picked.
-    color: egui::Color32,
-    /// Whether the colour was picked and still has to reach the model.
-    color_dirty: bool,
 }
 
 impl NodeDraft {
@@ -116,8 +111,6 @@ impl NodeDraft {
         Self {
             source: node.clone(),
             position: node.position,
-            color: node.color,
-            color_dirty: false,
         }
     }
 }
@@ -429,13 +422,13 @@ fn draw_node_table(
     response.response.rect
 }
 
-/// The columns of the sheet: the id, the three coordinates, the colour and the action.
+/// The columns of the sheet: the id, the three coordinates and the action.
 ///
-/// The id, colour and action columns are fixed; the three coordinate columns can be
-/// dragged wider or narrower by their separators. Nothing is a `remainder`: a column that
-/// shares "what is left" cannot be sized against the infinitely wide content ui of the
-/// scroll area the sheet pans in, and a `clip`ped fixed range lets the sheet shrink with
-/// the panel instead of pinning its edge (`techContext.md`).
+/// The id and action columns are fixed; the three coordinate columns can be dragged
+/// wider or narrower by their separators. Nothing is a `remainder`: a column that shares
+/// "what is left" cannot be sized against the infinitely wide content ui of the scroll
+/// area the sheet pans in, and a `clip`ped fixed range lets the sheet shrink with the
+/// panel instead of pinning its edge (`techContext.md`).
 fn columns() -> [Column; COLUMNS] {
     let coordinate = Column::initial(COORDINATE_WIDTH)
         .resizable(true)
@@ -446,13 +439,12 @@ fn columns() -> [Column; COLUMNS] {
         coordinate,
         coordinate,
         coordinate,
-        Column::exact(SWATCH_WIDTH).resizable(false),
         Column::exact(ACTION_WIDTH).resizable(false),
     ]
 }
 
-/// Number of columns: id, three coordinates, colour and the action.
-const COLUMNS: usize = 6;
+/// Number of columns: the id, the three coordinates and the action.
+const COLUMNS: usize = 5;
 
 /// Draws the sheet: the sticky header, one row per node, then the row that adds one.
 ///
@@ -523,7 +515,7 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     selection.retain(|cell| model.node(cell.node).is_some());
 }
 
-/// The header labels: the id, the three coordinates and the two action columns.
+/// The header labels: the id, the three coordinates and the action column.
 ///
 /// The labels are centred in their column and plain, so they take the text colour of the
 /// well they sit in - the same colour as every other label of the panel.
@@ -531,7 +523,7 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
 /// `visuals.widgets.active.fg_stroke`, which this panel sets to the **drag edge colour**
 /// so egui paints its resizable edge with it.
 fn header_cells(row: &mut TableRow<'_, '_>) {
-    for text in ["#", "x", "y", "z", "", ""] {
+    for text in ["#", "x", "y", "z", ""] {
         row.col(|ui| {
             ui.centered_and_justified(|ui| {
                 ui.label(text);
@@ -558,12 +550,13 @@ struct RowContext<'a> {
     colors: GuiColors,
 }
 
-/// One node row: its id, its three coordinates, its colour and the button that deletes it.
+/// One node row: its id, its three coordinates and the button that deletes it.
 ///
 /// The id is the model's, so it is read-only. A coordinate cell can be clicked (a plain
 /// click picks that cell, `Ctrl`/`Shift` adds or drops one), and a value entered in a
 /// picked cell fills **every** picked cell of its column - the model is updated with one
-/// `model node move` line per node the fill touched.
+/// `model node move` line per node the fill touched. The colour is not a row: every node
+/// is drawn with the one colour of the `Nodes` frame (`nodes color`).
 fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_>) {
     let id = node.id;
     let unit = context.unit;
@@ -576,13 +569,12 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
     });
 
     let mut edits = RowEdits::default();
-    let mut picked = false;
     {
         let draft = context
             .drafts
             .entry(id)
             .or_insert_with(|| NodeDraft::of(node));
-        if draft.position == node.position && draft.color == node.color {
+        if draft.position == node.position {
             // The row shows what the model holds: nothing is in flight, so this is the
             // state the row was taken from, and the next model change is followed.
             draft.source = node.clone();
@@ -635,33 +627,12 @@ fn node_row(row: &mut TableRow<'_, '_>, node: &Node, context: &mut RowContext<'_
         }
 
         row.col(|ui| {
-            let response = egui::widgets::color_picker::color_edit_button_srgba(
-                ui,
-                &mut draft.color,
-                egui::widgets::color_picker::Alpha::Opaque,
-            );
-            picked = response.changed();
-        });
-        if picked {
-            draft.color_dirty = true;
-        }
-
-        row.col(|ui| {
             let delete = ui.add(egui::Button::new("×").small());
             if delete.clicked() {
                 context.commands.push(format!("model node delete {id}"));
             }
             delete.on_hover_text(t.button_delete);
         });
-
-        // A picker is a drag of its own: the colour is sent once the pointer is up, so a
-        // whole pick is one command as well. The draft keeps the colour until the model
-        // takes it - the row's refresh above leaves an edit in flight alone.
-        let pointer_down = row.response().ctx.input(|input| input.pointer.any_down());
-        if draft.color_dirty && !pointer_down {
-            context.commands.push(color_command(id, draft.color));
-            draft.color_dirty = false;
-        }
     }
 
     for axis_index in edits.clicked {
@@ -719,8 +690,6 @@ fn add_row(
             set_axis(add_at, index, to_metres(unit, value));
         });
     }
-    // The colour column stays empty: the next node starts in the default colour.
-    row.col(|_ui| {});
     row.col(|ui| {
         if ui.button(t.button_add).clicked() {
             commands.push(add_command(*add_at, unit));
@@ -821,11 +790,6 @@ fn move_command(id: NodeId, position: DVec3, unit: LengthUnit) -> String {
     )
 }
 
-/// The line that paints `id`.
-fn color_command(id: NodeId, color: egui::Color32) -> String {
-    format!("model node color {} {}", id, format_hex(color))
-}
-
 /// The line that creates a node at `position`, in the project unit.
 fn add_command(position: DVec3, unit: LengthUnit) -> String {
     format!(
@@ -858,8 +822,8 @@ fn set_axis(position: &mut DVec3, index: usize, value: f64) {
 mod tests {
     use super::*;
     use crate::app::settings::NODE_TABLE_WIDTH_DEFAULT;
+    use crate::model::ModelEdit;
     use crate::model::units::from_metres;
-    use crate::model::{ModelEdit, NODE_COLOR};
 
     /// A model holding one node per `(id, x)` pair, all on the ground plane.
     fn model_with(nodes: &[(u64, f64)]) -> Model {
@@ -869,7 +833,6 @@ mod tests {
                 .apply(&ModelEdit::Add(Node::new(
                     NodeId::new(*id),
                     DVec3::new(*x, 0.0, 0.0),
-                    NODE_COLOR,
                 )))
                 .unwrap();
         }
@@ -1458,7 +1421,7 @@ mod tests {
             let draft = drafts
                 .get_mut(&NodeId::new(id))
                 .expect("both rows have a draft");
-            draft.source = Node::new(NodeId::new(id), draft.position, draft.color);
+            draft.source = Node::new(NodeId::new(id), draft.position);
         }
         assert!(fill_selection(&selection, &mut drafts, 5.0, LengthUnit::Meter).is_empty());
         // The unit applies: the same metre reads as 1000 in a project in millimetres.
@@ -1514,10 +1477,6 @@ mod tests {
         assert_eq!(
             add_command(DVec3::new(1.0, 2.0, 0.0), LengthUnit::Meter),
             "model node add 1 2 0"
-        );
-        assert_eq!(
-            color_command(NodeId::new(4), egui::Color32::from_rgb(0xFF, 0x88, 0x00)),
-            "model node color 4 #FF8800"
         );
         // ... in the project's unit, so a project in millimetres lands where the user
         // typed.

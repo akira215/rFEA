@@ -1056,35 +1056,60 @@ pub(crate) const NODE_SIZE_MAX: f32 = 10.0;
 /// collapses the markers to nothing, which is how the user hides them.
 pub(crate) const NODE_SIZE_DEFAULT: f32 = 10.0;
 
+/// Colour every node marker is drawn with.
+///
+/// Amber: it reads against the grey ground grid and the default background gradient
+/// without competing with the red `X` / green `Y` axis lines.
+pub(crate) const NODE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF2, 0xA0, 0x1E);
+
 /// How the node markers are drawn.
 ///
 /// `size` is the **diameter** of the sphere a node is drawn as, in centimetres - the
-/// unit the node table shows its coordinates in, so the two read together. It is a
-/// display preference, not project state: the model carries no size, `nodes size 4` and
-/// the field of the `Nodes` frame mean the same thing, and it is stored per user in the
-/// `[nodes]` table of the settings file.
+/// unit the node table shows its coordinates in, so the two read together - and `color`
+/// is the one colour **every** marker is painted with. Both are display preferences,
+/// not project state: the model carries neither, so `nodes size 4` / `nodes color
+/// #00FF00` and the fields of the `Nodes` frame mean the same thing, and they are
+/// stored per user in the `[nodes]` table of the settings file.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct NodeDisplay {
     /// Diameter of a node marker, in centimetres, kept inside
     /// [`NODE_SIZE_MIN`]..=[`NODE_SIZE_MAX`].
     pub(crate) size: f32,
+    /// Colour every node marker is painted with.
+    ///
+    /// The default is spelled out per field on purpose: `#[serde(default)]` on the
+    /// struct seeds a missing key with `Color32::default()` - transparent - which would
+    /// draw every marker of an older settings file invisibly instead of amber.
+    #[serde(with = "hex_color", default = "node_color_default")]
+    pub(crate) color: Color32,
+}
+
+/// The colour a settings file without a `color` key is drawn with.
+fn node_color_default() -> Color32 {
+    NODE_COLOR_DEFAULT
 }
 
 impl NodeDisplay {
-    /// The size floored and capped into the allowed range.
+    /// The size floored and capped into the allowed range, and the colour unchanged.
     ///
     /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the
     /// value is clamped whenever it is read, set or applied.
     pub(crate) fn clamped(self) -> Self {
         Self {
             size: clamp_node_size(self.size),
+            color: self.color,
         }
     }
 
     /// Diameter of a node marker, in centimetres, inside the allowed range.
     pub(crate) fn size(self) -> f32 {
         self.clamped().size
+    }
+
+    /// Colour every node marker is painted with.
+    pub(crate) fn color(self) -> Color32 {
+        self.color
     }
 
     /// Radius of the sphere a node is drawn as, in world units (metres).
@@ -1097,10 +1122,12 @@ impl NodeDisplay {
 }
 
 impl Default for NodeDisplay {
-    /// The design default: a marker the user can see at the default camera distance.
+    /// The design default: a marker the user can see at the default camera distance,
+    /// in the colour nodes have always been drawn with.
     fn default() -> Self {
         Self {
             size: NODE_SIZE_DEFAULT,
+            color: NODE_COLOR_DEFAULT,
         }
     }
 }
@@ -2223,32 +2250,33 @@ mod tests {
     fn node_markers_default_to_ten_centimetres_and_clamp_their_size() {
         let default = NodeDisplay::default();
         assert_eq!(default.size(), NODE_SIZE_DEFAULT);
-        // The default reproduces the 5 cm-radius sphere the viewport always drew.
+        // The default reproduces the 5 cm-radius sphere the viewport always drew, in
+        // the colour nodes have always had.
         assert!((default.radius() - 0.05).abs() < 1e-6);
+        assert_eq!(default.color(), NODE_COLOR_DEFAULT);
 
         // Out-of-range sizes are pulled back into the range; `0` is allowed - that is
         // how the markers are hidden.
+        let sized = |size: f32| NodeDisplay { size, ..default };
         assert_eq!(
-            NodeDisplay { size: -3.0 }.size(),
+            sized(-3.0).size(),
             NODE_SIZE_MIN,
             "a negative size is a hidden marker, not a mirror image"
         );
-        assert_eq!(NodeDisplay { size: 0.0 }.radius(), 0.0);
-        assert_eq!(NodeDisplay { size: 40.0 }.size(), NODE_SIZE_MAX);
-        assert_eq!(NodeDisplay { size: 4.0 }.radius(), 0.02);
+        assert_eq!(sized(0.0).radius(), 0.0);
+        assert_eq!(sized(40.0).size(), NODE_SIZE_MAX);
+        assert_eq!(sized(4.0).radius(), 0.02);
 
         // A non-finite size falls back to the default instead of poisoning it.
-        assert_eq!(
-            NodeDisplay { size: f32::NAN }.clamped(),
-            NodeDisplay::default()
-        );
-        assert_eq!(
-            NodeDisplay {
-                size: f32::INFINITY
-            }
-            .size(),
-            NODE_SIZE_DEFAULT
-        );
+        assert_eq!(sized(f32::NAN).clamped(), NodeDisplay::default());
+        assert_eq!(sized(f32::INFINITY).size(), NODE_SIZE_DEFAULT);
+
+        // The colour is never touched by the size clamp: one colour is every marker's.
+        let green = NodeDisplay {
+            size: 10_000.0,
+            color: Color32::from_rgb(0x00, 0xFF, 0x00),
+        };
+        assert_eq!(green.clamped().color(), Color32::from_rgb(0x00, 0xFF, 0x00));
     }
 
     #[test]

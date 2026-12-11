@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::math::DVec3;
 
-use super::parser::{format_color, parse_color};
+use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{CommandError, Effect};
 use crate::app::settings::{
@@ -21,7 +21,7 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::model::units::{format_length, parse_length};
-use crate::model::{ModelEdit, NODE_COLOR, Node, NodeId};
+use crate::model::{ModelEdit, Node, NodeId};
 use crate::viewport::{ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
@@ -43,7 +43,7 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
 const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
 
 /// Usage line of the `nodes` command.
-const NODES_USAGE: &str = "nodes [size <centimetres>]";
+const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb>]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -77,8 +77,8 @@ const SNAP_USAGE: &str = "snap [grid [on|off|toggle]]";
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
 
 /// Usage line of the `model` command.
-const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> [<#rrggbb>] | move <id> <x> <y> <z> | \
-                           color <id> <#rrggbb> | delete <id> | tool [on|off|toggle]]";
+const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move <id> <x> <y> <z> | \
+                           delete <id> | tool [on|off|toggle]]";
 
 /// What `model node list` prints while the model holds no node.
 const NO_NODES: &str = "no nodes in the model";
@@ -151,7 +151,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "nodes",
             usage: NODES_USAGE,
-            summary: "Print or change how large the node markers are drawn.",
+            summary: "Print or change how the node markers are drawn: their size and colour.",
             scope: Scope::View,
             run: nodes,
         },
@@ -229,8 +229,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "model",
             usage: MODEL_USAGE,
-            summary: "Print, create, move, paint or delete the nodes of the model, or arm the \
-                      node tool.",
+            summary: "Print, create, move or delete the nodes of the model, or arm the node \
+                      tool.",
             scope: Scope::Model,
             run: model,
         },
@@ -525,13 +525,14 @@ fn describe_node_table(layout: NodeTableLayout) -> CommandOutcome {
     outcome
 }
 
-/// `nodes [size <centimetres>]`: prints or changes how large the node markers are
-/// drawn.
+/// `nodes [size <centimetres> | color <#rrggbb>]`: prints or changes how the node markers
+/// are drawn.
 ///
-/// The markers are display glyphs, not geometry: the model keeps no size, so this is a
-/// view setting stored per user in `[nodes]` of the settings file. The command is the
-/// only way it changes - the field of the `Nodes` frame queues the very line the user
-/// could have typed.
+/// The markers are display glyphs, not geometry: the model keeps neither a size nor a
+/// colour, so both are view settings stored per user in `[nodes]` of the settings file.
+/// A node is never painted on its own - one colour applies to the whole model - and the
+/// command is the only way it changes: the fields of the `Nodes` frame queue the very
+/// lines the user could have typed.
 fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.nodes.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -546,16 +547,23 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             };
             display.size = parse_node_size(size)?;
         }
+        "color" => {
+            let [color] = rest else {
+                return Err(usage(NODES_USAGE));
+            };
+            display.color = parse_color(color)?;
+        }
         _ => return Err(usage(NODES_USAGE)),
     }
 
-    Ok(
-        CommandOutcome::text(super::node_size_command(display.size()))
-            .effect(Effect::Nodes(display)),
-    )
+    let line = match subcommand {
+        "size" => super::node_size_command(display.size()),
+        _ => super::node_color_command(display.color()),
+    };
+    Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
 }
 
-/// Prints the marker size as the command that would set it again.
+/// Prints the marker size and colour as the commands that would set them again.
 fn describe_node_display(display: NodeDisplay) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     for command in super::nodes_commands(display) {
@@ -1247,8 +1255,7 @@ fn describe_units(settings: UnitSettings) -> CommandOutcome {
     outcome
 }
 
-/// `model node [list|add|move|color|delete|tool]`: prints or changes the nodes of
-/// the model.
+/// `model node [list|add|move|delete|tool]`: prints or changes the nodes of the model.
 ///
 /// Every form that changes the model returns one `Effect::Model`, carrying the
 /// change and the line it printed: the dispatcher applies it and records it on the
@@ -1273,27 +1280,22 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
         }
         "add" => add_node(context, &rest[1..]),
         "move" => move_node(context, &rest[1..]),
-        "color" => color_node(context, &rest[1..]),
         "delete" => delete_node(context, &rest[1..]),
         "tool" => node_tool(context, &rest[1..]),
         _ => Err(usage(MODEL_USAGE)),
     }
 }
 
-/// `model node add <x> <y> <z> [<#rrggbb>]`: creates a node and returns it.
+/// `model node add <x> <y> <z>`: creates a node and returns it.
 fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
-    let position = match args {
-        [x, y, z] | [x, y, z, _] => parse_position(context.units.length, [x, y, z])?,
-        _ => return Err(usage(MODEL_USAGE)),
+    let [x, y, z] = args else {
+        return Err(usage(MODEL_USAGE));
     };
-    let color = match args.get(3) {
-        Some(text) => parse_color(text)?,
-        None => NODE_COLOR,
-    };
+    let position = parse_position(context.units.length, [x, y, z])?;
 
     // The model hands out the id, and the change carries it, so a replayed addition
     // lands on the same node number.
-    let node = Node::new(context.model.next_id(), position, color);
+    let node = Node::new(context.model.next_id(), position);
     let line = format!(
         "node {} added at {}",
         node.id,
@@ -1320,23 +1322,6 @@ fn move_node(
         after.id,
         format_position(context.units.length, after.position)
     );
-    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
-        edit: ModelEdit::Update { before, after },
-        label: line,
-    }))
-}
-
-/// `model node color <id> <#rrggbb>`: repaints an existing node.
-fn color_node(
-    context: &CommandContext<'_>,
-    args: &[String],
-) -> Result<CommandOutcome, CommandError> {
-    let [id, color] = args else {
-        return Err(usage(MODEL_USAGE));
-    };
-    let before = existing_node(context, id)?.clone();
-    let after = before.painted(parse_color(color)?);
-    let line = format!("node {} color {}", after.id, format_color(after.color));
     Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
         edit: ModelEdit::Update { before, after },
         label: line,
@@ -1427,10 +1412,9 @@ fn describe_nodes(context: &CommandContext<'_>) -> CommandOutcome {
     }
     for node in context.model.nodes() {
         outcome = outcome.line(format!(
-            "node {} at {} {}",
+            "node {} at {}",
             node.id,
-            format_position(context.units.length, node.position),
-            format_color(node.color)
+            format_position(context.units.length, node.position)
         ));
     }
     outcome
@@ -1523,7 +1507,7 @@ mod tests {
         ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
         GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_DEFAULT, GRID_SCALE_MAX,
         GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
-        MENU_OPACITY_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN,
+        MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
     use crate::command::registry::CommandRegistry;
     use crate::model::Model;
@@ -2583,9 +2567,9 @@ mod tests {
 
     #[test]
     fn nodes_prints_and_changes_the_marker_size() {
-        // Printing changes nothing and reproduces the current size.
+        // Printing changes nothing and reproduces the current size and colour.
         let printed = run("nodes", &[]).unwrap();
-        assert_eq!(printed.lines, ["nodes size 10"]);
+        assert_eq!(printed.lines, ["nodes size 10", "nodes color #F2A01E"]);
         assert!(printed.effects.is_empty(), "printing must change nothing");
 
         // A size reaches the display and is echoed as the command that set it.
@@ -2621,6 +2605,35 @@ mod tests {
     }
 
     #[test]
+    fn nodes_paints_every_marker_with_one_colour() {
+        // The colour is global: one line repaints the whole model, and the `#` is
+        // optional on input while the echo is uppercase - so the line reproduces it.
+        let painted = run("nodes", &["color", "00ff00"]).unwrap();
+        assert_eq!(painted.lines, ["nodes color #00FF00"]);
+        let display = nodes_of(painted);
+        assert_eq!(display.color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+        // ... and it never touches the size.
+        assert_eq!(display.size(), NODE_SIZE_DEFAULT);
+
+        // A colour picked in a project whose markers are 4.5 cm across keeps that size.
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let context = CommandContext {
+            nodes: NodeDisplay {
+                size: 4.5,
+                ..NodeDisplay::default()
+            },
+            ..context_of(&registry, &model)
+        };
+        let args = ["color", "#123456"].map(str::to_owned);
+        let outcome = (registry.find("nodes").expect("registered").run)(&context, &args).unwrap();
+        assert_eq!(outcome.lines, ["nodes color #123456"]);
+        let display = nodes_of(outcome);
+        assert_eq!(display.color(), Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(display.size(), 4.5);
+    }
+
+    #[test]
     fn nodes_rejects_bad_arguments() {
         for args in [
             vec!["nonsense"],
@@ -2628,12 +2641,18 @@ mod tests {
             vec!["size", "big"],
             vec!["size", "nan"],
             vec!["size", "4", "extra"],
+            vec!["color"],
+            vec!["color", "grey"],
+            vec!["color", "#12345"],
+            vec!["color", "#123456", "extra"],
         ] {
             assert!(run("nodes", &args).is_err(), "accepted {args:?}");
         }
-        // A rejected size names what it wanted.
+        // A rejected size names what it wanted, and a rejected colour says so.
         let error = run("nodes", &["size", "big"]).unwrap_err();
         assert!(error.to_string().contains("size in centimetres"), "{error}");
+        let error = run("nodes", &["color", "grey"]).unwrap_err();
+        assert!(error.to_string().contains("#rrggbb"), "{error}");
     }
 
     #[test]
@@ -3061,26 +3080,24 @@ mod tests {
         };
         assert_eq!(node.id, NodeId::new(1));
         assert_eq!(node.position, DVec3::new(1.5, 2.0, 0.0));
-        // Without a colour the node takes the documented default.
-        assert_eq!(node.color, NODE_COLOR);
     }
 
     #[test]
-    fn model_add_takes_a_colour_and_the_next_id() {
+    fn model_add_takes_the_next_id() {
         let model = model_with_a_node();
-        let outcome = run_with_model("model", &["node", "add", "0", "0", "3", "#ff8800"], &model)
-            .expect("a colour is a valid last argument");
+        let outcome = run_with_model("model", &["node", "add", "0", "0", "3"], &model)
+            .expect("three coordinates are what `add` takes");
         assert_eq!(outcome.lines, ["node 2 added at (0, 0, 3)"]);
         let (edit, _) = model_change(outcome);
         let ModelEdit::Add(node) = edit else {
             panic!("`add` did not add a node");
         };
         assert_eq!(node.id, NodeId::new(2));
-        assert_eq!(node.color, Color32::from_rgb(0xFF, 0x88, 0x00));
+        assert_eq!(node.position, DVec3::new(0.0, 0.0, 3.0));
     }
 
     #[test]
-    fn model_moves_and_paints_an_existing_node() {
+    fn model_moves_an_existing_node() {
         let model = model_with_a_node();
 
         let outcome =
@@ -3092,16 +3109,7 @@ mod tests {
         };
         assert_eq!(before.position, DVec3::new(1.0, 2.0, 0.0));
         assert_eq!(after.position, DVec3::new(4.0, 5.0, 6.0));
-        assert_eq!(after.color, before.color);
-
-        let outcome = run_with_model("model", &["node", "color", "1", "#123456"], &model).unwrap();
-        assert_eq!(outcome.lines, ["node 1 color #123456"]);
-        let (edit, _) = model_change(outcome);
-        let ModelEdit::Update { before, after } = edit else {
-            panic!("`color` did not update a node");
-        };
-        assert_eq!(before.color, NODE_COLOR);
-        assert_eq!(after.color, Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(after.id, before.id, "a move never renames the node");
     }
 
     #[test]
@@ -3130,7 +3138,7 @@ mod tests {
             run_with_model("model", &["node", "list"], &model)
                 .unwrap()
                 .lines,
-            ["node 1 at (1, 2, 0) #F2A01E"]
+            ["node 1 at (1, 2, 0)"]
         );
     }
 
@@ -3191,8 +3199,9 @@ mod tests {
             vec!["node", "add"],
             vec!["node", "add", "1"],
             vec!["node", "add", "1", "2"],
-            vec!["node", "add", "1", "2", "0", "#12345"],
+            vec!["node", "add", "1", "2", "0", "#123456"],
             vec!["node", "add", "1", "two", "0"],
+            vec!["node", "color", "1", "#123456"],
             vec!["node", "move", "1", "2", "3"],
             vec!["node", "delete"],
             vec!["node", "list", "now"],

@@ -137,7 +137,9 @@ sidebar_frame_settings = "Paramètres"
 
 nodes_frame_tool = "Outil nœud"
 nodes_frame_table = "Table des nœuds"
+nodes_frame_style = "Style"
 nodes_frame_size = "Taille :"
+nodes_frame_color = "Couleur :"
 
 status_snap_grid = "Aimantation à la grille"
 status_ready = "Prêt"

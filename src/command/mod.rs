@@ -416,12 +416,23 @@ pub(crate) fn node_size_command(size: f32) -> String {
     format!("nodes size {size}")
 }
 
-/// The commands that would restore `display`: the marker size, nothing else.
+/// The command that paints every node marker with `color`.
 ///
-/// Like [`gizmo_commands`], this is the line the console prints, so the log always
-/// contains the exact command that reproduces what the viewport draws.
-pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 1] {
-    [node_size_command(display.size())]
+/// The colour is global: one line repaints the whole model, and the swatch of the
+/// `Nodes` frame queues exactly this line once the picker's gesture ends.
+pub(crate) fn node_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("nodes color {}", crate::app::settings::format_hex(color))
+}
+
+/// The commands that would restore `display`: the marker size, then its colour.
+///
+/// Like [`gizmo_commands`], these are the lines the console prints, so the log always
+/// contains the exact commands that reproduce what the viewport draws.
+pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 2] {
+    [
+        node_size_command(display.size()),
+        node_color_command(display.color()),
+    ]
 }
 
 /// The command that selects `mode`, the projection of the 3D view.
@@ -1382,28 +1393,44 @@ mod tests {
     }
 
     #[test]
-    fn nodes_commands_reproduce_the_marker_size() {
-        assert_eq!(nodes_commands(NodeDisplay::default()), ["nodes size 10"]);
+    fn nodes_commands_reproduce_the_marker_size_and_colour() {
+        assert_eq!(
+            nodes_commands(NodeDisplay::default()),
+            ["nodes size 10", "nodes color #F2A01E"]
+        );
 
         // A size finer than the field offers is echoed at the resolution it stores, and
         // an out-of-range one is echoed clamped - the line always reproduces the value.
+        let display = |size: f32, color: bevy_egui::egui::Color32| NodeDisplay { size, color };
         assert_eq!(
-            nodes_commands(NodeDisplay { size: 3.333 }),
-            ["nodes size 3.3"]
+            nodes_commands(display(
+                3.333,
+                bevy_egui::egui::Color32::from_rgb(0x12, 0xAB, 0xEF)
+            )),
+            ["nodes size 3.3", "nodes color #12ABEF"]
         );
         assert_eq!(
-            nodes_commands(NodeDisplay { size: 40.0 }),
-            ["nodes size 10"]
+            nodes_commands(display(
+                40.0,
+                bevy_egui::egui::Color32::from_rgb(0, 0xFF, 0)
+            )),
+            ["nodes size 10", "nodes color #00FF00"]
         );
 
-        // ... and running the line again applies the same size.
+        // ... and running the lines again applies the same size and colour.
         let registry = CommandRegistry::default();
-        let [size] = nodes_commands(NodeDisplay { size: 2.5 });
-        let (_, effects) = run_line(&registry, &size, &context(&registry));
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::Nodes(display)] if display.size() == 2.5
-        ));
+        let expected = bevy_egui::egui::Color32::from_rgb(0x11, 0x22, 0x33);
+        for line in nodes_commands(display(2.5, expected)) {
+            let (_, effects) = run_line(&registry, &line, &context(&registry));
+            assert_eq!(effects.len(), 1, "{line}");
+            let [Effect::Nodes(restored)] = effects.as_slice() else {
+                panic!("`{line}` does not restore the node display");
+            };
+            match line.as_str() {
+                line if line.starts_with("nodes size") => assert_eq!(restored.size(), 2.5),
+                _ => assert_eq!(restored.color(), expected),
+            }
+        }
     }
 
     #[test]

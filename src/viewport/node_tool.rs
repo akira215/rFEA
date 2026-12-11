@@ -15,6 +15,7 @@ use bevy::material::AlphaMode;
 use bevy::prelude::*;
 use bevy::shape::Ray3d;
 use bevy::window::{PrimaryWindow, RequestRedraw};
+use bevy_egui::egui::Color32;
 use bevy_egui::input::EguiWantsInput;
 
 use crate::app::input::UiPointerCapture;
@@ -22,7 +23,6 @@ use crate::app::settings::{
     GridSettings, LengthUnit, NodeDisplay, NodeTool, SnapSettings, UnitSettings,
 };
 use crate::command::CommandRequest;
-use crate::model::NODE_COLOR;
 use crate::model::units::format_length;
 
 use super::orbit::sync_camera;
@@ -44,6 +44,11 @@ const GRAZING: f32 = 1e-4;
 #[derive(Component)]
 struct NodeGhost;
 
+/// The material the ghost is painted with, kept so a change of the global node colour
+/// can follow it.
+#[derive(Resource)]
+struct GhostMaterial(Handle<StandardMaterial>);
+
 /// The node tool: picking a point of the ground plane, and the ghost that shows it.
 pub(crate) struct NodeToolPlugin;
 
@@ -55,6 +60,12 @@ impl Plugin for NodeToolPlugin {
             .add_systems(
                 Update,
                 (place_node, preview_node).chain().after(sync_camera),
+            )
+            // The ghost is the node about to be created, so it follows the one colour
+            // every node is drawn with - one material edit per change, not per frame.
+            .add_systems(
+                Update,
+                follow_node_color.run_if(resource_changed::<NodeDisplay>),
             );
     }
 }
@@ -162,19 +173,17 @@ fn preview_node(
 
 /// Spawns the single ghost entity the preview moves around.
 ///
-/// The ghost is the unit sphere too, scaled to the marker size every frame: the point
-/// the tool is about to create looks like the node it will become.
+/// The ghost is the unit sphere too, scaled to the marker size every frame and painted
+/// in the colour every node is drawn with: the point the tool is about to create looks
+/// like the node it will become.
 fn spawn_ghost(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    nodes: Res<NodeDisplay>,
 ) {
-    let material = materials.add(StandardMaterial {
-        base_color: Color::srgba_u8(NODE_COLOR.r(), NODE_COLOR.g(), NODE_COLOR.b(), GHOST_ALPHA),
-        unlit: true,
-        alpha_mode: AlphaMode::Blend,
-        ..default()
-    });
+    let material = materials.add(ghost_material(nodes.color()));
+    commands.insert_resource(GhostMaterial(material.clone()));
     commands.spawn((
         NodeGhost,
         Name::new("NodeGhost"),
@@ -184,6 +193,34 @@ fn spawn_ghost(
         Visibility::Hidden,
         NotShadowCaster,
     ));
+}
+
+/// The material of the ghost: the node colour, translucent.
+fn ghost_material(color: Color32) -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgba_u8(color.r(), color.g(), color.b(), GHOST_ALPHA),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    }
+}
+
+/// Repaints the ghost when the node colour changes, so the preview never promises a
+/// colour the node will not have.
+fn follow_node_color(
+    nodes: Res<NodeDisplay>,
+    ghost: Res<GhostMaterial>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(mut material) = materials.get_mut(&ghost.0) else {
+        return;
+    };
+    let base_color = ghost_material(nodes.color()).base_color;
+    if material.base_color != base_color {
+        material.base_color = base_color;
+        redraw.write(RequestRedraw);
+    }
 }
 
 /// The pointer position in logical points, the space the camera unprojects from.

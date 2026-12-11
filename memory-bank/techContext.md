@@ -139,6 +139,14 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - **A `ScrollArea` keeps its content at least `min_scrolled_size` (64 pt) wide**: a horizontal scroll
   area used as the shield of a docked panel therefore stops that panel at 64 + its margins before it can
   reach a collapse threshold - `min_scrolled_width(0.0)` is what lets the edge travel to the window edge.
+- **A `horizontal_wrapped` row cannot measure a group built from a nested `ui.horizontal`**: the child
+  layout is handed the rest of the line and simply overflows, so the widget that does not fit is clipped
+  behind the frame edge instead of moving to the next line. Decide the row explicitly: measure what it
+  needs - `Painter::layout_no_wrap` for the labels (it takes `&self`; `Fonts::layout_no_wrap` needs
+  `&mut`) and `spacing().interact_size` for the controls - and lay the one-row or two-row layout out
+  yourself. `nodes_frame`'s `style_row_width` does it for the `Style` group; the two layout tests
+  (`the_style_title_heads_one_row_that_holds_both_controls`,
+  `a_narrow_bar_drops_the_colour_under_the_size_instead_of_clipping_it`) pin both branches headlessly.
 - **A row must never treat its own edit as a change of the model (STRICT)**: `NodeDraft::source` is the
   model state the row was *taken from*. `node_row` refreshes the draft in two cases only - the row
   equals the model (then it adopts it as the source) or the row is clean and the model moved on (undo,

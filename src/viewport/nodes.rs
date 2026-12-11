@@ -4,10 +4,11 @@
 //! markers are rebuilt from it whenever it changes and no ECS transform is ever
 //! authoritative geometry: moving a node is a model change that a rebuild follows.
 //!
-//! A node is drawn as a small unlit sphere in its own colour, so its shade is the
-//! colour the user set, whatever the lighting and the camera do. How large it is drawn
-//! is a user preference (`NodeDisplay`, `nodes size`), so the glyph is a **unit sphere**
-//! scaled per marker instead of a mesh rebuilt for every size.
+//! A node is drawn as a small unlit sphere in the one colour the display settings give
+//! it, so its shade is the colour the user picked, whatever the lighting and the camera
+//! do - and two nodes can never disagree. How large it is drawn is a preference too
+//! (`NodeDisplay`, `nodes size`), so the glyph is a **unit sphere** scaled per marker
+//! instead of a mesh rebuilt for every size.
 
 use std::collections::HashMap;
 
@@ -57,8 +58,8 @@ impl FromWorld for NodeGlyph {
 /// The materials the markers are painted with, one per colour in use.
 ///
 /// The palette is a cache, not state: a rebuild asks for a colour and gets the same
-/// handle as long as that colour is in the model, so recolouring does not leak a
-/// material per edit.
+/// handle as long as that colour is in use, so recolouring does not leak a material per
+/// edit. One colour is every marker's, so the cache holds a single entry in practice.
 #[derive(Resource, Default)]
 struct NodeMaterials(HashMap<[u8; 4], Handle<StandardMaterial>>);
 
@@ -74,8 +75,8 @@ impl NodeMaterials {
             .or_insert_with(|| {
                 materials.add(StandardMaterial {
                     base_color: to_color(color),
-                    // Unlit: a node must show the colour the user gave it, not the
-                    // key light's idea of it.
+                    // Unlit: a node must show the colour the user chose, not the key
+                    // light's idea of it.
                     unlit: true,
                     ..default()
                 })
@@ -91,8 +92,8 @@ impl Plugin for NodeMarkersPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NodeGlyph>()
             .init_resource::<NodeMaterials>()
-            // The scene follows the model and the marker size: one rebuild per change,
-            // never per frame.
+            // The scene follows the model and the display (size and colour): one
+            // rebuild per change, never per frame.
             .add_systems(
                 Update,
                 rebuild_node_markers.run_if(|model: Res<Model>, display: Res<NodeDisplay>| {
@@ -102,8 +103,9 @@ impl Plugin for NodeMarkersPlugin {
     }
 }
 
-/// The markers `model` asks for, in id order.
-fn markers_for(model: &Model) -> Vec<Marker> {
+/// The markers `model` asks for, in id order, all in the one display colour.
+fn markers_for(model: &Model, display: NodeDisplay) -> Vec<Marker> {
+    let color = display.color();
     model
         .nodes()
         .map(|node| Marker {
@@ -113,7 +115,7 @@ fn markers_for(model: &Model) -> Vec<Marker> {
                 node.position.y as f32,
                 node.position.z as f32,
             ),
-            color: node.color,
+            color,
         })
         .collect()
 }
@@ -135,7 +137,7 @@ fn rebuild_node_markers(
     for entity in &markers {
         commands.entity(entity).despawn();
     }
-    for marker in markers_for(&model) {
+    for marker in markers_for(&model, *display) {
         commands.spawn((
             NodeMarker,
             Name::new(format!("Node {}", marker.id)),
@@ -160,29 +162,36 @@ mod tests {
     use bevy::math::DVec3;
 
     use super::*;
-    use crate::model::{ModelEdit, NODE_COLOR, Node};
+    use crate::app::settings::NODE_COLOR_DEFAULT;
+    use crate::model::{ModelEdit, Node};
+
+    /// A model holding one node per `(id, position)` pair.
+    fn model_with(nodes: [(u64, DVec3); 2]) -> Model {
+        let mut model = Model::default();
+        for (id, position) in nodes {
+            model
+                .apply(&ModelEdit::Add(Node::new(NodeId::new(id), position)))
+                .unwrap();
+        }
+        model
+    }
 
     #[test]
     fn an_empty_model_draws_nothing() {
-        assert!(markers_for(&Model::default()).is_empty());
+        assert!(markers_for(&Model::default(), NodeDisplay::default()).is_empty());
     }
 
     #[test]
     fn every_node_becomes_one_marker_at_its_position() {
-        let mut model = Model::default();
-        for (id, position) in [
+        let model = model_with([
             (1, DVec3::new(1.0, 2.0, 3.0)),
             (2, DVec3::new(-4.5, 0.0, 0.25)),
-        ] {
-            let node = Node::new(NodeId::new(id), position, Color32::from_rgb(id as u8, 2, 3));
-            model.apply(&ModelEdit::Add(node)).unwrap();
-        }
+        ]);
 
-        let markers = markers_for(&model);
+        let markers = markers_for(&model, NodeDisplay::default());
         assert_eq!(markers.len(), 2);
         assert_eq!(markers[0].id, NodeId::new(1));
         assert_eq!(markers[0].translation, Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!(markers[0].color, Color32::from_rgb(1, 2, 3));
         assert_eq!(markers[1].id, NodeId::new(2));
         assert_eq!(markers[1].translation, Vec3::new(-4.5, 0.0, 0.25));
     }
@@ -198,39 +207,67 @@ mod tests {
         assert_eq!(transform.scale.x, transform.scale.y);
 
         // A 2 cm marker is a fifth of that, and 0 hides the node entirely.
-        let small = marker_transform(at, NodeDisplay { size: 2.0 });
+        let default = NodeDisplay::default();
+        let small = marker_transform(
+            at,
+            NodeDisplay {
+                size: 2.0,
+                ..default
+            },
+        );
         assert!((small.scale.x - 0.01).abs() < 1e-6);
         assert_eq!(
-            marker_transform(at, NodeDisplay { size: 0.0 }).scale,
+            marker_transform(
+                at,
+                NodeDisplay {
+                    size: 0.0,
+                    ..default
+                }
+            )
+            .scale,
             Vec3::ZERO
         );
 
         // The largest size, and a hand-edited out-of-range one, stay in the range.
-        assert!((marker_transform(at, NodeDisplay { size: 999.0 }).scale.x - 0.05).abs() < 1e-6);
+        assert!(
+            (marker_transform(
+                at,
+                NodeDisplay {
+                    size: 999.0,
+                    ..default
+                }
+            )
+            .scale
+            .x - 0.05)
+                .abs()
+                < 1e-6
+        );
     }
 
     #[test]
-    fn a_node_is_drawn_in_the_colour_the_model_holds() {
-        let mut model = Model::default();
-        let painted = Color32::from_rgb(0x10, 0x20, 0x30);
-        model
-            .apply(&ModelEdit::Add(Node::new(
-                NodeId::new(1),
-                DVec3::ZERO,
-                painted,
-            )))
-            .unwrap();
-        assert_eq!(markers_for(&model)[0].color, painted);
+    fn every_node_is_drawn_in_the_one_colour_of_the_display() {
+        let model = model_with([(1, DVec3::ZERO), (2, DVec3::new(1.0, 0.0, 0.0))]);
 
-        // ... and a default node keeps the documented colour.
-        let mut plain = Model::default();
-        plain
-            .apply(&ModelEdit::Add(Node::new(
-                NodeId::new(1),
-                DVec3::ZERO,
-                NODE_COLOR,
-            )))
-            .unwrap();
-        assert_eq!(markers_for(&plain)[0].color, NODE_COLOR);
+        // The default display paints them all amber, whatever node they stand for.
+        let default = markers_for(&model, NodeDisplay::default());
+        assert!(
+            default
+                .iter()
+                .all(|marker| marker.color == NODE_COLOR_DEFAULT)
+        );
+
+        // One display colour repaints the whole model at once - there is no per-node
+        // colour left to disagree with it.
+        let painted = NodeDisplay {
+            color: Color32::from_rgb(0x10, 0x20, 0x30),
+            ..NodeDisplay::default()
+        };
+        let markers = markers_for(&model, painted);
+        assert_eq!(markers.len(), 2);
+        assert!(
+            markers
+                .iter()
+                .all(|marker| marker.color == Color32::from_rgb(0x10, 0x20, 0x30))
+        );
     }
 }

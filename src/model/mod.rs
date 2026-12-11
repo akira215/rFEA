@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use bevy::prelude::*;
 
 pub(crate) use edit::ModelEdit;
-pub(crate) use node::{NODE_COLOR, Node, NodeId};
+pub(crate) use node::{Node, NodeId};
 
 /// The structure being edited.
 ///
@@ -143,7 +143,6 @@ impl Plugin for ModelPlugin {
 #[cfg(test)]
 mod tests {
     use bevy::math::DVec3;
-    use bevy_egui::egui::Color32;
 
     use super::*;
 
@@ -194,9 +193,7 @@ mod tests {
         let mut model = Model::default();
         let node = Node::at(NodeId::new(1), position(1.0));
         model.apply(&ModelEdit::Add(node.clone())).unwrap();
-        let moved = node
-            .moved(position(4.0))
-            .painted(Color32::from_rgb(9, 8, 7));
+        let moved = node.moved(position(4.0));
 
         for edit in [
             ModelEdit::Update {

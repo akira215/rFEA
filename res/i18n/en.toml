@@ -142,7 +142,9 @@ sidebar_frame_settings = "Settings"
 
 nodes_frame_tool = "Node tool"
 nodes_frame_table = "Node table"
+nodes_frame_style = "Style"
 nodes_frame_size = "Size:"
+nodes_frame_color = "Color:"
 
 status_snap_grid = "Grid snapping"
 status_ready = "Ready"
