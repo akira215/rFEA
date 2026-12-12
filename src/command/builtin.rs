@@ -13,15 +13,15 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{BeamHighlight, CommandError, Effect};
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, BeamTableLayout, CursorDisplay,
-    DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings,
-    GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarSide,
-    SidebarTab, SnapSettings, TilesFile, UnitSettings, clamp_beam_gizmo_size, clamp_beam_size,
-    clamp_beam_table_width, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
-    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
-    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
-    clamp_node_table_width, clamp_sidebar_width, clamp_snap_radius,
+    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
+    FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
+    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
+    MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile, UnitSettings,
+    clamp_beam_gizmo_size, clamp_beam_size, clamp_beam_width, clamp_cursor_opacity,
+    clamp_cursor_size, clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade,
+    clamp_grid_scale, clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity,
+    clamp_node_size, clamp_properties_width, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
@@ -44,11 +44,8 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
                              tab <geometry|transform|materials|sections|joints|supports|loads> | \
                              width <points>]";
 
-/// Usage line of the `nodetable` command.
-const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
-
-/// Usage line of the `beamtable` command.
-const BEAMTABLE_USAGE: &str = "beamtable [show|hide|toggle | width <points>]";
+/// Usage line of the `properties` command.
+const PROPERTIES_USAGE: &str = "properties [show|hide|toggle | tab <nodes|beams> | width <points>]";
 
 /// Usage line of the `layout` command.
 const LAYOUT_USAGE: &str = "layout [reset]";
@@ -56,12 +53,14 @@ const LAYOUT_USAGE: &str = "layout [reset]";
 /// Usage line of the `nodes` command.
 const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
                            hover [diameter <points> | color <#rrggbb>] | \
-                           selection [diameter <points> | color <#rrggbb>]]";
+                           selection [diameter <points> | color <#rrggbb>] | \
+                           ghost [opacity <0…1>]]";
 
 /// Usage line of the `beams` command.
 const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | \
                            hover [width <points> | color <#rrggbb>] | \
-                           selection [width <points> | color <#rrggbb>]]";
+                           selection [width <points> | color <#rrggbb>] | \
+                           ghost [opacity <0…1>]]";
 
 /// Usage line of the `cursor` command.
 const CURSOR_USAGE: &str = "cursor [size <points> | color <#rrggbb> | \
@@ -200,18 +199,11 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             run: sidebar,
         },
         CommandSpec {
-            name: "nodetable",
-            usage: NODETABLE_USAGE,
-            summary: "Show, hide or resize the node table.",
+            name: "properties",
+            usage: PROPERTIES_USAGE,
+            summary: "Show, hide or resize the properties panel, or switch its tab.",
             scope: Scope::View,
-            run: nodetable,
-        },
-        CommandSpec {
-            name: "beamtable",
-            usage: BEAMTABLE_USAGE,
-            summary: "Show, hide or resize the beam table.",
-            scope: Scope::View,
-            run: beamtable,
+            run: properties,
         },
         CommandSpec {
             name: "layout",
@@ -578,111 +570,73 @@ fn parse_sidebar_width(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// `nodetable [show|hide|toggle | width <points>]`: prints or changes the node table.
+/// `properties [show|hide|toggle | tab <nodes|beams> | width <points>]`: prints or
+/// changes the properties panel.
 ///
-/// The table is a docked panel, so this is **view** state: the verb prints the
-/// commands that reproduce it, the `Nodes` frame of the tool sidedock queues the
-/// toggle with its icon, and dragging the panel's edge writes the same width.
-fn nodetable(
+/// The panel holds the two sheets of the model as its tabs - the node table and the beam
+/// table - so this is **view** state: the verb prints the commands that reproduce it, the
+/// `Nodes` and `Beams` icons of the tool sidedock select a tab, arming the beam tool opens
+/// the beam tab, dragging the panel's edge writes the same width, and `View ▸ Properties`
+/// shows or hides the whole panel. The sheets have no switch of their own: the panel is
+/// the one thing that is shown or hidden.
+fn properties(
     context: &CommandContext<'_>,
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
-    let mut layout = context.node_table;
+    let mut layout = context.properties;
     let Some(subcommand) = args.first().map(String::as_str) else {
-        return Ok(describe_node_table(layout));
+        return Ok(describe_properties(layout));
     };
     let rest = &args[1..];
 
     match subcommand {
         "show" | "hide" | "toggle" => {
-            no_more_args(rest, NODETABLE_USAGE)?;
+            no_more_args(rest, PROPERTIES_USAGE)?;
             layout.visible = match subcommand {
                 "show" => true,
                 "hide" => false,
                 _ => !layout.visible,
             };
             let state = if layout.visible { "visible" } else { "hidden" };
+            Ok(CommandOutcome::text(format!("properties {state}"))
+                .effect(Effect::Properties(layout)))
+        }
+        "tab" => {
+            let [name] = rest else {
+                return Err(usage(PROPERTIES_USAGE));
+            };
+            layout.tab =
+                PropertiesTab::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+                    value: name.clone(),
+                    expected: PropertiesTab::EXPECTED_NAMES,
+                })?;
+            // A tab of a panel the user can see: the choice shows it.
+            layout.visible = true;
             Ok(
-                CommandOutcome::text(format!("nodetable {state}"))
-                    .effect(Effect::NodeTable(layout)),
+                CommandOutcome::text(format!("properties tab {}", layout.tab.name()))
+                    .effect(Effect::Properties(layout)),
             )
         }
         "width" => {
             let [size] = rest else {
-                return Err(usage(NODETABLE_USAGE));
+                return Err(usage(PROPERTIES_USAGE));
             };
-            layout.width = clamp_node_table_width(parse_size(size)?);
-            // A width only makes sense for a table the user can see.
+            layout.width = clamp_properties_width(parse_size(size)?);
+            // A width only makes sense for a panel the user can see.
             layout.visible = true;
             Ok(
-                CommandOutcome::text(format!("nodetable width {} points", layout.width()))
-                    .effect(Effect::NodeTable(layout)),
+                CommandOutcome::text(format!("properties width {} points", layout.width()))
+                    .effect(Effect::Properties(layout)),
             )
         }
-        _ => Err(usage(NODETABLE_USAGE)),
+        _ => Err(usage(PROPERTIES_USAGE)),
     }
 }
 
-/// Prints the node table layout as the commands that would set it again.
-fn describe_node_table(layout: NodeTableLayout) -> CommandOutcome {
+/// Prints the properties layout as the commands that would set it again.
+fn describe_properties(layout: PropertiesLayout) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
-    for command in super::node_table_commands(layout) {
-        outcome = outcome.line(command);
-    }
-    outcome
-}
-
-/// `beamtable [show|hide|toggle | width <points>]`: prints or changes the beam table.
-///
-/// The table is a docked panel, so this is **view** state: the verb prints the commands
-/// that reproduce it, the `Beams` frame of the tool sidedock queues the toggle with its
-/// icon, arming the beam tool opens it, and dragging the panel's edge writes the same
-/// width. The two sheets share the left band of the window, so showing one puts the other
-/// down - a rule the dispatcher applies, in one place.
-fn beamtable(
-    context: &CommandContext<'_>,
-    args: &[String],
-) -> Result<CommandOutcome, CommandError> {
-    let mut layout = context.beam_table;
-    let Some(subcommand) = args.first().map(String::as_str) else {
-        return Ok(describe_beam_table(layout));
-    };
-    let rest = &args[1..];
-
-    match subcommand {
-        "show" | "hide" | "toggle" => {
-            no_more_args(rest, BEAMTABLE_USAGE)?;
-            layout.visible = match subcommand {
-                "show" => true,
-                "hide" => false,
-                _ => !layout.visible,
-            };
-            let state = if layout.visible { "visible" } else { "hidden" };
-            Ok(
-                CommandOutcome::text(format!("beamtable {state}"))
-                    .effect(Effect::BeamTable(layout)),
-            )
-        }
-        "width" => {
-            let [size] = rest else {
-                return Err(usage(BEAMTABLE_USAGE));
-            };
-            layout.width = clamp_beam_table_width(parse_size(size)?);
-            // A width only makes sense for a table the user can see.
-            layout.visible = true;
-            Ok(
-                CommandOutcome::text(format!("beamtable width {} points", layout.width()))
-                    .effect(Effect::BeamTable(layout)),
-            )
-        }
-        _ => Err(usage(BEAMTABLE_USAGE)),
-    }
-}
-
-/// Prints the beam table layout as the commands that would set it again.
-fn describe_beam_table(layout: BeamTableLayout) -> CommandOutcome {
-    let mut outcome = CommandOutcome::default();
-    for command in super::beam_table_commands(layout) {
+    for command in super::properties_commands(layout) {
         outcome = outcome.line(command);
     }
     outcome
@@ -706,7 +660,7 @@ fn layout(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
 }
 
 /// `nodes [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or
-/// changes how the nodes and their highlight circles are drawn.
+/// changes how the nodes and their highlight rings are drawn.
 ///
 /// The markers are display glyphs, not geometry: the model keeps neither a size nor a
 /// colour, so both are view settings stored per user in `[nodes]` of the settings file.
@@ -714,9 +668,13 @@ fn layout(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
 /// command is the only way it changes: the fields of the `Nodes` frame queue the very
 /// lines the user could have typed.
 ///
-/// The circles around a hovered and around a selected node are preferences for the same
-/// reason, and they read the same way: `nodes hover|selection` prints the pair, and
+/// The rings drawn around a hovered and around a selected node are preferences for the
+/// same reason, and they read the same way: `nodes hover|selection` prints the pair, and
 /// `… diameter <points>` / `… color <#rrggbb>` sets one of them.
+///
+/// `nodes ghost opacity` is the transparency of the **ghost marker** the node tool previews on
+/// the point the next click would use, so the node about to be created is told apart from the
+/// markers that exist.
 fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.nodes.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -740,20 +698,33 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             super::node_color_command(display.color())
         }
         "hover" | "selection" => {
-            let circle = if subcommand == "hover" {
-                Circle::Hover
+            let ring = if subcommand == "hover" {
+                Ring::Hover
             } else {
-                Circle::Selection
+                Ring::Selection
             };
             let Some((attribute, value)) = rest.split_first() else {
-                // Naming the circle without an attribute only asks for its pair.
-                return Ok(describe_circle(display, circle));
+                // Naming the ring without an attribute only asks for its pair.
+                return Ok(describe_ring(display, ring));
             };
             let [value] = value else {
                 return Err(usage(NODES_USAGE));
             };
-            circle.set(&mut display, attribute, value)?
+            ring.set(&mut display, attribute, value)?
         }
+        "ghost" => match rest {
+            // Naming the ghost without an attribute only asks for its line.
+            [] => {
+                return Ok(CommandOutcome::text(super::node_ghost_opacity_command(
+                    display.ghost_opacity(),
+                )));
+            }
+            [attribute, value] if attribute == "opacity" => {
+                display.ghost_opacity = parse_ghost_opacity(value)?;
+                super::node_ghost_opacity_command(display.ghost_opacity())
+            }
+            _ => return Err(usage(NODES_USAGE)),
+        },
         _ => return Err(usage(NODES_USAGE)),
     };
     Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
@@ -774,6 +745,10 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
 /// The line drawn over a hovered and over a selected beam reads the same way: `beams
 /// hover|selection` prints the pair, and `… width <points>` / `… color <#rrggbb>` sets one
 /// of them.
+///
+/// `beams ghost opacity` is the transparency of the **ghost member** the creation crosshair
+/// previews while a beam is being drawn, so the member about to be created is told apart from
+/// the members that exist.
 fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.beams.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -847,6 +822,19 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
                 _ => return Err(usage(BEAMS_USAGE)),
             }
         }
+        "ghost" => match rest {
+            // Naming the ghost without an attribute only asks for its line.
+            [] => {
+                return Ok(CommandOutcome::text(super::beam_ghost_opacity_command(
+                    display.ghost_opacity(),
+                )));
+            }
+            [attribute, value] if attribute == "opacity" => {
+                display.ghost_opacity = parse_ghost_opacity(value)?;
+                super::beam_ghost_opacity_command(display.ghost_opacity())
+            }
+            _ => return Err(usage(BEAMS_USAGE)),
+        },
         _ => return Err(usage(BEAMS_USAGE)),
     };
     Ok(CommandOutcome::text(line).effect(Effect::Beams(display)))
@@ -1106,17 +1094,33 @@ fn parse_cursor_opacity(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// Which of the two highlight circles a `nodes hover …` / `nodes selection …` form edits.
+/// Parses a ghost's transparency, clamped into its range and rounded to a hundredth - the
+/// resolution the `Opacity:` field of the `Nodes` and `Beams` frames offers.
+fn parse_ghost_opacity(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "an opacity from 0 to 1",
+    };
+    match text.parse::<f32>() {
+        Ok(opacity) if opacity.is_finite() => {
+            let opacity = opacity.clamp(GHOST_OPACITY_MIN, GHOST_OPACITY_MAX);
+            Ok((opacity * 100.0).round() / 100.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Which of the two highlight rings a `nodes hover …` / `nodes selection …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Circle {
-    /// The circle drawn around the node the pointer is on.
+enum Ring {
+    /// The ring drawn around the node the pointer is on.
     Hover,
-    /// The circle drawn around a selected node.
+    /// The ring drawn around a selected node.
     Selection,
 }
 
-impl Circle {
-    /// The pair of canonical lines that reproduce this circle.
+impl Ring {
+    /// The pair of canonical lines that reproduce this ring.
     fn commands(self, display: NodeDisplay) -> [String; 2] {
         match self {
             Self::Hover => super::node_hover_commands(display),
@@ -1124,7 +1128,7 @@ impl Circle {
         }
     }
 
-    /// Sets one attribute of this circle on `display`, and returns the line that
+    /// Sets one attribute of this ring on `display`, and returns the line that
     /// reproduces the value it stored.
     fn set(
         self,
@@ -1175,10 +1179,10 @@ fn describe_node_display(display: NodeDisplay) -> CommandOutcome {
     outcome
 }
 
-/// Prints the two values of `circle` as the commands that would set them again.
-fn describe_circle(display: NodeDisplay, circle: Circle) -> CommandOutcome {
+/// Prints the two values of `ring` as the commands that would set them again.
+fn describe_ring(display: NodeDisplay, ring: Ring) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
-    for command in circle.commands(display) {
+    for command in ring.commands(display) {
         outcome = outcome.line(command);
     }
     outcome
@@ -1340,10 +1344,10 @@ fn parse_node_size(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// Parses the extra diameter of a highlight circle, in points, rounded to a tenth and
+/// Parses the extra diameter of a highlight ring, in points, rounded to a tenth and
 /// clamped into the allowed range.
 ///
-/// `0` is allowed: the circle then sits on the marker itself instead of around it.
+/// `0` is allowed: no ring band is drawn then, and the marker keeps its own edge.
 fn parse_highlight_diameter(text: &str) -> Result<f32, CommandError> {
     let invalid = || CommandError::InvalidValue {
         value: text.to_owned(),
@@ -2568,10 +2572,11 @@ fn beam_tool(
     let mut outcome =
         CommandOutcome::text(format!("model beam tool {state}")).effect(Effect::BeamTool(tool));
     if tool.armed {
-        // Creating beams is what the table is for.
-        let mut table = context.beam_table;
-        table.visible = true;
-        outcome = outcome.effect(Effect::BeamTable(table));
+        // Creating beams is what the beam table is for: its tab of the properties panel.
+        let mut panel = context.properties;
+        panel.tab = PropertiesTab::Beams;
+        panel.visible = true;
+        outcome = outcome.effect(Effect::Properties(panel));
     }
     Ok(outcome)
 }
@@ -2806,7 +2811,7 @@ mod tests {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
-            node_table: NodeTableLayout::default(),
+            properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
@@ -2820,7 +2825,6 @@ mod tests {
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
             shortcuts: ShortcutBindings::defaults(),
-            beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model,
@@ -2971,10 +2975,10 @@ mod tests {
         }
     }
 
-    /// The node table layout an outcome applies.
-    fn node_table_of(outcome: CommandOutcome) -> NodeTableLayout {
+    /// The properties layout an outcome applies.
+    fn properties_of(outcome: CommandOutcome) -> PropertiesLayout {
         match only_effect(outcome) {
-            Effect::NodeTable(layout) => layout,
+            Effect::Properties(layout) => layout,
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -3458,7 +3462,7 @@ mod tests {
     fn view_navigation_prints_the_current_style() {
         let outcome = run("view", &["navigation"]).unwrap();
         // The canonical English command, like `font menu` prints one size.
-        assert_eq!(outcome.lines, ["view navigation viewer"]);
+        assert_eq!(outcome.lines, ["view navigation blender"]);
         assert!(outcome.effects.is_empty());
     }
 
@@ -3853,12 +3857,13 @@ mod tests {
         assert_eq!(
             printed.lines,
             [
-                "nodes size 10",
-                "nodes color #F2A01E",
-                "nodes hover diameter 6",
-                "nodes hover color #F6C16C",
-                "nodes selection diameter 10",
-                "nodes selection color #FFFFFF",
+                "nodes size 2.5",
+                "nodes color #E15555",
+                "nodes hover diameter 4",
+                "nodes hover color #FAC882",
+                "nodes selection diameter 6",
+                "nodes selection color #FAFAFA",
+                "nodes ghost opacity 0.25",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
@@ -3896,17 +3901,17 @@ mod tests {
     }
 
     #[test]
-    fn nodes_shapes_the_hover_and_selection_circles() {
-        // The bare form of each circle prints the pair that reproduces it.
+    fn nodes_shapes_the_hover_and_selection_rings() {
+        // The bare form of each ring prints the pair that reproduces it.
         assert_eq!(
             run("nodes", &["hover"]).unwrap().lines,
-            ["nodes hover diameter 6", "nodes hover color #F6C16C"]
+            ["nodes hover diameter 4", "nodes hover color #FAC882"]
         );
         assert_eq!(
             run("nodes", &["selection"]).unwrap().lines,
             [
-                "nodes selection diameter 10",
-                "nodes selection color #FFFFFF"
+                "nodes selection diameter 6",
+                "nodes selection color #FAFAFA"
             ]
         );
 
@@ -3915,12 +3920,12 @@ mod tests {
         assert_eq!(hover.lines, ["nodes hover diameter 12.3"]);
         let display = nodes_of(hover);
         assert_eq!(display.hover_diameter(), 12.3);
-        // ... and it leaves both the marker and the other circle alone.
+        // ... and it leaves both the marker and the other ring alone.
         assert_eq!(display.size(), NODE_SIZE_DEFAULT);
-        assert_eq!(display.selection_diameter(), 10.0);
+        assert_eq!(display.selection_diameter(), 6.0);
 
-        // `0` is legal: the circle sits on the marker itself. Out-of-range values are
-        // pulled into the range.
+        // `0` is legal: no ring band is drawn. Out-of-range values are pulled into the
+        // range.
         assert_eq!(
             nodes_of(run("nodes", &["selection", "diameter", "0"]).unwrap()).selection_diameter(),
             0.0
@@ -3942,6 +3947,39 @@ mod tests {
         assert_eq!(
             nodes_of(hovered).hover_color(),
             Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn nodes_shape_the_ghost_marker() {
+        // The ghost marker the node tool previews: its one line prints on its own...
+        assert_eq!(
+            run("nodes", &["ghost"]).unwrap().lines,
+            ["nodes ghost opacity 0.25"]
+        );
+
+        // ... and a transparency reaches the display, echoed at the hundredth the field offers.
+        let ghost = run("nodes", &["ghost", "opacity", "0.3"]).unwrap();
+        assert_eq!(ghost.lines, ["nodes ghost opacity 0.30"]);
+        assert_eq!(nodes_of(ghost).ghost_opacity(), 0.3);
+        assert!(matches!(
+            only_effect(run("nodes", &["ghost", "opacity", "0.3"]).unwrap()),
+            Effect::Nodes(_)
+        ));
+
+        // Out of range is pulled into `0.1 … 1` - a ghost is never invisible, and never opaque.
+        assert_eq!(
+            run("nodes", &["ghost", "opacity", "9"]).unwrap().lines,
+            ["nodes ghost opacity 1.00"]
+        );
+        assert_eq!(
+            run("nodes", &["ghost", "opacity", "0"]).unwrap().lines,
+            ["nodes ghost opacity 0.10"]
+        );
+        // A finer value is rounded to the hundredth the field stores.
+        assert_eq!(
+            nodes_of(run("nodes", &["ghost", "opacity", "0.333"]).unwrap()).ghost_opacity(),
+            0.33
         );
     }
 
@@ -3986,7 +4024,7 @@ mod tests {
             vec!["color", "grey"],
             vec!["color", "#12345"],
             vec!["color", "#123456", "extra"],
-            // A circle needs an attribute, and the attribute needs its value.
+            // A ring needs an attribute, and the attribute needs its value.
             vec!["hover", "nonsense"],
             vec!["hover", "diameter"],
             vec!["hover", "diameter", "big"],
@@ -3995,6 +4033,11 @@ mod tests {
             vec!["selection", "nonsense"],
             vec!["selection", "color"],
             vec!["selection", "diameter", "4", "extra"],
+            // The ghost has one attribute, and it needs its value.
+            vec!["ghost", "size", "1"],
+            vec!["ghost", "opacity"],
+            vec!["ghost", "opacity", "opaque"],
+            vec!["ghost", "opacity", "0.5", "extra"],
         ] {
             assert!(run("nodes", &args).is_err(), "accepted {args:?}");
         }
@@ -4846,12 +4889,19 @@ mod tests {
     }
 
     #[test]
-    fn model_beam_tool_arms_the_tool_and_opens_the_table() {
+    fn model_beam_tool_arms_the_tool_and_opens_its_tab() {
         let outcome = run("model", &["beam", "tool", "on"]).unwrap();
         assert_eq!(outcome.lines, ["model beam tool on"]);
-        // One tool in hand, and the table the user is about to fill.
+        // One tool in hand, and the tab of the properties panel the user is about to fill.
         assert!(matches!(outcome.effects[0], Effect::BeamTool(_)));
-        assert!(matches!(outcome.effects[1], Effect::BeamTable(_)));
+        assert!(matches!(
+            outcome.effects[1],
+            Effect::Properties(PropertiesLayout {
+                tab: PropertiesTab::Beams,
+                visible: true,
+                ..
+            })
+        ));
         // Putting it down only moves the tool.
         let outcome = run("model", &["beam", "tool", "off"]).unwrap();
         assert_eq!(outcome.lines, ["model beam tool off"]);
@@ -5009,47 +5059,64 @@ mod tests {
     }
 
     #[test]
-    fn nodetable_prints_the_lines_that_reproduce_it() {
+    fn properties_prints_the_lines_that_reproduce_it() {
         assert_eq!(
-            run("nodetable", &[]).unwrap().lines,
-            ["nodetable hide", "nodetable width 320"]
+            run("properties", &[]).unwrap().lines,
+            [
+                "properties show",
+                "properties tab nodes",
+                "properties width 320"
+            ]
         );
     }
 
     #[test]
-    fn nodetable_shows_hides_toggles_and_resizes_the_panel() {
-        let outcome = run("nodetable", &["show"]).unwrap();
-        assert_eq!(outcome.lines, ["nodetable visible"]);
-        assert!(node_table_of(outcome).visible);
+    fn properties_shows_hides_switches_its_tab_and_resizes() {
+        // The panel starts shown: `hide` puts it down, `show` brings it back and `toggle`
+        // flips the default (the test harness runs every line against the default state).
+        let outcome = run("properties", &["hide"]).unwrap();
+        assert_eq!(outcome.lines, ["properties hidden"]);
+        assert!(!properties_of(outcome).visible);
+        let outcome = run("properties", &["toggle"]).unwrap();
+        assert_eq!(outcome.lines, ["properties hidden"]);
+        assert!(!properties_of(outcome).visible);
+        let outcome = run("properties", &["show"]).unwrap();
+        assert_eq!(outcome.lines, ["properties visible"]);
+        assert!(properties_of(outcome).visible);
 
-        // The default is hidden, so `toggle` shows it.
-        let outcome = run("nodetable", &["toggle"]).unwrap();
-        assert_eq!(outcome.lines, ["nodetable visible"]);
-        assert!(node_table_of(outcome).visible);
+        // A tab picks the sheet that is listed - the node table or the beam table - and a
+        // panel the user can see comes with it.
+        let outcome = run("properties", &["tab", "beams"]).unwrap();
+        assert_eq!(outcome.lines, ["properties tab beams"]);
+        let layout = properties_of(outcome);
+        assert_eq!(layout.tab, PropertiesTab::Beams);
+        assert!(layout.visible, "a tab shows the panel");
+        let outcome = run("properties", &["tab", "nodes"]).unwrap();
+        assert_eq!(properties_of(outcome).tab, PropertiesTab::Nodes);
 
-        // A width is clamped into the panel's range and shows the table.
-        let outcome = run("nodetable", &["width", "5000"]).unwrap();
-        assert_eq!(outcome.lines, ["nodetable width 720 points"]);
-        let layout = node_table_of(outcome);
-        assert!(layout.visible, "a width shows the table");
+        // A width is clamped into the panel's range and shows the panel.
+        let outcome = run("properties", &["width", "5000"]).unwrap();
+        assert_eq!(outcome.lines, ["properties width 720 points"]);
+        let layout = properties_of(outcome);
+        assert!(layout.visible, "a width shows the panel");
         assert_eq!(layout.width(), 720.0);
-
-        let outcome = run("nodetable", &["hide"]).unwrap();
-        assert_eq!(outcome.lines, ["nodetable hidden"]);
-        assert!(!node_table_of(outcome).visible);
+        let outcome = run("properties", &["width", "10"]).unwrap();
+        assert_eq!(properties_of(outcome).width, 200.0);
     }
 
     #[test]
-    fn nodetable_rejects_bad_arguments() {
+    fn properties_rejects_bad_arguments() {
         for args in [
             vec!["nonsense"],
             vec!["show", "now"],
+            vec!["tab"],
+            vec!["tab", "everything"],
             vec!["width"],
             vec!["width", "wide"],
             vec!["width", "0"],
             vec!["width", "400", "500"],
         ] {
-            assert!(run("nodetable", &args).is_err(), "accepted {args:?}");
+            assert!(run("properties", &args).is_err(), "accepted {args:?}");
         }
     }
 
@@ -5388,17 +5455,18 @@ mod tests {
 
     #[test]
     fn beams_prints_and_sets_the_display() {
-        // The bare form prints the seven canonical lines, size first.
+        // The bare form prints the eight canonical lines, size first.
         assert_eq!(
             run("beams", &[]).unwrap().lines,
             [
-                "beams size 2",
-                "beams color #545496",
+                "beams size 0.8",
+                "beams color #3C3C46",
                 "beams gizmo size 34",
-                "beams hover width 1",
-                "beams hover color #9090BB",
+                "beams hover width 2",
+                "beams hover color #FAC882",
                 "beams selection width 2",
-                "beams selection color #FFFFFF",
+                "beams selection color #FAFAFA",
+                "beams ghost opacity 0.25",
             ]
         );
         // Every form prints the line it stored, and returns one effect.
@@ -5416,20 +5484,32 @@ mod tests {
                 vec!["selection", "color", "#405060"],
                 "beams selection color #405060",
             ),
+            (vec!["ghost", "opacity", "0.3"], "beams ghost opacity 0.30"),
         ] {
             let outcome = run("beams", &args).unwrap();
             assert_eq!(outcome.lines, [line], "{args:?}");
             assert!(matches!(only_effect(outcome), Effect::Beams(_)), "{args:?}");
         }
-        // The local gizmo alone prints its line, and so does one highlight line's pair.
+        // The local gizmo alone prints its line, and so do one highlight line's pair and the ghost.
         assert_eq!(
             run("beams", &["gizmo"]).unwrap().lines,
             ["beams gizmo size 34"]
         );
         assert_eq!(
             run("beams", &["hover"]).unwrap().lines,
-            ["beams hover width 1", "beams hover color #9090BB"]
+            ["beams hover width 2", "beams hover color #FAC882"]
         );
+        assert_eq!(
+            run("beams", &["ghost"]).unwrap().lines,
+            ["beams ghost opacity 0.25"]
+        );
+        // The ghost's line reaches the display, rounded to the hundredth the field offers.
+        let ghost = run("beams", &["ghost", "opacity", "0.333"]).unwrap();
+        assert_eq!(ghost.lines, ["beams ghost opacity 0.33"]);
+        let Effect::Beams(display) = only_effect(ghost) else {
+            panic!("`beams ghost opacity` does not change the beam display");
+        };
+        assert_eq!(display.ghost_opacity(), 0.33);
         // Out-of-range values are clamped, and junk is refused.
         assert_eq!(
             run("beams", &["size", "999"]).unwrap().lines,
@@ -5438,6 +5518,14 @@ mod tests {
         assert_eq!(
             run("beams", &["gizmo", "size", "999"]).unwrap().lines,
             ["beams gizmo size 120"]
+        );
+        assert_eq!(
+            run("beams", &["ghost", "opacity", "9"]).unwrap().lines,
+            ["beams ghost opacity 1.00"]
+        );
+        assert_eq!(
+            run("beams", &["ghost", "opacity", "0"]).unwrap().lines,
+            ["beams ghost opacity 0.10"]
         );
         for args in [
             vec!["size"],
@@ -5449,41 +5537,12 @@ mod tests {
             vec!["hover", "diameter", "3"],
             vec!["width", "3"],
             vec!["hover", "width"],
+            vec!["ghost", "width", "0.5"],
+            vec!["ghost", "opacity"],
+            vec!["ghost", "opacity", "opaque"],
+            vec!["ghost", "opacity", "0.5", "extra"],
         ] {
             assert!(run("beams", &args).is_err(), "accepted {args:?}");
-        }
-    }
-
-    #[test]
-    fn beamtable_shows_hides_and_resizes() {
-        assert_eq!(
-            run("beamtable", &[]).unwrap().lines,
-            ["beamtable hide", "beamtable width 360"]
-        );
-        assert_eq!(
-            run("beamtable", &["show"]).unwrap().lines,
-            ["beamtable visible"]
-        );
-        assert_eq!(
-            run("beamtable", &["toggle"]).unwrap().lines,
-            ["beamtable visible"]
-        );
-        // A width shows the table and prints the width it stored.
-        let outcome = run("beamtable", &["width", "480"]).unwrap();
-        assert_eq!(outcome.lines, ["beamtable width 480 points"]);
-        let Effect::BeamTable(layout) = only_effect(outcome) else {
-            panic!("`width` did not resize the beam table");
-        };
-        assert!(layout.visible);
-        assert_eq!(layout.width, 480.0);
-        // A width below the usable minimum is clamped, and junk is refused.
-        let outcome = run("beamtable", &["width", "10"]).unwrap();
-        let Effect::BeamTable(layout) = only_effect(outcome) else {
-            panic!("`width` did not resize the beam table");
-        };
-        assert_eq!(layout.width, 200.0);
-        for args in [vec!["width"], vec!["width", "wide"], vec!["open"]] {
-            assert!(run("beamtable", &args).is_err(), "accepted {args:?}");
         }
     }
 }

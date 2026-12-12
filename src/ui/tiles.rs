@@ -23,16 +23,15 @@ use egui_tiles::{
 };
 
 use super::app_bar::bar_height;
-use super::beam_table::BeamTablePanel;
 use super::chrome;
 use super::console::ConsolePanel;
-use super::node_table::NodeTablePanel;
+use super::properties::PropertiesPanel;
 use super::sidebar::SidebarPanel;
 use super::status_bar::status_height;
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{
-    BeamTableLayout, ConsoleLayout, DockSide, FontSettings, GuiColors, NodeTableLayout, PaneKind,
-    SidebarLayout, SidebarSide, TileNode, TilesFile,
+    ConsoleLayout, DockSide, FontSettings, GuiColors, PaneKind, PropertiesLayout, SidebarLayout,
+    SidebarSide, TileNode, TilesFile,
 };
 use crate::i18n::{Language, Translations};
 
@@ -54,20 +53,17 @@ pub(crate) enum Pane {
     Console,
     /// The docked tool sidedock.
     ToolSidedock,
-    /// The node table.
-    NodeTable,
-    /// The beam table.
-    BeamTable,
+    /// The properties panel: the node table and the beam table as its two tabs.
+    Properties,
 }
 
 impl Pane {
     /// Every pane, in the order the workspace stacks them.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Viewport,
         Self::Console,
         Self::ToolSidedock,
-        Self::NodeTable,
-        Self::BeamTable,
+        Self::Properties,
     ];
 
     /// The saved name of this pane.
@@ -76,8 +72,7 @@ impl Pane {
             Self::Viewport => PaneKind::Viewport,
             Self::Console => PaneKind::Console,
             Self::ToolSidedock => PaneKind::ToolSidedock,
-            Self::NodeTable => PaneKind::NodeTable,
-            Self::BeamTable => PaneKind::BeamTable,
+            Self::Properties => PaneKind::Properties,
         }
     }
 
@@ -87,8 +82,7 @@ impl Pane {
             PaneKind::Viewport => Self::Viewport,
             PaneKind::Console => Self::Console,
             PaneKind::ToolSidedock => Self::ToolSidedock,
-            PaneKind::NodeTable => Self::NodeTable,
-            PaneKind::BeamTable => Self::BeamTable,
+            PaneKind::Properties => Self::Properties,
         }
     }
 
@@ -98,8 +92,7 @@ impl Pane {
             Self::Viewport => 0,
             Self::Console => 1,
             Self::ToolSidedock => 2,
-            Self::NodeTable => 3,
-            Self::BeamTable => 4,
+            Self::Properties => 3,
         }
     }
 
@@ -109,8 +102,7 @@ impl Pane {
             Self::Viewport => t.pane_view_3d,
             Self::Console => t.command_line,
             Self::ToolSidedock => t.tool_sidedock,
-            Self::NodeTable => t.sidebar_frame_nodes,
-            Self::BeamTable => t.sidebar_frame_beams,
+            Self::Properties => t.pane_properties,
         }
     }
 }
@@ -205,6 +197,25 @@ pub(crate) enum LayoutRequest {
         /// Its new size along the split, in egui points.
         points: f32,
     },
+    /// Resize `pane` to `points` **across** the workspace.
+    ///
+    /// A pane stacked in a column - the properties panel under the tool sidedock - is
+    /// sized by the horizontal split that gives the column its width, not by the split it
+    /// sits in, so `properties width` moves that share.
+    Width {
+        /// The pane to resize.
+        pane: Pane,
+        /// Its new width, in egui points.
+        points: f32,
+    },
+    /// Open `pane`'s tab: it becomes the tab its group shows.
+    ///
+    /// A pane that shares its group with another one is shown *and* opened by the
+    /// command that names it, so the two lists are one tab click apart.
+    Focus {
+        /// The pane whose tab has to come to the front.
+        pane: Pane,
+    },
 }
 
 /// The live workspace: the tile tree, the persisted shape it last had, and the
@@ -215,10 +226,12 @@ pub(crate) struct TilesState {
     tree: Tree<Pane>,
     /// The arrangement as it is written to the settings file.
     file: TilesFile,
-    /// A command asked for a change the next pass has not applied yet.
-    request: Option<LayoutRequest>,
+    /// The changes a command asked for that the next pass has not applied yet, in
+    /// the order they were queued - showing a sheet both sizes its pane and opens
+    /// its tab.
+    requests: Vec<LayoutRequest>,
     /// The rectangle each pane took in the last layout pass.
-    rects: [Option<egui::Rect>; 5],
+    rects: [Option<egui::Rect>; 4],
     /// The tree changed and the settings file has not been told yet.
     dirty: bool,
 }
@@ -229,15 +242,14 @@ impl Default for TilesState {
         let tree = tree_from_layouts(
             ConsoleLayout::default(),
             SidebarLayout::default(),
-            NodeTableLayout::default(),
-            BeamTableLayout::default(),
+            PropertiesLayout::default(),
         );
         let file = file_from_tree(&tree);
         Self {
             tree,
             file,
-            request: None,
-            rects: [None; 5],
+            requests: Vec::new(),
+            rects: [None; 4],
             dirty: false,
         }
     }
@@ -256,8 +268,11 @@ impl TilesState {
     }
 
     /// Asks the next layout pass to apply `request`.
+    ///
+    /// Requests queue in the order they were made: a command that both resizes a
+    /// pane and opens its tab (`nodetable width`) has both applied.
     pub(crate) fn request(&mut self, request: LayoutRequest) {
-        self.request = Some(request);
+        self.requests.push(request);
     }
 
     /// Takes the layout that has to be written, clearing the flag.
@@ -280,11 +295,10 @@ impl TilesState {
         file: &TilesFile,
         console: ConsoleLayout,
         sidebar: SidebarLayout,
-        node_table: NodeTableLayout,
-        beam_table: BeamTableLayout,
+        properties: PropertiesLayout,
     ) {
         let previous = self.file.clone();
-        self.tree = tree_from_file(file, console, sidebar, node_table, beam_table);
+        self.tree = tree_from_file(file, console, sidebar, properties);
         let stored = if file.is_empty() {
             file_from_tree(&self.tree)
         } else {
@@ -295,8 +309,8 @@ impl TilesState {
         // `[tiles]` table gets the built workspace written on the first pass.
         self.dirty = file.is_empty() || stored != previous;
         self.file = stored;
-        self.rects = [None; 5];
-        self.request = None;
+        self.rects = [None; 4];
+        self.requests.clear();
     }
 
     /// The tile a pane lives on, if the tree still holds it.
@@ -304,28 +318,67 @@ impl TilesState {
         self.tree.tiles.find_pane(&pane)
     }
 
-    /// Applies the request a command queued, with the rectangles of the last pass.
+    /// Applies the requests commands queued, with the rectangles of the last pass.
     fn apply_pending(&mut self, edited: &mut bool) {
-        let Some(request) = self.request.take() else {
-            return;
-        };
-        match request {
-            LayoutRequest::Dock { pane, side, points } => {
-                self.dock(pane, side);
-                // The pane's rectangle still describes the old layout, so the
-                // requested thickness lands on the next pass, when the new split has
-                // been laid out.
-                self.request = Some(LayoutRequest::Extent { pane, points });
-            }
-            LayoutRequest::Extent { pane, points } => {
-                if !self.resize(pane, points) {
-                    // The pane is hidden or on an inactive tab: keep the request until
-                    // it has a rectangle to size.
-                    self.request = Some(request);
+        let pending = std::mem::take(&mut self.requests);
+        for request in pending {
+            match request {
+                LayoutRequest::Dock { pane, side, points } => {
+                    self.dock(pane, side);
+                    // The pane's rectangle still describes the old layout, so the
+                    // requested thickness lands on the next pass, when the new split has
+                    // been laid out.
+                    self.requests.push(LayoutRequest::Extent { pane, points });
+                    *edited = true;
+                }
+                LayoutRequest::Extent { pane, points } => {
+                    if self.resize(pane, points) {
+                        *edited = true;
+                    } else {
+                        // The pane is hidden or on an inactive tab: keep the request until
+                        // it has a rectangle to size.
+                        self.requests.push(request);
+                    }
+                }
+                LayoutRequest::Width { pane, points } => {
+                    if self.resize_across(pane, points) {
+                        *edited = true;
+                    } else {
+                        self.requests.push(request);
+                    }
+                }
+                LayoutRequest::Focus { pane } => {
+                    if self.focus(pane) {
+                        *edited = true;
+                    }
                 }
             }
         }
-        *edited = true;
+    }
+
+    /// Opens `pane`'s tab, so the command that names a sheet brings it to the front.
+    ///
+    /// Returns `false` while the pane is hidden (a hidden pane has no tab) or when its
+    /// tab is already the one its group shows, so a request that changes nothing never
+    /// dirties the saved arrangement.
+    fn focus(&mut self, pane: Pane) -> bool {
+        let Some(pane_id) = self.pane_id(pane) else {
+            return false;
+        };
+        if !self.tree.tiles.is_visible(pane_id) {
+            return false;
+        }
+        let Some(parent) = self.tree.tiles.parent_of(pane_id) else {
+            return false;
+        };
+        let Some(Tile::Container(Container::Tabs(tabs))) = self.tree.tiles.get_mut(parent) else {
+            return false;
+        };
+        if tabs.is_active(pane_id) {
+            return false;
+        }
+        tabs.set_active(pane_id);
+        true
     }
 
     /// Moves `pane` to `side` of the workspace.
@@ -382,6 +435,49 @@ impl TilesState {
         true
     }
 
+    /// Gives `pane` `points` **across** the workspace, converted with the rectangle the
+    /// pane took last pass.
+    ///
+    /// A pane stacked in a column - the properties panel under the tool sidedock - is not
+    /// sized by its own split but by the horizontal one that gives the column its width,
+    /// so the request walks up to the nearest horizontal split. Returns `false` while the
+    /// pane has no rectangle yet, so the caller can keep the request until it is shown.
+    fn resize_across(&mut self, pane: Pane, points: f32) -> bool {
+        if !points.is_finite() || points <= 0.0 {
+            return true;
+        }
+        let Some(pane_id) = self.pane_id(pane) else {
+            return true;
+        };
+        let Some(rect) = self.pane_rect(pane) else {
+            return false;
+        };
+        let Some((split_id, child)) = horizontal_split_of(&self.tree, pane_id) else {
+            return true;
+        };
+        let Some(Tile::Container(Container::Linear(linear))) = self.tree.tiles.get(split_id) else {
+            return true;
+        };
+        let total: f32 = linear
+            .children
+            .iter()
+            .filter(|id| self.tree.tiles.is_visible_in_layout(**id))
+            .map(|id| linear.shares[*id])
+            .sum();
+        if total <= 0.0 {
+            return true;
+        }
+        let fraction = linear.shares[child] / total;
+        let drawn = rect.width();
+        if drawn <= 1.0 || fraction <= 0.0 {
+            return false;
+        }
+        let split = drawn / fraction;
+        let next = (points / split).clamp(0.05, 0.95);
+        set_child_fraction(&mut self.tree, split_id, child, next);
+        true
+    }
+
     /// Mirrors the panel layouts into tile visibility.
     ///
     /// The layout resources stay the owners of *whether* a pane is shown (a command
@@ -392,15 +488,13 @@ impl TilesState {
         &mut self,
         console: ConsoleLayout,
         sidebar: SidebarLayout,
-        node_table: NodeTableLayout,
-        beam_table: BeamTableLayout,
+        properties: PropertiesLayout,
     ) -> bool {
         let wanted = [
             (Pane::Viewport, true),
             (Pane::Console, console.visible),
             (Pane::ToolSidedock, sidebar.visible),
-            (Pane::NodeTable, node_table.visible),
-            (Pane::BeamTable, beam_table.visible),
+            (Pane::Properties, properties.visible),
         ];
         let mut changed = false;
         for (pane, visible) in wanted {
@@ -506,12 +600,35 @@ fn split_of(tree: &Tree<Pane>, pane_id: TileId) -> Option<(TileId, TileId)> {
     }
 }
 
-/// Gives `child` the fraction `fraction` of its split, sharing the rest between
-/// its siblings in their current proportions.
+/// The nearest **horizontal** split above `pane_id`, with the child of it the pane belongs
+/// to.
+///
+/// A pane stacked in a column sits in a vertical split; the *width* of that column is a
+/// share of the horizontal split above it, which is what a width request sizes.
+fn horizontal_split_of(tree: &Tree<Pane>, pane_id: TileId) -> Option<(TileId, TileId)> {
+    let mut child = pane_id;
+    loop {
+        let parent = tree.tiles.parent_of(child)?;
+        if let Some(Tile::Container(Container::Linear(linear))) = tree.tiles.get(parent)
+            && linear.dir == egui_tiles::LinearDir::Horizontal
+        {
+            return Some((parent, child));
+        }
+        child = parent;
+    }
+}
+
+/// Gives `pane_id` the fraction `fraction` of the split it is sized by.
 fn set_pane_fraction(tree: &mut Tree<Pane>, pane_id: TileId, fraction: f32) {
     let Some((split_id, child)) = split_of(tree, pane_id) else {
         return;
     };
+    set_child_fraction(tree, split_id, child, fraction);
+}
+
+/// Gives `child` the fraction `fraction` of `split_id`, sharing the rest between its
+/// siblings in their current proportions.
+fn set_child_fraction(tree: &mut Tree<Pane>, split_id: TileId, child: TileId, fraction: f32) {
     let visible: Vec<TileId> = match tree.tiles.get(split_id) {
         Some(Tile::Container(container)) => container
             .children()
@@ -543,11 +660,10 @@ pub(crate) fn tree_from_file(
     file: &TilesFile,
     console: ConsoleLayout,
     sidebar: SidebarLayout,
-    node_table: NodeTableLayout,
-    beam_table: BeamTableLayout,
+    properties: PropertiesLayout,
 ) -> Tree<Pane> {
     if file.is_empty() {
-        return tree_from_layouts(console, sidebar, node_table, beam_table);
+        return tree_from_layouts(console, sidebar, properties);
     }
     // Every pane must survive the round trip: a hand-edited file that dropped one
     // (or named it twice) is refused, and the panel layouts rebuild the workspace.
@@ -558,20 +674,19 @@ pub(crate) fn tree_from_file(
     {
         return tree;
     }
-    tree_from_layouts(console, sidebar, node_table, beam_table)
+    tree_from_layouts(console, sidebar, properties)
 }
 
-/// Builds the default workspace from the four panel layouts.
+/// Builds the default workspace from the panel layouts.
 ///
 /// This is what a settings file written before the tile tree existed restores: the
-/// console on its dock side, the sheets on the left, the tool sidedock on its side
-/// and the 3D view taking the rest. The shares are the fractions the panels start
-/// with; a drag stores the user's own values from then on.
+/// console on its dock side, the tool sidedock on its side **with the properties panel
+/// stacked under it**, and the 3D view taking the rest. The shares are the fractions the
+/// panels start with; a drag stores the user's own values from then on.
 fn tree_from_layouts(
     console: ConsoleLayout,
     sidebar: SidebarLayout,
-    node_table: NodeTableLayout,
-    beam_table: BeamTableLayout,
+    properties: PropertiesLayout,
 ) -> Tree<Pane> {
     let mut tiles = Tiles::default();
     let view = tiles.insert_pane(Pane::Viewport);
@@ -586,22 +701,26 @@ fn tree_from_layouts(
     };
     set_share_list(&mut tiles, center, &[(view, 5.0), (console_tabs, 2.0)]);
 
-    let node_pane = tiles.insert_pane(Pane::NodeTable);
-    let beam_pane = tiles.insert_pane(Pane::BeamTable);
-    let sheets = tiles.insert_tab_tile(vec![node_pane, beam_pane]);
-    let with_sheets = tiles.insert_horizontal_tile(vec![sheets, center]);
-    set_share_list(&mut tiles, with_sheets, &[(sheets, 2.5), (center, 7.5)]);
-
+    // The tool sidedock takes a column and the properties panel is stacked **under** it:
+    // the tools on top, the list of what they make below.
     let tool_pane = tiles.insert_pane(Pane::ToolSidedock);
     let tool_tabs = tiles.insert_tab_tile(vec![tool_pane]);
-    let root = match sidebar.side {
-        SidebarSide::Left => tiles.insert_horizontal_tile(vec![tool_tabs, with_sheets]),
-        SidebarSide::Right => tiles.insert_horizontal_tile(vec![with_sheets, tool_tabs]),
-    };
-    set_share_list(&mut tiles, root, &[(with_sheets, 7.5), (tool_tabs, 2.5)]);
+    let properties_pane = tiles.insert_pane(Pane::Properties);
+    let properties_tabs = tiles.insert_tab_tile(vec![properties_pane]);
+    let side = tiles.insert_vertical_tile(vec![tool_tabs, properties_tabs]);
+    set_share_list(
+        &mut tiles,
+        side,
+        &[(tool_tabs, 1.0), (properties_tabs, 1.0)],
+    );
 
-    tiles.set_visible(node_pane, node_table.visible);
-    tiles.set_visible(beam_pane, beam_table.visible);
+    let root = match sidebar.side {
+        SidebarSide::Left => tiles.insert_horizontal_tile(vec![side, center]),
+        SidebarSide::Right => tiles.insert_horizontal_tile(vec![center, side]),
+    };
+    set_share_list(&mut tiles, root, &[(side, 2.5), (center, 7.5)]);
+
+    tiles.set_visible(properties_pane, properties.visible);
     Tree::new(TREE_ID, root, tiles)
 }
 
@@ -793,6 +912,14 @@ impl Behavior<Pane> for TilesBehavior<'_> {
         pane.title(self.t).into()
     }
 
+    fn tab_hover_cursor_icon(&self) -> egui::CursorIcon {
+        // A tab is a click target - it opens the pane it names - so the pointer stays an
+        // arrow over it. The grab cursor belongs to the empty room beside the tabs, which
+        // drags the whole pane group; egui_tiles advertises that itself, on the tab bar's
+        // own background.
+        egui::CursorIcon::Default
+    }
+
     fn is_tab_closable(&self, _tiles: &Tiles<Pane>, _tile_id: TileId) -> bool {
         // Closing a tab would delete the pane from the tree; hiding it is the
         // command-owned `console hide` / `nodetable hide` / ... instead.
@@ -839,10 +966,16 @@ impl Behavior<Pane> for TilesBehavior<'_> {
 
     fn resize_stroke(&self, _style: &egui::Style, resize_state: ResizeState) -> egui::Stroke {
         match resize_state {
-            ResizeState::Idle => egui::Stroke::new(1.0, self.colors.background_frame),
-            ResizeState::Hovering | ResizeState::Dragging => {
-                egui::Stroke::new(1.0, self.colors.drag_edge)
+            // Only the drag itself lights a separator. Hovering one used to paint the
+            // drag edge colour too, which draws a bar the height of the whole
+            // workspace at whatever edge the pointer happens to rest on - it read as
+            // an artifact beside the pane under the pointer whenever the window
+            // opened there. The pointer still turns into the resize cursor on hover
+            // (egui_tiles asks for it), so the separator stays discoverable.
+            ResizeState::Idle | ResizeState::Hovering => {
+                egui::Stroke::new(1.0, self.colors.background_frame)
             }
+            ResizeState::Dragging => egui::Stroke::new(1.0, self.colors.drag_edge),
         }
     }
 
@@ -877,13 +1010,11 @@ pub(crate) fn tiles_panel(
     language: Res<Language>,
     console_layout: Res<ConsoleLayout>,
     sidebar_layout: Res<SidebarLayout>,
-    node_table_layout: Res<NodeTableLayout>,
-    beam_table_layout: Res<BeamTableLayout>,
+    properties_layout: Res<PropertiesLayout>,
     mut state: ResMut<TilesState>,
     mut console: ResMut<ConsolePanel>,
     mut sidebar: ResMut<SidebarPanel>,
-    mut node_table: ResMut<NodeTablePanel>,
-    mut beam_table: ResMut<BeamTablePanel>,
+    mut properties: ResMut<PropertiesPanel>,
     mut view: ResMut<TilesView>,
     mut capture: ResMut<UiPointerCapture>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -906,23 +1037,20 @@ pub(crate) fn tiles_panel(
     if area.width() <= 1.0 || area.height() <= 1.0 {
         console.pane = PaneSlot::Hidden;
         sidebar.pane = PaneSlot::Hidden;
-        node_table.pane = PaneSlot::Hidden;
-        beam_table.pane = PaneSlot::Hidden;
+        properties.pane = PaneSlot::Hidden;
         view.set_viewport(None);
         capture.capture(true);
         return;
     }
 
     let mut edited = false;
-    state.apply_pending(&mut edited);
-    if state.sync_visibility(
-        *console_layout,
-        *sidebar_layout,
-        *node_table_layout,
-        *beam_table_layout,
-    ) {
+    // The layout resources own *whether* a pane is shown, so they are mirrored into
+    // the tree first: a request that opens a tab (`properties show`) needs the pane to
+    // be in the layout, or there is no tab to open yet.
+    if state.sync_visibility(*console_layout, *sidebar_layout, *properties_layout) {
         edited = true;
     }
+    state.apply_pending(&mut edited);
 
     let mut root = egui::Ui::new(
         ctx.clone(),
@@ -949,8 +1077,7 @@ pub(crate) fn tiles_panel(
         &state,
         &mut console,
         &mut sidebar,
-        &mut node_table,
-        &mut beam_table,
+        &mut properties,
         &mut view,
     );
 
@@ -963,18 +1090,19 @@ pub(crate) fn tiles_panel(
 }
 
 /// Copies the rectangles of the last pass into the panel resources and the 3D view.
+///
+/// The properties sheet bodies take their rectangle from the [`PropertiesPanel`], which
+/// cuts its tab strip out of the pane it was given; this is the pane only.
 fn publish_slots(
     state: &TilesState,
     console: &mut ConsolePanel,
     sidebar: &mut SidebarPanel,
-    node_table: &mut NodeTablePanel,
-    beam_table: &mut BeamTablePanel,
+    properties: &mut PropertiesPanel,
     view: &mut TilesView,
 ) {
     console.pane = slot(state.pane_rect(Pane::Console));
     sidebar.pane = slot(state.pane_rect(Pane::ToolSidedock));
-    node_table.pane = slot(state.pane_rect(Pane::NodeTable));
-    beam_table.pane = slot(state.pane_rect(Pane::BeamTable));
+    properties.pane = slot(state.pane_rect(Pane::Properties));
     view.set_viewport(state.pane_rect(Pane::Viewport));
 }
 
@@ -1081,8 +1209,8 @@ mod tests {
     fn the_default_workspace_holds_every_pane() {
         let state = TilesState::default();
         assert_eq!(held_panes(state.tree()), Pane::ALL.to_vec());
-        // The viewport is visible, the sheets are not - the defaults of the panels
-        // the workspace is built from.
+        // Every pane of the default workspace is shown: the properties panel takes the
+        // room under the tool sidedock.
         let visible = |pane: Pane| {
             state
                 .tree()
@@ -1093,8 +1221,7 @@ mod tests {
         assert!(visible(Pane::Viewport));
         assert!(visible(Pane::Console));
         assert!(visible(Pane::ToolSidedock));
-        assert!(!visible(Pane::NodeTable));
-        assert!(!visible(Pane::BeamTable));
+        assert!(visible(Pane::Properties));
     }
 
     #[test]
@@ -1105,8 +1232,7 @@ mod tests {
             &file,
             ConsoleLayout::default(),
             SidebarLayout::default(),
-            NodeTableLayout::default(),
-            BeamTableLayout::default(),
+            PropertiesLayout::default(),
         );
         assert_eq!(held_panes(&rebuilt), Pane::ALL.to_vec());
         assert_eq!(file_from_tree(&rebuilt), file);
@@ -1118,16 +1244,16 @@ mod tests {
         let id = state
             .tree()
             .tiles
-            .find_pane(&Pane::NodeTable)
-            .expect("the default workspace holds the node table");
-        assert!(!state.tree().tiles.is_visible(id));
+            .find_pane(&Pane::Properties)
+            .expect("the default workspace holds the properties panel");
+        assert!(state.tree().tiles.is_visible(id));
 
-        // `show` is what `nodetable show` writes, and what the file has to hold.
-        state.tree.tiles.set_visible(id, true);
+        // `hide` is what `properties hide` writes; the tile keeps its place in the tree.
+        state.tree.tiles.set_visible(id, false);
         let file = file_from_tree(state.tree());
         assert_eq!(
-            file.pane(PaneKind::NodeTable).map(|(_, visible)| visible),
-            Some(true)
+            file.pane(PaneKind::Properties).map(|(_, visible)| visible),
+            Some(false)
         );
         assert_eq!(held_panes(state.tree()), Pane::ALL.to_vec());
     }
@@ -1145,8 +1271,7 @@ mod tests {
             &file,
             ConsoleLayout::default(),
             SidebarLayout::default(),
-            NodeTableLayout::default(),
-            BeamTableLayout::default(),
+            PropertiesLayout::default(),
         );
         assert_eq!(held_panes(&tree), Pane::ALL.to_vec());
     }
@@ -1210,6 +1335,9 @@ mod tests {
         let tool = state
             .pane_rect(Pane::ToolSidedock)
             .expect("the tool sidedock is visible");
+        let properties = state
+            .pane_rect(Pane::Properties)
+            .expect("the properties panel is visible");
         assert!(
             console.min.y >= view.max.y - 1.0,
             "the console sits under the view"
@@ -1218,14 +1346,70 @@ mod tests {
             tool.min.x >= view.max.x - 1.0,
             "the sidedock sits beside the view"
         );
-        // A hidden sheet keeps its tile but takes no room.
-        assert!(state.pane_rect(Pane::NodeTable).is_none());
+        // The properties panel is stacked **under** the tool sidedock, in its column.
         assert!(
-            state
-                .tree()
-                .tiles
-                .find_pane(&Pane::NodeTable)
-                .is_some_and(|id| !state.tree().tiles.is_visible(id))
+            properties.min.y >= tool.max.y - 1.0,
+            "the properties panel sits under the tool sidedock: {tool:?} / {properties:?}"
+        );
+        assert!(
+            (properties.min.x - tool.min.x).abs() <= 1.0
+                && (properties.max.x - tool.max.x).abs() <= 1.0,
+            "the two share the column: {tool:?} / {properties:?}"
+        );
+    }
+
+    #[test]
+    fn a_hidden_pane_never_opens_a_tab() {
+        let mut state = TilesState::default();
+        let id = state
+            .tree()
+            .tiles
+            .find_pane(&Pane::Properties)
+            .expect("the default workspace holds the properties panel");
+        state.tree.tiles.set_visible(id, false);
+        let _ = run_layout(&mut state);
+        // `properties hide` takes the pane out of the layout, so a bare focus request must
+        // not bring it back.
+        state.request(LayoutRequest::Focus {
+            pane: Pane::Properties,
+        });
+        let mut edited = false;
+        state.apply_pending(&mut edited);
+        let _ = run_layout(&mut state);
+        assert!(!edited, "a hidden pane has no tab to open");
+        assert!(state.pane_rect(Pane::Properties).is_none());
+    }
+
+    #[test]
+    fn a_width_request_and_a_focus_are_both_applied() {
+        let mut state = TilesState::default();
+        let _ = run_layout(&mut state);
+        let before = state
+            .pane_rect(Pane::Properties)
+            .expect("the properties panel is visible")
+            .width();
+
+        // `properties width` makes two requests: the resize of the column the panel sits in
+        // and the focus that opens it. Both have to survive the queue.
+        state.request(LayoutRequest::Width {
+            pane: Pane::Properties,
+            points: 220.0,
+        });
+        state.request(LayoutRequest::Focus {
+            pane: Pane::Properties,
+        });
+        let mut edited = false;
+        state.apply_pending(&mut edited);
+        assert!(edited, "the width landed");
+        assert!(state.requests.is_empty(), "no request is left waiting");
+        let _ = run_layout(&mut state);
+        let after = state
+            .pane_rect(Pane::Properties)
+            .expect("the properties panel is visible")
+            .width();
+        assert!(
+            after < before - 1.0,
+            "the requested width landed: {before} -> {after}"
         );
     }
 
@@ -1341,6 +1525,45 @@ mod tests {
             "a thinner console: {} -> {}",
             before.height(),
             after.height()
+        );
+    }
+
+    #[test]
+    fn only_the_empty_tab_bar_advertises_the_drag() {
+        // Over a tab the pointer stays an arrow: a tab is a click target, it opens the
+        // pane. The grab cursor is for the empty room beside the tabs, which drags the
+        // whole group - egui_tiles sets it on the tab bar background itself.
+        let behavior = TilesBehavior {
+            t: Language::English.translations(),
+            colors: GuiColors::default(),
+            edited: false,
+        };
+        assert_eq!(behavior.tab_hover_cursor_icon(), egui::CursorIcon::Default);
+    }
+
+    #[test]
+    fn only_a_running_drag_lights_a_separator() {
+        // A separator at rest and under the pointer keeps the frame colour, so no bar
+        // is ever drawn along an edge the user is merely beside - that bar was the
+        // "orange line" beside the console when the window opened under the pointer.
+        let colors = GuiColors::default();
+        let behavior = TilesBehavior {
+            t: Language::English.translations(),
+            colors,
+            edited: false,
+        };
+        let style = egui::Style::default();
+        for state in [ResizeState::Idle, ResizeState::Hovering] {
+            assert_eq!(
+                behavior.resize_stroke(&style, state).color,
+                colors.background_frame,
+                "{state:?} must not light the separator"
+            );
+        }
+        // The drag itself still shows the edge it is moving.
+        assert_eq!(
+            behavior.resize_stroke(&style, ResizeState::Dragging).color,
+            colors.drag_edge
         );
     }
 }

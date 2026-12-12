@@ -26,21 +26,20 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout,
-    CursorDisplay, FontSettings, GizmoSettings, GridColorTarget, GridSettings, GuiColors,
-    LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
-    SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
+    AngleUnit, BackgroundMode, BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
+    GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
+    NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SidebarLayout,
+    SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::units::format_length;
 use crate::model::{BeamId, Model, ModelEdit, NodeId};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
-use crate::ui::beam_table::BeamTablePanel;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::move_nodes_dialog::MoveNodesDialog;
-use crate::ui::node_table::NodeTablePanel;
+use crate::ui::properties::PropertiesPanel;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
@@ -250,10 +249,8 @@ pub(crate) enum Effect {
     Console(ConsoleLayout),
     /// Show, hide, dock, resize or switch the tab of the tool bar.
     Sidebar(SidebarLayout),
-    /// Show, hide or resize the node table.
-    NodeTable(NodeTableLayout),
-    /// Show, hide or resize the beam table.
-    BeamTable(BeamTableLayout),
+    /// Show, hide, resize or switch the tab of the properties panel.
+    Properties(PropertiesLayout),
     /// Rebuild the tiled workspace from a saved arrangement (`layout reset`).
     Tiles(TilesFile),
     /// Open the `UI Settings…` dialog.
@@ -460,7 +457,7 @@ pub(crate) fn node_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("nodes color {}", crate::app::settings::format_hex(color))
 }
 
-/// The command that sets how much larger than the marker the hover circle is drawn, in
+/// The command that sets how much larger than the marker the hover ring is drawn, in
 /// points.
 ///
 /// Rounded to a tenth of a point, like the marker size, so the field, the log and the
@@ -469,7 +466,7 @@ pub(crate) fn node_hover_diameter_command(diameter: f32) -> String {
     format!("nodes hover diameter {}", tenths(diameter))
 }
 
-/// The command that paints the hover circle with `color`.
+/// The command that paints the hover ring with `color`.
 pub(crate) fn node_hover_color_command(color: bevy_egui::egui::Color32) -> String {
     format!(
         "nodes hover color {}",
@@ -477,13 +474,13 @@ pub(crate) fn node_hover_color_command(color: bevy_egui::egui::Color32) -> Strin
     )
 }
 
-/// The command that sets how much larger than the marker the selection circle is drawn,
+/// The command that sets how much larger than the marker the selection ring is drawn,
 /// in points.
 pub(crate) fn node_selection_diameter_command(diameter: f32) -> String {
     format!("nodes selection diameter {}", tenths(diameter))
 }
 
-/// The command that paints the selection circle - and the id of a selected node - with
+/// The command that paints the selection ring - and the id of a selected node - with
 /// `color`.
 pub(crate) fn node_selection_color_command(color: bevy_egui::egui::Color32) -> String {
     format!(
@@ -492,12 +489,20 @@ pub(crate) fn node_selection_color_command(color: bevy_egui::egui::Color32) -> S
     )
 }
 
+/// The command that sets the transparency of the ghost marker the node tool previews.
+///
+/// Rounded to a hundredth - the resolution the `Opacity:` field of the `Nodes` frame offers -
+/// so a dragged value and a typed one produce the same line.
+pub(crate) fn node_ghost_opacity_command(opacity: f32) -> String {
+    format!("nodes ghost opacity {opacity:.2}")
+}
+
 /// `value` rounded to a tenth, the resolution the `Nodes` frame's fields offer.
 fn tenths(value: f32) -> f32 {
     (value * 10.0).round() / 10.0
 }
 
-/// The commands that would restore the hover circle: its extra diameter, then its colour.
+/// The commands that would restore the hover ring: its extra diameter, then its colour.
 pub(crate) fn node_hover_commands(display: NodeDisplay) -> [String; 2] {
     [
         node_hover_diameter_command(display.hover_diameter()),
@@ -505,7 +510,7 @@ pub(crate) fn node_hover_commands(display: NodeDisplay) -> [String; 2] {
     ]
 }
 
-/// The commands that would restore the selection circle: its extra diameter, then its
+/// The commands that would restore the selection ring: its extra diameter, then its
 /// colour (which the id of a selected node is lettered with too).
 pub(crate) fn node_selection_commands(display: NodeDisplay) -> [String; 2] {
     [
@@ -514,11 +519,12 @@ pub(crate) fn node_selection_commands(display: NodeDisplay) -> [String; 2] {
     ]
 }
 
-/// The commands that would restore `display`: the marker, then its two highlight circles.
+/// The commands that would restore `display`: the marker, its two highlight rings, then the
+/// ghost marker the node tool previews.
 ///
 /// Like [`gizmo_commands`], these are the lines the console prints, so the log always
 /// contains the exact commands that reproduce what the viewport draws.
-pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 6] {
+pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 7] {
     let [hover_diameter, hover_color] = node_hover_commands(display);
     let [selection_diameter, selection_color] = node_selection_commands(display);
     [
@@ -528,6 +534,7 @@ pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 6] {
         hover_color,
         selection_diameter,
         selection_color,
+        node_ghost_opacity_command(display.ghost_opacity()),
     ]
 }
 
@@ -646,12 +653,20 @@ pub(crate) fn beam_highlight_color_command(
     format!("beams {} color {}", highlight.name(), format_color(color))
 }
 
+/// The command that sets the transparency of the ghost member the creation crosshair previews.
+///
+/// Rounded to a hundredth - the resolution the `Opacity:` field of the `Beams` frame offers - so
+/// a dragged value and a typed one produce the same line.
+pub(crate) fn beam_ghost_opacity_command(opacity: f32) -> String {
+    format!("beams ghost opacity {opacity:.2}")
+}
+
 /// The commands that would restore how the beams are drawn, size first.
 ///
 /// Like [`nodes_commands`], these are the lines the console prints and the lines the
 /// fields of the `Beams` frame stand for, so the log always contains the exact commands
 /// that reproduce the display.
-pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 7] {
+pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 8] {
     let display = display.clamped();
     [
         beam_size_command(display.size()),
@@ -661,6 +676,7 @@ pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 7] {
         beam_highlight_color_command(BeamHighlight::Hover, display.hover_color()),
         beam_width_command(BeamHighlight::Selection, display.selection_width()),
         beam_highlight_color_command(BeamHighlight::Selection, display.selection_color()),
+        beam_ghost_opacity_command(display.ghost_opacity()),
     ]
 }
 
@@ -721,12 +737,20 @@ pub(crate) fn cursor_locked_color_command(color: bevy_egui::egui::Color32) -> St
     format!("cursor locked color {}", format_color(color))
 }
 
-/// The commands that would restore the beam table, visibility first.
-pub(crate) fn beam_table_commands(layout: BeamTableLayout) -> [String; 2] {
+/// The commands that would restore the properties panel, visibility first.
+///
+/// Like [`sidebar_commands`], these are the lines the console prints, so the log
+/// always contains the exact commands that reproduce the panel - including which of its
+/// two sheets (the node table, the beam table) is the open tab.
+pub(crate) fn properties_commands(layout: PropertiesLayout) -> [String; 3] {
     let layout = layout.clamped();
     [
-        format!("beamtable {}", if layout.visible { "show" } else { "hide" }),
-        format!("beamtable width {}", layout.width()),
+        format!(
+            "properties {}",
+            if layout.visible { "show" } else { "hide" }
+        ),
+        format!("properties tab {}", layout.tab.name()),
+        format!("properties width {}", layout.width()),
     ]
 }
 
@@ -783,18 +807,6 @@ pub(crate) fn sidebar_commands(layout: SidebarLayout) -> [String; 4] {
 /// are the same action and the log records both the same way.
 pub(crate) fn sidebar_tab_command(tab: SidebarTab) -> String {
     format!("sidebar tab {}", tab.name())
-}
-
-/// The commands that would restore the node table, visibility first.
-///
-/// Like [`sidebar_commands`], these are the lines the console prints, so the log
-/// always contains the exact commands that reproduce the panel.
-pub(crate) fn node_table_commands(layout: NodeTableLayout) -> [String; 2] {
-    let layout = layout.clamped();
-    [
-        format!("nodetable {}", if layout.visible { "show" } else { "hide" }),
-        format!("nodetable width {}", layout.width()),
-    ]
 }
 
 /// The commands that would restore the ground grid, visibility first.
@@ -909,8 +921,8 @@ pub(crate) struct CommandTargets<'w> {
     shortcuts: ResMut<'w, ShortcutBindings>,
     /// The file that records the shortcuts, written with the change.
     shortcut_store: ResMut<'w, ShortcutStore>,
-    /// Whether the beam table is shown and how wide it is.
-    beam_table: ResMut<'w, BeamTableLayout>,
+    /// Whether the properties panel is shown, which sheet it lists and how wide it is.
+    properties: ResMut<'w, PropertiesLayout>,
     /// Display units of the project (length, angle, force).
     units: ResMut<'w, UnitSettings>,
     /// The structure being edited; every change to it is recorded on the history.
@@ -925,8 +937,6 @@ pub(crate) struct CommandTargets<'w> {
     layout: ResMut<'w, ConsoleLayout>,
     /// Where the tool bar sits, which tab it shows and how wide it is.
     sidebar: ResMut<'w, SidebarLayout>,
-    /// Whether the node table is shown and how wide it is.
-    node_table: ResMut<'w, NodeTableLayout>,
     /// How large the node markers are drawn, in centimetres.
     nodes: ResMut<'w, NodeDisplay>,
     /// The per-user settings file.
@@ -948,10 +958,8 @@ pub(crate) struct CommandPanels<'w> {
     console: ResMut<'w, ConsolePanel>,
     /// The docked tool bar.
     tool_bar: ResMut<'w, SidebarPanel>,
-    /// The docked node table.
-    node_table: ResMut<'w, NodeTablePanel>,
-    /// The docked beam table.
-    beam_table: ResMut<'w, BeamTablePanel>,
+    /// The properties panel.
+    properties: ResMut<'w, PropertiesPanel>,
     /// The `UI Settings…` dialog.
     ui_settings: ResMut<'w, UiSettingsDialog>,
     /// The command reference dialog.
@@ -1000,7 +1008,7 @@ pub(crate) fn dispatch_commands(
             colors: *targets.colors,
             console: *targets.layout,
             sidebar: *targets.sidebar,
-            node_table: *targets.node_table,
+            properties: *targets.properties,
             nodes: *targets.nodes,
             fonts: *targets.fonts,
             language: *targets.language,
@@ -1014,7 +1022,6 @@ pub(crate) fn dispatch_commands(
             beams: *targets.beams,
             cursor: *targets.cursor,
             shortcuts: *targets.shortcuts,
-            beam_table: *targets.beam_table,
             units: *targets.units,
             projection: *targets.projection,
             model: &targets.model,
@@ -1069,20 +1076,19 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::Units(next) => *targets.units = next,
                 Effect::Selection(next) => {
-                    // The open sheet follows the last thing picked - a beam brings the beam
-                    // table up, a node brings the node table back - and only when one of the
-                    // two is already open: a click never pops a panel the user closed.
-                    let sheet = sheet_for(
-                        targets.selection.focus(),
-                        &next,
-                        targets.node_table.visible,
-                        targets.beam_table.visible,
-                    );
+                    // The open tab follows the last thing picked - a beam brings the beam
+                    // table's tab to the front, a node the node table's - and only while
+                    // that sheet is shown: a click never pops a panel the user closed.
+                    let tab =
+                        sheet_for(targets.selection.focus(), &next, targets.properties.visible);
                     *targets.selection = next;
-                    if let Some(focus) = sheet {
-                        let beams = focus == Focus::Beam;
-                        targets.node_table.visible = !beams;
-                        targets.beam_table.visible = beams;
+                    if let Some(tab) = tab {
+                        // The panel is up, so the pick only brings its tab to the front -
+                        // it never shows a panel the user put down.
+                        targets.properties.tab = tab;
+                        targets.tiles.request(LayoutRequest::Focus {
+                            pane: Pane::Properties,
+                        });
                     }
                 }
                 Effect::Model { edit, label } => {
@@ -1148,44 +1154,33 @@ pub(crate) fn dispatch_commands(
                     }
                     *targets.sidebar = next;
                 }
-                Effect::NodeTable(next) => {
+                Effect::Properties(next) => {
                     let next = next.clamped();
-                    if (next.width() - targets.node_table.width()).abs() > f32::EPSILON {
-                        // Same again: the panel owns the real width of its edge.
-                        panels.node_table.request_width(next.width());
-                        targets.tiles.request(LayoutRequest::Extent {
-                            pane: Pane::NodeTable,
+                    if (next.width() - targets.properties.width()).abs() > f32::EPSILON {
+                        // Same again: the panel owns the real width of its edge. A width
+                        // acts **across** the workspace, because the panel is stacked in a
+                        // column rather than split side by side.
+                        panels.properties.request_width(next.width());
+                        targets.tiles.request(LayoutRequest::Width {
+                            pane: Pane::Properties,
                             points: next.width(),
                         });
                     }
-                    // The two sheets share the left band of the window: showing one puts
-                    // the other down.
+                    // Showing the panel - or picking one of its tabs - opens it, and a
+                    // panel that is already up comes back to the front.
                     if next.visible {
-                        targets.beam_table.visible = false;
-                    }
-                    *targets.node_table = next;
-                }
-                Effect::BeamTable(next) => {
-                    let next = next.clamped();
-                    if (next.width() - targets.beam_table.width()).abs() > f32::EPSILON {
-                        panels.beam_table.request_width(next.width());
-                        targets.tiles.request(LayoutRequest::Extent {
-                            pane: Pane::BeamTable,
-                            points: next.width(),
+                        targets.tiles.request(LayoutRequest::Focus {
+                            pane: Pane::Properties,
                         });
                     }
-                    if next.visible {
-                        targets.node_table.visible = false;
-                    }
-                    *targets.beam_table = next;
+                    *targets.properties = next;
                 }
                 Effect::Tiles(next) => {
                     targets.tiles.rebuild_from(
                         &next,
                         *targets.layout,
                         *targets.sidebar,
-                        *targets.node_table,
-                        *targets.beam_table,
+                        *targets.properties,
                     );
                 }
                 Effect::OpenUiSettingsDialog => panels.ui_settings.open(
@@ -1347,22 +1342,26 @@ fn prune_selection(model: &Model, selection: &mut Selection) {
     selection.retain_existing(model);
 }
 
-/// The sheet the new selection asks for, or `None` when the sheets stay where they are.
+/// The pane whose tab the new selection opens, or `None` when the sheets stay as they are.
 ///
-/// The node table and the beam table share one left band, so the open one follows the last
-/// kind picked - a beam brings the beam table up, a node brings the node table back. It only
-/// switches when the kind changed, something is selected, and **one of the two is already
-/// open**: the panels stay where the user put them, so a click never pops one open.
-fn sheet_for(
-    current: Focus,
-    next: &Selection,
-    node_table: bool,
-    beam_table: bool,
-) -> Option<Focus> {
-    if next.is_empty() || next.focus() == current || !(node_table || beam_table) {
+/// The node table and the beam table are two tabs of one pane, so the open tab follows the
+/// last kind picked - a beam brings the beam table to the front, a node brings the node table
+/// back. It only switches when the kind changed, something is selected, and the sheet of that
+/// kind is **already shown**: a click never pops a panel the user closed.
+/// The tab the new selection opens, or `None` when the panel stays as it is.
+///
+/// The properties panel holds the two sheets of the model as its **tabs**, so the open tab
+/// follows the last kind picked - a beam brings the beam table to the front, a node brings
+/// the node table back. It only switches when the kind changed, something is selected and
+/// the panel is **shown**: a click never pops a panel the user put down.
+fn sheet_for(current: Focus, next: &Selection, properties: bool) -> Option<PropertiesTab> {
+    if next.is_empty() || next.focus() == current || !properties {
         return None;
     }
-    Some(next.focus())
+    Some(match next.focus() {
+        Focus::Node => PropertiesTab::Nodes,
+        Focus::Beam => PropertiesTab::Beams,
+    })
 }
 
 /// Opens the settings file dialog, or says why there is no layout to browse.
@@ -1429,23 +1428,13 @@ fn apply_loaded_settings(
     }
     *targets.sidebar = sidebar;
 
-    // The node table tells the file what it holds ...
-    let node_table = file.node_table();
-    if (node_table.width() - targets.node_table.width()).abs() > f32::EPSILON {
-        panels.node_table.request_width(node_table.width());
+    // The properties panel comes from the file the same way: shown or not, the sheet its
+    // tab strip lists, and its width.
+    let properties = file.properties();
+    if (properties.width() - targets.properties.width()).abs() > f32::EPSILON {
+        panels.properties.request_width(properties.width());
     }
-    *targets.node_table = node_table;
-
-    // The beam table shares that band, so it comes from the file the same way - and the
-    // same rule applies: the sheet the file shows last is the one on the band.
-    let beam_table = file.beam_table();
-    if (beam_table.width() - targets.beam_table.width()).abs() > f32::EPSILON {
-        panels.beam_table.request_width(beam_table.width());
-    }
-    *targets.beam_table = beam_table;
-    if beam_table.visible {
-        targets.node_table.visible = false;
-    }
+    *targets.properties = properties;
 
     // The workspace arrangement is restored last, from the file when it holds one
     // and from the panel layouts above while it does not.
@@ -1453,8 +1442,7 @@ fn apply_loaded_settings(
         file.tiles(),
         *targets.layout,
         *targets.sidebar,
-        *targets.node_table,
-        *targets.beam_table,
+        *targets.properties,
     );
 
     // The window belongs to the shell, which applies the geometry in `Last`.
@@ -1564,7 +1552,7 @@ mod tests {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
-            node_table: NodeTableLayout::default(),
+            properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
@@ -1578,7 +1566,6 @@ mod tests {
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
             shortcuts: ShortcutBindings::defaults(),
-            beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
             model: empty_model(),
@@ -1944,16 +1931,17 @@ mod tests {
     }
 
     #[test]
-    fn nodes_commands_reproduce_the_markers_and_both_circles() {
+    fn nodes_commands_reproduce_the_markers_and_both_rings() {
         assert_eq!(
             nodes_commands(NodeDisplay::default()),
             [
-                "nodes size 10",
-                "nodes color #F2A01E",
-                "nodes hover diameter 6",
-                "nodes hover color #F6C16C",
-                "nodes selection diameter 10",
-                "nodes selection color #FFFFFF",
+                "nodes size 2.5",
+                "nodes color #E15555",
+                "nodes hover diameter 4",
+                "nodes hover color #FAC882",
+                "nodes selection diameter 6",
+                "nodes selection color #FAFAFA",
+                "nodes ghost opacity 0.25",
             ]
         );
 
@@ -1975,7 +1963,7 @@ mod tests {
         ));
         assert_eq!(&clamped[..2], ["nodes size 10", "nodes color #00FF00"]);
 
-        // ... and replaying the six lines rebuilds the same display from the defaults.
+        // ... and replaying the seven lines rebuilds the same display from the defaults.
         let registry = CommandRegistry::default();
         let expected = display(2.5, bevy_egui::egui::Color32::from_rgb(0x11, 0x22, 0x33));
         let mut replay = NodeDisplay::default();
@@ -2175,31 +2163,29 @@ mod tests {
     }
 
     #[test]
-    fn the_open_sheet_follows_the_last_kind_picked() {
+    fn the_open_tab_follows_the_last_kind_picked() {
         let nodes_only = selection_of(1, 0, Focus::Node);
         let beams_only = selection_of(0, 1, Focus::Beam);
 
-        // A beam picked while the node table is open brings the beam table up ...
+        // The properties panel holds the two sheets as its tabs, so a pick opens the tab of
+        // the kind it names ...
         assert_eq!(
-            sheet_for(Focus::Node, &beams_only, true, false),
-            Some(Focus::Beam)
+            sheet_for(Focus::Node, &beams_only, true),
+            Some(PropertiesTab::Beams)
         );
-        // ... and a node brings the node table back.
         assert_eq!(
-            sheet_for(Focus::Beam, &nodes_only, false, true),
-            Some(Focus::Node)
+            sheet_for(Focus::Beam, &nodes_only, true),
+            Some(PropertiesTab::Nodes)
         );
 
-        // With both sheets closed the click only selects: it never pops a panel the user
-        // closed open.
-        assert_eq!(sheet_for(Focus::Node, &beams_only, false, false), None);
-        // Picking the same kind again leaves the sheets where they are.
-        assert_eq!(sheet_for(Focus::Node, &nodes_only, true, false), None);
+        // ... and a panel the user put down is never popped open by a click.
+        assert_eq!(sheet_for(Focus::Node, &beams_only, false), None);
+        assert_eq!(sheet_for(Focus::Beam, &nodes_only, false), None);
+
+        // Picking the same kind again leaves the open tab where it is ...
+        assert_eq!(sheet_for(Focus::Node, &nodes_only, true), None);
         // ... and so does an empty selection.
-        assert_eq!(
-            sheet_for(Focus::Node, &Selection::default(), true, false),
-            None
-        );
+        assert_eq!(sheet_for(Focus::Node, &Selection::default(), true), None);
     }
 
     #[test]

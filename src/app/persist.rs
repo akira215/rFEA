@@ -72,9 +72,9 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
-    BeamDisplay, BeamTableLayout, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings,
-    GridLook, GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
-    SidebarLayout, TilesFile,
+    BeamDisplay, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridLook, GridSettings,
+    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, PropertiesLayout, SidebarLayout,
+    TilesFile,
 };
 use crate::i18n::Language;
 use crate::ui::tiles::TilesState;
@@ -529,13 +529,13 @@ pub(crate) struct SettingsFile {
     console: ConsoleLayout,
     /// Where the tool bar is docked, which tab it shows and how wide it is.
     sidebar: SidebarLayout,
-    /// Whether the node table is shown and how wide it is.
-    node_table: NodeTableLayout,
-    /// Whether the beam table is shown and how wide it is.
-    beam_table: BeamTableLayout,
-    /// How large the node markers are drawn, in centimetres.
+    /// Whether the properties panel is shown, which sheet it lists and how wide it is.
+    properties: PropertiesLayout,
+    /// How the node markers are drawn: size, colour, both highlight rings, and the
+    /// transparency of the ghost marker the node tool previews.
     nodes: NodeDisplay,
-    /// How large the beams are drawn, in colour, and how they are highlighted.
+    /// How the beams are drawn: size, colour, the two highlight lines, the local-gizmo
+    /// length, and the transparency of the ghost member being drawn.
     beams: BeamDisplay,
     /// How the crosshair of an armed creation tool is drawn: its span and colour, and
     /// the size and colour of the tool's name and coordinate fields.
@@ -571,8 +571,7 @@ impl Default for SettingsFile {
             colors: GuiColors::default(),
             console: ConsoleLayout::default(),
             sidebar: SidebarLayout::default(),
-            node_table: NodeTableLayout::default(),
-            beam_table: BeamTableLayout::default(),
+            properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
@@ -608,14 +607,9 @@ impl SettingsFile {
         self.sidebar
     }
 
-    /// Whether the node table is shown and how wide it is.
-    pub(crate) fn node_table(&self) -> NodeTableLayout {
-        self.node_table
-    }
-
-    /// Whether the beam table is shown and how wide it is.
-    pub(crate) fn beam_table(&self) -> BeamTableLayout {
-        self.beam_table
+    /// Whether the properties panel is shown, which sheet it lists and how wide it is.
+    pub(crate) fn properties(&self) -> PropertiesLayout {
+        self.properties
     }
 
     /// The arrangement of the tiled workspace.
@@ -678,8 +672,7 @@ impl SettingsFile {
         clamped.gizmo = self.gizmo.clamped();
         clamped.menu = self.menu.clamped();
         clamped.sidebar = self.sidebar.clamped();
-        clamped.node_table = self.node_table.clamped();
-        clamped.beam_table = self.beam_table.clamped();
+        clamped.properties = self.properties.clamped();
         clamped.nodes = self.nodes.clamped();
         clamped.beams = self.beams.clamped();
         clamped.cursor = self.cursor.clamped();
@@ -803,20 +796,11 @@ impl ConfigStore {
         }
     }
 
-    /// Replaces the node table layout, marking the file dirty when it differs.
-    pub(crate) fn set_node_table(&mut self, node_table: NodeTableLayout) {
-        let node_table = node_table.clamped();
-        if self.file.node_table != node_table {
-            self.file.node_table = node_table;
-            self.dirty = true;
-        }
-    }
-
-    /// Replaces the beam table layout, marking the file dirty when it differs.
-    pub(crate) fn set_beam_table(&mut self, beam_table: BeamTableLayout) {
-        let beam_table = beam_table.clamped();
-        if self.file.beam_table != beam_table {
-            self.file.beam_table = beam_table;
+    /// Replaces the properties panel layout, marking the file dirty when it differs.
+    pub(crate) fn set_properties(&mut self, properties: PropertiesLayout) {
+        let properties = properties.clamped();
+        if self.file.properties != properties {
+            self.file.properties = properties;
             self.dirty = true;
         }
     }
@@ -864,8 +848,8 @@ impl ConfigStore {
         }
     }
 
-    /// Replaces the marker size the nodes are drawn with, marking the file dirty when
-    /// it differs.
+    /// Replaces how the nodes are drawn - size, colour, both rings and the ghost
+    /// transparency - marking the file dirty when it differs.
     pub(crate) fn set_nodes(&mut self, nodes: NodeDisplay) {
         let nodes = nodes.clamped();
         if self.file.nodes != nodes {
@@ -1292,8 +1276,7 @@ fn restore_tiles(store: Res<ConfigStore>, mut tiles: ResMut<TilesState>) {
         file.tiles(),
         file.console(),
         file.sidebar(),
-        file.node_table(),
-        file.beam_table(),
+        file.properties(),
     );
 }
 
@@ -1367,10 +1350,8 @@ struct PersistedSettings<'w> {
     console: Res<'w, ConsoleLayout>,
     /// Where the tool bar sits, which tab it shows and how wide it is.
     sidebar: Res<'w, SidebarLayout>,
-    /// Whether the node table is shown and how wide it is.
-    node_table: Res<'w, NodeTableLayout>,
-    /// Whether the beam table is shown and how wide it is.
-    beam_table: Res<'w, BeamTableLayout>,
+    /// Whether the properties panel is shown, which sheet it lists and how wide it is.
+    properties: Res<'w, PropertiesLayout>,
     /// How the node markers are drawn.
     nodes: Res<'w, NodeDisplay>,
     /// How the beams are drawn and highlighted.
@@ -1417,11 +1398,8 @@ fn capture_settings(
     if settings.sidebar.is_changed() {
         store.set_sidebar(*settings.sidebar);
     }
-    if settings.node_table.is_changed() {
-        store.set_node_table(*settings.node_table);
-    }
-    if settings.beam_table.is_changed() {
-        store.set_beam_table(*settings.beam_table);
+    if settings.properties.is_changed() {
+        store.set_properties(*settings.properties);
     }
     if settings.nodes.is_changed() {
         store.set_nodes(*settings.nodes);
@@ -1538,8 +1516,8 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, SidebarSide, SidebarTab,
-        TileNode,
+        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, PropertiesTab, SidebarSide,
+        SidebarTab, TileNode,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -1658,17 +1636,15 @@ mod tests {
                 tab: SidebarTab::Loads,
                 width: 360.0,
             },
-            // The node table round-trips as a whole too: visibility and width.
-            node_table: NodeTableLayout {
+            // The properties panel round-trips as a whole: visibility, tab and width.
+            properties: PropertiesLayout {
                 visible: true,
+                tab: PropertiesTab::Beams,
                 width: 380.0,
             },
-            beam_table: BeamTableLayout {
-                visible: true,
-                width: 420.0,
-            },
             // Not the default: the round-trip test compares the whole struct, so this is
-            // what proves the marker size, its colour and both highlight circles persist.
+            // what proves the marker size, its colour, both highlight rings and the ghost
+            // transparency persist.
             nodes: NodeDisplay {
                 size: 2.5,
                 color: Color32::from_rgb(0x00, 0xFF, 0x80),
@@ -1676,9 +1652,10 @@ mod tests {
                 hover_color: Color32::from_rgb(0x10, 0x20, 0x30),
                 selection_diameter: 18.0,
                 selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
+                ghost_opacity: 0.35,
             },
-            // ... and the same for the beams: thickness, colour, both highlight lines and the
-            // length of the axes of a selected beam's local gizmo.
+            // ... and the same for the beams: thickness, colour, both highlight lines, the
+            // length of the axes of a selected beam's local gizmo and the ghost transparency.
             beams: BeamDisplay {
                 size: 32.0,
                 color: Color32::from_rgb(0x11, 0x22, 0x33),
@@ -1687,6 +1664,7 @@ mod tests {
                 selection_width: 5.0,
                 selection_color: Color32::from_rgb(0x77, 0x88, 0x99),
                 gizmo_size: 48.0,
+                ghost_opacity: 0.2,
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
             // name and of the three coordinate fields, and the two plates with their transparency.
@@ -1881,11 +1859,14 @@ mod tests {
             "[nodes]",
             "size = 2.5",
             "color = \"#00FF80\"",
+            "ghost_opacity = 0.35",
             "[beams]",
             "hover_width = 3.0",
             "selection_color = \"#778899\"",
-            "[beam-table]",
-            "width = 420.0",
+            "ghost_opacity = 0.2",
+            "[properties]",
+            "width = 380.0",
+            "tab = \"beams\"",
             "[gizmo]",
             "corner = \"bottom-left\"",
             "size = 180.0",
@@ -2250,6 +2231,29 @@ mod tests {
 
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
         assert_eq!(read_settings(&dir.current()).0.fonts().menu(), 22.0);
+    }
+
+    #[test]
+    fn the_ghost_transparencies_are_persistent_data() {
+        let dir = TempDir::new("ghost-opacity");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_nodes(NodeDisplay {
+            ghost_opacity: 0.2,
+            ..NodeDisplay::default()
+        });
+        store.set_beams(BeamDisplay {
+            ghost_opacity: 0.3,
+            ..BeamDisplay::default()
+        });
+        assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
+
+        // A later start reads both back: the two ghost transparencies belong to the user's
+        // settings file, not to the tools' session state.
+        let (parsed, status) = read_settings(&dir.current());
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(parsed.nodes().ghost_opacity(), 0.2);
+        assert_eq!(parsed.beams().ghost_opacity(), 0.3);
     }
 
     #[test]

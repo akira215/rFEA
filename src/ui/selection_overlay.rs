@@ -29,12 +29,6 @@ use crate::viewport::{OrbitCamera, Selection, ViewProjection, world, world_of};
 /// Id of the egui layer the overlay paints in.
 const LAYER_ID: &str = "rfea_selection_overlay";
 
-/// Width of the ring of a hovered node, in points.
-const HOVER_RING_WIDTH: f32 = 1.2;
-
-/// Width of the ring of a selected node, in points.
-const SELECTED_RING_WIDTH: f32 = 2.0;
-
 /// Space between a ring and the id of a selected node above it, in points.
 const TAG_GAP: f32 = 6.0;
 
@@ -47,12 +41,6 @@ const BEAM_TAG_GAP: f32 = 6.0;
 
 /// Size of an id, relative to the menu font.
 const TAG_SCALE: f32 = 0.85;
-
-/// Radius a ring is drawn at for a marker too small to project, in points.
-///
-/// `nodes size 0` scales a marker to nothing; the ring then still marks the node instead
-/// of collapsing onto it.
-const MIN_MARKER_RADIUS: f32 = 2.0;
 
 /// Smallest width the highlight line of a beam is drawn with, in points.
 ///
@@ -78,11 +66,13 @@ const LOCAL_ORIGIN_DOT: f32 = 2.0;
 /// and a stroke shorter than this would only smear the dot.
 const MIN_AXIS_LENGTH: f32 = 0.5;
 
-/// How a node's ring marks it.
+/// How a node's highlight ring marks it.
 ///
 /// The two states read their extra diameter and their colour from the display settings
-/// (`nodes hover|selection diameter|color`), so the user decides how the two circles look.
-/// The stroke width is what tells them apart at a glance when both use one colour.
+/// (`nodes hover|selection diameter|color`), so the user decides how the two rings look.
+/// The ring is a **filled band around the marker**, not a disc over it: its inner edge is
+/// the marker's own edge, so the node stays visible in the middle. The hover ring is the
+/// smaller, sand-gold one; the selection ring is wider and near-white.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Emphasis {
     /// The pointer is on the node.
@@ -92,7 +82,7 @@ enum Emphasis {
 }
 
 impl Emphasis {
-    /// Extra diameter of the circle this state is drawn with, in points.
+    /// Extra diameter of the ring this state is drawn with, in points.
     fn diameter(self, display: NodeDisplay) -> f32 {
         match self {
             Self::Hovered => display.hover_diameter(),
@@ -100,19 +90,11 @@ impl Emphasis {
         }
     }
 
-    /// Colour of the circle - and, for a selected node, of its id.
+    /// Colour of the ring - and, for a selected node, of its id.
     fn color(self, display: NodeDisplay) -> egui::Color32 {
         match self {
             Self::Hovered => display.hover_color(),
             Self::Selected => display.selection_color(),
-        }
-    }
-
-    /// Width of the ring's stroke, in points.
-    fn width(self) -> f32 {
-        match self {
-            Self::Hovered => HOVER_RING_WIDTH,
-            Self::Selected => SELECTED_RING_WIDTH,
         }
     }
 }
@@ -158,11 +140,13 @@ struct Glyph {
 }
 
 impl Glyph {
-    /// Radius the ring is drawn at, in points.
+    /// Outer radius of the highlight ring, in points.
     ///
-    /// The extra diameter of the state is added to the marker's own, so the circle is a
-    /// constant amount larger than the node at any zoom instead of drifting off it.
-    fn ring_radius(self, display: NodeDisplay) -> f32 {
+    /// The extra diameter of the state is added to the marker's own, so the ring is a
+    /// constant amount larger than the node at any zoom instead of drifting off it. The
+    /// ring starts at [`Self::radius`] - the marker's own screen edge - so the node it
+    /// marks stays visible in the middle instead of being hidden by its highlight.
+    fn ring_outer(self, display: NodeDisplay) -> f32 {
         self.radius + 0.5 * self.emphasis.diameter(display)
     }
 }
@@ -297,7 +281,7 @@ pub(crate) fn selection_overlay(
     };
 
     // The overlay stays inside the part of the window the 3D view really shows, so no
-    // ring, line or id can ever be painted over the console, the tool bar or a table.
+    // disc, line or id can ever be painted over the console, the tool bar or a table.
     // The camera viewport is that rectangle now, so it is also the projection's origin
     // and size.
     let area = bands.view_area(ctx.viewport_rect(), *fonts);
@@ -316,7 +300,7 @@ pub(crate) fn selection_overlay(
         ))
         .with_clip_rect(area);
 
-    // The beams first: a node's ring and id stay on top of a line they share an end with.
+    // The beams first: a node's disc and id stay on top of a line they share an end with.
     for id in selection.iter_beams() {
         if let Some(beam) = model.beam(id) {
             draw_beam(&painter, beam, Line::Selected, &model, camera, look);
@@ -479,8 +463,8 @@ fn paint_arrow(painter: &egui::Painter, origin: egui::Pos2, tip: egui::Pos2, col
 
 /// Draws the hover ring around the node the beam tool is snapped to, at `point`.
 ///
-/// It is the ring a hover paints - same colour, same extra diameter - because it means the same
-/// thing: this is the node the next click will use.
+/// It is the ring a hover paints - same colour, same extra diameter, same band around the
+/// marker - because it means the same thing: this is the node the next click will use.
 fn draw_snap(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: Look) {
     let world = world(point);
     let (Some(centre), Some(radius)) = (
@@ -494,8 +478,14 @@ fn draw_snap(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: 
         return;
     }
     let emphasis = Emphasis::Hovered;
-    let radius = radius.max(MIN_MARKER_RADIUS) + 0.5 * emphasis.diameter(look.nodes);
-    paint_ring(painter, centre, radius, emphasis, look);
+    paint_ring(
+        painter,
+        centre,
+        radius,
+        radius + 0.5 * emphasis.diameter(look.nodes),
+        emphasis,
+        look,
+    );
 }
 
 /// `node` as the overlay draws it, or `None` when it has no screen position or its marker
@@ -508,7 +498,9 @@ fn glyph(node: &Node, camera: &OrbitCamera, look: Look, emphasis: Emphasis) -> O
     let glyph = Glyph {
         id: node.id,
         center: look.screen.at(centre.position),
-        radius: radius.max(MIN_MARKER_RADIUS),
+        // The marker's own edge, which is what the ring starts on: no floor here, or the
+        // highlight would stand off a marker it is too large for.
+        radius,
         emphasis,
     };
     look.screen.area.contains(glyph.center).then_some(glyph)
@@ -547,7 +539,7 @@ fn beam_width(beam: &Beam, model: &Model, camera: &OrbitCamera, look: Look) -> f
 
 /// Where the id of `glyph` is centred: above its ring.
 fn tag_position(glyph: Glyph, look: Look, size: egui::Vec2) -> egui::Pos2 {
-    let above = glyph.center.y - glyph.ring_radius(look.nodes) - TAG_GAP - size.y * 0.5;
+    let above = glyph.center.y - glyph.ring_outer(look.nodes) - TAG_GAP - size.y * 0.5;
     clamp_to_band(egui::pos2(glyph.center.x, above), size, look.screen.area)
 }
 
@@ -565,7 +557,8 @@ fn paint(painter: &egui::Painter, glyph: Glyph, look: Look) {
     paint_ring(
         painter,
         glyph.center,
-        glyph.ring_radius(look.nodes),
+        glyph.radius,
+        glyph.ring_outer(look.nodes),
         glyph.emphasis,
         look,
     );
@@ -583,18 +576,26 @@ fn paint(painter: &egui::Painter, glyph: Glyph, look: Look) {
     painter.galley(centre - galley.size() * 0.5, galley, color);
 }
 
-/// Draws one circle of `radius` around `centre`, in the colour and width of `emphasis`.
+/// Fills the band between `inner` and `outer` around `centre`, in the colour of `emphasis`.
+///
+/// The band starts at the marker's own edge (`inner`), so the node is never hidden by its
+/// own highlight. A zero extra diameter (`inner == outer`) draws nothing.
 fn paint_ring(
     painter: &egui::Painter,
     centre: egui::Pos2,
-    radius: f32,
+    inner: f32,
+    outer: f32,
     emphasis: Emphasis,
     look: Look,
 ) {
+    let width = outer - inner;
+    if width <= f32::EPSILON {
+        return;
+    }
     painter.circle_stroke(
         centre,
-        radius,
-        egui::Stroke::new(emphasis.width(), emphasis.color(look.nodes)),
+        inner + 0.5 * width,
+        egui::Stroke::new(width, emphasis.color(look.nodes)),
     );
 }
 
@@ -764,23 +765,34 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_sits_on_the_marker_it_marks() {
+    fn a_ring_surrounds_the_marker_it_marks() {
         let camera = OrbitCamera::default_pose();
         let look = look();
         let glyph = glyph(&focused(), &camera, look, Emphasis::Selected).expect("on screen");
 
         assert!((glyph.center - egui::pos2(400.0, 300.0)).length() < 1e-3);
         assert!(glyph.radius > 0.0);
-        // The circle is drawn outside the marker it belongs to, by half the extra diameter
-        // the settings hold.
-        let expected = glyph.radius + 0.5 * look.nodes.selection_diameter();
-        assert!((glyph.ring_radius(look.nodes) - expected).abs() < 1e-6);
-        assert_eq!(Emphasis::Selected.width(), SELECTED_RING_WIDTH);
-        assert!(Emphasis::Hovered.width() < Emphasis::Selected.width());
+        // The band starts on the marker's own edge and reaches half the extra diameter the
+        // settings hold beyond it.
+        let extra = look.nodes.selection_diameter();
+        let outer = glyph.ring_outer(look.nodes);
+        assert!((outer - (glyph.radius + 0.5 * extra)).abs() < 1e-6);
+
+        let shapes = painted(|painter| paint(painter, glyph, look));
+        let drawn = rings(&shapes);
+        assert_eq!(drawn.len(), 1, "one ring");
+        let ring = drawn[0];
+        assert!((ring.stroke.width - 0.5 * extra).abs() < 1e-6);
+        // Neither edge of the band reaches inside the marker: the node stays visible in
+        // the middle instead of being covered by its own highlight.
+        assert!((ring.radius - 0.5 * ring.stroke.width - glyph.radius).abs() < 1e-3);
+        assert!((ring.radius + 0.5 * ring.stroke.width - outer).abs() < 1e-3);
+        // The selection ring is the wider of the two.
+        assert!(Emphasis::Hovered.diameter(look.nodes) < Emphasis::Selected.diameter(look.nodes));
     }
 
     #[test]
-    fn both_circles_take_their_diameter_and_colour_from_the_settings() {
+    fn both_rings_take_their_diameter_and_colour_from_the_settings() {
         let camera = OrbitCamera::default_pose();
         let nodes = NodeDisplay {
             hover_diameter: 12.0,
@@ -793,13 +805,13 @@ mod tests {
         let hovered = glyph(&focused(), &camera, look, Emphasis::Hovered).expect("on screen");
         let selected = glyph(&focused(), &camera, look, Emphasis::Selected).expect("on screen");
 
-        // A larger extra diameter is a larger circle around the same marker ...
-        assert!((hovered.ring_radius(nodes) - hovered.radius - 6.0).abs() < 1e-6);
-        assert!((selected.ring_radius(nodes) - selected.radius - 12.0).abs() < 1e-6);
+        // A larger extra diameter is a wider band outside the same marker ...
+        assert!((hovered.ring_outer(nodes) - hovered.radius - 6.0).abs() < 1e-6);
+        assert!((selected.ring_outer(nodes) - selected.radius - 12.0).abs() < 1e-6);
         // ... and each state paints with the colour of its own row.
         assert_eq!(Emphasis::Hovered.color(nodes), nodes.hover_color());
         assert_eq!(Emphasis::Selected.color(nodes), nodes.selection_color());
-        // The marker colour is a setting of its own and never leaks into the circles.
+        // The marker colour is a setting of its own and never leaks into the rings.
         assert_ne!(nodes.hover_color(), nodes.color());
     }
 
@@ -844,24 +856,28 @@ mod tests {
     }
 
     #[test]
-    fn the_node_the_beam_tool_snapped_to_is_ringed_like_a_hover() {
+    fn the_node_the_beam_tool_snapped_to_is_marked_like_a_hover() {
         let camera = OrbitCamera::default_pose();
         let look = look();
         let point = DVec3::new(0.0, 0.0, 0.9);
 
         let shapes = painted(|painter| draw_snap(painter, point, &camera, look));
-        let ringed = rings(&shapes);
-        assert_eq!(ringed.len(), 1, "the snapped node was not ringed");
-        // The ring is the one a hover paints - same centre, same radius, same colour - because
+        let drawn = rings(&shapes);
+        assert_eq!(drawn.len(), 1, "the snapped node was not marked");
+        // The ring is the one a hover paints - same centre, same edges, same colour - because
         // it means the same thing: this is the node the next click will use.
         let hovered = glyph(&focused(), &camera, look, Emphasis::Hovered).expect("on screen");
-        assert!((ringed[0].center - hovered.center).length() < 1e-3);
-        assert!((ringed[0].radius - hovered.ring_radius(look.nodes)).abs() < 1e-3);
-        assert_eq!(ringed[0].stroke.color, Emphasis::Hovered.color(look.nodes));
+        assert!((drawn[0].center - hovered.center).length() < 1e-3);
+        let half = 0.5 * drawn[0].stroke.width;
+        assert!((drawn[0].radius - half - hovered.radius).abs() < 1e-3);
+        assert!((drawn[0].radius + half - hovered.ring_outer(look.nodes)).abs() < 1e-3);
+        assert_eq!(drawn[0].stroke.color, Emphasis::Hovered.color(look.nodes));
+        // The node stays visible: the ring has no fill.
+        assert_eq!(drawn[0].fill, egui::Color32::TRANSPARENT);
         // ... and no id: the ring marks where the member ends, not what is selected.
         assert!(texts(&shapes).is_empty());
 
-        // A point behind the camera has no marker to ring.
+        // A point behind the camera has no marker to mark.
         let behind =
             painted(|painter| draw_snap(painter, DVec3::new(0.0, 0.0, -10.0), &camera, look));
         assert!(rings(&behind).is_empty());
@@ -874,12 +890,20 @@ mod tests {
         let glyph = glyph(&focused(), &camera, look, Emphasis::Selected).expect("on screen");
         let shapes = painted(|painter| paint(painter, glyph, look));
 
-        // One ring, in the colour and at the radius the settings ask for.
-        let rings = rings(&shapes);
-        assert_eq!(rings.len(), 1, "one ring and no filled disc");
-        assert_eq!(rings[0].stroke.color, look.nodes.selection_color());
-        assert_eq!(rings[0].stroke.width, SELECTED_RING_WIDTH);
-        assert!((rings[0].radius - glyph.ring_radius(look.nodes)).abs() < 1e-3);
+        // One filled band around the marker, in the colour and at the width the settings
+        // ask for: half the extra diameter, starting on the marker's own edge.
+        let drawn = rings(&shapes);
+        assert_eq!(drawn.len(), 1, "one ring");
+        assert_eq!(drawn[0].stroke.color, look.nodes.selection_color());
+        let extra = look.nodes.selection_diameter();
+        assert!((drawn[0].stroke.width - 0.5 * extra).abs() < 1e-6);
+        assert!((drawn[0].radius - 0.5 * drawn[0].stroke.width - glyph.radius).abs() < 1e-3);
+        // The node is not hidden by its own highlight: nothing fills the ring.
+        assert!(
+            !shapes.iter().any(|shape| matches!(shape,
+                egui::Shape::Circle(circle) if circle.fill != egui::Color32::TRANSPARENT)),
+            "a filled disc covers the node"
+        );
 
         // The id has no background, and it is lettered in the selection colour.
         assert!(
@@ -896,16 +920,18 @@ mod tests {
     }
 
     #[test]
-    fn a_hovered_node_shows_its_circle_and_no_id() {
+    fn a_hovered_node_shows_its_ring_and_no_id() {
         let camera = OrbitCamera::default_pose();
         let look = look();
         let glyph = glyph(&focused(), &camera, look, Emphasis::Hovered).expect("on screen");
         let shapes = painted(|painter| paint(painter, glyph, look));
 
-        let rings = rings(&shapes);
-        assert_eq!(rings.len(), 1);
-        assert_eq!(rings[0].stroke.color, look.nodes.hover_color());
-        assert_eq!(rings[0].stroke.width, HOVER_RING_WIDTH);
+        let drawn = rings(&shapes);
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].stroke.color, look.nodes.hover_color());
+        assert!((drawn[0].stroke.width - 0.5 * look.nodes.hover_diameter()).abs() < 1e-6);
+        assert_eq!(drawn[0].fill, egui::Color32::TRANSPARENT);
+        assert!((drawn[0].radius - 0.5 * drawn[0].stroke.width - glyph.radius).abs() < 1e-3);
         assert!(texts(&shapes).is_empty(), "a hover is not a selection");
     }
 

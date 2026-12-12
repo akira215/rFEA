@@ -224,8 +224,8 @@ mod tests {
         let model = model_with_a_beam();
         let member = members_for(&model, BeamDisplay::default())[0];
         let transform = member_transform(member, BeamDisplay::default());
-        // The default 2 cm member is a 1 cm radius, and as long as the beam.
-        assert!((transform.scale.x - 0.01).abs() < 1e-6);
+        // The default 0.8 cm member is a 0.4 cm radius, and as long as the beam.
+        assert!((transform.scale.x - 0.004).abs() < 1e-6);
         assert!((transform.scale.y - 4.0).abs() < 1e-6);
         assert_eq!(transform.scale.x, transform.scale.z);
 

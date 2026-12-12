@@ -17,7 +17,7 @@
 //! and every beam as the segment between its two ends. A node wins over a beam when the
 //! pointer covers both, because a node is the handle every member hangs from; among
 //! several nodes the one nearest the camera wins, which is the one the user can see. No
-//! picking pass and no ray against a mesh: a 10 cm marker is a couple of points wide,
+//! picking pass and no ray against a mesh: a 2.5 cm marker is a couple of points wide,
 //! which a mesh raycast cannot hit reliably.
 
 use std::collections::BTreeSet;
@@ -52,8 +52,9 @@ const PICK_RADIUS: f32 = 8.0;
 
 /// Which kind of object was picked last.
 ///
-/// The sheets of the model share one left band, so the one that is open follows what the
-/// user just picked: a beam brings the beam table up, a node brings the node table back.
+/// The sheets of the model are two tabs of one pane, so the open tab follows what the
+/// user just picked: a beam brings the beam table to the front, a node brings the node
+/// table back.
 /// It is view state like the sets themselves, written by the `select` command only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Focus {

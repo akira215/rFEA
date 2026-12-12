@@ -15,11 +15,20 @@
 //! itself onto the node, so as soon as the pointer enters the capture radius the cursor is carried
 //! onto that node and the click the user is about to make already lands on it.
 //!
+//! The member being drawn is **ghosted**: the tool keeps one translucent cylinder in the scene,
+//! between the first end the creation crosshair holds (`BeamTool::ghost`, published by
+//! `crate::ui::tool_cursor`) and the point the next click would use, painted in the beams' own
+//! colour and thickness (`BeamDisplay`) at the transparency `beams ghost opacity` sets. It is
+//! view state - the member itself appears when the queued `model beam add` reaches the model,
+//! opaque and in the same style.
+//!
 //! The world is Z-up, so the ground plane is `z = 0` and a beam drawn in the air is a beam whose ends
 //! are existing nodes.
 
 use bevy::ecs::system::NonSendMarker;
 use bevy::input::mouse::MouseButton;
+use bevy::light::NotShadowCaster;
+use bevy::material::AlphaMode;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
@@ -27,7 +36,7 @@ use bevy::winit::WINIT_WINDOWS;
 use winit::dpi::LogicalPosition;
 
 use crate::app::input::{TilesView, UiPointerCapture};
-use crate::app::settings::{BeamTool, GridSettings, NodeDisplay, SnapSettings};
+use crate::app::settings::{BeamDisplay, BeamTool, GridSettings, NodeDisplay, SnapSettings};
 use crate::model::Model;
 
 use super::node_tool::{AimConstraint, aim_point, scale_of};
@@ -47,12 +56,20 @@ pub(crate) struct BeamToolPlugin;
 
 impl Plugin for BeamToolPlugin {
     fn build(&self, app: &mut App) {
-        // The aiming reads the camera pose, so it runs after the camera has been derived from
-        // `OrbitCamera` this frame. The magnet comes last: it moves the pointer onto the node the
-        // aiming pass just published.
-        app.add_systems(
+        // The ghost of a member being drawn: the same translucent cylinder the real beams use,
+        // moved by the aiming pass below.
+        app.add_systems(Startup, spawn_ghost).add_systems(
             Update,
-            (preview_beam, magnetize_cursor).chain().after(sync_camera),
+            (
+                preview_beam,
+                magnetize_cursor,
+                // The ghost asks for a redraw only when what it shows changed, and it is only
+                // touched when the crosshair published another member or the beams are drawn
+                // differently - so an idle shell stays asleep.
+                preview_ghost.run_if(ghost_inputs_changed),
+            )
+                .chain()
+                .after(sync_camera),
         );
     }
 }
@@ -112,6 +129,138 @@ fn preview_beam(
 /// will land.
 fn transients(aim: Option<Aim>) -> (Option<DVec3>, Option<DVec3>) {
     (aim.map(|aim| aim.point), aim.and_then(|aim| aim.node))
+}
+
+/// The translucent cylinder that previews the member the creation crosshair is drawing.
+#[derive(Component)]
+struct BeamGhost;
+
+/// The material the ghost is painted with, kept so the beam colour can follow it without
+/// leaking a material per edit.
+#[derive(Resource)]
+struct BeamGhostMaterial(Handle<StandardMaterial>);
+
+/// Spawns the single cylinder the ghost preview stretches, hidden until a member is half drawn.
+///
+/// It is the glyph the real members use - a unit cylinder along `+Y` - so the ghost is the member
+/// as it will look: the same thickness and colour, painted translucent. A size of `0` scales it to
+/// nothing, exactly like the members it previews.
+fn spawn_ghost(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    beams: Res<BeamDisplay>,
+) {
+    let material = materials.add(ghost_material(*beams));
+    commands.insert_resource(BeamGhostMaterial(material.clone()));
+    commands.spawn((
+        BeamGhost,
+        Name::new("BeamGhost"),
+        Mesh3d(meshes.add(Cylinder::new(1.0, 1.0).mesh())),
+        MeshMaterial3d(material),
+        Transform::default(),
+        Visibility::Hidden,
+        NotShadowCaster,
+    ));
+}
+
+/// The material of the ghost: the beam colour and thickness, at the transparency
+/// `beams ghost opacity` sets - the member as it will look, before it exists - unlit, like the
+/// members themselves.
+fn ghost_material(display: BeamDisplay) -> StandardMaterial {
+    let color = display.color();
+    StandardMaterial {
+        base_color: Color::srgba_u8(color.r(), color.g(), color.b(), display.ghost_alpha()),
+        unlit: true,
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    }
+}
+
+/// Whether the ghost has anything new to show: another member was published, or the beams are
+/// drawn in another colour or thickness.
+fn ghost_inputs_changed(tool: Res<BeamTool>, display: Res<BeamDisplay>) -> bool {
+    tool.is_changed() || display.is_changed()
+}
+
+/// Where the ghost member stands, or `None` when there is no member to draw.
+///
+/// The ghost is the member glyph of [`crate::viewport::beams`]: a unit cylinder turned from its own
+/// `+Y` axis onto the member and scaled to the beam's radius and length, halfway between the two
+/// ends. A member of no length has no direction to be turned onto, so it is not drawn - which is
+/// also the frame that places an end, when the chain has already restarted on it.
+fn ghost_transform(from: DVec3, to: DVec3, display: BeamDisplay) -> Option<Transform> {
+    let from = world(from);
+    let to = world(to);
+    let axis = to - from;
+    let length = axis.length();
+    if length <= 0.0 {
+        return None;
+    }
+    let radius = display.radius();
+    Some(
+        Transform::from_translation(from + axis * 0.5)
+            .with_rotation(Quat::from_rotation_arc(Vec3::Y, axis / length))
+            .with_scale(Vec3::new(radius, length, radius)),
+    )
+}
+
+/// Keeps the ghost on the member the creation crosshair is drawing, in the beams' own colour and
+/// thickness.
+///
+/// View state: the ghost writes its own transform and material and asks for a redraw only when what
+/// it shows actually differs, never the model - the member appears when the queued `model beam add`
+/// reaches the model, opaque and in the same style. A member of no length (the frame that places an
+/// end) hides the ghost instead of drawing a needle.
+fn preview_ghost(
+    tool: Res<BeamTool>,
+    display: Res<BeamDisplay>,
+    handle: Res<BeamGhostMaterial>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ghost: Query<(&mut Transform, &mut Visibility), With<BeamGhost>>,
+    mut painted: Local<Option<Color>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    // The ghost promises the colour, the thickness and the transparency the member will have: one
+    // material edit per change of the display, so a recolour never leaks a material and an idle
+    // frame never touches the asset.
+    let wanted = ghost_material(*display).base_color;
+    if *painted != Some(wanted) {
+        *painted = Some(wanted);
+        if let Some(mut material) = materials.get_mut(&handle.0) {
+            material.base_color = wanted;
+        }
+        redraw.write(RequestRedraw);
+    }
+
+    let Ok((mut transform, mut visibility)) = ghost.single_mut() else {
+        return;
+    };
+    match tool
+        .ghost
+        .and_then(|ghost| ghost_transform(ghost.from, ghost.to, *display))
+    {
+        Some(wanted) => {
+            if transform.translation != wanted.translation
+                || transform.rotation != wanted.rotation
+                || transform.scale != wanted.scale
+            {
+                *transform = wanted;
+                redraw.write(RequestRedraw);
+            }
+            if *visibility != Visibility::Visible {
+                *visibility = Visibility::Visible;
+                redraw.write(RequestRedraw);
+            }
+        }
+        // Nothing is being drawn: the member does not exist yet, or it has just been placed.
+        None => {
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+                redraw.write(RequestRedraw);
+            }
+        }
+    }
 }
 
 /// Moves the OS pointer onto the node the tool captured, so a click lands on that node.
@@ -256,6 +405,49 @@ fn pointer_position(windows: &Query<&Window, With<PrimaryWindow>>) -> Option<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ghost_is_the_member_the_crosshair_is_drawing() {
+        let display = BeamDisplay {
+            size: 2.0,
+            ..BeamDisplay::default()
+        };
+        // A four-metre vertical member from the origin: halfway up, as thick as the display asks
+        // (2 cm -> a 1 cm radius) and turned from the glyph's own `+Y` onto the member.
+        let transform = ghost_transform(DVec3::ZERO, DVec3::new(0.0, 0.0, 4.0), display)
+            .expect("a member of length is drawn");
+        assert_eq!(transform.translation, Vec3::new(0.0, 0.0, 2.0));
+        assert!((transform.scale.x - 0.01).abs() < 1e-6);
+        assert!((transform.scale.y - 4.0).abs() < 1e-6);
+        assert_eq!(transform.scale.x, transform.scale.z);
+        let along = transform.rotation * Vec3::Y;
+        assert!((along - Vec3::Z).length() < 1e-6, "{along:?}");
+
+        // A member of no length has no direction to be turned onto: nothing is drawn - and that
+        // is the frame that places an end, when the chain has already restarted on it.
+        assert!(ghost_transform(DVec3::ONE, DVec3::ONE, display).is_none());
+    }
+
+    #[test]
+    fn the_ghost_is_the_beam_colour_with_transparency() {
+        // The default ghost: the member's own colour, at `beams ghost opacity` (0.25 -> alpha 64).
+        let material = ghost_material(BeamDisplay::default());
+        assert!(material.unlit);
+        assert_eq!(material.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            material.base_color,
+            Color::srgba_u8(60, 60, 70, 64),
+            "the ghost is the member's colour at the transparency setting"
+        );
+        // It is transparent...
+        assert_ne!(material.base_color, Color::srgba_u8(60, 60, 70, u8::MAX));
+        // ... and it follows the transparency the user sets.
+        let half = ghost_material(BeamDisplay {
+            ghost_opacity: 0.5,
+            ..BeamDisplay::default()
+        });
+        assert_eq!(half.base_color, Color::srgba_u8(60, 60, 70, 128));
+    }
 
     #[test]
     fn the_crosshair_point_is_live_and_the_magnet_only_marks_a_captured_node() {

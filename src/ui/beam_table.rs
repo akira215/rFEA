@@ -1,18 +1,14 @@
-//! The beam table: the docked spreadsheet of the model's beams.
+//! The beam table: the `Beams` sheet of the properties panel.
 //!
-//! A left-docked panel, opened from the `Beams` frame of the tool sidedock (or with
-//! `beamtable show`, or by arming the beam tool). It lists one row per beam - id, the
-//! nodes at its two ends, its orientation - and lets the user create, turn and delete
-//! beams; every control only queues the line the user could have typed, so the click and
-//! the command are the same action.
+//! It lists one row per beam - id, the nodes at its two ends, its orientation - and lets
+//! the user create, turn and delete beams; the panel's tab strip (or `properties tab
+//! beams`, or arming the beam tool) opens it, and every control only queues the line the
+//! user could have typed, so the click and the command are the same action.
 //!
 //! The ends are **read-only references**: a beam always has one node at each end, and the
 //! way to change one is to draw the member again (or to move the node). What the sheet
 //! edits is the **orientation**, and a drag of that field is one command when it ends,
-//! never one per frame.
-//!
-//! The two sheets of the model - nodes and beams - share the left band of the window, so
-//! showing one puts the other down (the dispatcher applies that rule in one place).
+//! never one per frame. The node table is the other sheet of the same panel.
 
 use std::collections::HashMap;
 
@@ -23,13 +19,14 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::properties::PropertiesPanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
 use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    AngleUnit, BEAM_TABLE_MAX_FRACTION, BEAM_TABLE_WIDTH_MIN, BeamTableLayout, FontSettings,
-    GuiColors, SidebarLayout, UnitSettings, clamp_beam_table_width,
+    AngleUnit, FontSettings, GuiColors, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN,
+    PropertiesLayout, PropertiesTab, SidebarLayout, UnitSettings, clamp_properties_width,
 };
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
@@ -54,15 +51,6 @@ const GRAB_WIDTH: f32 = 8.0;
 
 /// Inner margin of the panel, in egui points.
 const MARGIN: i8 = 8;
-
-/// Space above the title, in egui points.
-const TOP_SPACE: f32 = 8.0;
-
-/// Size of the title, as a multiple of the menu font size.
-const TITLE_SCALE: f32 = 1.15;
-
-/// Space under the title, in egui points.
-const TITLE_GAP: f32 = 6.0;
 
 /// Width of the id column, in egui points.
 const ID_WIDTH: f32 = 34.0;
@@ -101,11 +89,11 @@ const STRIPE_ALPHA: f32 = 0.06;
 const HOVER_ALPHA: f32 = 0.55;
 
 /// Width at which the panel is put down, in egui points.
-const BEAM_TABLE_COLLAPSE_WIDTH: f32 = 80.0;
+const PROPERTIES_COLLAPSE_WIDTH: f32 = 80.0;
 
 /// The command the collapse gesture queues: the panel is put down like any other change,
 /// through the command bus.
-const BEAM_TABLE_HIDE: &str = "beamtable hide";
+const PROPERTIES_HIDE: &str = "properties hide";
 
 /// Project angle unit a drag of an orientation field adds or removes per point.
 const ANGLE_STEP: f64 = 0.01;
@@ -132,15 +120,10 @@ impl BeamDraft {
     }
 }
 
-/// Transient widget state of the panel: the width a command asked for, the rectangle the
-/// last pass reported, the angles an edit is in flight for, the two ends of the next beam
-/// and the row the pointer was over.
+/// Transient widget state of the panel: the rectangle the last pass reported, the angles an
+/// edit is in flight for, the two ends of the next beam and the row the pointer was over.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct BeamTablePanel {
-    /// Width the panel should enforce on the next layout pass.
-    apply_width: Option<f32>,
-    /// Outer rectangle the panel occupied in the last pass, `None` while it is hidden.
-    rect: Option<egui::Rect>,
     /// The rows an edit is in flight for, keyed by beam, in the project angle unit.
     drafts: HashMap<BeamId, BeamDraft>,
     /// Start node id typed into the `+` row.
@@ -150,21 +133,6 @@ pub(crate) struct BeamTablePanel {
     /// The beam whose row the pointer was over in the last pass, so the row can light its
     /// band *before* its cells exist.
     hovered_row: Option<BeamId>,
-    /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
-    /// keeps the sheet computing its own docked strip.
-    pub(crate) pane: PaneSlot,
-}
-
-impl BeamTablePanel {
-    /// Asks the panel to take exactly `width` points on the next layout pass.
-    pub(crate) fn request_width(&mut self, width: f32) {
-        self.apply_width = Some(width);
-    }
-
-    /// Outer rectangle the panel took in the last pass.
-    pub(crate) fn rect(&self) -> Option<egui::Rect> {
-        self.rect
-    }
 }
 
 /// What the table draws from: the model, the selection, the display units, the rows in
@@ -208,28 +176,29 @@ fn width_update(measured: f32, dragging: bool, stored: f32) -> WidthUpdate {
     if !dragging {
         return WidthUpdate::Keep;
     }
-    if measured <= BEAM_TABLE_COLLAPSE_WIDTH + 0.5 {
+    if measured <= PROPERTIES_COLLAPSE_WIDTH + 0.5 {
         return WidthUpdate::Collapse;
     }
     if (stored - measured).abs() <= 0.5 {
         return WidthUpdate::Keep;
     }
-    WidthUpdate::Resize(clamp_beam_table_width(measured))
+    WidthUpdate::Resize(clamp_properties_width(measured))
 }
 
-/// Draws the beam table on the left edge of the window.
+/// Draws the beam table into the body of the properties panel's `Beams` tab.
 ///
-/// A docked panel like the node table: it takes the strip between the two shell bars,
-/// clear of a left-docked tool bar, publishes its rectangle so the console and the
-/// orientation gizmo stay out of it, and mirrors the width the user drags back into
-/// [`BeamTableLayout`].
+/// A sheet drawn on its own (a headless test) keeps the docked layout: it takes the strip
+/// between the two shell bars, clear of a left-docked tool bar, and mirrors the width the
+/// user drags back into [`PropertiesLayout`]. Inside the tiled workspace the properties
+/// panel hands it the body rectangle instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn beam_table_panel(
     mut contexts: EguiContexts,
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
-    mut layout: ResMut<BeamTableLayout>,
+    mut layout: ResMut<PropertiesLayout>,
+    mut properties: ResMut<PropertiesPanel>,
     model: Res<Model>,
     units: Res<UnitSettings>,
     selected: Res<Selection>,
@@ -240,8 +209,13 @@ pub(crate) fn beam_table_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    if !layout.visible || panel.pane == PaneSlot::Hidden {
-        panel.rect = None;
+    // The sheet is one tab of the properties panel: it draws while that tab is open, and a
+    // body drawn on its own (no tree) is always open.
+    let tiled = properties.sheet.is_tiled();
+    if !layout.visible
+        || properties.sheet == PaneSlot::Hidden
+        || (tiled && layout.tab != PropertiesTab::Beams)
+    {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -252,8 +226,8 @@ pub(crate) fn beam_table_panel(
 
     // The tile workspace owns the rectangle when it is running; only a sheet drawn
     // on its own (a headless test, the old dock) computes the strip itself.
-    let tiled = panel.pane.is_tiled();
-    let strip = match panel.pane {
+    let apply_width = properties.apply_width.take();
+    let strip = match properties.sheet {
         PaneSlot::At(rect) => rect,
         _ => {
             // The bar owns the top strip and the status bar the bottom one; the table hugs the
@@ -273,12 +247,10 @@ pub(crate) fn beam_table_panel(
     };
     // A window too narrow to hold the panel is left to the 3D viewport instead of
     // squeezing a clipped table into it.
-    if strip.width() <= BEAM_TABLE_WIDTH_MIN && !tiled {
-        panel.rect = None;
+    if strip.width() <= PROPERTIES_WIDTH_MIN && !tiled {
         return;
     }
     if tiled && (strip.width() <= 1.0 || strip.height() <= 1.0) {
-        panel.rect = None;
         return;
     }
 
@@ -287,7 +259,6 @@ pub(crate) fn beam_table_panel(
         drafts,
         add_start,
         add_end,
-        apply_width,
         hovered_row,
         ..
     } = &mut *panel;
@@ -302,15 +273,7 @@ pub(crate) fn beam_table_panel(
         colors: *colors,
         commands: &mut commands,
     };
-    let rect = draw_beam_table(
-        &ctx,
-        *layout,
-        *fonts,
-        apply_width.take(),
-        strip,
-        tiled,
-        &mut data,
-    );
+    let rect = draw_beam_table(&ctx, *layout, apply_width, strip, tiled, &mut data);
 
     // One commit is one command, so the log and the undo history record the edit once.
     for line in commands {
@@ -318,16 +281,20 @@ pub(crate) fn beam_table_panel(
     }
 
     // Mirror the width the user dragged back into the layout; a drag that reaches the
-    // window edge puts the panel down instead of leaving a sliver.
-    let dragging = ctx.input(|input| input.pointer.any_down());
-    match width_update(rect.width(), dragging, layout.width()) {
-        WidthUpdate::Keep => {}
-        WidthUpdate::Collapse => {
-            requests.write(CommandRequest::new(BEAM_TABLE_HIDE));
-        }
-        WidthUpdate::Resize(width) => {
-            layout.width = width;
-            redraw.write(RequestRedraw);
+    // window edge puts the panel down instead of leaving a sliver. Only a **sheet drawn on
+    // its own** owns that edge: inside the tiled workspace the pane separator sizes the
+    // panel, and a pointer down anywhere would otherwise write the pane's width.
+    if !tiled {
+        let dragging = ctx.input(|input| input.pointer.any_down());
+        match width_update(rect.width(), dragging, layout.width()) {
+            WidthUpdate::Keep => {}
+            WidthUpdate::Collapse => {
+                requests.write(CommandRequest::new(PROPERTIES_HIDE));
+            }
+            WidthUpdate::Resize(width) => {
+                layout.width = width;
+                redraw.write(RequestRedraw);
+            }
         }
     }
 
@@ -337,16 +304,15 @@ pub(crate) fn beam_table_panel(
         .input(|input| input.pointer.hover_pos())
         .is_some_and(|pos| rect.contains(pos));
     capture.capture(hovered);
-
-    panel.rect = Some(rect);
 }
 
 /// Draws the panel into `ctx` and returns the rectangle it took.
-#[allow(clippy::too_many_arguments)]
+///
+/// The pane's **tab** names the sheet (`Beams`), so the body carries no title of its
+/// own: the spreadsheet fills it.
 fn draw_beam_table(
     ctx: &egui::Context,
-    layout: BeamTableLayout,
-    fonts: FontSettings,
+    layout: PropertiesLayout,
     apply_width: Option<f32>,
     strip: egui::Rect,
     tiled: bool,
@@ -368,7 +334,7 @@ fn draw_beam_table(
     style.visuals.widgets.hovered.fg_stroke = edge;
     style.visuals.widgets.active.fg_stroke = edge;
 
-    let max_width = (strip.width() * BEAM_TABLE_MAX_FRACTION).max(BEAM_TABLE_WIDTH_MIN);
+    let max_width = (strip.width() * PROPERTIES_MAX_FRACTION).max(PROPERTIES_WIDTH_MIN);
     let mut builder = if tiled {
         // The pane rectangle is the whole sheet: a left panel sized to the whole
         // width fills it, and the tile separators own resizing.
@@ -379,7 +345,7 @@ fn draw_beam_table(
         egui::Panel::left(PANEL_ID)
             .resizable(true)
             .default_size(layout.width())
-            .size_range(BEAM_TABLE_COLLAPSE_WIDTH..=max_width)
+            .size_range(PROPERTIES_COLLAPSE_WIDTH..=max_width)
     }
     .show_separator_line(false)
     // No inner margin on the *panel* frame: the rect `show` reports is then the
@@ -388,7 +354,7 @@ fn draw_beam_table(
     if let Some(width) = apply_width {
         // A tiled pane takes its size from the tree, not from the sheet request.
         if !tiled {
-            builder = builder.exact_size(width.clamp(BEAM_TABLE_COLLAPSE_WIDTH, max_width));
+            builder = builder.exact_size(width.clamp(PROPERTIES_COLLAPSE_WIDTH, max_width));
         }
     }
 
@@ -401,12 +367,6 @@ fn draw_beam_table(
             .show(ui, |ui| {
                 ui.visuals_mut().override_text_color =
                     Some(chrome::foregrounds(colors.background_dialog).strong);
-                ui.add_space(TOP_SPACE);
-                ui.add(egui::Label::new(
-                    egui::RichText::new(data.t.sidebar_frame_beams)
-                        .font(egui::FontId::proportional(fonts.menu() * TITLE_SCALE)),
-                ));
-                ui.add_space(TITLE_GAP);
                 // The sheet sits on the recessed well and pans inside it when its columns
                 // are wider than the panel - panning is what keeps the panel's reported
                 // rect its own, so the edge the user drags follows the pointer.
@@ -787,7 +747,7 @@ mod tests {
     use bevy::math::DVec3;
 
     use super::*;
-    use crate::app::settings::{BEAM_TABLE_WIDTH_DEFAULT, BEAM_TABLE_WIDTH_MIN};
+    use crate::app::settings::{PROPERTIES_WIDTH_DEFAULT, PROPERTIES_WIDTH_MIN};
     use crate::model::{ModelEdit, Node, NodeId};
 
     /// A model of one horizontal chain of beams, each with its own orientation in radians:
@@ -951,26 +911,26 @@ mod tests {
         // At rest nothing is stored: the width is persisted, so a pass that is not a
         // gesture must leave it alone.
         assert_eq!(
-            width_update(400.0, false, BEAM_TABLE_WIDTH_DEFAULT),
+            width_update(400.0, false, PROPERTIES_WIDTH_DEFAULT),
             WidthUpdate::Keep
         );
         // A drag that reaches the window edge puts the panel down ...
         assert_eq!(
-            width_update(40.0, true, BEAM_TABLE_WIDTH_DEFAULT),
+            width_update(40.0, true, PROPERTIES_WIDTH_DEFAULT),
             WidthUpdate::Collapse
         );
         // ... a drag that moved stores the new width, floored at the usable minimum.
         assert_eq!(
-            width_update(BEAM_TABLE_WIDTH_MIN + 40.0, true, BEAM_TABLE_WIDTH_DEFAULT),
-            WidthUpdate::Resize(BEAM_TABLE_WIDTH_MIN + 40.0)
+            width_update(PROPERTIES_WIDTH_MIN + 40.0, true, PROPERTIES_WIDTH_DEFAULT),
+            WidthUpdate::Resize(PROPERTIES_WIDTH_MIN + 40.0)
         );
         assert_eq!(
-            width_update(10.0, true, BEAM_TABLE_WIDTH_DEFAULT),
+            width_update(10.0, true, PROPERTIES_WIDTH_DEFAULT),
             WidthUpdate::Collapse
         );
         // A width it already holds is not written again.
         assert_eq!(
-            width_update(BEAM_TABLE_WIDTH_DEFAULT, true, BEAM_TABLE_WIDTH_DEFAULT),
+            width_update(PROPERTIES_WIDTH_DEFAULT, true, PROPERTIES_WIDTH_DEFAULT),
             WidthUpdate::Keep
         );
     }

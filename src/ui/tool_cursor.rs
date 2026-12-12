@@ -61,8 +61,8 @@ use bevy_egui::{EguiContexts, egui};
 use super::gizmo::PanelBands;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    BeamDisplay, BeamTool, CursorDisplay, FontSettings, GuiColors, LengthUnit, NodeTool,
-    SnapSettings, UnitSettings,
+    BeamDisplay, BeamTool, CursorDisplay, FontSettings, GhostMember, GuiColors, LengthUnit,
+    NodeTool, SnapSettings, UnitSettings,
 };
 use crate::command::{CommandRequest, beam_add_command, node_add_command};
 use crate::i18n::Language;
@@ -276,6 +276,29 @@ fn publish(
     let wanted = state.constraint();
     if *constraint != wanted {
         *constraint = wanted;
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Publishes the member the crosshair is drawing, so the beam tool can ghost it in 3D.
+///
+/// `standing` is the point the crosshair stands on - the frozen one while the pointer is away - so
+/// the ghost is the member the user sees being drawn, and it never blinks out during a pause. It is
+/// written only when it changes, for the same reason as [`publish`]: a resource that reports a
+/// change on every frame would wake every system that reads it, and the idle shell would never
+/// sleep.
+fn publish_ghost(
+    state: &ToolCursor,
+    standing: Option<DVec3>,
+    tool: &mut BeamTool,
+    redraw: &mut MessageWriter<RequestRedraw>,
+) {
+    let wanted = match (state.tool, state.phase, state.origin, standing) {
+        (Some(Tool::Beam), Phase::Second, Some(from), Some(to)) => Some(GhostMember { from, to }),
+        _ => None,
+    };
+    if tool.ghost != wanted {
+        tool.ghost = wanted;
         redraw.write(RequestRedraw);
     }
 }
@@ -519,8 +542,9 @@ pub(crate) struct CursorScene<'w> {
     units: Res<'w, UnitSettings>,
     /// The node tool: armed flag and the point it would create at.
     tool: Res<'w, NodeTool>,
-    /// The beam tool: armed flag and the point it would create at.
-    beam_tool: Res<'w, BeamTool>,
+    /// The beam tool: armed flag and the point it would create at - and the member the crosshair
+    /// publishes for it to ghost.
+    beam_tool: ResMut<'w, BeamTool>,
     /// The modes of the editing tools: the ortho lock decides what the fields of the block are.
     snap: Res<'w, SnapSettings>,
     /// The beam colour the preview of the end already taken is drawn with.
@@ -543,7 +567,7 @@ pub(crate) struct CursorScene<'w> {
 pub(crate) fn tool_cursor(
     mut contexts: EguiContexts,
     mut state: ResMut<ToolCursor>,
-    scene: CursorScene,
+    mut scene: CursorScene,
     mut constraint: ResMut<AimConstraint>,
     language: Res<Language>,
     egui_wants: Res<EguiWantsInput>,
@@ -569,6 +593,7 @@ pub(crate) fn tool_cursor(
         // Nothing is in hand: `state.hand(None, …)` above has already thrown the entry away, so there
         // is nothing to draw and nothing to keep.
         publish(&state, &mut constraint, &mut redraw);
+        publish_ghost(&state, None, &mut scene.beam_tool, &mut redraw);
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;
     };
@@ -603,6 +628,7 @@ pub(crate) fn tool_cursor(
         // Nothing was ever aimed at since the entry began: there is no ghost to hold.
         keyboard.clear();
         publish(&state, &mut constraint, &mut redraw);
+        publish_ghost(&state, None, &mut scene.beam_tool, &mut redraw);
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;
     };
@@ -685,15 +711,21 @@ pub(crate) fn tool_cursor(
     publish(&state, &mut constraint, &mut redraw);
 
     let Some(camera) = camera else {
+        publish_ghost(&state, None, &mut scene.beam_tool, &mut redraw);
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;
     };
     let Some(centre) = screen_point(camera, area, *scene.projection, standing)
         .filter(|centre| area.contains(*centre))
     else {
+        publish_ghost(&state, None, &mut scene.beam_tool, &mut redraw);
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;
     };
+    // The member the crosshair is drawing, for the beam tool to ghost in the scene: its first end
+    // and the point the crosshair stands on - the frozen one while the pointer is away, so the
+    // translucent cylinder stays where the user left it.
+    publish_ghost(&state, Some(standing), &mut scene.beam_tool, &mut redraw);
 
     let display = scene.display.clamped();
     let painter = ctx
@@ -708,6 +740,8 @@ pub(crate) fn tool_cursor(
     // model only applies the queued line on the next frame - so a preview that collapsed onto the
     // end would leave the member the user just drew off screen until the scene derives it. The
     // member just placed stands in for it while the chain preview is that short (`preview_line`).
+    // The line carries the same transparency as the 3D ghost the beam tool draws (`beams ghost
+    // opacity`), so the two are one preview - and the member turns opaque once it exists.
     if tool == Tool::Beam && state.phase == Phase::Second {
         let project = |point: DVec3| screen_point(camera, area, *scene.projection, point);
         let chain = state.origin.and_then(project).map(|from| [from, centre]);
@@ -715,9 +749,18 @@ pub(crate) fn tool_cursor(
             .placed
             .and_then(|placed| Some([project(placed.from)?, project(placed.to)?]));
         if let Some([from, to]) = preview_line(chain, placed) {
+            let colour = scene.beams.color();
             painter.line_segment(
                 [from, to],
-                egui::Stroke::new(PREVIEW_WIDTH, scene.beams.color()),
+                egui::Stroke::new(
+                    PREVIEW_WIDTH,
+                    egui::Color32::from_rgba_unmultiplied(
+                        colour.r(),
+                        colour.g(),
+                        colour.b(),
+                        scene.beams.ghost_alpha(),
+                    ),
+                ),
             );
         }
     }

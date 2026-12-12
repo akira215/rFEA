@@ -21,16 +21,17 @@ use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX,
-    BEAM_WIDTH_MIN, BeamDisplay, BeamTableLayout, BeamTool, FontSettings, GuiColors,
-    HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay,
-    NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide,
-    SidebarTab, clamp_sidebar_width,
+    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
+    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN,
+    NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SIDEBAR_MAX_FRACTION,
+    SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CommandRequest, beam_color_command, beam_gizmo_size_command,
-    beam_highlight_color_command, beam_size_command, beam_width_command, node_color_command,
-    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
-    node_selection_diameter_command, node_size_command, sidebar_tab_command,
+    BeamHighlight, CommandRequest, beam_color_command, beam_ghost_opacity_command,
+    beam_gizmo_size_command, beam_highlight_color_command, beam_size_command, beam_width_command,
+    node_color_command, node_ghost_opacity_command, node_hover_color_command,
+    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
+    node_size_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -111,13 +112,13 @@ const NODE_SIZE_UNIT: &str = " cm";
 /// The row that holds it is measured from this, so stacking it early is never wrong.
 const WIDEST_SIZE: &str = "10.0 cm";
 
-/// Points a drag of a circle-diameter field adds or removes per point.
+/// Points a drag of a ring-diameter field adds or removes per point.
 const NODE_DIAMETER_STEP: f64 = 0.1;
 
-/// Unit suffix of a circle-diameter field: the value it holds is in points.
+/// Unit suffix of a ring-diameter field: the value it holds is in points.
 const NODE_DIAMETER_UNIT: &str = " pt";
 
-/// The widest circle diameter a field ever shows, with its unit.
+/// The widest ring diameter a field ever shows, with its unit.
 const WIDEST_DIAMETER: &str = "40.0 pt";
 
 /// The widest beam diameter the size field ever shows, with its unit.
@@ -128,6 +129,9 @@ const WIDEST_BEAM_WIDTH: &str = "20.0 pt";
 
 /// The widest local-gizmo axis a field ever shows, with its unit.
 const WIDEST_BEAM_GIZMO_SIZE: &str = "120.0 pt";
+
+/// The widest opacity a ghost field ever shows: the range is `0.1 … 1`, in hundredths.
+const WIDEST_OPACITY: &str = "1.00";
 
 /// Corner radius of an icon button of a frame, in egui points.
 const FRAME_ICON_ROUNDING: u8 = 4;
@@ -210,18 +214,18 @@ impl Default for GeometryFrames {
 
 /// The icon-only controls of a frame of the `geometry` pane.
 ///
-/// Each control is a mode: whether a modelling tool is armed, whether a table is open. Each is
-/// lit while its mode is on, its translated name is the hover text and a click only queues the
-/// command the user could type - a frame has no behaviour of its own.
+/// Each control is a mode: whether a modelling tool is armed, which sheet the properties
+/// panel lists. Each is lit while its mode is on, its translated name is the hover text and a
+/// click only queues the command the user could type - a frame has no behaviour of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameIcon {
     /// Arms or disarms the node tool.
     NodeTool,
-    /// Opens or closes the node table.
+    /// Opens the properties panel on its `Nodes` tab.
     NodeTable,
     /// Arms or disarms the beam tool.
     BeamTool,
-    /// Opens or closes the beam table.
+    /// Opens the properties panel on its `Beams` tab.
     BeamTable,
 }
 
@@ -236,9 +240,9 @@ impl FrameIcon {
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::NodeTool => "model node tool toggle",
-            Self::NodeTable => "nodetable toggle",
+            Self::NodeTable => "properties tab nodes",
             Self::BeamTool => "model beam tool toggle",
-            Self::BeamTable => "beamtable toggle",
+            Self::BeamTable => "properties tab beams",
         }
     }
 
@@ -256,9 +260,13 @@ impl FrameIcon {
     fn is_on(self, modes: FrameModes) -> bool {
         match self {
             Self::NodeTool => modes.node_tool,
-            Self::NodeTable => modes.node_table,
+            Self::NodeTable => {
+                modes.properties.visible && modes.properties.tab == PropertiesTab::Nodes
+            }
             Self::BeamTool => modes.beam_tool,
-            Self::BeamTable => modes.beam_table,
+            Self::BeamTable => {
+                modes.properties.visible && modes.properties.tab == PropertiesTab::Beams
+            }
         }
     }
 }
@@ -271,12 +279,10 @@ impl FrameIcon {
 struct FrameModes {
     /// Whether the node tool is armed in the 3D view.
     node_tool: bool,
-    /// Whether the node table is open.
-    node_table: bool,
     /// Whether the beam tool is armed in the 3D view.
     beam_tool: bool,
-    /// Whether the beam table is open.
-    beam_table: bool,
+    /// Which sheet the properties panel lists, and whether it is shown at all.
+    properties: PropertiesLayout,
 }
 
 /// The values the `Nodes` frame is editing, kept across the frames of a gesture.
@@ -291,14 +297,16 @@ struct NodeDrafts {
     size: Option<f32>,
     /// Colour every marker is painted with.
     color: Option<egui::Color32>,
-    /// Extra diameter of the hover circle, in points.
+    /// Extra diameter of the hover ring, in points.
     hover_diameter: Option<f32>,
-    /// Colour of the hover circle.
+    /// Colour of the hover ring.
     hover_color: Option<egui::Color32>,
-    /// Extra diameter of the selection circle, in points.
+    /// Extra diameter of the selection ring, in points.
     selection_diameter: Option<f32>,
-    /// Colour of the selection circle and of the id beside a selected node.
+    /// Colour of the selection ring and of the id beside a selected node.
     selection_color: Option<egui::Color32>,
+    /// Opacity of the ghost marker the node tool previews.
+    ghost_opacity: Option<f32>,
 }
 
 /// The values the `Beams` frame is editing, kept across the frames of a gesture.
@@ -322,6 +330,8 @@ struct BeamDrafts {
     selection_color: Option<egui::Color32>,
     /// Length of one axis of a selected beam's local gizmo, in points.
     gizmo_size: Option<f32>,
+    /// Opacity of the ghost member the creation crosshair previews.
+    ghost_opacity: Option<f32>,
 }
 
 /// Transient widget state of the bar: the width a command asked for, the rectangle
@@ -396,8 +406,7 @@ pub(crate) fn sidebar_panel(
     language: Res<Language>,
     tool: Res<NodeTool>,
     beam_tool: Res<BeamTool>,
-    table: Res<NodeTableLayout>,
-    beam_table: Res<BeamTableLayout>,
+    properties: Res<PropertiesLayout>,
     nodes: Res<NodeDisplay>,
     beams: Res<BeamDisplay>,
     mut panel: ResMut<SidebarPanel>,
@@ -555,8 +564,7 @@ pub(crate) fn sidebar_panel(
                                 frames,
                                 tool: *tool,
                                 beam_tool: *beam_tool,
-                                table: *table,
-                                beam_table: *beam_table,
+                                properties: *properties,
                                 nodes: *nodes,
                                 beams: *beams,
                                 node_style,
@@ -688,11 +696,9 @@ struct PaneData<'a> {
     tool: NodeTool,
     /// Whether the beam tool is armed.
     beam_tool: BeamTool,
-    /// Whether the node table is open.
-    table: NodeTableLayout,
-    /// Whether the beam table is open.
-    beam_table: BeamTableLayout,
-    /// How the node markers and their highlight circles are drawn.
+    /// Which sheet the properties panel lists, and whether it is shown at all.
+    properties: PropertiesLayout,
+    /// How the node markers and their highlight rings are drawn.
     nodes: NodeDisplay,
     /// How the beams and their highlight lines are drawn.
     beams: BeamDisplay,
@@ -770,14 +776,14 @@ fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<Geometr
 ///
 /// The frame holds its two icon buttons - mode read-outs, lit while their mode is on, with
 /// their translated name as hover text - and one `Style` group of three rows: the marker
-/// every node is drawn as (its diameter and its colour), the circle drawn around the node
-/// under the pointer, and the circle drawn around a selected node (each with its extra
+/// every node is drawn as (its diameter and its colour), the disc drawn over the node
+/// under the pointer, and the disc drawn over a selected node (each with its extra
 /// diameter and its colour). A click, a committed field or a released pick only queues the
 /// command the user could have typed.
 fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = FrameModes {
         node_tool: pane.tool.armed,
-        node_table: pane.table.visible,
+        properties: pane.properties,
         ..FrameModes::default()
     };
     let colors = pane.colors;
@@ -798,9 +804,9 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands.push(icon.command().to_owned());
     }
 
-    // One `Style` group, one title, three rows - the marker, the hover circle, the
-    // selection circle. Every row is measured before it is drawn, so a bar too narrow to
-    // hold both controls of a row stacks them instead of clipping one away behind the frame
+    // One `Style` group, one title, four rows - the marker, the hover ring, the selection
+    // ring and the ghost marker. Every row is measured before it is drawn, so a bar too narrow
+    // to hold both controls of a row stacks them instead of clipping one away behind the frame
     // edge. The title takes the frame body's text colour (`chrome::collapsible` sets it),
     // never `RichText::strong()`, which would paint the drag edge colour.
     ui.add_space(FRAME_FIELD_GAP);
@@ -838,10 +844,10 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands,
     );
 
-    // The circle around the node under the pointer, then the one around a selected node:
+    // The disc drawn over the node under the pointer, then the one over a selected node:
     // both read `Over diameter:` and `Color:`, so the group reads down as marker, hover,
     // selection.
-    let circle_width = row_width(
+    let ring_width = row_width(
         ui,
         [t.nodes_frame_over_diameter, t.nodes_frame_color],
         [field_width(ui, WIDEST_DIAMETER), swatch_width(ui)],
@@ -851,13 +857,13 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     ui.add_space(FRAME_FIELD_GAP);
     style_row(
         ui,
-        circle_width,
+        ring_width,
         |ui, commands| {
             number_control(
                 ui,
                 &mut pane.node_style.hover_diameter,
                 nodes.hover_diameter(),
-                circle_diameter_control(t.nodes_frame_over_diameter, node_hover_diameter_command),
+                ring_diameter_control(t.nodes_frame_over_diameter, node_hover_diameter_command),
                 commands,
             );
         },
@@ -879,16 +885,13 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     ui.add_space(FRAME_FIELD_GAP);
     style_row(
         ui,
-        circle_width,
+        ring_width,
         |ui, commands| {
             number_control(
                 ui,
                 &mut pane.node_style.selection_diameter,
                 nodes.selection_diameter(),
-                circle_diameter_control(
-                    t.nodes_frame_over_diameter,
-                    node_selection_diameter_command,
-                ),
+                ring_diameter_control(t.nodes_frame_over_diameter, node_selection_diameter_command),
                 commands,
             );
         },
@@ -904,20 +907,46 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         },
         pane.commands,
     );
+
+    // The ghost marker the node tool previews on the point the next click would use, at the
+    // transparency it is drawn with.
+    let ghost_width = row_width(
+        ui,
+        [t.nodes_frame_ghost, t.nodes_frame_opacity],
+        [0.0, field_width(ui, WIDEST_OPACITY)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        ghost_width,
+        |ui, _commands| {
+            ui.label(t.nodes_frame_ghost);
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.node_style.ghost_opacity,
+                nodes.ghost_opacity(),
+                ghost_opacity_control(t.nodes_frame_opacity, node_ghost_opacity_command),
+                commands,
+            );
+        },
+        pane.commands,
+    );
 }
 
 /// Draws the controls of the `Beams` frame and queues the command one stands for.
 ///
 /// Two icon buttons - the beam tool and the beam table, each a mode read-out - and one `Style`
-/// group of four rows: the member every beam is drawn as (its diameter and its colour), the
+/// group of five rows: the member every beam is drawn as (its diameter and its colour), the
 /// local gizmo of a selected beam (how long its axes are drawn), the line drawn over the beam
-/// under the pointer, and the line drawn over a selected beam (each with its extra width and its
-/// colour). A click, a committed field or a released pick only queues the command the user could
-/// have typed.
+/// under the pointer, the line drawn over a selected beam (each with its extra width and its
+/// colour), and the ghost member the creation crosshair previews (its transparency). A click, a
+/// committed field or a released pick only queues the command the user could have typed.
 fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = FrameModes {
         beam_tool: pane.beam_tool.armed,
-        beam_table: pane.beam_table.visible,
+        properties: pane.properties,
         ..FrameModes::default()
     };
     let colors = pane.colors;
@@ -937,9 +966,10 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands.push(icon.command().to_owned());
     }
 
-    // One `Style` group, three rows - the member, the hover line, the selection line. Every row
-    // is measured before it is drawn, so a bar too narrow to hold both controls of a row stacks
-    // them instead of clipping one away behind the frame edge.
+    // One `Style` group, five rows - the member, the local gizmo, the hover line, the selection
+    // line and the ghost member. Every row is measured before it is drawn, so a bar too narrow
+    // to hold both controls of a row stacks them instead of clipping one away behind the frame
+    // edge.
     ui.add_space(FRAME_FIELD_GAP);
     ui.label(t.beams_frame_style);
     ui.add_space(FRAME_FIELD_GAP);
@@ -1062,6 +1092,32 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         },
         pane.commands,
     );
+
+    // The ghost member the creation crosshair previews while a beam is drawn, at the transparency
+    // it is drawn with.
+    let ghost_width = row_width(
+        ui,
+        [t.beams_frame_ghost, t.beams_frame_opacity],
+        [0.0, field_width(ui, WIDEST_OPACITY)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        ghost_width,
+        |ui, _commands| {
+            ui.label(t.beams_frame_ghost);
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.ghost_opacity,
+                beams.ghost_opacity(),
+                ghost_opacity_control(t.beams_frame_opacity, beam_ghost_opacity_command),
+                commands,
+            );
+        },
+        pane.commands,
+    );
 }
 
 /// The beam diameter field: centimetres, `0 … 50`.
@@ -1072,6 +1128,7 @@ fn beam_size_control(label: &'static str) -> NumberControl<'static> {
         step: NODE_SIZE_STEP,
         min: BEAM_SIZE_MIN,
         max: BEAM_SIZE_MAX,
+        decimals: 1,
         command: beam_size_command,
     }
 }
@@ -1084,6 +1141,7 @@ fn beam_width_control(label: &'static str, command: fn(f32) -> String) -> Number
         step: NODE_DIAMETER_STEP,
         min: BEAM_WIDTH_MIN,
         max: BEAM_WIDTH_MAX,
+        decimals: 1,
         command,
     }
 }
@@ -1096,6 +1154,7 @@ fn beam_gizmo_size_control(label: &'static str) -> NumberControl<'static> {
         step: NODE_DIAMETER_STEP,
         min: BEAM_GIZMO_SIZE_MIN,
         max: BEAM_GIZMO_SIZE_MAX,
+        decimals: 1,
         command: beam_gizmo_size_command,
     }
 }
@@ -1132,6 +1191,8 @@ struct NumberControl<'a> {
     min: f32,
     /// Largest value the field accepts.
     max: f32,
+    /// Most decimals the field shows: tenths for a size or a width, hundredths for an opacity.
+    decimals: usize,
     /// The line a committed value queues.
     command: fn(f32) -> String,
 }
@@ -1144,12 +1205,13 @@ fn marker_size_control(label: &'static str) -> NumberControl<'static> {
         step: NODE_SIZE_STEP,
         min: NODE_SIZE_MIN,
         max: NODE_SIZE_MAX,
+        decimals: 1,
         command: node_size_command,
     }
 }
 
-/// The `Over diameter:` field of a circle row: points, `0 … 40`.
-fn circle_diameter_control(
+/// The `Over diameter:` field of a ring row: points, `0 … 40`.
+fn ring_diameter_control(
     label: &'static str,
     command: fn(f32) -> String,
 ) -> NumberControl<'static> {
@@ -1159,6 +1221,23 @@ fn circle_diameter_control(
         step: NODE_DIAMETER_STEP,
         min: HIGHLIGHT_DIAMETER_MIN,
         max: HIGHLIGHT_DIAMETER_MAX,
+        decimals: 1,
+        command,
+    }
+}
+
+/// The `Opacity:` field of a ghost row: `0.1 … 1`, in hundredths, with no unit.
+fn ghost_opacity_control(
+    label: &'static str,
+    command: fn(f32) -> String,
+) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: "",
+        step: 0.01,
+        min: GHOST_OPACITY_MIN,
+        max: GHOST_OPACITY_MAX,
+        decimals: 2,
         command,
     }
 }
@@ -1183,7 +1262,7 @@ fn number_control(
         egui::DragValue::new(&mut value)
             .speed(control.step)
             .range(control.min..=control.max)
-            .max_decimals(1)
+            .max_decimals(control.decimals)
             .suffix(control.suffix),
     );
     if response.dragged() || response.has_focus() {
@@ -1804,8 +1883,7 @@ mod tests {
                 frames,
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
-                table: NodeTableLayout::default(),
-                beam_table: BeamTableLayout::default(),
+                properties: PropertiesLayout::default(),
                 nodes,
                 beams: BeamDisplay::default(),
                 node_style: &mut node_style,
@@ -1847,8 +1925,7 @@ mod tests {
                 frames: GeometryFrames::default(),
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
-                table: NodeTableLayout::default(),
-                beam_table: BeamTableLayout::default(),
+                properties: PropertiesLayout::default(),
                 nodes: NodeDisplay::default(),
                 beams: BeamDisplay::default(),
                 node_style: &mut node_style,
@@ -1899,8 +1976,7 @@ mod tests {
                 frames: GeometryFrames::default(),
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
-                table: NodeTableLayout::default(),
-                beam_table: BeamTableLayout::default(),
+                properties: PropertiesLayout::default(),
                 nodes: NodeDisplay::default(),
                 beams,
                 node_style: &mut node_style,
@@ -1981,7 +2057,7 @@ mod tests {
     fn the_nodes_frame_names_its_style_group_and_controls() {
         // The group is titled, and every control of its three rows is named: the marker
         // size in centimetres, the colour every marker is drawn with, and the extra
-        // diameter and colour of each highlight circle.
+        // diameter and colour of each highlight ring.
         let t = Language::default().translations();
         let labels = [
             t.nodes_frame_style,
@@ -2032,8 +2108,8 @@ mod tests {
         let t = Language::default().translations();
         let painted = nodes_frame_captions(272.0);
 
-        // The three rows follow one another: the marker, the circle around the hovered
-        // node, the circle around a selected one - each with its own title.
+        // The three rows follow one another: the marker, the ring around the hovered
+        // node, the ring around a selected one - each with its own title.
         let style = caption_at(&painted, t.nodes_frame_style);
         let size = caption_at(&painted, t.nodes_frame_size);
         let hover = caption_at(&painted, t.nodes_frame_hover);
@@ -2175,8 +2251,7 @@ mod tests {
                     frames: GeometryFrames::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
-                    table: NodeTableLayout::default(),
-                    beam_table: BeamTableLayout::default(),
+                    properties: PropertiesLayout::default(),
                     nodes: NodeDisplay::default(),
                     beams: BeamDisplay::default(),
                     node_style,
@@ -2211,21 +2286,20 @@ mod tests {
         let mut field = SizeField::new(0);
         field.frame(Vec::new());
         let centre = field.centre.expect("the field painted no value");
+        let start = NodeDisplay::default().size();
 
-        // Hover it, press, then drag 40 points to the left - a tenth of a centimetre per
-        // point, so the field should end near 6 cm.
+        // Hover it, press, then drag 10 points to the left - a tenth of a centimetre per
+        // point, so the field should end one centimetre below the default.
         field.frame(vec![moved(centre)]);
         field.frame(vec![button(centre, true)]);
-        for step in 1..=4 {
-            field.frame(vec![moved(centre - egui::vec2(10.0 * step as f32, 0.0))]);
-        }
+        field.frame(vec![moved(centre - egui::vec2(10.0, 0.0))]);
         assert!(
             field.commands.is_empty(),
             "a drag must not commit while it is running: {:?}",
             field.commands
         );
 
-        let end = centre - egui::vec2(40.0, 0.0);
+        let end = centre - egui::vec2(10.0, 0.0);
         field.frame(vec![button(end, false)]);
         assert_eq!(
             field.commands.len(),
@@ -2240,19 +2314,20 @@ mod tests {
             .parse()
             .expect("the line carries a number");
         assert!(
-            size < 10.0,
+            size < start,
             "the field committed the value it was seeded with: {line}"
         );
         assert!(
-            (size - 6.0).abs() < 0.6,
-            "the drag queued {line}, not ~6 cm"
+            (size - (start - 1.0)).abs() < 0.6,
+            "the drag queued {line}, not ~{} cm",
+            start - 1.0
         );
     }
 
     #[test]
-    fn dragging_a_circle_field_queues_the_line_of_its_own_circle() {
+    fn dragging_a_ring_field_queues_the_line_of_its_own_ring() {
         // The second and third numbers of the group are the extra diameters of the hover
-        // and the selection circle: each field commits its own line, in points.
+        // and the selection ring: each field commits its own line, in points.
         for (which, prefix) in [
             (1, "nodes hover diameter "),
             (2, "nodes selection diameter "),
@@ -2262,6 +2337,11 @@ mod tests {
             let centre = field
                 .centre
                 .unwrap_or_else(|| panic!("field {which} painted no value"));
+            let start = if which == 1 {
+                NodeDisplay::default().hover_diameter()
+            } else {
+                NodeDisplay::default().selection_diameter()
+            };
 
             // Drag 30 points to the right: a tenth of a point per point.
             field.frame(vec![moved(centre)]);
@@ -2284,10 +2364,11 @@ mod tests {
                 .unwrap_or_else(|| panic!("field {which} queues `{prefix}`, not {line}"))
                 .parse()
                 .expect("the line carries a number");
-            // 6 pt and 10 pt are the defaults, and the drag adds 3 pt to one of them.
+            // The field starts on its default, and the drag adds 3 pt to it.
             assert!(
-                (diameter - 9.0).abs() < 0.6 || (diameter - 13.0).abs() < 0.6,
-                "the drag queued {line}"
+                (diameter - (start + 3.0)).abs() < 0.6,
+                "the drag queued {line}, not ~{} pt",
+                start + 3.0
             );
         }
     }
@@ -2334,12 +2415,19 @@ mod tests {
         // A control, not an implementation: it sends the line the user can type, and
         // that line is the one the command reference documents.
         assert_eq!(FrameIcon::NodeTool.command(), "model node tool toggle");
-        assert_eq!(FrameIcon::NodeTable.command(), "nodetable toggle");
+        assert_eq!(FrameIcon::NodeTable.command(), "properties tab nodes");
         assert_eq!(FrameIcon::BeamTool.command(), "model beam tool toggle");
-        assert_eq!(FrameIcon::BeamTable.command(), "beamtable toggle");
+        assert_eq!(FrameIcon::BeamTable.command(), "properties tab beams");
 
-        // Each shows one mode, and only its own.
-        let off = FrameModes::default();
+        // Each shows one mode, and only its own. The frames are built from a panel that is
+        // put down, so no sheet icon is lit.
+        let off = FrameModes {
+            properties: PropertiesLayout {
+                visible: false,
+                ..PropertiesLayout::default()
+            },
+            ..FrameModes::default()
+        };
         assert!(!FrameIcon::NodeTool.is_on(off));
         assert!(!FrameIcon::NodeTable.is_on(off));
         assert!(!FrameIcon::BeamTool.is_on(off));
@@ -2347,21 +2435,40 @@ mod tests {
         let tools = FrameModes {
             node_tool: true,
             beam_tool: true,
-            ..FrameModes::default()
+            properties: off.properties,
         };
         assert!(FrameIcon::NodeTool.is_on(tools));
         assert!(FrameIcon::BeamTool.is_on(tools));
         assert!(!FrameIcon::NodeTable.is_on(tools));
         assert!(!FrameIcon::BeamTable.is_on(tools));
-        let tables = FrameModes {
-            node_table: true,
-            beam_table: true,
+        // The two sheet icons read the panel's tab: one of them is lit, never both.
+        let nodes_sheet = FrameModes {
+            properties: PropertiesLayout::default(),
             ..FrameModes::default()
         };
-        assert!(FrameIcon::NodeTable.is_on(tables));
-        assert!(FrameIcon::BeamTable.is_on(tables));
-        assert!(!FrameIcon::NodeTool.is_on(tables));
-        assert!(!FrameIcon::BeamTool.is_on(tables));
+        assert!(FrameIcon::NodeTable.is_on(nodes_sheet));
+        assert!(!FrameIcon::BeamTable.is_on(nodes_sheet));
+        let beams_sheet = FrameModes {
+            properties: PropertiesLayout {
+                tab: PropertiesTab::Beams,
+                ..PropertiesLayout::default()
+            },
+            ..FrameModes::default()
+        };
+        assert!(FrameIcon::BeamTable.is_on(beams_sheet));
+        assert!(!FrameIcon::NodeTable.is_on(beams_sheet));
+        // A panel put down lights neither of them.
+        let hidden = FrameModes {
+            properties: PropertiesLayout {
+                visible: false,
+                ..PropertiesLayout::default()
+            },
+            ..FrameModes::default()
+        };
+        assert!(!FrameIcon::NodeTable.is_on(hidden));
+        assert!(!FrameIcon::BeamTable.is_on(hidden));
+        assert!(!FrameIcon::NodeTool.is_on(nodes_sheet));
+        assert!(!FrameIcon::BeamTool.is_on(beams_sheet));
     }
 
     #[test]

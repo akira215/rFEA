@@ -199,23 +199,22 @@ mod tests {
     #[test]
     fn a_marker_is_the_unit_glyph_scaled_to_the_preference() {
         let at = Vec3::new(1.0, 2.0, 3.0);
-        // The default 10 cm brand reproduces the 5 cm-radius sphere of the first
-        // versions, so the viewport looks the same for a user who never touched it.
+        // The default 2.5 cm brand is a 1.25 cm-radius sphere: a point on the model.
         let transform = marker_transform(at, NodeDisplay::default());
         assert_eq!(transform.translation, at);
-        assert!((transform.scale.x - 0.05).abs() < 1e-6);
+        assert!((transform.scale.x - 0.0125).abs() < 1e-6);
         assert_eq!(transform.scale.x, transform.scale.y);
 
-        // A 2 cm marker is a fifth of that, and 0 hides the node entirely.
+        // A 1 cm marker is two fifths of that, and 0 hides the node entirely.
         let default = NodeDisplay::default();
         let small = marker_transform(
             at,
             NodeDisplay {
-                size: 2.0,
+                size: 1.0,
                 ..default
             },
         );
-        assert!((small.scale.x - 0.01).abs() < 1e-6);
+        assert!((small.scale.x - 0.005).abs() < 1e-6);
         assert_eq!(
             marker_transform(
                 at,
@@ -248,7 +247,8 @@ mod tests {
     fn every_node_is_drawn_in_the_one_colour_of_the_display() {
         let model = model_with([(1, DVec3::ZERO), (2, DVec3::new(1.0, 0.0, 0.0))]);
 
-        // The default display paints them all amber, whatever node they stand for.
+        // The default display paints them all in the one soft red, whatever node they
+        // stand for.
         let default = markers_for(&model, NodeDisplay::default());
         assert!(
             default

@@ -16,17 +16,21 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
                            keep_awake_while_the_pointer_is_down, ASSET_ROOT, plugin composition
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
-                           NodeTableLayout / BeamTableLayout = the two docked sheets (one band),
+                           PropertiesLayout / PropertiesTab = the properties panel: whether it is
+                           shown, which of its two sheets (`nodes`, `beams`) is the open tab, and
+                           its width - one pane whose body is the node table or the beam table,
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
-                           (size, colour, hover/selection emphasis, and the length of a selected
-                           beam's local-gizmo axes),
+                           (size, colour, hover/selection emphasis, the length of a selected
+                           beam's local-gizmo axes, and the transparency each tool's ghost is
+                           previewed with - `nodes ghost opacity`, `beams ghost opacity`),
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
                            UnitSettings = project display units, SnapSettings (grid snapping, node
                            snapping with its capture radius, and the ortho lock of the beam tool) and the
                            two armed tools NodeTool / BeamTool (the last three session-only, not persisted;
-                           both also publish the point the next click would use),
+                           both publish the point the next click would use, and BeamTool::ghost the
+                           member the crosshair is drawing),
                            TilesFile / PaneKind / TileNode = the saved arrangement of the tiled workspace
                            (flat nodes, children as indices, shares and visibility)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
@@ -39,7 +43,7 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            CommandPanels, dispatch_commands (the only writer), canonical-line
                            helpers, COMMAND_REFERENCE
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams,
-                           the two tables, the two tools, the two dialogs, and `delete` - the
+                           the properties panel, the two tools, the two dialogs, and `delete` - the
                            selection expansion of the context menu and the `Del` key)
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
@@ -66,8 +70,9 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
 src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tiles` Tree + the saved
-                           TilesFile + pane requests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
-                           TilesBehavior (titles, tab/separator colours, tab drags), tiles_panel (lays
+                           TilesFile + the queued LayoutRequests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
+                           TilesBehavior (titles, tab/separator colours, the tab cursor - an arrow over a
+                           tab, the grab one only over the empty bar - and tab drags), tiles_panel (lays
                            the tree out between the two fixed strips, publishes the pane slots and the
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
                            pane is the render camera's viewport)
@@ -81,14 +86,15 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            StatusIcon::Ortho (the perpendicular-lines glyph) `snap ortho toggle`
 src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
                            keeps its old docked strip for the panel tests
-src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
-                           highlight line and id for every selected beam - the id pushed off the
-                           member along its **screen perpendicular** (`Span::normal`) so it never
-                           sits on the line - plus its **local gizmo** (`x` along the member,
-                           `y`/`z` turned by the orientation angle, each axis `beams gizmo size`
-                           points long and drawn from a projected world tip), and the ring of the
-                           node `snap node` captured (egui painter on the background layer,
-                           projected with `OrbitCamera::project`, clipped to the band the panels leave)
+src/ui/selection_overlay.rs the selection overlay: a filled ring around every selected node's marker
+                           and an id for it, a highlight line and id for every selected beam - the
+                           id pushed off the member along its **screen perpendicular**
+                           (`Span::normal`) so it never sits on the line - plus its **local gizmo**
+                           (`x` along the member, `y`/`z` turned by the orientation angle, each axis
+                           `beams gizmo size` points long and drawn from a projected world tip), and
+                           the ring of the node `snap node` captured (egui painter on the background
+                           layer, projected with `OrbitCamera::project`, clipped to the band the
+                           panels leave)
 src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
                            the tool published, with its name (`Node`/`Beam`) and three fields
@@ -105,20 +111,28 @@ src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a
                            direction (`pick_axis`, read on the screen every frame)
                            and the mode flags, and it also hides the OS pointer while it draws; a pointer
                            away from the view freezes it on its last point (`held`), never cancels it
-src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
+src/ui/node_table.rs       the `Nodes` sheet of the properties panel: an egui_extras `TableBuilder`
                            (sticky header, stripes, hover band tracked by the panel) over the model's
                            nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
                            command per committed gesture, never per frame; no colour column (one colour
-                           paints them all)
-src/ui/beam_table.rs       docked beam table (`beamtable`): the same sheet idiom over the model's beams -
-                           id, the two (read-only) ends, an editable orientation, delete, and a `+` row
-                           that joins two typed node ids; a committed orientation fills every beam selected
-                           in the 3D view when the edited row is one of them; it shares the node table's band
+                           paints them all) and no body title (the panel's tab names the sheet)
+src/ui/beam_table.rs       the `Beams` sheet of the properties panel: the same sheet idiom over the
+                           model's beams - id, the two (read-only) ends, an editable orientation,
+                           delete, and a `+` row that joins two typed node ids; a committed orientation
+                           fills every beam selected in the 3D view when the edited row is one of them;
+                           it carries no body title either
+src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
+                           the open tab hands down, the width a command asked for), the tab strip
+                           (`Nodes`, `Beams` - chrome tab colours, a click queues `properties tab …`)
+                           and properties_panel (draws the strip, publishes the body, captures the
+                           pointer)
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
-                           `Beams` frames) with their marker/member size and colour swatches, clear_of
-                           (the band the console, the two tables and the gizmo stay clear of)
+                           `Beams` frames; the table icons queue `properties tab nodes|beams` and are
+                           lit while that sheet is the open one) with their marker/member size and
+                           colour swatches, clear_of (the band the console, the properties panel and
+                           the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes by a typed offset - one
@@ -184,9 +198,11 @@ src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking,
 src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the pointer (a node captured by
                            `snap node`, at its exact position, or the point `aim_point` gives), kept in
                            `BeamTool` as `cursor` (the live aim the creation crosshair reads) and `snap`
-                           (the captured node the overlay rings), and the magnet that moves the OS cursor
-                           onto that node - off while the crosshair has an axis locked. It creates
-                           nothing: the crosshair queues `model beam add`
+                           (the captured node the overlay marks with its disc), the magnet that moves the OS cursor
+                           onto that node - off while the crosshair has an axis locked - and the
+                           translucent `BeamGhost` cylinder that previews the member being drawn
+                           (BeamTool::ghost -> ghost_transform, in the beam colour and thickness). It
+                           creates nothing: the crosshair queues `model beam add`
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
                            screen-space node and beam picking, the latched hover, the
                            `select node|beam`/`select clear` lines a click queues, the `snap_node`
@@ -284,12 +300,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   - coordinates are SI **metres in `f64`** (`DVec3`, the solver's precision); the project unit is
     applied only at the boundaries, which is what `src/model/units.rs` is for - the command line, the
     node tool's queued line and the tool pane all convert through it, never by hand;
-  - the node marker is a **unit** unlit sphere scaled to `NodeDisplay` (`nodes size`, a 10 cm diameter
-    by default - the 5 cm radius the viewport started with) and painted in its **one** colour
-    (`nodes color`, amber `#F2A01E` by default), rebuilt wholesale
-    per change with the mesh and the material cached, and `NotShadowCaster`; a size of `0`
+  - the node marker is a **unit** unlit sphere scaled to `NodeDisplay` (`nodes size`, a 2.5 cm diameter
+    by default) and painted in its **one** colour (`nodes color`, soft red `#E15555` by default), rebuilt
+    wholesale per change with the mesh and the material cached, and `NotShadowCaster`; a size of `0`
     scales the marker to nothing, which is how the user hides them. The derived
-    scene is cheap because a change is rare, never because it is amortized over frames;
+    scene is cheap because a change is rare, never because it is amortized over frames; the hover and
+    selection highlights are **filled rings around the marker**, painted by `selection_overlay` (sand
+    gold `#FAC882`, 4 points over the marker diameter; near-white `#FAFAFA`, 6 points; both settings), so
+    the node stays visible inside them;
   - **a gesture is one command**: the node table keeps a `NodeDraft` per row and commits with
     `model node move` when the drag or the typed edit ends, and the node tool
     queues one `model node add` per click (press and release on the same spot), so one user action is
@@ -306,19 +324,31 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   - the **node tool** (`src/viewport/node_tool.rs`) owns no behaviour: it turns the pointer into a
     point of the `z = 0` plane with `Camera::viewport_to_world` + a ray/plane intersection (a grazing
     view has no answer and places nothing), snaps it to `GridSettings::scale` when `SnapSettings::grid`
-    is on, shows the point with a translucent ghost, and queues the `model node add` line the user
-    could have typed. It ignores a captured pointer (`UiPointerCapture`) and a dragged pointer.
+    is on, shows the point with a ghost marker at the transparency `nodes ghost opacity` sets
+    (`NodeDisplay::ghost_alpha`), and queues the `model node add` line the user could have typed. It
+    ignores a captured pointer (`UiPointerCapture`) and a dragged pointer.
   - the **beam tool** (`src/viewport/beam_tool.rs`) has two layers of snapping, and they answer two
     different questions: `SnapSettings::grid` rounds the *ground point* the pointer falls on (shared
     with the node tool: `ground_point`/`snap_point`/`scale_of`), while `SnapSettings::node` makes
     `selection::snap_node` capture an existing **node** whose marker lies within `snap.node_radius()`
     points of the pointer - so a member ends exactly on a node instead of creating a twin, and the
     ground point is not consulted at all. The tool keeps the captured position in `BeamTool::snap`, and
-    the overlay rings it **from the moment the tool is armed** - the first end is marked before it is
+    the overlay marks it with its disc **from the moment the tool is armed** - the first end is marked before it is
     placed, so the magnet is visible and usable for the first click too. `transients` publishes
-    `cursor`/`snap` from the aiming pass; the preview line is not the tool's - it belongs to the
-    creation crosshair, which is what places the ends. With the mode off it always uses the ground
-    point.
+    `cursor`/`snap` from the aiming pass; the preview **line** is not the tool's - it belongs to the
+    creation crosshair, which is what places the ends - while the **ghost cylinder** is (see the next
+    bullet). With the mode off it always uses the ground point.
+  - **the member being drawn is ghosted in the scene, translucent** (`BeamTool::ghost` and
+    `preview_ghost` in `src/viewport/beam_tool.rs`): the creation crosshair publishes the two ends
+    it is drawing - the first end the user placed and the point the crosshair stands on, the frozen
+    one while the pointer is away - and the beam tool keeps one `BeamGhost` cylinder between them,
+    turned from its own `+Y` and scaled to `BeamDisplay::radius()` and the member's length, painted
+    in the beam colour at the transparency `beams ghost opacity` sets (`BeamDisplay::ghost_alpha`,
+    `AlphaMode::Blend`, unlit). So the ghost is the member as it will look, and once it exists the
+    opaque member stands in its place; the preview line beside the crosshair carries the same colour
+    and alpha. The ghost writes its transform and material only when the published member or the
+    display changed (`run_if`) and only what differs, so the reactive shell sleeps; a member of no
+    length - the frame that places an end - hides it instead of drawing a needle.
   - **A member chains, and the member just placed never blinks out** (`place`/`preview_line` in
     `src/ui/tool_cursor.rs`): a finished member hands its far end on as the next member's first end,
     so the chain restarts exactly where the click landed - which means the frame that places the far
@@ -343,7 +373,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     so nothing captures a node the member could not land on, an axis aiming at the camera is drawn as
     a dot and is therefore unpickable (a plan view offers no `Z`), and a pick of nothing keeps the axis
     it had instead of blinking the label out.
-  - **the magnet is the pointer, not only the ring**: `magnetize_cursor` (same file, last in the
+  - **the magnet is the pointer, not only the disc**: `magnetize_cursor` (same file, last in the
     `place_beam`/`preview_beam` chain) projects `BeamTool::snap` back on screen and warps the **OS
     cursor** onto it through `WINIT_WINDOWS` + `window.set_cursor_position(..)` (hence `NonSendMarker`),
     so the click lands on the node instead of a few points off it. Three guards keep it honest: an
@@ -352,7 +382,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     `MAGNET_REST` (1 pt) of the node is left alone - that margin is what stops the platform's
     pixel rounding from re-triggering the warp every frame and keeping the reactive shell awake. The
     pure `magnet_target` is unit-tested; a Wayland session simply keeps the pointer (the error is
-    dropped), and no redraw is written because the ring was already on that node.
+    dropped), and no redraw is written because the disc was already on that node.
   - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
     tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
     armed tool), never by writing the armed flag - so the log records the escape like any other action.
@@ -452,7 +482,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`GuiColors::drag_edge`, `colors set edge`, default `#CCCCCC`): **every** user-draggable edge - the console
   panel edge and the tool sidedock edge - draws its hover/drag highlight with it, by setting
   `widgets.hovered/active.fg_stroke` on the panel's root `Ui` (the stroke `egui::Panel` paints a resizable
-  edge with). A new draggable edge takes the same colour, never one of its own.
+  edge with). A new draggable edge takes the same colour, never one of its own. A **tile separator** is
+  the exception: it takes that colour only while it is dragged (`TilesBehavior::resize_stroke`), never on
+  hover - a hover highlight is a bar the height of the workspace at the edge the pointer happens to rest
+  on (it read as an orange line beside the console at launch).
 - **Settings ownership + derived state**: `GuiColors` (`src/app/settings.rs`) is the single
   owner of user-editable colors. Everything visual (`ClearColor`, the background material
   uniform) is *derived* from it in a `run_if(resource_changed::<GuiColors>)` system, so a change
@@ -472,8 +505,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   radius <points>`, clamped `1 … 60` and rounded to a tenth, no `Eq`), read by the node tool (grid)
   and the beam tool (node) and shown by the two icons of the status bar. `NodeTool` (`armed`)
   is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
-  `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `NodeTableLayout`
-  (`visible`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
+  `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `PropertiesLayout`
+  (`visible`, `tab`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
   (`size`, the marker diameter in centimetres, `0 … 10`, and `color`, the one colour every marker is
   painted with) is view state as well - **nothing about a node is per-node**: the markers are drawn
   from it, `nodes size` / `nodes color` set it and the size field and colour swatch of the `Nodes`
@@ -565,15 +598,24 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Tiled workspace between two fixed strips** (`src/ui/tiles.rs`, `egui_tiles` 0.17, `TilesFile`): the
   menu strip owns the top (`app_bar::bar_height`) and the status bar the bottom (`status_height`, which
   *is* `bar_height`); everything between them is one `egui_tiles::Tree`. The panes are `Viewport`,
-  `Console`, `ToolSidedock`, `NodeTable`, `BeamTable`, and `TilesBehavior::simplification_options` sets
+  `Console`, `ToolSidedock`, `Properties` (the panel whose inner strip holds the two sheets), and
+  `TilesBehavior::simplification_options` sets
   `all_panes_must_have_tabs`, so every pane has a tab to drag it by. The tree only paints its chrome:
   each panel system still draws its own body into the rect `tiles_panel` publishes as `PaneSlot::At`
   (`Hidden` while it is not laid out; `Unmanaged` is the panel's own dock math, used by the headless
   tests). `tiles_panel` runs first in the egui pass, so the panels, the overlays and the gizmo can read
   this frame's rectangles. The tree owns *where* a pane sits and the split shares; the layout resources
   keep *whether* it is shown and the requested size, mirrored back while a separator is dragged, so a
-  command and the tree cannot disagree. Commands drive the tree through `LayoutRequest::{Dock,Extent}`,
-  queued by the dispatcher on `TilesState` (the request is kept while the pane has no rect, e.g. hidden).
+  command and the tree cannot disagree. Commands drive the tree through
+  `LayoutRequest::{Dock,Extent,Width,Focus}`, queued by the dispatcher on `TilesState`: the queue is
+  drained in order each pass (a command may resize *and* open a tab), an `Extent`/`Width` is kept while
+  the pane has no rect (hidden or on an inactive tab), and `tiles_panel` mirrors the visibility **before**
+  draining, so a `show` opens its tab in the same pass. `Extent` sizes along the pane's own split, while
+  `Width` sizes the nearest **horizontal** split above it (the properties panel is stacked in a column).
+  `Focus` opens a pane's tab in its `Tabs` group (and does nothing for a hidden pane - there is no tab).
+  **The pointer over a tab is an arrow** (`TilesBehavior::tab_hover_cursor_icon`): a tab is a click
+  target. The grab cursor is the *empty room beside the tabs*, which drags the whole group -
+  egui_tiles sets that itself on the tab-bar background, so only that area advertises the move.
   A pane has **no close button**: closing would delete it from the tree, so `console hide` and friends
   own hiding.
 - **The 3D pane is the render camera's viewport**: `TilesView` (`app/input.rs`) carries the 3D pane's
@@ -581,7 +623,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   false` when the pane has no rect - a zero-size viewport panics `Projection::update`). When the viewport
   changes (or the camera is activated) it also re-derives the `Projection` for the pane's logical size
   and writes `Camera.computed.clip_from_view`, so the frame rendered right after a resize already has
-  the pane's aspect instead of waiting for the next `camera_system`. `OrbitCamera`
+  the pane's aspect instead of waiting for the next `camera_system`. That write has to land **before**
+  Bevy's light systems: `prepare_lights` unwraps the shadow-cascade entry of every extracted view while
+  `build_directional_light_cascades` records one only for an active camera, so `UiPlugin` orders
+  `EguiPostUpdateSet::EndPass.before(SimulationLightSystems::UpdateDirectionalLightCascades)`
+  (`techContext.md`). `OrbitCamera`
   projections, the selection picking and the magnet read the pane rect and add its origin; picking still
   hands `Camera::viewport_to_world` window points, which already subtracts the viewport min. A `Camera2d`
   ordered `-1` (`WindowClear`) clears the whole window with `GuiColors::background_frame`, because the 3D
@@ -653,7 +699,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   both controls stacks the swatch under the field instead of clipping it - `horizontal_wrapped` cannot do
   that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
   `Helpers` and `Settings` frames are still empty.
-- **The node table is a spreadsheet pane** (`src/ui/node_table.rs`, `NodeTableLayout`, `nodetable`): a
+- **The node table is a sheet of the properties panel** (`src/ui/node_table.rs`, `PropertiesLayout`,
+  `properties tab nodes`): a
   pane of the tiled workspace (left band by default) on the dialog surface, its sheet an `egui_extras`
   **`TableBuilder`** in a
   `chrome::intermediate` well - a centred, sticky header row (`#`, `x`, `y`, `z`, one unlabelled action
@@ -730,14 +777,25 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`ToolCursor::held`, `pointer_away` in `src/viewport/node_tool.rs`), so the first end, the fields and
   the ortho axis are still in hand when the pointer returns - `hand` (a change of tool) is the only
   caller of `abandon`.
-- **One left band, two sheets** (`NodeTableLayout`, `BeamTableLayout`): the node table and the beam
-  table dock to the same edge, so `Effect::NodeTable`/`Effect::BeamTable` hide the other one -
-  the dispatcher is the only place that rule lives, a settings load applies it too, and the console
-  and the gizmo clear **both** bands (`sidebar::clear_of`). The open sheet also **follows the last
-  kind picked**: `Selection::focus` (`Focus::Node|Beam`) is set by `select` from the kind of its
-  **last group**, and the `Effect::Selection` arm flips the two flags through the pure `sheet_for`
-  when that kind changed *and* one of the two sheets is already open - a click never pops a panel the
-  user closed, and neither `select clear` nor a read moves the focus.
+- **The properties panel holds the two sheets** (`PropertiesLayout` in `src/app/settings.rs`,
+  `src/ui/properties.rs`): the node table and the beam table are the two **tabs of one pane** - the
+  inner strip of the panel, not two panes of the tree - so `properties show|hide` is the only switch;
+  the sheets have none. `properties tab <nodes|beams>` (the strip, the `Nodes`/`Beams` frame icons,
+  arming the beam tool and the `select` follow) writes the tab, shows the panel and queues
+  `LayoutRequest::Focus`; a `Selection` pick only switches the tab while the panel is shown - a click
+  never pops a panel the user put down. `Effect::Properties` also queues `LayoutRequest::Width`, which
+  sizes the **nearest horizontal split** (the panel is stacked in a column, so its own split is
+  vertical). The panel is **stacked under the tool sidedock** by default, persisted in `[properties]`
+  (visible, tab, width) with the arrangement in `[tiles]`. Its tab strip is drawn like the workspace's
+  own (`chrome::tab_fill`/`tab_rounding`, the open tab running into the body), the sheet draws into the
+  body rect the strip publishes (`PropertiesPanel::sheet`, `PaneSlot`), and the **body of each sheet
+  carries no title**: the tab names it (`Nodes` / `Beams`). The strip is a **tab bar on the frame
+  colour** - `background_frame` across the pane, like the workspace's own tab bar above it - and each
+  label is lettered in the colour of the tab it sits on (`chrome::foregrounds(fill).strong`, so a light
+  dialog tab letters itself dark). The sheet body itself is the dialog surface, its spreadsheet a
+  recessed well. A pane drawn without a tree (`PaneSlot::Unmanaged`, the headless
+  sheet tests) has no strip - the sheet keeps its old dock math, and only then does its edge mirror a
+  dragged width back into `[properties]`.
 - **The context menu has three shapes** (`src/ui/selection_menu.rs`): `MenuKind::of(&Selection)`
   picks nodes (`Delete`, `Move…`), beams (`Delete`, `Orientation…`) or mixed (`Delete`, `Move…`) -
   a mixed selection is the multiple-selection menu, and its `Delete` queues the `delete` verb. That
@@ -769,22 +827,24 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   same reason the grid does: the render of this frame uses that pose, so a ring lands on its marker
   instead of trailing it by a frame. It also gives the picker and the overlay one implementation, and
   both are pure and pinned by tests (behind the camera, minimised viewport, perspective vs parallel).
-- **The selection overlay is an egui layer, not geometry** (`src/ui/selection_overlay.rs`): a ring around each
-  selected node (2 pt) and around the hovered one (1.2 pt), plus the **id** of each selected node above it -
-  `bevy_text`/`bevy_ui` are not enabled, so 3D text is impossible and an overlay is the only cheap way to
-  print the number. Every circle reads its own **extra diameter and colour** from `NodeDisplay`
-  (`nodes hover|selection diameter|color`): the radius is the marker's on-screen radius plus half that
-  extra diameter, so a circle keeps its distance from the node at any zoom, and the stroke width is what
-  tells hover from selection when both use one colour. The id has **no plate behind it** - it is lettered
+- **The selection overlay is an egui layer, not geometry** (`src/ui/selection_overlay.rs`): a **filled
+  band around** each selected node's marker (6 pt of extra diameter by default, near-white) and around
+  the hovered one (4 pt, sand gold `#FAC882`), plus the **id** of each selected node above it - `bevy_text`/`bevy_ui`
+  are not enabled, so 3D text is impossible and an overlay is the only cheap way to print the number.
+  The band is a thick `circle_stroke`: its **inner edge is the marker's own screen radius**, its outer
+  edge half the extra diameter beyond, so the node is never hidden by its own highlight. Every ring
+  reads its own **extra diameter and colour** from `NodeDisplay` (`nodes hover|selection
+  diameter|color`), so it keeps its distance from the node at any zoom; a `0` diameter paints no band.
+  The id has **no plate behind it** - it is lettered
   in the selection colour, so the viewport shows through. It paints into a `LayerId` on
   `Order::Background` with a clip rect of the band `PanelBands::view_area` leaves free (the same band the
   gizmo anchors in), so no ring or id can be painted over the console, the tool bar or the table; a
   node behind the camera or its centre outside that band is skipped. It is drawn after the panels and
   before the dialogs, carries no response, queues no command and asks for no redraw - the hover does
-  (`select_tool` requests one when the hovered id changes). The same pass rings the node the beam tool
-  is **snapped to** (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the
-  tool, not of `Selection`, because the pointer owns it and it is not a pick; the member being drawn
-  is previewed by the creation crosshair instead (`src/ui/tool_cursor.rs`).
+  (`select_tool` requests one when the hovered id changes). The same pass marks the node the beam tool
+  is **snapped to** with the hover ring (`BeamTool::snap`, the hover colour and diameter) - a transient
+  of the tool, not of `Selection`, because the pointer owns it and it is not a pick; the member being
+  drawn is previewed by the creation crosshair instead (`src/ui/tool_cursor.rs`).
 - **A selected beam carries its local gizmo** (`Beam::local_axes`, `local_gizmo` in the overlay):
   three arrows whose origin is the projected **start** node - `x` = the member's axis, `y` =
   `reference_axis` (the line the orientation angle turns) and `z = x × y`, so the gizmo stands

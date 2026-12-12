@@ -382,7 +382,10 @@ cargo add <crate>                                  # add deps; never hand-edit v
   panel systems draw their own bodies; `PaneSlot::Unmanaged` is the fallback the headless tests use.
   `Behavior::on_edit` fires for tab clicks, drags and separator resizes - convert the tree with
   `file_from_tree` and persist only when the file really changed. A pane whose tab is inactive has no
-  rect; hiding is `console hide`/`sidebar hide`/... (no close button, which would delete the tile).
+  rect; hiding is `console hide`/`sidebar hide`/`properties hide` (no close button, which would delete
+  the tile). A pane stacked in a column - the properties panel under the tool sidedock - is sized
+  *across* the workspace by `LayoutRequest::Width` (the nearest horizontal split above it), not by its
+  own vertical split.
 - **The 3D camera renders a sub-viewport**: `apply_viewport_to_camera` writes `Camera.viewport` in
   physical pixels from `TilesView` and sets `is_active = false` while the 3D pane has no rect (a
   zero-size viewport panics `Projection::update`). On a viewport change it also re-derives the
@@ -401,6 +404,23 @@ cargo add <crate>                                  # add deps; never hand-edit v
   helpers take the pane rect:
   `OrbitCamera::project` measures from the pane's top-left, `Camera::viewport_to_world` already subtracts
   the camera viewport min from window points.
+- **The UI pass must run before the light cascades (Bevy 0.20 renderer panic)**: `prepare_lights` does
+  `light.cascades.get(&view).unwrap()` (`bevy_pbr-0.20.1/src/render/light.rs:1922`) for every extracted
+  `Camera3d` view, while `build_directional_light_cascades` (`bevy_light/src/cascade.rs`) records a
+  cascade only for a camera whose `Camera::is_active` is `true`. A camera switched on *after* that
+  system ran (and before extraction) therefore panics, followed by
+  `main_opaque_pass_3d_node: InvalidViewQuery`. `UiPlugin` (`src/ui/mod.rs`) orders
+  `EguiPostUpdateSet::EndPass` **before** `bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades`,
+  because `apply_viewport_to_camera` lives in that pass and `is_active`/`Camera.viewport` must be final
+  for the frame before the light systems read them. This is exactly the startup path: the 3D pane gets
+  its rectangle one frame after the window opens, and frame 1 leaves the camera inactive. Never remove
+  that constraint; a new light with `shadow_maps_enabled` keeps needing it.
+- **A tile separator is drawn in `drag_edge` only while it is dragged** (`TilesBehavior::resize_stroke`
+  in `src/ui/tiles.rs`): `ResizeState::Idle` *and* `Hovering` take `background_frame`. A hover highlight
+  is one `vline`/`hline` spanning the whole parent container - a bar the height (or width) of the
+  workspace exactly at the edge the pointer rests on, which reads as an artifact: the profile's
+  `drag-edge` colour can be anything (an orange line beside the console at launch came from `#EE2525`).
+  egui_tiles still sets `ResizeHorizontal`/`ResizeVertical` on hover, so the edge stays discoverable.
 - **`Context::is_pointer_over_egui` does not see the background-layer tile tree**: for a background
   layer it returns `!root_ui_available_rect.contains(pointer)`, and bevy_egui's root ui covers the
   window, so `EguiWantsInput::wants_pointer_input()` is only true while egui is actually dragging. The

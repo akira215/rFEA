@@ -17,14 +17,15 @@
 - **Surface Resizing:** Always handle `WindowEvent::Resized` and `SurfaceError::Lost` / `Outdated` gracefully by reconfiguring the swapchain/surface and guarding against zero-width or zero-height dimensions (e.g., when minimized).
 - **GUI Integration:** If using an immediate-mode UI overlay (`egui`), keep UI state decoupled from simulation state and avoid heavy layout calculations when panels are collapsed.
 - **Tiled workspace: the strips are fixed, the panes are tiles.** The menu strip (`app_bar`) and the
-  status bar stay put; the 3D view, the console, the tool sidedock and the two sheets live in an
-  `egui_tiles` tree between them (`src/ui/tiles.rs`). A pane is dragged by its tab and sized by the
-  separators; `TilesBehavior::simplification_options().all_panes_must_have_tabs` keeps a tab on every
+  status bar stay put; the 3D view, the console, the tool sidedock and the **properties panel** (the node
+  table and the beam table, as the two tabs of its inner strip) live in an `egui_tiles` tree between them
+  (`src/ui/tiles.rs`, the body strip in `src/ui/properties.rs`). A pane is dragged by its tab and sized by
+  the separators; `TilesBehavior::simplification_options().all_panes_must_have_tabs` keeps a tab on every
   pane, and `tiles_panel` publishes the body rects the panel systems draw into (`PaneSlot`). The tree
   owns *where*, the layout resources keep *whether* and the requested size, mirrored while a separator
-  is dragged; `console dock/size`, `sidebar dock/width` and the sheet widths drive `LayoutRequest`s.
-  Hiding is a command (`console hide`, `nodetable hide`, …) - there is no close button, because closing
-  a tab would delete the pane from the tree. The 3D pane is the render camera's viewport
+  is dragged; `console dock/size`, `sidebar dock/width` and `properties width` drive `LayoutRequest`s.
+  Hiding is a command (`console hide`, `sidebar hide`, `properties hide`) - there is no close button,
+  because closing a tab would delete the pane from the tree. The 3D pane is the render camera's viewport
   (`Camera::viewport`, `is_active=false` without a rect) and a `Camera2d` ordered `-1` clears the whole
   window, so the gaps never show an older frame.
 - **A panel body reported to its own layout still follows the pointer when it is drawn on its own.**
@@ -35,7 +36,7 @@
   `ScrollArea` shield (`both`/`horizontal` content ui is *infinitely* wide, so hand it the width it
   really has), or an `egui_extras` `TableBuilder` whose columns are **all** `clip(true)` - a
   `remainder` column otherwise remembers the widest cell it ever held. A drag that reaches the window
-  edge queues the panel's own `… hide` line (`nodetable hide`).
+  edge queues the panel's own `… hide` line (`properties hide`).
 
 ## Editing Tools (STRICT)
 - **Every editing tool is escapable.** `Esc` puts the tool in the user's hand down - it queues the
@@ -109,11 +110,12 @@ chrome. **No widget may hard-code a chrome surface colour** - read them from `Gu
 
 - **Background frame color** (`background_frame`, `colors set frame <#rrggbb>`, default `#181818`): the
   surface everything is drawn *on* - the application bar, the status bar along the bottom edge, the tool
-  sidedock strip, every dialog frame (`modal_drag::modal_frame`) and the tabs of a dialog that are
-  **not** open.
+  sidedock strip, every dialog frame (`modal_drag::modal_frame`), the tabs of a dialog that are **not**
+  open and the **properties panel's `Nodes`/`Beams` strip**.
 - **Background dialog color** (`background_dialog`, `colors set dialog <#rrggbb>`, default `#303030`):
   the raised surface - the **open tab and the content it opens** (the tool sidedock pane, every dialog
-  body through `chrome::body`). An open tab is square on the side that touches its content and is filled
+  body through `chrome::body`, the properties panel's sheet body). An
+  open tab is square on the side that touches its content and is filled
   with this colour, so it runs into that content; the others stay flat on the frame colour. That is what
   makes a tab look like the tab of its content, as in `UI Settings`.
 - **Background top level color** (`background_top`, `colors set top <#rrggbb>`, default `#242424`): the
@@ -137,6 +139,12 @@ chrome. **No widget may hard-code a chrome surface colour** - read them from `Gu
   hover/drag highlight with this colour. Implement it by setting
   `widgets.hovered.fg_stroke` / `widgets.active.fg_stroke` on the panel's **root `Ui`** style: that is the
   stroke `egui::Panel` paints a resizable edge with. Never give one edge a colour of its own.
+  **A tile separator takes that colour only while it is dragged** (`TilesBehavior::resize_stroke`,
+  `src/ui/tiles.rs`): at rest and under the pointer it keeps the frame colour, because a hover highlight
+  draws a bar the height of the whole workspace at the edge the pointer happens to rest on - it read as
+  an orange line beside the console whenever the window opened under the pointer. Hovering still turns
+  the pointer into the resize cursor, so the edge stays discoverable. Never "restore" the hover
+  highlight.
   That stroke is also the text colour of a hovered/active control - and exactly what
   `RichText::strong()` resolves to - so **no label inside such a panel may use `.strong()`**: a header
   or a title takes the `override_text_color` of the surface it sits on, like every other label

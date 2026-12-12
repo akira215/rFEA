@@ -17,16 +17,12 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::shape::Ray3d;
 use bevy::window::{PrimaryWindow, RequestRedraw};
-use bevy_egui::egui::Color32;
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{GridSettings, NodeDisplay, NodeTool, SnapSettings};
 
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 use super::selection::world;
-
-/// Alpha of the ghost: a hint of the point, not a node of its own.
-const GHOST_ALPHA: u8 = 115;
 
 /// How flat a ray may be and still reach the ground plane.
 ///
@@ -247,11 +243,12 @@ impl Plugin for NodeToolPlugin {
             // The aiming reads the camera pose, so it runs after the camera has been
             // derived from `OrbitCamera` this frame.
             .add_systems(Update, preview_node.after(sync_camera))
-            // The ghost is the node about to be created, so it follows the one colour
-            // every node is drawn with - one material edit per change, not per frame.
+            // The ghost is the node about to be created, so it follows the one colour every
+            // node is drawn with - and its transparency (`nodes ghost opacity`). One material
+            // edit per change, not per frame.
             .add_systems(
                 Update,
-                follow_node_color.run_if(resource_changed::<NodeDisplay>),
+                follow_node_display.run_if(resource_changed::<NodeDisplay>),
             );
     }
 }
@@ -493,7 +490,7 @@ fn spawn_ghost(
     mut materials: ResMut<Assets<StandardMaterial>>,
     nodes: Res<NodeDisplay>,
 ) {
-    let material = materials.add(ghost_material(nodes.color()));
+    let material = materials.add(ghost_material(*nodes));
     commands.insert_resource(GhostMaterial(material.clone()));
     commands.spawn((
         NodeGhost,
@@ -506,19 +503,27 @@ fn spawn_ghost(
     ));
 }
 
-/// The material of the ghost: the node colour, translucent.
-fn ghost_material(color: Color32) -> StandardMaterial {
+/// The material of the ghost: the node colour, at the transparency `nodes ghost opacity` sets.
+///
+/// Unlit and blended like the markers it previews, so the ghost is the node as it will look -
+/// only translucent, which is what tells it from a node that exists.
+fn ghost_material(nodes: NodeDisplay) -> StandardMaterial {
     StandardMaterial {
-        base_color: Color::srgba_u8(color.r(), color.g(), color.b(), GHOST_ALPHA),
+        base_color: Color::srgba_u8(
+            nodes.color().r(),
+            nodes.color().g(),
+            nodes.color().b(),
+            nodes.ghost_alpha(),
+        ),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         ..default()
     }
 }
 
-/// Repaints the ghost when the node colour changes, so the preview never promises a
-/// colour the node will not have.
-fn follow_node_color(
+/// Repaints the ghost when the node display changes - its colour or its transparency - so the
+/// preview never promises a node the tool will not create.
+fn follow_node_display(
     nodes: Res<NodeDisplay>,
     ghost: Res<GhostMaterial>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -527,7 +532,7 @@ fn follow_node_color(
     let Some(mut material) = materials.get_mut(&ghost.0) else {
         return;
     };
-    let base_color = ghost_material(nodes.color()).base_color;
+    let base_color = ghost_material(*nodes).base_color;
     if material.base_color != base_color {
         material.base_color = base_color;
         redraw.write(RequestRedraw);

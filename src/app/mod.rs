@@ -91,10 +91,9 @@ impl Plugin for AppShellPlugin {
         let console = store.settings().console();
         // The tool bar's side, tab and width are user settings, like the console's.
         let sidebar = store.settings().sidebar();
-        // ... and so is the node table: whether it is open and how wide it is.
-        let node_table = store.settings().node_table();
-        // The beam table shares that band, so it is a panel layout of the same kind.
-        let beam_table = store.settings().beam_table();
+        // ... and so is the properties panel: whether it is open, which sheet it lists and
+        // how wide it is.
+        let properties = store.settings().properties();
         // How large the node markers are drawn; a display preference, so it is per user
         // like the panel layouts rather than part of the model.
         let nodes = store.settings().nodes();
@@ -133,9 +132,7 @@ impl Plugin for AppShellPlugin {
             .insert_resource(sidebar)
             // Whether the node table is open and how wide it is; view state, so it is
             // restored from the settings file like the two panel layouts above.
-            .insert_resource(node_table)
-            // ... and the beam table, which shares the same left band of the window.
-            .insert_resource(beam_table)
+            .insert_resource(properties)
             // How large the node markers are drawn (a display preference, in
             // centimetres), restored with the panels above.
             .insert_resource(nodes)

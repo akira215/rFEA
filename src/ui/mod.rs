@@ -12,7 +12,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::input::EguiWantsInput;
-use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamTool, NodeTool};
@@ -30,6 +30,7 @@ pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod move_nodes_dialog;
 pub(crate) mod node_table;
+pub(crate) mod properties;
 pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
 pub(crate) mod settings_file_dialog;
@@ -50,6 +51,7 @@ use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
+use properties::{PropertiesPanel, properties_panel};
 use selection_menu::{SelectionMenu, selection_menu};
 use selection_overlay::selection_overlay;
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
@@ -88,6 +90,7 @@ impl Plugin for UiPlugin {
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
             .init_resource::<BeamTablePanel>()
+            .init_resource::<PropertiesPanel>()
             .init_resource::<ViewportGizmo>()
             // The tile tree and the rectangle the 3D view takes. The tree is laid
             // out first in the pass below; the panels are then drawn into the
@@ -125,9 +128,10 @@ impl Plugin for UiPlugin {
                         app_bar,
                         status_bar,
                         sidebar_panel,
+                        // The properties panel comes first of the three: its tab strip
+                        // decides the body rectangle the open sheet draws into.
+                        properties_panel,
                         node_table_panel,
-                        // The beam table shares that band, so it is drawn after the node
-                        // table and lays itself out in the room the bar leaves.
                         beam_table_panel,
                         console_panel,
                         // The rings, the ids and the highlight lines of the selection: an
@@ -157,6 +161,18 @@ impl Plugin for UiPlugin {
                         .chain(),
                 )
                     .chain(),
+            )
+            // The tile layout decides whether the 3D camera is active and which
+            // rectangle it renders, and Bevy derives the directional light's shadow
+            // cascades from exactly that camera state: `build_directional_light_cascades`
+            // skips an inactive camera, while `prepare_lights` unwraps the cascade
+            // entry of every extracted `Camera3d` view. This pass therefore has to run
+            // first - otherwise the frame that activates the camera (the 3D pane gets
+            // its rectangle one frame after the window opens) panics in the renderer.
+            .configure_sets(
+                PostUpdate,
+                EguiPostUpdateSet::EndPass
+                    .before(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades),
             );
     }
 }

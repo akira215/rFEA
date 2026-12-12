@@ -7,9 +7,9 @@ use bevy::prelude::*;
 use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
-    BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
-    GizmoSettings, GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay,
-    NodeTableLayout, NodeTool, SidebarLayout, SnapSettings, UnitSettings,
+    BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
+    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
+    SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::Model;
@@ -97,8 +97,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) console: ConsoleLayout,
     /// Where the tool bar currently sits, which tab it shows and how wide it is.
     pub(crate) sidebar: SidebarLayout,
-    /// Whether the node table is shown and how wide it is.
-    pub(crate) node_table: NodeTableLayout,
+    /// Whether the properties panel is shown, which sheet it lists and how wide it is.
+    pub(crate) properties: PropertiesLayout,
     /// How large the node markers are drawn, in centimetres.
     pub(crate) nodes: NodeDisplay,
     /// Menu and console font sizes currently applied.
@@ -126,8 +126,6 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) cursor: CursorDisplay,
     /// Which key each keyboard shortcut is bound to.
     pub(crate) shortcuts: ShortcutBindings,
-    /// Whether the beam table is shown and how wide it is.
-    pub(crate) beam_table: BeamTableLayout,
     /// Display units of the project (length, angle, force).
     pub(crate) units: UnitSettings,
     /// Projection of the 3D view currently applied.

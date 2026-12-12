@@ -14,7 +14,9 @@
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle, SidebarTab};
+use crate::app::settings::{
+    GizmoCorner, GradientDirection, NavigationStyle, PropertiesTab, SidebarTab,
+};
 use crate::shortcut::ShortcutAction;
 use crate::ui::sidebar::GeometryFrame;
 
@@ -156,6 +158,18 @@ impl Translations {
             GeometryFrame::Beams => self.sidebar_frame_beams,
             GeometryFrame::Helpers => self.sidebar_frame_helpers,
             GeometryFrame::Settings => self.sidebar_frame_settings,
+        }
+    }
+
+    /// Display name of one of the properties panel's tabs, translated.
+    ///
+    /// The strip draws it, and it is the same name the `Nodes`/`Beams` icons of the tool
+    /// sidedock carry; the tab names on the command line (`properties tab beams`) stay
+    /// English.
+    pub(crate) fn properties_tab(&self, tab: PropertiesTab) -> &'static str {
+        match tab {
+            PropertiesTab::Nodes => self.sidebar_frame_nodes,
+            PropertiesTab::Beams => self.sidebar_frame_beams,
         }
     }
 

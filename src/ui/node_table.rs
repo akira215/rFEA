@@ -1,9 +1,9 @@
-//! The node table: the docked spreadsheet of the model's nodes.
+//! The node table: the `Nodes` sheet of the properties panel.
 //!
-//! A left-docked panel, opened from the `Nodes` frame of the tool sidedock (or with
-//! `nodetable show`). It lists one row per node - id and coordinates - and lets the user
-//! create and delete nodes; every control only queues the line the user could have typed,
-//! so the click and the command are the same action.
+//! It lists one row per node - id and coordinates - and lets the user create and delete
+//! nodes; the panel's tab strip (or `properties tab nodes`) opens it, and every control
+//! only queues the line the user could have typed, so the click and the command are the
+//! same action.
 //!
 //! It edits **drafts**, not the model: a coordinate reaches the model when the gesture
 //! ends, so one drag is one `model node move` and one entry on the undo history - never
@@ -20,6 +20,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::properties::PropertiesPanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
 use super::tiles::PaneSlot;
@@ -27,8 +28,8 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    FontSettings, GuiColors, LengthUnit, NODE_TABLE_MAX_FRACTION, NODE_TABLE_WIDTH_MIN,
-    NodeTableLayout, SidebarLayout, UnitSettings, clamp_node_table_width,
+    FontSettings, GuiColors, LengthUnit, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN,
+    PropertiesLayout, PropertiesTab, SidebarLayout, UnitSettings, clamp_properties_width,
 };
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
@@ -53,17 +54,6 @@ const GRAB_WIDTH: f32 = 8.0;
 
 /// Inner margin of the panel, in egui points.
 const MARGIN: i8 = 8;
-
-/// Space above the title, in egui points.
-const TOP_SPACE: f32 = 8.0;
-
-/// Size of the title, as a multiple of the menu font size.
-///
-/// The same scale the tool sidedock's pane title uses: this panel is its sibling.
-const TITLE_SCALE: f32 = 1.15;
-
-/// Space under the title, in egui points.
-const TITLE_GAP: f32 = 6.0;
 
 /// Width of the id column, in egui points.
 const ID_WIDTH: f32 = 34.0;
@@ -145,16 +135,10 @@ struct RowEdits {
     committed: Vec<(usize, f64)>,
 }
 
-/// Transient widget state of the panel: the width a command asked for, the rectangle
-/// the last pass reported, the rows an edit is in flight for, the seed position of the
-/// next node and the cells the user picked.
+/// Transient widget state of the panel: the rectangle the last pass reported, the rows an
+/// edit is in flight for, the seed position of the next node and the cells the user picked.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct NodeTablePanel {
-    /// Width the panel should enforce on the next layout pass.
-    apply_width: Option<f32>,
-    /// Outer rectangle the panel occupied in the last pass, `None` while it is
-    /// hidden. The console and the orientation gizmo stay clear of it.
-    rect: Option<egui::Rect>,
     /// The rows an edit is in flight for, keyed by node.
     drafts: HashMap<NodeId, NodeDraft>,
     /// Where the `Add` button creates the next node, in metres.
@@ -164,24 +148,6 @@ pub(crate) struct NodeTablePanel {
     /// The node whose row the pointer was over in the last pass, so the row can light its
     /// band *before* its cells exist (`egui_extras` dresses the cells added after the flag).
     hovered_row: Option<NodeId>,
-    /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
-    /// keeps the sheet computing its own docked strip.
-    pub(crate) pane: PaneSlot,
-}
-
-impl NodeTablePanel {
-    /// Asks the panel to take exactly `width` points on the next layout pass.
-    pub(crate) fn request_width(&mut self, width: f32) {
-        self.apply_width = Some(width);
-    }
-
-    /// Outer rectangle the panel took in the last pass.
-    ///
-    /// `None` while it is hidden, so an overlay that wants to stay clear of it knows
-    /// the whole view is free.
-    pub(crate) fn rect(&self) -> Option<egui::Rect> {
-        self.rect
-    }
 }
 
 /// What the table draws from: the model, the selection of the 3D view, the display unit, the
@@ -211,19 +177,20 @@ struct TableData<'a> {
     commands: &'a mut Vec<String>,
 }
 
-/// Draws the node table on the left edge of the window.
+/// Draws the node table into the body of the properties panel's `Nodes` tab.
 ///
-/// A docked panel like the console and the tool bar: it takes the strip between the two
-/// shell bars, clear of a left-docked tool bar, publishes its rectangle so the console
-/// and the orientation gizmo stay out of it, and mirrors the width the user drags back
-/// into [`NodeTableLayout`].
+/// A sheet drawn on its own (a headless test) keeps the docked layout: it takes the strip
+/// between the two shell bars, clear of a left-docked tool bar, and mirrors the width the
+/// user drags back into [`PropertiesLayout`]. Inside the tiled workspace the properties
+/// panel hands it the body rectangle instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn node_table_panel(
     mut contexts: EguiContexts,
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
-    mut layout: ResMut<NodeTableLayout>,
+    mut layout: ResMut<PropertiesLayout>,
+    mut properties: ResMut<PropertiesPanel>,
     model: Res<Model>,
     units: Res<UnitSettings>,
     selected: Res<Selection>,
@@ -234,8 +201,13 @@ pub(crate) fn node_table_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    if !layout.visible || panel.pane == PaneSlot::Hidden {
-        panel.rect = None;
+    // The sheet is one tab of the properties panel: it draws while that tab is open, and a
+    // body drawn on its own (no tree) is always open.
+    let tiled = properties.sheet.is_tiled();
+    if !layout.visible
+        || properties.sheet == PaneSlot::Hidden
+        || (tiled && layout.tab != PropertiesTab::Nodes)
+    {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -246,8 +218,8 @@ pub(crate) fn node_table_panel(
 
     // The tile workspace owns the rectangle when it is running; only a sheet drawn
     // on its own (a headless test, the old dock) computes the strip itself.
-    let tiled = panel.pane.is_tiled();
-    let strip = match panel.pane {
+    let apply_width = properties.apply_width.take();
+    let strip = match properties.sheet {
         PaneSlot::At(rect) => rect,
         _ => {
             // The bar owns the top strip and the status bar the bottom one; the table hugs the
@@ -267,12 +239,10 @@ pub(crate) fn node_table_panel(
     };
     // A window too narrow to hold the panel is left to the 3D viewport instead of
     // squeezing a clipped table into it.
-    if strip.width() <= NODE_TABLE_WIDTH_MIN && !tiled {
-        panel.rect = None;
+    if strip.width() <= PROPERTIES_WIDTH_MIN && !tiled {
         return;
     }
     if tiled && (strip.width() <= 1.0 || strip.height() <= 1.0) {
-        panel.rect = None;
         return;
     }
 
@@ -280,7 +250,6 @@ pub(crate) fn node_table_panel(
     let NodeTablePanel {
         drafts,
         add_at,
-        apply_width,
         selection,
         hovered_row,
         ..
@@ -297,15 +266,7 @@ pub(crate) fn node_table_panel(
         colors: *colors,
         commands: &mut commands,
     };
-    let rect = draw_node_table(
-        &ctx,
-        *layout,
-        *fonts,
-        apply_width.take(),
-        strip,
-        tiled,
-        &mut data,
-    );
+    let rect = draw_node_table(&ctx, *layout, apply_width, strip, tiled, &mut data);
 
     // One commit is one command, so the log and the undo history record the edit once -
     // exactly as if the line had been typed.
@@ -313,22 +274,24 @@ pub(crate) fn node_table_panel(
         requests.write(CommandRequest::new(line));
     }
 
-    // Mirror the width the user dragged back into the layout, so a later `nodetable
-    // width` command starts from the real value; a drag that reaches the window edge
-    // puts the panel down instead of leaving a sliver. Only a gesture writes it: the
-    // width is persisted, so mirroring on every pass would store a value no gesture
-    // produced - and the edge the user holds would never be the edge they see.
-    let dragging = ctx.input(|input| input.pointer.any_down());
-    match width_update(rect.width(), dragging, layout.width()) {
-        WidthUpdate::Keep => {}
-        // The gesture is a command like any other: the console records it and the tool
-        // sidedock's icon follows, because both read `NodeTableLayout::visible`.
-        WidthUpdate::Collapse => {
-            requests.write(CommandRequest::new(NODE_TABLE_HIDE));
-        }
-        WidthUpdate::Resize(width) => {
-            layout.width = width;
-            redraw.write(RequestRedraw);
+    // Mirror the width the user dragged back into the layout, so a later `properties
+    // width` command starts from the real value; a drag that reaches the window edge puts
+    // the panel down instead of leaving a sliver. Only a **sheet drawn on its own** owns
+    // that edge: inside the tiled workspace the pane separator (the tree) sizes the panel,
+    // and a pointer down anywhere would otherwise write the pane's width into the layout.
+    if !tiled {
+        let dragging = ctx.input(|input| input.pointer.any_down());
+        match width_update(rect.width(), dragging, layout.width()) {
+            WidthUpdate::Keep => {}
+            // The gesture is a command like any other: the console records it and the View
+            // menu follows, because both read `PropertiesLayout::visible`.
+            WidthUpdate::Collapse => {
+                requests.write(CommandRequest::new(PROPERTIES_HIDE));
+            }
+            WidthUpdate::Resize(width) => {
+                layout.width = width;
+                redraw.write(RequestRedraw);
+            }
         }
     }
 
@@ -338,8 +301,6 @@ pub(crate) fn node_table_panel(
         .input(|input| input.pointer.hover_pos())
         .is_some_and(|pos| rect.contains(pos));
     capture.capture(hovered);
-
-    panel.rect = Some(rect);
 }
 
 /// Width at which the panel is put down, in egui points.
@@ -347,11 +308,11 @@ pub(crate) fn node_table_panel(
 /// The edge may be dragged this far - by then the panel is a strip against the window
 /// edge - and dragging it there **hides** the panel instead of leaving a sliver, so the
 /// tool sidedock's icon and the command line stay in step with what the user sees.
-const NODE_TABLE_COLLAPSE_WIDTH: f32 = 80.0;
+const PROPERTIES_COLLAPSE_WIDTH: f32 = 80.0;
 
 /// The command the collapse gesture queues: the panel is put down like any other
 /// change, through the command bus.
-const NODE_TABLE_HIDE: &str = "nodetable hide";
+const PROPERTIES_HIDE: &str = "properties hide";
 
 /// What the width the panel reported means for the layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -374,25 +335,24 @@ fn width_update(measured: f32, dragging: bool, stored: f32) -> WidthUpdate {
     if !dragging {
         return WidthUpdate::Keep;
     }
-    if measured <= NODE_TABLE_COLLAPSE_WIDTH + 0.5 {
+    if measured <= PROPERTIES_COLLAPSE_WIDTH + 0.5 {
         return WidthUpdate::Collapse;
     }
     if (stored - measured).abs() <= 0.5 {
         return WidthUpdate::Keep;
     }
-    WidthUpdate::Resize(clamp_node_table_width(measured))
+    WidthUpdate::Resize(clamp_properties_width(measured))
 }
 
 /// Draws the panel into `ctx` and returns the rectangle it took.
 ///
 /// Split from the system so a headless test can draw it: the panel is the raised
-/// surface - the same one the tool bar's pane uses - with its title and, inside a
-/// recessed well, the spreadsheet itself.
-#[allow(clippy::too_many_arguments)]
+/// surface - the same one the tool bar's pane uses - with the spreadsheet inside a
+/// recessed well. The pane's **tab** names the sheet (`Nodes`), so the body carries no
+/// title of its own.
 fn draw_node_table(
     ctx: &egui::Context,
-    layout: NodeTableLayout,
-    fonts: FontSettings,
+    layout: PropertiesLayout,
     apply_width: Option<f32>,
     strip: egui::Rect,
     tiled: bool,
@@ -414,7 +374,7 @@ fn draw_node_table(
     style.visuals.widgets.hovered.fg_stroke = edge;
     style.visuals.widgets.active.fg_stroke = edge;
 
-    let max_width = (strip.width() * NODE_TABLE_MAX_FRACTION).max(NODE_TABLE_WIDTH_MIN);
+    let max_width = (strip.width() * PROPERTIES_MAX_FRACTION).max(PROPERTIES_WIDTH_MIN);
     let mut builder = if tiled {
         // The pane rectangle is the whole sheet: a left panel sized to the whole
         // width fills it, and the tile separators own resizing.
@@ -427,7 +387,7 @@ fn draw_node_table(
             .default_size(layout.width())
             // The edge travels almost to the window edge; the panel is put down when it
             // gets there instead of being pinned to a usable width.
-            .size_range(NODE_TABLE_COLLAPSE_WIDTH..=max_width)
+            .size_range(PROPERTIES_COLLAPSE_WIDTH..=max_width)
     }
     .show_separator_line(false)
     // No inner margin on the *panel* frame: the rect `show` reports is then the
@@ -438,7 +398,7 @@ fn draw_node_table(
     if let Some(width) = apply_width {
         // A tiled pane takes its size from the tree, not from the sheet request.
         if !tiled {
-            builder = builder.exact_size(width.clamp(NODE_TABLE_COLLAPSE_WIDTH, max_width));
+            builder = builder.exact_size(width.clamp(PROPERTIES_COLLAPSE_WIDTH, max_width));
         }
     }
 
@@ -451,12 +411,6 @@ fn draw_node_table(
             .show(ui, |ui| {
                 ui.visuals_mut().override_text_color =
                     Some(chrome::foregrounds(colors.background_dialog).strong);
-                ui.add_space(TOP_SPACE);
-                ui.add(egui::Label::new(
-                    egui::RichText::new(data.t.sidebar_frame_nodes)
-                        .font(egui::FontId::proportional(fonts.menu() * TITLE_SCALE)),
-                ));
-                ui.add_space(TITLE_GAP);
                 // The sheet is an `egui_extras` table: a header row that stays put while
                 // the rows scroll, and one row per node with the row that adds the next
                 // one as its last row. The sheet sits on the recessed well and pans
@@ -1017,7 +971,7 @@ fn set_axis(position: &mut DVec3, index: usize, value: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::settings::NODE_TABLE_WIDTH_DEFAULT;
+    use crate::app::settings::PROPERTIES_WIDTH_DEFAULT;
     use crate::model::ModelEdit;
     use crate::model::units::from_metres;
 
@@ -1065,8 +1019,7 @@ mod tests {
             };
             let _ = draw_node_table(
                 ui.ctx(),
-                NodeTableLayout::default(),
-                FontSettings::default(),
+                PropertiesLayout::default(),
                 None,
                 screen,
                 false,
@@ -1089,14 +1042,10 @@ mod tests {
     #[test]
     fn the_table_lists_every_node_under_a_header_row() {
         let model = model_with(&[(1, 1.0), (2, 2.5)]);
-        let t = Language::default().translations();
         let (captions, commands) = pass(&model, UnitSettings::default());
 
-        // The title, then the columns of the spreadsheet.
-        assert!(
-            captions.iter().any(|text| text == t.sidebar_frame_nodes),
-            "the panel has no title: {captions:?}"
-        );
+        // The panel's tab names the sheet, so the body starts with the columns of the
+        // spreadsheet - no title of its own.
         for header in ["#", "x", "y", "z"] {
             assert!(
                 captions.iter().any(|text| text == header),
@@ -1220,8 +1169,7 @@ mod tests {
             };
             let _ = draw_node_table(
                 ui.ctx(),
-                NodeTableLayout::default(),
-                FontSettings::default(),
+                PropertiesLayout::default(),
                 None,
                 screen,
                 false,
@@ -1363,8 +1311,7 @@ mod tests {
                 };
                 let _ = draw_node_table(
                     ui.ctx(),
-                    NodeTableLayout::default(),
-                    FontSettings::default(),
+                    PropertiesLayout::default(),
                     None,
                     viewport,
                     false,
@@ -2061,7 +2008,7 @@ mod tests {
         viewport: egui::Rect,
         /// The layout the app would hold; the edge drag mirrors into it exactly the way
         /// `node_table_panel` does.
-        layout: NodeTableLayout,
+        layout: PropertiesLayout,
         /// Width the panel really took in the last pass.
         measured: f32,
         /// Width of the recessed well the grid is painted in, from the paint pass.
@@ -2077,9 +2024,10 @@ mod tests {
             Self {
                 ctx: egui::Context::default(),
                 viewport: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 600.0)),
-                layout: NodeTableLayout {
+                layout: PropertiesLayout {
                     visible: true,
                     width,
+                    ..PropertiesLayout::default()
                 },
                 measured: width,
                 well: width,
@@ -2119,15 +2067,7 @@ mod tests {
                     colors: GuiColors::default(),
                     commands: &mut commands,
                 };
-                let rect = draw_node_table(
-                    ui.ctx(),
-                    layout,
-                    FontSettings::default(),
-                    None,
-                    viewport,
-                    false,
-                    &mut data,
-                );
+                let rect = draw_node_table(ui.ctx(), layout, None, viewport, false, &mut data);
                 measured = rect.width();
             });
             output.textures_delta.clear();
@@ -2167,7 +2107,7 @@ mod tests {
             self.measured = measured;
             match width_update(measured, pointer_down, layout.width()) {
                 WidthUpdate::Keep => {}
-                WidthUpdate::Collapse => commands.push(NODE_TABLE_HIDE.to_owned()),
+                WidthUpdate::Collapse => commands.push(PROPERTIES_HIDE.to_owned()),
                 WidthUpdate::Resize(width) => self.layout.width = width,
             }
             self.commands = commands;
@@ -2184,9 +2124,9 @@ mod tests {
 
     #[test]
     fn the_edge_follows_the_pointer_and_keeps_the_released_width() {
-        let mut harness = Harness::new(NODE_TABLE_WIDTH_DEFAULT);
+        let mut harness = Harness::new(PROPERTIES_WIDTH_DEFAULT);
         harness.grab_edge();
-        let mut harness = Harness::new(NODE_TABLE_WIDTH_DEFAULT);
+        let mut harness = Harness::new(PROPERTIES_WIDTH_DEFAULT);
         harness.grab_edge();
 
         // Drag 80 points left: the edge follows the pointer instead of staying put.
@@ -2215,7 +2155,7 @@ mod tests {
 
     #[test]
     fn dragging_the_edge_onto_the_window_edge_puts_the_panel_down() {
-        let mut harness = Harness::new(NODE_TABLE_WIDTH_DEFAULT);
+        let mut harness = Harness::new(PROPERTIES_WIDTH_DEFAULT);
         harness.grab_edge();
 
         // Drag it all the way onto the window edge.
@@ -2223,7 +2163,7 @@ mod tests {
             harness.frame(vec![moved(egui::pos2(x, 300.0))], true);
         }
         assert!(
-            harness.measured <= NODE_TABLE_COLLAPSE_WIDTH,
+            harness.measured <= PROPERTIES_COLLAPSE_WIDTH,
             "the panel did not reach the window edge: {}",
             harness.measured
         );
@@ -2231,7 +2171,7 @@ mod tests {
         // tool sidedock's icon go dark.
         assert_eq!(
             harness.commands,
-            [NODE_TABLE_HIDE],
+            [PROPERTIES_HIDE],
             "the drag onto the window edge did not put the panel down"
         );
     }
@@ -2244,7 +2184,7 @@ mod tests {
         // of the panel therefore has to be a panel foreground, the header included, with
         // one deliberate exception: the value of a **picked** cell is highlighted the way
         // a hovered field of this panel is (`a_picked_cell_lights_up_its_field_and_keeps_its_value`).
-        let mut harness = Harness::new(NODE_TABLE_WIDTH_DEFAULT);
+        let mut harness = Harness::new(PROPERTIES_WIDTH_DEFAULT);
         harness.frame(Vec::new(), false);
         assert!(!harness.text.is_empty(), "the panel painted no text at all");
 
@@ -2267,13 +2207,13 @@ mod tests {
 
     #[test]
     fn the_body_is_drawn_inside_the_panel_it_belongs_to() {
-        let mut harness = Harness::new(NODE_TABLE_WIDTH_DEFAULT);
+        let mut harness = Harness::new(PROPERTIES_WIDTH_DEFAULT);
         harness.frame(Vec::new(), false);
         assert!(
-            harness.well > 0.0 && harness.well <= NODE_TABLE_WIDTH_DEFAULT,
+            harness.well > 0.0 && harness.well <= PROPERTIES_WIDTH_DEFAULT,
             "the body is {} points wide in a {} point panel",
             harness.well,
-            NODE_TABLE_WIDTH_DEFAULT
+            PROPERTIES_WIDTH_DEFAULT
         );
 
         // Narrowing the panel narrows the body with it - the table pans, it does not
@@ -2300,14 +2240,14 @@ mod tests {
         assert_eq!(width_update(320.0, true, 320.0), WidthUpdate::Keep);
         // The window edge puts the panel down instead of storing a sliver.
         assert_eq!(
-            width_update(NODE_TABLE_COLLAPSE_WIDTH, true, 320.0),
+            width_update(PROPERTIES_COLLAPSE_WIDTH, true, 320.0),
             WidthUpdate::Collapse
         );
         assert_eq!(width_update(20.0, true, 320.0), WidthUpdate::Collapse);
         // A narrow panel that is not collapsed reopens at a usable width.
         assert_eq!(
             width_update(120.0, true, 320.0),
-            WidthUpdate::Resize(NODE_TABLE_WIDTH_MIN)
+            WidthUpdate::Resize(PROPERTIES_WIDTH_MIN)
         );
     }
 

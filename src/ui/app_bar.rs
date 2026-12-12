@@ -17,7 +17,9 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::input::UiPointerCapture;
 use crate::app::persist::ConfigStore;
-use crate::app::settings::{ConsoleLayout, FontSettings, GuiColors, SidebarLayout};
+use crate::app::settings::{
+    ConsoleLayout, FontSettings, GuiColors, PropertiesLayout, SidebarLayout,
+};
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::{Language, Translations};
 use crate::viewport::ViewProjection;
@@ -83,6 +85,12 @@ const SHORTCUTS_COMMAND: &str = "shortcut dialog";
 /// flips it, so the menu item and the console prompt are the same action.
 const SIDEBAR_TOGGLE_COMMAND: &str = "sidebar toggle";
 
+/// The command `View ▸ Properties` queues.
+///
+/// The panel holds both model sheets as its tabs, so this is the only switch that shows or
+/// hides them: the console prompt runs the same verb.
+const PROPERTIES_TOGGLE_COMMAND: &str = "properties toggle";
+
 /// Draws the application bar with its `File`, `Edit`, `View`, `Settings` and `Help`
 /// menus.
 ///
@@ -93,6 +101,7 @@ pub(crate) fn app_bar(
     mut contexts: EguiContexts,
     console: Res<ConsoleLayout>,
     sidebar_layout: Res<SidebarLayout>,
+    properties_layout: Res<PropertiesLayout>,
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
@@ -196,6 +205,10 @@ pub(crate) fn app_bar(
                     let mut tool_sidedock = sidebar_layout.visible;
                     if ui.checkbox(&mut tool_sidedock, t.tool_sidedock).changed() {
                         requests.write(CommandRequest::new(SIDEBAR_TOGGLE_COMMAND));
+                    }
+                    let mut properties = properties_layout.visible;
+                    if ui.checkbox(&mut properties, t.pane_properties).changed() {
+                        requests.write(CommandRequest::new(PROPERTIES_TOGGLE_COMMAND));
                     }
                     ui.separator();
                     // A submenu of radio items, one per projection mode: the filled

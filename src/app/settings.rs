@@ -49,8 +49,9 @@
 //! it - toggles snapping, `snap ortho` locks the member being drawn on an axis,
 //! `model node tool` and the same frame's other icon arm the node tool, the node tool is
 //! what reads the snapping mode, and `io/` will save both with
-//! the project file rather than per user. [`NodeTableLayout`] is the opposite: where
-//! the node table sits is **view** state, persisted with the other panel layouts.
+//! the project file rather than per user. [`PropertiesLayout`] is the opposite: where
+//! the properties panel sits - and which of its two sheets (nodes, beams) is open - is
+//! **view** state, persisted with the other panel layouts.
 //!
 //! [`TilesFile`] is the arrangement of the tiled workspace: the `egui_tiles` tree
 //! the panes live in, flattened into a list of nodes with their shares. It is
@@ -609,43 +610,80 @@ pub(crate) fn clamp_sidebar_width(width: f32) -> f32 {
     }
 }
 
-/// Smallest width the node table can be dragged to, in egui points.
+/// Smallest width the properties panel can be dragged to, in egui points.
 ///
-/// Wide enough for the id, the three coordinates, a colour and the delete button of
-/// one row.
-pub(crate) const NODE_TABLE_WIDTH_MIN: f32 = 200.0;
+/// Wide enough for the id, the coordinates (or the two ends and the angle), and the
+/// delete button of one row.
+pub(crate) const PROPERTIES_WIDTH_MIN: f32 = 200.0;
 
-/// Largest width the node table can be dragged to, in egui points.
-pub(crate) const NODE_TABLE_WIDTH_MAX: f32 = 720.0;
+/// Largest width the properties panel can be dragged to, in egui points.
+pub(crate) const PROPERTIES_WIDTH_MAX: f32 = 720.0;
 
-/// Width a freshly shown node table starts with, in egui points.
-pub(crate) const NODE_TABLE_WIDTH_DEFAULT: f32 = 320.0;
+/// Width a freshly shown properties panel starts with, in egui points.
+pub(crate) const PROPERTIES_WIDTH_DEFAULT: f32 = 320.0;
 
-/// Largest fraction of the free view the node table may take along its axis.
-pub(crate) const NODE_TABLE_MAX_FRACTION: f32 = 0.7;
+/// Largest fraction of the free view the properties panel may take along its axis.
+pub(crate) const PROPERTIES_MAX_FRACTION: f32 = 0.7;
 
-/// Whether the node table is shown and how wide it is.
+/// Which sheet the properties panel shows.
 ///
-/// **View state**, like [`ConsoleLayout`] and [`SidebarLayout`], so it *is* a user
-/// setting (persisted as the `[node-table]` table): where a panel sits is how the
-/// user works, not part of the model. The table is docked to the left edge and its
-/// `width` covers the whole panel - it is written back while the user drags the edge,
-/// so a `nodetable width` command and a drag never disagree.
+/// The node table and the beam table are the two tabs of one pane, so *which* list is
+/// open is one piece of view state - the twin of the tool sidedock's tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PropertiesTab {
+    /// The node table.
+    #[default]
+    Nodes,
+    /// The beam table.
+    Beams,
+}
+
+impl PropertiesTab {
+    /// Every tab, in the order the panel's tab strip shows them.
+    pub(crate) const ALL: [Self; 2] = [Self::Nodes, Self::Beams];
+
+    /// The name this tab has on the command line, e.g. `nodes`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Nodes => "nodes",
+            Self::Beams => "beams",
+        }
+    }
+
+    /// The tab a command-line name stands for.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.name() == text)
+    }
+
+    /// The names the `tab` sub-command accepts, for the `invalid value` error.
+    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes` or `beams`";
+}
+
+/// Whether the properties panel is shown, which sheet it lists and how wide it is.
+///
+/// **View state**, like [`ConsoleLayout`], [`SidebarLayout`] and the tool sidedock's tab,
+/// so it *is* a user setting (persisted as the `[properties]` table): where a panel sits
+/// is how the user works, not part of the model. The two sheets have **no switch of
+/// their own** - the panel is the only thing that is shown or hidden, and the tab strip
+/// picks which list it holds.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
-pub(crate) struct NodeTableLayout {
-    /// Whether the table is shown.
+pub(crate) struct PropertiesLayout {
+    /// Whether the panel is shown.
     pub(crate) visible: bool,
+    /// The sheet its tab strip shows.
+    pub(crate) tab: PropertiesTab,
     /// Width of the panel, in egui points, kept inside
-    /// [`NODE_TABLE_WIDTH_MIN`]..=[`NODE_TABLE_WIDTH_MAX`].
+    /// [`PROPERTIES_WIDTH_MIN`]..=[`PROPERTIES_WIDTH_MAX`].
     pub(crate) width: f32,
 }
 
-impl NodeTableLayout {
+impl PropertiesLayout {
     /// The layout with its width floored and capped into the allowed range.
     pub(crate) fn clamped(self) -> Self {
         Self {
-            width: clamp_node_table_width(self.width),
+            width: clamp_properties_width(self.width),
             ..self
         }
     }
@@ -656,92 +694,28 @@ impl NodeTableLayout {
     }
 }
 
-impl Default for NodeTableLayout {
-    /// Hidden: a model may hold no node at all, and the table is opened from the
-    /// `Nodes` frame of the tool sidedock.
+impl Default for PropertiesLayout {
+    /// Shown, on the `Nodes` tab: the panel lists the model the user is building, in the
+    /// room the tool sidedock takes (stacked under it).
     fn default() -> Self {
         Self {
-            visible: false,
-            width: NODE_TABLE_WIDTH_DEFAULT,
+            visible: true,
+            tab: PropertiesTab::default(),
+            width: PROPERTIES_WIDTH_DEFAULT,
         }
     }
 }
 
 /// `width` floored and capped into
-/// [`NODE_TABLE_WIDTH_MIN`]..=[`NODE_TABLE_WIDTH_MAX`].
+/// [`PROPERTIES_WIDTH_MIN`]..=[`PROPERTIES_WIDTH_MAX`].
 ///
-/// Like [`clamp_sidebar_width`], a non-finite value falls back to the default instead
-/// of poisoning the setting.
-pub(crate) fn clamp_node_table_width(width: f32) -> f32 {
+/// Like [`clamp_sidebar_width`], a non-finite value falls back to the default instead of
+/// poisoning the setting.
+pub(crate) fn clamp_properties_width(width: f32) -> f32 {
     if width.is_finite() {
-        width.clamp(NODE_TABLE_WIDTH_MIN, NODE_TABLE_WIDTH_MAX)
+        width.clamp(PROPERTIES_WIDTH_MIN, PROPERTIES_WIDTH_MAX)
     } else {
-        NODE_TABLE_WIDTH_DEFAULT
-    }
-}
-
-/// Smallest width the beam table can be dragged to, in egui points.
-///
-/// Wide enough for the id, the two ends, the orientation and the delete button of one
-/// row.
-pub(crate) const BEAM_TABLE_WIDTH_MIN: f32 = 200.0;
-
-/// Largest width the beam table can be dragged to, in egui points.
-pub(crate) const BEAM_TABLE_WIDTH_MAX: f32 = 720.0;
-
-/// Width a freshly shown beam table starts with, in egui points.
-pub(crate) const BEAM_TABLE_WIDTH_DEFAULT: f32 = 360.0;
-
-/// Largest fraction of the free view the beam table may take along its axis.
-pub(crate) const BEAM_TABLE_MAX_FRACTION: f32 = 0.7;
-
-/// Whether the beam table is shown and how wide it is.
-///
-/// **View state** like [`NodeTableLayout`], and its twin: the two sheets share the left
-/// band of the window, so showing one puts the other down. Persisted as `[beam-table]`.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub(crate) struct BeamTableLayout {
-    /// Whether the table is shown.
-    pub(crate) visible: bool,
-    /// Width of the panel, in egui points, kept inside
-    /// [`BEAM_TABLE_WIDTH_MIN`]..=[`BEAM_TABLE_WIDTH_MAX`].
-    pub(crate) width: f32,
-}
-
-impl BeamTableLayout {
-    /// The layout with its width floored and capped into the allowed range.
-    pub(crate) fn clamped(self) -> Self {
-        Self {
-            width: clamp_beam_table_width(self.width),
-            ..self
-        }
-    }
-
-    /// Width of the panel, in egui points, inside the allowed range.
-    pub(crate) fn width(self) -> f32 {
-        self.clamped().width
-    }
-}
-
-impl Default for BeamTableLayout {
-    /// Hidden: the table is opened from the `Beams` frame of the tool sidedock - or by
-    /// arming the beam tool, which is exactly when the user starts creating beams.
-    fn default() -> Self {
-        Self {
-            visible: false,
-            width: BEAM_TABLE_WIDTH_DEFAULT,
-        }
-    }
-}
-
-/// `width` floored and capped into
-/// [`BEAM_TABLE_WIDTH_MIN`]..=[`BEAM_TABLE_WIDTH_MAX`].
-pub(crate) fn clamp_beam_table_width(width: f32) -> f32 {
-    if width.is_finite() {
-        width.clamp(BEAM_TABLE_WIDTH_MIN, BEAM_TABLE_WIDTH_MAX)
-    } else {
-        BEAM_TABLE_WIDTH_DEFAULT
+        PROPERTIES_WIDTH_DEFAULT
     }
 }
 
@@ -760,10 +734,8 @@ pub(crate) enum PaneKind {
     Console,
     /// The docked tool sidedock (icon strip and content pane).
     ToolSidedock,
-    /// The node table.
-    NodeTable,
-    /// The beam table.
-    BeamTable,
+    /// The properties panel: the node table and the beam table, as two tabs.
+    Properties,
 }
 
 /// One node of the saved tile tree.
@@ -1045,6 +1017,8 @@ pub(crate) fn clamp_menu_opacity(opacity: f32) -> f32 {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum NavigationStyle {
     /// Blender: middle drag orbits, `Shift` + middle drag pans, wheel zooms.
+    /// This is the default.
+    #[default]
     Blender,
     /// AutoCAD: middle drag pans, `Shift` + middle drag orbits, wheel zooms.
     ///
@@ -1054,9 +1028,8 @@ pub(crate) enum NavigationStyle {
     AutoCad,
     /// Maya: `Alt` + left drag orbits, `Alt` + middle drag pans, wheel zooms.
     Maya,
-    /// rFEA's own bindings and the default: `Ctrl` + middle drag orbits, middle
+    /// rFEA's own bindings: `Ctrl` + middle drag orbits, middle
     /// drag pans, wheel zooms.
-    #[default]
     Viewer,
 }
 
@@ -1223,38 +1196,64 @@ pub(crate) const NODE_SIZE_MAX: f32 = 10.0;
 
 /// Diameter a node marker starts with, in centimetres.
 ///
-/// The viewport has always drawn a 5 cm-radius sphere, so `10` keeps that look; `0`
-/// collapses the markers to nothing, which is how the user hides them.
-pub(crate) const NODE_SIZE_DEFAULT: f32 = 10.0;
+/// A small brand: `2.5` cm reads as a point on the model at the default camera
+/// distance; `0` collapses the markers to nothing, which is how the user hides them.
+pub(crate) const NODE_SIZE_DEFAULT: f32 = 2.5;
 
 /// Colour every node marker is drawn with.
 ///
-/// Amber: it reads against the grey ground grid and the default background gradient
+/// A soft red: it reads against the grey ground grid and the default background gradient
 /// without competing with the red `X` / green `Y` axis lines.
-pub(crate) const NODE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF2, 0xA0, 0x1E);
+pub(crate) const NODE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0x55, 0x55);
 
-/// Smallest extra diameter a highlight circle may be drawn with, in points.
+/// Smallest extra diameter a highlight ring may be drawn with, in points.
 pub(crate) const HIGHLIGHT_DIAMETER_MIN: f32 = 0.0;
 
-/// Largest extra diameter a highlight circle may be drawn with, in points.
+/// Largest extra diameter a highlight ring may be drawn with, in points.
 pub(crate) const HIGHLIGHT_DIAMETER_MAX: f32 = 40.0;
 
-/// Extra diameter the circle around a hovered node starts with, in points.
-pub(crate) const HOVER_DIAMETER_DEFAULT: f32 = 6.0;
-
-/// Colour the circle around a hovered node starts with.
+/// Extra diameter the ring around a hovered node starts with, in points.
 ///
-/// The default node colour mixed 35 % towards white (the gizmo's `brighten`), so the
-/// circle reads as the same node, lit up - what a hover means.
-pub(crate) const HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF6, 0xC1, 0x6C);
+/// The band drawn is half of it (`2` points), so the ring reads as an outline of the
+/// marker instead of a second disc around it.
+pub(crate) const HOVER_DIAMETER_DEFAULT: f32 = 4.0;
 
-/// Extra diameter the circle around a selected node starts with, in points.
-pub(crate) const SELECTION_DIAMETER_DEFAULT: f32 = 10.0;
+/// Colour the ring around a hovered node starts with.
+///
+/// A warm sand gold (RGB 250/200/130): it stands out against the red marker and still
+/// reads as a highlight of it, not as another node.
+pub(crate) const HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFA, 0xC8, 0x82);
 
-/// Colour the circle around a selected node - and the id beside it - starts with.
-pub(crate) const SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
+/// Extra diameter the ring around a selected node starts with, in points.
+///
+/// Two points more than the hover ring: the selection band is a `3` point outline.
+pub(crate) const SELECTION_DIAMETER_DEFAULT: f32 = 6.0;
 
-/// How the node markers and their highlight circles are drawn.
+/// Colour the ring around a selected node - and the id beside it - starts with.
+///
+/// A near-white: the selection ring is told apart from the sand-gold hover ring by its
+/// colour as well as by its wider band and its id.
+pub(crate) const SELECTION_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
+
+/// Smallest opacity a ghost marker or ghost member may be drawn with.
+pub(crate) const GHOST_OPACITY_MIN: f32 = 0.1;
+
+/// Largest opacity a ghost marker or ghost member may be drawn with.
+pub(crate) const GHOST_OPACITY_MAX: f32 = 1.0;
+
+/// Opacity the ghost marker the node tool previews starts with.
+///
+/// A quarter, like the ghost member: the ghost is the node about to be created, so it is told
+/// apart from the real markers by its transparency while still showing the colour it will have.
+pub(crate) const NODE_GHOST_OPACITY_DEFAULT: f32 = 0.25;
+
+/// Opacity the ghost of a member being drawn starts with.
+///
+/// A quarter: a member is a long glyph, so it reads as a hint of the member to come at the same
+/// transparency as the node ghost.
+pub(crate) const BEAM_GHOST_OPACITY_DEFAULT: f32 = 0.25;
+
+/// How the node markers and their highlight rings are drawn.
 ///
 /// `size` is the **diameter** of the sphere a node is drawn as, in centimetres - the
 /// unit the node table shows its coordinates in, so the two read together - and `color`
@@ -1263,12 +1262,16 @@ pub(crate) const SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
 /// #00FF00` and the fields of the `Nodes` frame mean the same thing, and they are
 /// stored per user in the `[nodes]` table of the settings file.
 ///
-/// The two highlight circles are preferences for the same reason: `hover_diameter` and
-/// `selection_diameter` are how much **larger than the marker** the circle is drawn, in
-/// points of screen, and their colours are the circle - and, for the selection, the id
-/// beside it. The extra diameter is added to the marker's own size on screen, so a circle
-/// follows the marker through a zoom instead of drifting off it; `0` puts it on the
-/// marker itself.
+/// The two highlight rings are preferences for the same reason: `hover_diameter` and
+/// `selection_diameter` are how much **larger than the marker** the ring is drawn, in
+/// points of screen, and their colours are the band - and, for the selection, the id
+/// beside it. The ring is a filled band **around** the marker, so the node stays visible:
+/// its inner edge is the marker's own on-screen edge, its outer edge half the extra
+/// diameter beyond it; `0` leaves no band at all.
+///
+/// `ghost_opacity` is the transparency of the **ghost marker** the node tool previews on the
+/// point the next click would use: the ghost takes the marker's size and colour, and only its
+/// opacity tells it apart from a node that exists.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct NodeDisplay {
@@ -1279,21 +1282,24 @@ pub(crate) struct NodeDisplay {
     ///
     /// The default is spelled out per field on purpose: `#[serde(default)]` on the
     /// struct seeds a missing key with `Color32::default()` - transparent - which would
-    /// draw every marker of an older settings file invisibly instead of amber.
+    /// draw every marker of an older settings file invisibly instead of red.
     #[serde(with = "hex_color", default = "node_color_default")]
     pub(crate) color: Color32,
-    /// Extra diameter of the hover circle, in points, kept inside
+    /// Extra diameter of the hover ring, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) hover_diameter: f32,
-    /// Colour of the hover circle.
+    /// Colour of the hover ring.
     #[serde(with = "hex_color", default = "hover_color_default")]
     pub(crate) hover_color: Color32,
-    /// Extra diameter of the selection circle, in points, kept inside
+    /// Extra diameter of the selection ring, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) selection_diameter: f32,
-    /// Colour of the selection circle and of the id beside a selected node.
+    /// Colour of the selection ring and of the id beside a selected node.
     #[serde(with = "hex_color", default = "selection_color_default")]
     pub(crate) selection_color: Color32,
+    /// Opacity of the ghost marker the node tool previews, kept inside
+    /// [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
+    pub(crate) ghost_opacity: f32,
 }
 
 /// The marker colour a settings file without a `color` key is drawn with.
@@ -1324,6 +1330,7 @@ impl NodeDisplay {
             hover_color: self.hover_color,
             selection_diameter: clamp_highlight_diameter(self.selection_diameter),
             selection_color: self.selection_color,
+            ghost_opacity: clamp_ghost_opacity(self.ghost_opacity, NODE_GHOST_OPACITY_DEFAULT),
         }
     }
 
@@ -1337,24 +1344,38 @@ impl NodeDisplay {
         self.color
     }
 
-    /// Extra diameter of the hover circle, in points, inside the allowed range.
+    /// Extra diameter of the hover ring, in points, inside the allowed range.
     pub(crate) fn hover_diameter(self) -> f32 {
         self.clamped().hover_diameter
     }
 
-    /// Colour of the circle around a hovered node.
+    /// Colour of the ring around a hovered node.
     pub(crate) fn hover_color(self) -> Color32 {
         self.hover_color
     }
 
-    /// Extra diameter of the selection circle, in points, inside the allowed range.
+    /// Extra diameter of the selection ring, in points, inside the allowed range.
     pub(crate) fn selection_diameter(self) -> f32 {
         self.clamped().selection_diameter
     }
 
-    /// Colour of the circle around a selected node, and of the id beside it.
+    /// Colour of the ring around a selected node, and of the id beside it.
     pub(crate) fn selection_color(self) -> Color32 {
         self.selection_color
+    }
+
+    /// Opacity of the ghost marker the node tool previews, inside the allowed range.
+    pub(crate) fn ghost_opacity(self) -> f32 {
+        self.clamped().ghost_opacity
+    }
+
+    /// Alpha (`0 … 255`) the ghost marker is painted with.
+    ///
+    /// The ghost is the node about to be created, so it takes the marker's colour - at the
+    /// transparency `nodes ghost opacity` sets, which is what tells it apart from a node that
+    /// exists.
+    pub(crate) fn ghost_alpha(self) -> u8 {
+        alpha_of(self.ghost_opacity())
     }
 
     /// Radius of the sphere a node is drawn as, in world units (metres).
@@ -1367,10 +1388,10 @@ impl NodeDisplay {
 }
 
 impl Default for NodeDisplay {
-    /// The design default: a marker the user can see at the default camera distance, in
-    /// the colour nodes have always been drawn with, and two circles that read at a
-    /// glance - the hover one close to the marker in its lit-up colour, the selection one
-    /// a step further out in white.
+    /// The design default: a small marker the user can see at the default camera distance,
+    /// in a soft red, and two rings that read at a glance - a sand-gold hover band a little
+    /// wider than the marker, and a wider near-white selection band a step further out. The
+    /// ghost marker of the node tool is the same marker at a little under half opacity.
     fn default() -> Self {
         Self {
             size: NODE_SIZE_DEFAULT,
@@ -1379,7 +1400,25 @@ impl Default for NodeDisplay {
             hover_color: HOVER_COLOR_DEFAULT,
             selection_diameter: SELECTION_DIAMETER_DEFAULT,
             selection_color: SELECTION_COLOR_DEFAULT,
+            ghost_opacity: NODE_GHOST_OPACITY_DEFAULT,
         }
+    }
+}
+
+/// `opacity` (`0 … 1`) as the alpha (`0 … 255`) a translucent ghost material is painted with.
+pub(crate) fn alpha_of(opacity: f32) -> u8 {
+    (opacity * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// `opacity` floored and capped into [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to `fallback` -
+/// the display's own default - instead of poisoning the whole setting.
+pub(crate) fn clamp_ghost_opacity(opacity: f32, fallback: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(GHOST_OPACITY_MIN, GHOST_OPACITY_MAX)
+    } else {
+        fallback
     }
 }
 
@@ -1387,9 +1426,9 @@ impl Default for NodeDisplay {
 /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
 ///
 /// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
-/// [`HIGHLIGHT_DIAMETER_MIN`] - the circle sits on the marker - instead of poisoning the
-/// whole setting. Unlike a size, no circle has a "more sensible" value than another, so the
-/// fallback is the same for both of them.
+/// [`HIGHLIGHT_DIAMETER_MIN`] - no ring band - instead of poisoning the whole setting.
+/// Unlike a size, no ring has a "more sensible" width than another, so the fallback is the
+/// same for both of them.
 pub(crate) fn clamp_highlight_diameter(diameter: f32) -> f32 {
     if diameter.is_finite() {
         diameter.clamp(HIGHLIGHT_DIAMETER_MIN, HIGHLIGHT_DIAMETER_MAX)
@@ -1418,16 +1457,16 @@ pub(crate) const BEAM_SIZE_MAX: f32 = 50.0;
 
 /// Diameter a beam starts with, in centimetres.
 ///
-/// A thin member: a fifth of the node marker, which keeps the nodes the handles the eye
+/// A thin member - about a third of the node marker - which keeps the nodes the handles the eye
 /// finds first; `0` collapses the beams to nothing, which is how the user hides them.
-pub(crate) const BEAM_SIZE_DEFAULT: f32 = 2.0;
+pub(crate) const BEAM_SIZE_DEFAULT: f32 = 0.8;
 
 /// Colour every beam is drawn with.
 ///
-/// A muted blue-violet: it reads against the grey ground grid and the default background
-/// gradient, and it stands apart from the amber nodes and the red and green axes without
-/// competing with them.
-pub(crate) const BEAM_COLOR_DEFAULT: Color32 = Color32::from_rgb(84, 84, 150);
+/// A dark slate grey (RGB 60/60/70): it reads as a steel member against the grey ground grid and
+/// the default background gradient, and it stands apart from the red nodes and the red and green
+/// axes without competing with them.
+pub(crate) const BEAM_COLOR_DEFAULT: Color32 = Color32::from_rgb(60, 60, 70);
 
 /// Smallest extra width a beam highlight line may be drawn with, in points.
 pub(crate) const BEAM_WIDTH_MIN: f32 = 0.0;
@@ -1436,19 +1475,22 @@ pub(crate) const BEAM_WIDTH_MIN: f32 = 0.0;
 pub(crate) const BEAM_WIDTH_MAX: f32 = 20.0;
 
 /// Extra width the line over a hovered beam starts with, in points.
-pub(crate) const BEAM_HOVER_WIDTH_DEFAULT: f32 = 1.0;
+pub(crate) const BEAM_HOVER_WIDTH_DEFAULT: f32 = 2.0;
 
 /// Colour the line over a hovered beam starts with.
 ///
-/// The beam colour mixed 35 % towards white - the same rule as the node hover circle - so
-/// the line reads as the member it belongs to, lit up.
-pub(crate) const BEAM_HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x90, 0x90, 0xBB);
+/// The sand gold the node rings use (RGB 250/200/130), so a highlight reads the same
+/// everywhere in the viewport, whatever is under the pointer.
+pub(crate) const BEAM_HOVER_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFA, 0xC8, 0x82);
 
 /// Extra width the line over a selected beam starts with, in points.
 pub(crate) const BEAM_SELECTION_WIDTH_DEFAULT: f32 = 2.0;
 
 /// Colour the line over a selected beam - and the id beside it - starts with.
-pub(crate) const BEAM_SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
+///
+/// Near-white (RGB 250/250/250), so the selection line stands apart from the sand-gold hover
+/// line and is what carries the id.
+pub(crate) const BEAM_SELECTION_COLOR_DEFAULT: Color32 = Color32::from_rgb(250, 250, 250);
 
 /// Smallest length one axis of a selected beam's local gizmo may be drawn with, in points.
 pub(crate) const BEAM_GIZMO_SIZE_MIN: f32 = 8.0;
@@ -1458,7 +1500,7 @@ pub(crate) const BEAM_GIZMO_SIZE_MAX: f32 = 120.0;
 
 /// Length one axis of a selected beam's local gizmo starts with, in points.
 ///
-/// A little longer than the extra diameter of the node selection circle, so the gizmo reads
+/// A little longer than the extra diameter of the node selection ring, so the gizmo reads
 /// as a frame rather than as a crosshair, and it stays on the member at the default zoom.
 pub(crate) const BEAM_GIZMO_SIZE_DEFAULT: f32 = 34.0;
 
@@ -1474,6 +1516,10 @@ pub(crate) const BEAM_GIZMO_SIZE_DEFAULT: f32 = 34.0;
 /// points of screen, and their colours paint that line (and, for the selection, the id
 /// beside it). `gizmo_size` is how long one axis of the **local gizmo** of a selected beam
 /// is drawn, in points of screen, so the gizmo keeps its size at any zoom.
+///
+/// `ghost_opacity` is the transparency of the **ghost member** the creation crosshair previews
+/// while a beam is being drawn: the ghost takes the member's colour and thickness, and only its
+/// opacity tells it apart from a member that exists.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BeamDisplay {
@@ -1498,6 +1544,9 @@ pub(crate) struct BeamDisplay {
     /// Length of one axis of the local gizmo of a selected beam, in points, kept inside
     /// [`BEAM_GIZMO_SIZE_MIN`]..=[`BEAM_GIZMO_SIZE_MAX`].
     pub(crate) gizmo_size: f32,
+    /// Opacity of the ghost member the creation crosshair previews, kept inside
+    /// [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
+    pub(crate) ghost_opacity: f32,
 }
 
 /// The beam colour a settings file without a `color` key is drawn with.
@@ -1526,6 +1575,7 @@ impl BeamDisplay {
             selection_width: clamp_beam_width(self.selection_width),
             selection_color: self.selection_color,
             gizmo_size: clamp_beam_gizmo_size(self.gizmo_size),
+            ghost_opacity: clamp_ghost_opacity(self.ghost_opacity, BEAM_GHOST_OPACITY_DEFAULT),
         }
     }
 
@@ -1565,6 +1615,20 @@ impl BeamDisplay {
         self.clamped().gizmo_size
     }
 
+    /// Opacity of the ghost member the creation crosshair previews, inside the allowed range.
+    pub(crate) fn ghost_opacity(self) -> f32 {
+        self.clamped().ghost_opacity
+    }
+
+    /// Alpha (`0 … 255`) the ghost member is painted with.
+    ///
+    /// The ghost is the member about to be created, so it takes the member's colour - at the
+    /// transparency `beams ghost opacity` sets, which is what tells it apart from a member that
+    /// exists.
+    pub(crate) fn ghost_alpha(self) -> u8 {
+        alpha_of(self.ghost_opacity())
+    }
+
     /// Radius of the cylinder a beam is drawn as, in world units (metres).
     pub(crate) fn radius(self) -> f32 {
         self.size() * 0.005
@@ -1572,8 +1636,9 @@ impl BeamDisplay {
 }
 
 impl Default for BeamDisplay {
-    /// A thin member in muted blue-violet, with highlight lines that read at a glance - the
-    /// hover one a step brighter, the selection one wider and white.
+    /// A thin slate-grey member, with highlight lines that read at a glance - the hover one
+    /// sand-gold, the selection one the same width, near-white and carrying the id. The ghost
+    /// member of the creation crosshair is the same member at a quarter opacity.
     fn default() -> Self {
         Self {
             size: BEAM_SIZE_DEFAULT,
@@ -1583,6 +1648,7 @@ impl Default for BeamDisplay {
             selection_width: BEAM_SELECTION_WIDTH_DEFAULT,
             selection_color: BEAM_SELECTION_COLOR_DEFAULT,
             gizmo_size: BEAM_GIZMO_SIZE_DEFAULT,
+            ghost_opacity: BEAM_GHOST_OPACITY_DEFAULT,
         }
     }
 }
@@ -2246,6 +2312,26 @@ pub(crate) struct BeamTool {
     /// the user sees where an end will land - and it follows the pointer until the tool is put
     /// down. A transient like the point above, written by the tool every frame.
     pub(crate) snap: Option<bevy::math::DVec3>,
+    /// The member the creation crosshair is drawing, in metres.
+    ///
+    /// Published by the crosshair (`crate::ui::tool_cursor`) while a member is half drawn, so the
+    /// beam tool can draw it as a translucent **ghost** between its two ends - the member as it
+    /// will look, before it exists. `None` while nothing is being drawn. A transient like the
+    /// point above: never persisted, never undoable.
+    pub(crate) ghost: Option<GhostMember>,
+}
+
+/// The two ends of a member being drawn, in metres.
+///
+/// The creation crosshair publishes it in [`BeamTool::ghost`]: the first end the user placed and
+/// the point the next click would use - or the point the crosshair was frozen on while the pointer
+/// was away from the 3D view, so the ghost never blinks out during a pause.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GhostMember {
+    /// The end the user placed, in metres.
+    pub(crate) from: bevy::math::DVec3,
+    /// The end the next click would use, in metres.
+    pub(crate) to: bevy::math::DVec3,
 }
 
 /// Length unit the model is displayed and edited in.
@@ -2622,7 +2708,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_styles_round_trip_and_default_to_the_viewer() {
+    fn navigation_styles_round_trip_and_default_to_blender() {
         for style in NavigationStyle::ALL {
             assert_eq!(NavigationStyle::from_name(style.name()), Some(style));
         }
@@ -2637,9 +2723,9 @@ mod tests {
         );
         assert_eq!(NavigationStyle::from_name("blend"), None);
 
-        // The current bindings are the default: an existing settings file (or a
-        // missing `navigation` key) keeps behaving the way it always did.
-        assert_eq!(NavigationStyle::default(), NavigationStyle::Viewer);
+        // Blender is the default: a fresh settings file (or a missing
+        // `navigation` key) opens on the Blender chords.
+        assert_eq!(NavigationStyle::default(), NavigationStyle::Blender);
 
         // Same order the `View control` tab lists them in: AutoCAD right after
         // Blender.
@@ -2729,29 +2815,30 @@ mod tests {
     }
 
     #[test]
-    fn the_node_table_starts_hidden_at_a_usable_width() {
-        let layout = NodeTableLayout::default();
-        // A model may hold no node at all, so the table is opened on request.
-        assert!(!layout.visible);
-        assert_eq!(layout.width(), NODE_TABLE_WIDTH_DEFAULT);
-        assert!(layout.width() >= NODE_TABLE_WIDTH_MIN);
-        assert!(layout.width() <= NODE_TABLE_WIDTH_MAX);
+    fn the_properties_panel_starts_shown_on_the_nodes_sheet() {
+        let layout = PropertiesLayout::default();
+        // The panel lists the model the user is building, so it opens with the workspace.
+        assert!(layout.visible);
+        assert_eq!(layout.tab, PropertiesTab::Nodes);
+        assert_eq!(layout.width(), PROPERTIES_WIDTH_DEFAULT);
+        assert!(layout.width() >= PROPERTIES_WIDTH_MIN);
+        assert!(layout.width() <= PROPERTIES_WIDTH_MAX);
     }
 
     #[test]
-    fn the_node_table_width_is_clamped() {
+    fn the_properties_width_is_clamped() {
         let width = |width| {
-            NodeTableLayout {
-                visible: true,
+            PropertiesLayout {
                 width,
+                ..PropertiesLayout::default()
             }
             .width()
         };
-        assert_eq!(width(0.0), NODE_TABLE_WIDTH_MIN);
-        assert_eq!(width(-10.0), NODE_TABLE_WIDTH_MIN);
-        assert_eq!(width(5_000.0), NODE_TABLE_WIDTH_MAX);
-        assert_eq!(width(f32::NAN), NODE_TABLE_WIDTH_DEFAULT);
-        assert_eq!(width(f32::INFINITY), NODE_TABLE_WIDTH_DEFAULT);
+        assert_eq!(width(0.0), PROPERTIES_WIDTH_MIN);
+        assert_eq!(width(-10.0), PROPERTIES_WIDTH_MIN);
+        assert_eq!(width(5_000.0), PROPERTIES_WIDTH_MAX);
+        assert_eq!(width(f32::NAN), PROPERTIES_WIDTH_DEFAULT);
+        assert_eq!(width(f32::INFINITY), PROPERTIES_WIDTH_DEFAULT);
         // A value inside the range is kept as it is.
         assert_eq!(width(420.0), 420.0);
     }
@@ -3054,12 +3141,12 @@ mod tests {
     }
 
     #[test]
-    fn node_markers_default_to_ten_centimetres_and_clamp_their_size() {
+    fn node_markers_default_to_a_small_red_brand_and_clamp_their_size() {
         let default = NodeDisplay::default();
         assert_eq!(default.size(), NODE_SIZE_DEFAULT);
-        // The default reproduces the 5 cm-radius sphere the viewport always drew, in
-        // the colour nodes have always had.
-        assert!((default.radius() - 0.05).abs() < 1e-6);
+        // A 2.5 cm brand is a 1.25 cm-radius sphere: a point on the model, in the soft
+        // red the markers are painted with.
+        assert!((default.radius() - 0.0125).abs() < 1e-6);
         assert_eq!(default.color(), NODE_COLOR_DEFAULT);
 
         // Out-of-range sizes are pulled back into the range; `0` is allowed - that is
@@ -3169,45 +3256,49 @@ mod tests {
     }
 
     #[test]
-    fn the_highlight_circles_default_and_clamp_their_extra_diameter() {
+    fn the_highlight_rings_default_and_clamp_their_extra_diameter() {
         let default = NodeDisplay::default();
         assert_eq!(default.hover_diameter(), HOVER_DIAMETER_DEFAULT);
         assert_eq!(default.hover_color(), HOVER_COLOR_DEFAULT);
         assert_eq!(default.selection_diameter(), SELECTION_DIAMETER_DEFAULT);
         assert_eq!(default.selection_color(), SELECTION_COLOR_DEFAULT);
-        // The hover circle starts on the node's own colour, lit up.
-        assert_eq!(default.color(), NODE_COLOR_DEFAULT);
+        // A sand-gold hover ring (RGB 250/200/130) and a near-white selection ring, wider
+        // than the hover one; the band drawn is half the extra diameter.
+        assert_eq!(default.hover_color(), Color32::from_rgb(250, 200, 130));
+        assert_eq!(
+            default.selection_color(),
+            Color32::from_rgb(0xFA, 0xFA, 0xFA)
+        );
+        assert_ne!(default.hover_color(), default.color());
+        assert!(default.hover_diameter() < default.selection_diameter());
 
-        // Out-of-range diameters are pulled back into the range, and `0` is allowed: the
-        // circle then sits on the marker itself.
-        let circle = |hover: f32, selection: f32| NodeDisplay {
+        // Out-of-range diameters are pulled back into the range, and `0` is allowed: no
+        // ring band is drawn then.
+        let rings = |hover: f32, selection: f32| NodeDisplay {
             hover_diameter: hover,
             selection_diameter: selection,
             ..default
         };
-        assert_eq!(circle(-8.0, -8.0).hover_diameter(), HIGHLIGHT_DIAMETER_MIN);
+        assert_eq!(rings(-8.0, -8.0).hover_diameter(), HIGHLIGHT_DIAMETER_MIN);
         assert_eq!(
-            circle(-8.0, -8.0).selection_diameter(),
+            rings(-8.0, -8.0).selection_diameter(),
             HIGHLIGHT_DIAMETER_MIN
         );
-        assert_eq!(circle(0.0, 0.0).selection_diameter(), 0.0);
+        assert_eq!(rings(0.0, 0.0).selection_diameter(), 0.0);
+        assert_eq!(rings(999.0, 999.0).hover_diameter(), HIGHLIGHT_DIAMETER_MAX);
         assert_eq!(
-            circle(999.0, 999.0).hover_diameter(),
-            HIGHLIGHT_DIAMETER_MAX
-        );
-        assert_eq!(
-            circle(999.0, 999.0).selection_diameter(),
+            rings(999.0, 999.0).selection_diameter(),
             HIGHLIGHT_DIAMETER_MAX
         );
 
         // A non-finite value falls back to the minimum instead of poisoning the setting:
-        // the circle then sits on the marker, which is a legal state.
-        let corrupt = circle(f32::NAN, f32::NAN).clamped();
+        // no band is drawn, which is a legal state.
+        let corrupt = rings(f32::NAN, f32::NAN).clamped();
         assert_eq!(corrupt.hover_diameter(), HIGHLIGHT_DIAMETER_MIN);
         assert_eq!(corrupt.selection_diameter(), HIGHLIGHT_DIAMETER_MIN);
         assert_eq!(corrupt.size(), NODE_SIZE_DEFAULT);
         assert_eq!(
-            circle(f32::INFINITY, 0.0).hover_diameter(),
+            rings(f32::INFINITY, 0.0).hover_diameter(),
             HIGHLIGHT_DIAMETER_MIN
         );
     }
@@ -3447,5 +3538,63 @@ mod tests {
         assert_eq!(skewed.radius, SNAP_RADIUS_MIN);
         // Reading the radius never hands out an out-of-range number either.
         assert_eq!(skewed.node_radius(), SNAP_RADIUS_MIN);
+    }
+
+    #[test]
+    fn the_two_ghosts_keep_their_transparency_and_turn_it_into_an_alpha() {
+        // Neither ghost is a full object: the node ghost keeps the marker's look under half
+        // opacity, and the member ghost is fainter still - a long glyph reads as a hint.
+        let nodes = NodeDisplay::default();
+        assert_eq!(nodes.ghost_opacity(), NODE_GHOST_OPACITY_DEFAULT);
+        assert_eq!(nodes.ghost_alpha(), 64);
+        let beams = BeamDisplay::default();
+        assert_eq!(beams.ghost_opacity(), BEAM_GHOST_OPACITY_DEFAULT);
+        assert_eq!(beams.ghost_alpha(), 64);
+
+        // The band is closed at both ends, and a value inside it is left alone.
+        assert_eq!(
+            NodeDisplay {
+                ghost_opacity: 0.0,
+                ..nodes
+            }
+            .ghost_opacity(),
+            GHOST_OPACITY_MIN
+        );
+        assert_eq!(
+            BeamDisplay {
+                ghost_opacity: 9.0,
+                ..beams
+            }
+            .ghost_opacity(),
+            GHOST_OPACITY_MAX
+        );
+        assert_eq!(
+            BeamDisplay {
+                ghost_opacity: 0.35,
+                ..beams
+            }
+            .ghost_alpha(),
+            alpha_of(0.35)
+        );
+        // A value that is not a number falls back to the display's own default.
+        assert_eq!(
+            NodeDisplay {
+                ghost_opacity: f32::NAN,
+                ..nodes
+            }
+            .ghost_opacity(),
+            NODE_GHOST_OPACITY_DEFAULT
+        );
+        assert_eq!(
+            BeamDisplay {
+                ghost_opacity: f32::INFINITY,
+                ..beams
+            }
+            .ghost_opacity(),
+            BEAM_GHOST_OPACITY_DEFAULT
+        );
+        // An alpha is the rounded opacity over the whole byte range.
+        assert_eq!(alpha_of(GHOST_OPACITY_MIN), 26);
+        assert_eq!(alpha_of(GHOST_OPACITY_MAX), 255);
     }
 }
