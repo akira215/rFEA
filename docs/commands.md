@@ -53,7 +53,7 @@ Everything listed here can be typed into the command-line console panel
 | Beam table | hidden, `360` points wide; **view** state, stored in `current.toml`, and it shares the node table's band - showing one puts the other down (see [`beamtable`](#beamtable)) |
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
 | Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; the hover circle `6` points wider than the marker in `#F6C16C`, the selection circle `10` points wider in `#FFFFFF` (both `0 … 40`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
-| Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
+| Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
 | Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
@@ -85,6 +85,7 @@ Everything listed here can be typed into the command-line console panel
 | tool sidedock `Beams` frame, table icon | `beamtable toggle` (lit while the table is open) |
 | tool sidedock `Beams` frame, `Style` group, size field | `beams size <cm>`, sent once when the drag or the typed edit ends |
 | tool sidedock `Beams` frame, `Style` group, colour swatch | `beams color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** beam at once, and it shares the size field's row |
+| tool sidedock `Beams` frame, `Style` group, `Local gizmo:` row | `beams gizmo size <points>` from the `Size:` field, sent once when the drag or the typed edit ends |
 | tool sidedock `Beams` frame, `Style` group, `Hover` row | `beams hover width <points>` from the `Over width:` field and `beams hover color <#rrggbb>` from the swatch |
 | tool sidedock `Beams` frame, `Style` group, `Selected` row | `beams selection width <points>` from the `Over width:` field and `beams selection color <#rrggbb>` from the swatch |
 | node table, id cell | `select node <id>`, or `select node <id> toggle` with `Shift` held - the same lines the 3D view queues, so the row and the node marker are chosen together |
@@ -492,16 +493,18 @@ Effect: `Nodes(NodeDisplay)`.
 ### `beams`
 
 ```
-beams [size <centimetres> | color <#rrggbb>
+beams [size <centimetres> | color <#rrggbb> | gizmo size <points>
       | hover [width <points> | color <#rrggbb>]
       | selection [width <points> | color <#rrggbb>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `beams` | Prints the six canonical commands that reproduce how the members and their two highlight lines are drawn: `beams size …`, `beams color …`, then the hover pair and the selection pair. |
+| `beams` | Prints the seven canonical commands that reproduce how the members, their local gizmo and their two highlight lines are drawn: `beams size …`, `beams color …`, `beams gizmo size …`, then the hover pair and the selection pair. |
 | `beams size <cm>` | Diameter of the cylinder a beam is drawn as, in centimetres; clamped to `0 … 50` and rounded to a tenth. `0` collapses the members, which is how they are hidden. |
 | `beams color <#rrggbb>` | Colour **every** beam is painted with. `#` is optional on input and the line prints it uppercase. |
+| `beams gizmo` | Prints the canonical command of the local gizmo: `beams gizmo size <points>`. |
+| `beams gizmo size <points>` | How long each of the three axes of a selected beam's local gizmo is drawn, in points; clamped to `8 … 120` and rounded to a tenth. Each tip is the projection of a world point on that axis, so the gizmo is foreshortened by the view and `x` stays exactly on the drawn member. |
 | `beams hover` | Prints the two canonical commands of the line drawn over the beam under the pointer: `beams hover width …` then `beams hover color …`. |
 | `beams hover width <points>` | How much **wider than the beam** that line is drawn, in points; clamped to `0 … 20` and rounded to a tenth. |
 | `beams hover color <#rrggbb>` | Colour of that line. |
@@ -516,16 +519,18 @@ beams [size <centimetres> | color <#rrggbb>
   scene, not a new mesh.
 - The two highlight lines are the selection overlay (see [`select`](#select)): a line over the
   member under the pointer and over every selected one, plus the id of each selected beam - and,
-  for a selected beam, its **local frame** (three arrows from its start node). Their **width is how
+  for a selected beam, its **local gizmo** (three arrows from its start node). Their **width is how
   much wider than the member** they are drawn, in screen points, so a line keeps its distance from
-  the beam at any zoom; the id has no background and is lettered in the selection colour.
+  the beam at any zoom; the id has no background and is lettered in the selection colour, and it is
+  **set off the middle of the member across its screen perpendicular** - above it, or to its right
+  when the member stands straight up on the screen - so it never sits on the line it names.
 - Every value is a **display** preference: the model carries none of them, so nothing here is a
   `Scope::Model` change and nothing here can be undone. They are stored in the `[beams]` table of
-  the active user settings file as `size`, `color`, `hover_width`, `hover_color`,
+  the active user settings file as `size`, `color`, `gizmo_size`, `hover_width`, `hover_color`,
   `selection_width` and `selection_color`; the `Beams` frame of the tool sidedock holds the same
-  values in one titled `Style` group of three rows - the member (`Size:`, `Color:`), the hover
-  line and the selection line (each `Over width:`, `Color:`) - and every row stacks its second
-  control under the first when the bar is too narrow to hold both.
+  values in one titled `Style` group of four rows - the member (`Size:`, `Color:`), the local
+  gizmo (`Size:`), the hover line and the selection line (each `Over width:`, `Color:`) - and every
+  row stacks its second control under the first when the bar is too narrow to hold both.
 - Hovering or selecting a beam changes what the viewport **highlights**, never what the `Style`
   group edits: the values are global.
 
@@ -631,8 +636,8 @@ select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear
 - Selection is **view** state: the model says nothing about it, so nothing here is undoable and nothing is written to the project or to the user settings file.
 - This verb is the only writer of the selection. A click in the 3D view queues exactly these lines: a click on a node sends `select node <id>`, a click on a beam sends `select beam <id>` (a node wins when the pointer covers both - it is the handle a member hangs from), `Shift`+click sends the `toggle` form, and a click on the empty view sends `select clear` (which logs nothing while there is nothing to clear).
 - **Hovering is not a command.** The object under the pointer is highlighted by the viewport, a pointer transient deliberately kept out of the log - it changes with every pixel of the mouse. It is *kept* while the pointer is over a panel, so the highlight the user just made is the one the panel is still about.
-- The **overlay** marks a selected node with a ring and its **id**, a hovered one with a thinner ring; a selected beam with a thicker line, its id and its **local frame**, a hovered one with a thinner line. Both take their extra width/diameter and their colour from [`nodes`](#nodes) and [`beams`](#beams). The id is lettered in the selection colour **with no background**, so the viewport shows through. An object that is both keeps the selected look. Everything is drawn in screen space on the 3D view, clipped to the band the docked panels leave free.
-- The **local frame** of a selected beam is three arrows with their origin on its **start** node: `x` along the member towards its end, `y` the reference axis the orientation angle turns and `z = x × y`, which stands up at zero orientation - the angle is the rotation **about x**, so a quarter turn swings `z` down to the horizontal ([`model beam orientation`](#model) sets it). `x`, `y` and `z` are painted in the fixed axis colours (red, green, blue) used by the corner orientation gizmo, a dot in the selection colour marks the origin, and each arrow is a fixed **34 points** long, foreshortened by the view: an axis pointing at the camera collapses instead of lying about the depth. A member standing straight up has no horizontal normal, so its frame starts from the same fallback the model uses (`y` along `+X`). A hovered beam gets no frame - it is the mark of a selection.
+- The **overlay** marks a selected node with a ring and its **id**, a hovered one with a thinner ring; a selected beam with a thicker line, its id and its **local gizmo**, a hovered one with a thinner line. Both take their extra width/diameter and their colour from [`nodes`](#nodes) and [`beams`](#beams). The id is lettered in the selection colour **with no background**, so the viewport shows through; a node's id sits above its ring, a beam's id is set off the middle of the member across its screen perpendicular (above it, or to its right when the member stands straight up on the screen), so it never covers the line it names. An object that is both keeps the selected look. Everything is drawn in screen space on the 3D view, clipped to the band the docked panels leave free.
+- The **local gizmo** of a selected beam is three arrows with their origin on its **start** node: `x` along the member towards its end, `y` the reference axis the orientation angle turns and `z = x × y`, which stands up at zero orientation - the angle is the rotation **about x**, so a quarter turn swings `z` down to the horizontal ([`model beam orientation`](#model) sets it). `x`, `y` and `z` are painted in the fixed axis colours (red, green, blue) used by the corner orientation gizmo, a dot in the selection colour marks the origin, and each arrow is [`beams gizmo size`](#beams) **points** long - a screen length, so the gizmo keeps its size at any zoom - and each tip is the projection of a world point on its axis, so the gizmo is foreshortened by the view and `x` stays exactly on the drawn member (an axis pointing at the camera collapses instead of lying about the depth). A member standing straight up has no horizontal normal, so its gizmo starts from the same fallback the model uses (`y` along `+X`). A hovered beam gets no gizmo - it is the mark of a selection.
 - The ids are the numbers [`model node list`](#model) and [`model beam list`](#model) print. A node or a beam the model does not hold fails the whole line with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`), and an object that disappears from the model - deleted, or left behind by an undone addition - leaves the selection with it.
 - `Esc` queues `select clear` while no tool is armed; with a tool in hand it puts the tool down first, and while the context menu is open it closes that menu instead.
 - The **context menu** is what the selection is for: a right-click on the 3D view opens it, and its items follow what is selected - nodes only: `Delete` and `Move…`; beams only: `Delete` and `Orientation…`; both: the multiple-selection menu, `Delete` and `Move…`. It closes on its own item, on `Esc`, on a click outside it, or as soon as the selection empties.

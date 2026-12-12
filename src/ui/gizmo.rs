@@ -941,7 +941,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_frame_reads_the_same_palette_as_the_world_axes() {
+    fn a_local_gizmo_reads_the_same_palette_as_the_world_axes() {
         // A member's local `x`, `y` and `z` take the very colours the corner gizmo gives the
         // world axes, so "red is the first axis" holds in both frames.
         assert_eq!(frame_color(0), axis_color(ViewAxis::PosX));

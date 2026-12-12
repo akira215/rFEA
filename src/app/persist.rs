@@ -1625,7 +1625,8 @@ mod tests {
                 selection_diameter: 18.0,
                 selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
             },
-            // ... and the same for the beams: thickness, colour and both highlight lines.
+            // ... and the same for the beams: thickness, colour, both highlight lines and the
+            // length of the axes of a selected beam's local gizmo.
             beams: BeamDisplay {
                 size: 32.0,
                 color: Color32::from_rgb(0x11, 0x22, 0x33),
@@ -1633,6 +1634,7 @@ mod tests {
                 hover_color: Color32::from_rgb(0x44, 0x55, 0x66),
                 selection_width: 5.0,
                 selection_color: Color32::from_rgb(0x77, 0x88, 0x99),
+                gizmo_size: 48.0,
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
             // name and of the three coordinate fields, and the two plates with their transparency.

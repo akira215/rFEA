@@ -17,11 +17,11 @@ use crate::app::settings::{
     DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings,
     GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
     NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarSide,
-    SidebarTab, SnapSettings, UnitSettings, clamp_beam_size, clamp_beam_table_width,
-    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
-    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
-    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_node_table_width,
-    clamp_sidebar_width, clamp_snap_radius,
+    SidebarTab, SnapSettings, UnitSettings, clamp_beam_gizmo_size, clamp_beam_size,
+    clamp_beam_table_width, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
+    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
+    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
+    clamp_node_table_width, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
@@ -55,7 +55,7 @@ const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
                            selection [diameter <points> | color <#rrggbb>]]";
 
 /// Usage line of the `beams` command.
-const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | \
+const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | \
                            hover [width <points> | color <#rrggbb>] | \
                            selection [width <points> | color <#rrggbb>]]";
 
@@ -702,13 +702,17 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
 }
 
-/// `beams [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or
-/// changes how the beams and their highlight lines are drawn.
+/// `beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | hover … |
+/// selection …]`: prints or changes how the beams and their highlight lines are drawn.
 ///
 /// A beam is drawn as a cylinder in the **one** colour of the display, so - like a node -
 /// neither its thickness nor its colour belongs to the model: both are view settings
 /// stored per user in `[beams]`, and the fields of the `Beams` frame queue the very lines
 /// the user could have typed.
+///
+/// `beams gizmo size` is how long one axis of the **local gizmo** of a selected beam is
+/// drawn, in points of screen - a direction, not a measurement, so it is a screen size and
+/// the gizmo keeps it at any zoom.
 ///
 /// The line drawn over a hovered and over a selected beam reads the same way: `beams
 /// hover|selection` prints the pair, and `… width <points>` / `… color <#rrggbb>` sets one
@@ -734,6 +738,24 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             };
             display.color = parse_color(color)?;
             super::beam_color_command(display.color())
+        }
+        "gizmo" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the gizmo without an attribute only asks for its line.
+                return Ok(CommandOutcome::text(super::beam_gizmo_size_command(
+                    display.gizmo_size(),
+                )));
+            };
+            let [value] = value else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            match attribute.as_str() {
+                "size" => {
+                    display.gizmo_size = parse_beam_gizmo_size(value)?;
+                    super::beam_gizmo_size_command(display.gizmo_size())
+                }
+                _ => return Err(usage(BEAMS_USAGE)),
+            }
         }
         "hover" | "selection" => {
             let highlight = if subcommand == "hover" {
@@ -824,6 +846,22 @@ fn parse_beam_width(text: &str) -> Result<f32, CommandError> {
         Ok(width) if width.is_finite() => {
             let width = clamp_beam_width(width);
             Ok((width * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the length of one axis of a selected beam's local gizmo, in points, rounded to a
+/// tenth.
+fn parse_beam_gizmo_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_beam_gizmo_size(size);
+            Ok((size * 10.0).round() / 10.0)
         }
         _ => Err(invalid()),
     }
@@ -4961,12 +4999,13 @@ mod tests {
 
     #[test]
     fn beams_prints_and_sets_the_display() {
-        // The bare form prints the six canonical lines, size first.
+        // The bare form prints the seven canonical lines, size first.
         assert_eq!(
             run("beams", &[]).unwrap().lines,
             [
                 "beams size 2",
                 "beams color #545496",
+                "beams gizmo size 34",
                 "beams hover width 1",
                 "beams hover color #9090BB",
                 "beams selection width 2",
@@ -4977,6 +5016,7 @@ mod tests {
         for (args, line) in [
             (vec!["size", "12.5"], "beams size 12.5"),
             (vec!["color", "#102030"], "beams color #102030"),
+            (vec!["gizmo", "size", "60"], "beams gizmo size 60"),
             (vec!["hover", "width", "3"], "beams hover width 3"),
             (
                 vec!["hover", "color", "#204060"],
@@ -4992,7 +5032,11 @@ mod tests {
             assert_eq!(outcome.lines, [line], "{args:?}");
             assert!(matches!(only_effect(outcome), Effect::Beams(_)), "{args:?}");
         }
-        // One highlight line alone prints its pair.
+        // The local gizmo alone prints its line, and so does one highlight line's pair.
+        assert_eq!(
+            run("beams", &["gizmo"]).unwrap().lines,
+            ["beams gizmo size 34"]
+        );
         assert_eq!(
             run("beams", &["hover"]).unwrap().lines,
             ["beams hover width 1", "beams hover color #9090BB"]
@@ -5002,10 +5046,17 @@ mod tests {
             run("beams", &["size", "999"]).unwrap().lines,
             ["beams size 50"]
         );
+        assert_eq!(
+            run("beams", &["gizmo", "size", "999"]).unwrap().lines,
+            ["beams gizmo size 120"]
+        );
         for args in [
             vec!["size"],
             vec!["size", "big"],
             vec!["color", "green"],
+            vec!["gizmo", "width", "3"],
+            vec!["gizmo", "size"],
+            vec!["gizmo", "size", "big"],
             vec!["hover", "diameter", "3"],
             vec!["width", "3"],
             vec!["hover", "width"],

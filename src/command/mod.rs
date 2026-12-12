@@ -575,6 +575,12 @@ pub(crate) fn beam_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("beams color {}", format_color(color))
 }
 
+/// The command that sets how long one axis of a selected beam's local gizmo is drawn, in
+/// points.
+pub(crate) fn beam_gizmo_size_command(size: f32) -> String {
+    format!("beams gizmo size {}", tenths(size))
+}
+
 /// Which of the two highlight lines a `beams` command is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BeamHighlight {
@@ -628,11 +634,12 @@ pub(crate) fn beam_highlight_color_command(
 /// Like [`nodes_commands`], these are the lines the console prints and the lines the
 /// fields of the `Beams` frame stand for, so the log always contains the exact commands
 /// that reproduce the display.
-pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 6] {
+pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 7] {
     let display = display.clamped();
     [
         beam_size_command(display.size()),
         beam_color_command(display.color()),
+        beam_gizmo_size_command(display.gizmo_size()),
         beam_width_command(BeamHighlight::Hover, display.hover_width()),
         beam_highlight_color_command(BeamHighlight::Hover, display.hover_color()),
         beam_width_command(BeamHighlight::Selection, display.selection_width()),

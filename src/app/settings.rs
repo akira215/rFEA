@@ -1345,6 +1345,18 @@ pub(crate) const BEAM_SELECTION_WIDTH_DEFAULT: f32 = 2.0;
 /// Colour the line over a selected beam - and the id beside it - starts with.
 pub(crate) const BEAM_SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
 
+/// Smallest length one axis of a selected beam's local gizmo may be drawn with, in points.
+pub(crate) const BEAM_GIZMO_SIZE_MIN: f32 = 8.0;
+
+/// Largest length one axis of a selected beam's local gizmo may be drawn with, in points.
+pub(crate) const BEAM_GIZMO_SIZE_MAX: f32 = 120.0;
+
+/// Length one axis of a selected beam's local gizmo starts with, in points.
+///
+/// A little longer than the extra diameter of the node selection circle, so the gizmo reads
+/// as a frame rather than as a crosshair, and it stays on the member at the default zoom.
+pub(crate) const BEAM_GIZMO_SIZE_DEFAULT: f32 = 34.0;
+
 /// How the beams are drawn and highlighted.
 ///
 /// `size` is the **diameter** of the member a beam is drawn as, in centimetres, and
@@ -1355,7 +1367,8 @@ pub(crate) const BEAM_SELECTION_COLOR_DEFAULT: Color32 = Color32::WHITE;
 /// The two highlight lines are preferences for the same reason: `hover_width` and
 /// `selection_width` are how much **wider than the beam** the line drawn over it is, in
 /// points of screen, and their colours paint that line (and, for the selection, the id
-/// beside it).
+/// beside it). `gizmo_size` is how long one axis of the **local gizmo** of a selected beam
+/// is drawn, in points of screen, so the gizmo keeps its size at any zoom.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BeamDisplay {
@@ -1377,6 +1390,9 @@ pub(crate) struct BeamDisplay {
     /// Colour of the selection line and of the id beside a selected beam.
     #[serde(with = "hex_color", default = "beam_selection_color_default")]
     pub(crate) selection_color: Color32,
+    /// Length of one axis of the local gizmo of a selected beam, in points, kept inside
+    /// [`BEAM_GIZMO_SIZE_MIN`]..=[`BEAM_GIZMO_SIZE_MAX`].
+    pub(crate) gizmo_size: f32,
 }
 
 /// The beam colour a settings file without a `color` key is drawn with.
@@ -1404,6 +1420,7 @@ impl BeamDisplay {
             hover_color: self.hover_color,
             selection_width: clamp_beam_width(self.selection_width),
             selection_color: self.selection_color,
+            gizmo_size: clamp_beam_gizmo_size(self.gizmo_size),
         }
     }
 
@@ -1437,6 +1454,12 @@ impl BeamDisplay {
         self.selection_color
     }
 
+    /// Length of one axis of the local gizmo of a selected beam, in points, inside the
+    /// allowed range.
+    pub(crate) fn gizmo_size(self) -> f32 {
+        self.clamped().gizmo_size
+    }
+
     /// Radius of the cylinder a beam is drawn as, in world units (metres).
     pub(crate) fn radius(self) -> f32 {
         self.size() * 0.005
@@ -1454,6 +1477,7 @@ impl Default for BeamDisplay {
             hover_color: BEAM_HOVER_COLOR_DEFAULT,
             selection_width: BEAM_SELECTION_WIDTH_DEFAULT,
             selection_color: BEAM_SELECTION_COLOR_DEFAULT,
+            gizmo_size: BEAM_GIZMO_SIZE_DEFAULT,
         }
     }
 }
@@ -1476,6 +1500,18 @@ pub(crate) fn clamp_beam_width(width: f32) -> f32 {
         width.clamp(BEAM_WIDTH_MIN, BEAM_WIDTH_MAX)
     } else {
         BEAM_WIDTH_MIN
+    }
+}
+
+/// `size` floored and capped into [`BEAM_GIZMO_SIZE_MIN`]..=[`BEAM_GIZMO_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`BEAM_GIZMO_SIZE_DEFAULT`] instead of poisoning the drawn gizmo.
+pub(crate) fn clamp_beam_gizmo_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(BEAM_GIZMO_SIZE_MIN, BEAM_GIZMO_SIZE_MAX)
+    } else {
+        BEAM_GIZMO_SIZE_DEFAULT
     }
 }
 

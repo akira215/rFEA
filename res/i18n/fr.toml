@@ -161,6 +161,7 @@ beams_frame_color = "Couleur :"
 beams_frame_hover = "Survol"
 beams_frame_selected = "Sélectionnées"
 beams_frame_over_width = "Largeur en plus :"
+beams_frame_gizmo = "Gizmo local :"
 
 beam_table_start = "début"
 beam_table_end = "fin"

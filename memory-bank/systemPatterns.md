@@ -18,7 +18,8 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
                            NodeTableLayout / BeamTableLayout = the two docked sheets (one band),
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
-                           (size, colour, hover/selection emphasis),
+                           (size, colour, hover/selection emphasis, and the length of a selected
+                           beam's local-gizmo axes),
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
@@ -68,9 +69,12 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            StatusIcon::Ortho (the perpendicular-lines glyph) `snap ortho toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
-                           highlight line and id for every selected beam plus its **local frame**
-                           (`x` along the member, `y`/`z` turned by the orientation angle), and the ring
-                           of the node `snap node` captured (egui painter on the background layer,
+                           highlight line and id for every selected beam - the id pushed off the
+                           member along its **screen perpendicular** (`Span::normal`) so it never
+                           sits on the line - plus its **local gizmo** (`x` along the member,
+                           `y`/`z` turned by the orientation angle, each axis `beams gizmo size`
+                           points long and drawn from a projected world tip), and the ring of the
+                           node `snap node` captured (egui painter on the background layer,
                            projected with `OrbitCamera::project`, clipped to the band the panels leave)
 src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
@@ -690,16 +694,21 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`BeamTool::pending` → `cursor`), the ring around the node the beam tool is **snapped to**
   (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the tool, not of
   `Selection`, because the pointer owns it and it is not a pick.
-- **A selected beam carries its local frame** (`Beam::local_axes`, `local_frame` in the overlay):
+- **A selected beam carries its local gizmo** (`Beam::local_axes`, `local_gizmo` in the overlay):
   three arrows whose origin is the projected **start** node - `x` = the member's axis, `y` =
-  `reference_axis` (the line the orientation angle turns) and `z = x × y`, so the frame stands
-  upright at zero orientation and the angle rotates it **about x**. Each axis is `LOCAL_AXIS` (34 pt)
-  projected on `camera.basis()` (`axis_offset`), so it is a fixed screen size, foreshortened by the
-  view, and one pointing at the camera collapses instead of lying about the depth. The axes take
-  `gizmo::frame_color(0..2)` - the corner gizmo's fixed red/green/blue - a dot in the selection
-  colour marks the origin, and a hovered beam gets no frame. It is drawn **after** the node rings so
-  a selected start node never covers it. This replaced the old orientation "tick", which drew the
-  same reference axis across the member's middle.
+  `reference_axis` (the line the orientation angle turns) and `z = x × y`, so the gizmo stands
+  upright at zero orientation and the angle rotates it **about x**. Each axis is `beams gizmo size`
+  points long (`BeamDisplay::gizmo_size`, `8 … 120`, default 34), so the gizmo is a fixed **screen**
+  size at any zoom: its world length is the one the camera draws that many points long at the
+  origin, and each **tip is projected** from that world point instead of being dotted against
+  `camera.basis()`. That is what keeps `x` exactly on the drawn member under a perspective view -
+  the basis dot is the perspective tangent at the screen centre only, so a gizmo built from it left
+  the member as soon as the view was turned and the member was off-centre. An axis pointing at the
+  camera still collapses instead of lying about the depth. The axes take `gizmo::frame_color(0..2)`
+  - the corner gizmo's fixed red/green/blue - a dot in the selection colour marks the origin, and a
+  hovered beam gets no gizmo. It is drawn **after** the node rings so a selected start node never
+  covers it. This replaced the old orientation "tick", which drew the same reference axis across
+  the member's middle.
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

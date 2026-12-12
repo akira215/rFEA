@@ -6,7 +6,7 @@
 //! beams with it, in the same edit, which is what keeps that invariant true without a
 //! second place having to remember it.
 //!
-//! A beam carries a direction (`start` -> `end`, which is what makes its local frame
+//! A beam carries a direction (`start` -> `end`, which is what makes its local gizmo
 //! meaningful) and an **orientation angle**: the rotation of its local reference axis
 //! about its own axis, measured from the horizontal. The sections that will hang off it
 //! are positioned by that angle, so the convention is pinned by a test rather than left
@@ -66,7 +66,7 @@ impl std::fmt::Display for BeamId {
 pub(crate) struct Beam {
     /// Unique id of the beam.
     pub(crate) id: BeamId,
-    /// The node the beam starts at - the origin of its local frame.
+    /// The node the beam starts at - the origin of its local gizmo.
     pub(crate) start: NodeId,
     /// The node the beam ends at.
     pub(crate) end: NodeId,
@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn the_local_frame_is_right_handed_and_starts_upright() {
+    fn the_local_gizmo_is_right_handed_and_starts_upright() {
         let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2));
         // A member along `+X`: `y` is the horizontal normal and `z` closes the frame, so a
         // zero orientation stands the frame up.
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slanted_member_keeps_its_local_frame_in_the_vertical_plane() {
+    fn a_slanted_member_keeps_its_local_gizmo_in_the_vertical_plane() {
         let beam = Beam::between(BeamId::new(1), NodeId::new(1), NodeId::new(2));
         let axis = DVec3::new(0.6, 0.0, 0.8);
         let (y, z) = beam.local_axes(axis);

@@ -19,16 +19,17 @@ use super::chrome;
 use super::status_bar::status_height;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX, BEAM_WIDTH_MIN, BeamDisplay, BeamTableLayout,
-    BeamTool, FontSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN,
-    NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION,
-    SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
+    BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX,
+    BEAM_WIDTH_MIN, BeamDisplay, BeamTableLayout, BeamTool, FontSettings, GuiColors,
+    HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay,
+    NodeTableLayout, NodeTool, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide,
+    SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CommandRequest, beam_color_command, beam_highlight_color_command,
-    beam_size_command, beam_width_command, node_color_command, node_hover_color_command,
-    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
-    node_size_command, sidebar_tab_command,
+    BeamHighlight, CommandRequest, beam_color_command, beam_gizmo_size_command,
+    beam_highlight_color_command, beam_size_command, beam_width_command, node_color_command,
+    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
+    node_selection_diameter_command, node_size_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -123,6 +124,9 @@ const WIDEST_BEAM_SIZE: &str = "50.0 cm";
 
 /// The widest extra width a beam line field ever shows, with its unit.
 const WIDEST_BEAM_WIDTH: &str = "20.0 pt";
+
+/// The widest local-gizmo axis a field ever shows, with its unit.
+const WIDEST_BEAM_GIZMO_SIZE: &str = "120.0 pt";
 
 /// Corner radius of an icon button of a frame, in egui points.
 const FRAME_ICON_ROUNDING: u8 = 4;
@@ -315,6 +319,8 @@ struct BeamDrafts {
     selection_width: Option<f32>,
     /// Colour of the selection line and of the id beside a selected beam.
     selection_color: Option<egui::Color32>,
+    /// Length of one axis of a selected beam's local gizmo, in points.
+    gizmo_size: Option<f32>,
 }
 
 /// Transient widget state of the bar: the width a command asked for, the rectangle
@@ -874,10 +880,11 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
 /// Draws the controls of the `Beams` frame and queues the command one stands for.
 ///
 /// Two icon buttons - the beam tool and the beam table, each a mode read-out - and one `Style`
-/// group of three rows: the member every beam is drawn as (its diameter and its colour), the
-/// line drawn over the beam under the pointer, and the line drawn over a selected beam (each
-/// with its extra width and its colour). A click, a committed field or a released pick only
-/// queues the command the user could have typed.
+/// group of four rows: the member every beam is drawn as (its diameter and its colour), the
+/// local gizmo of a selected beam (how long its axes are drawn), the line drawn over the beam
+/// under the pointer, and the line drawn over a selected beam (each with its extra width and its
+/// colour). A click, a committed field or a released pick only queues the command the user could
+/// have typed.
 fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = FrameModes {
         beam_tool: pane.beam_tool.armed,
@@ -938,8 +945,34 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands,
     );
 
+    // The local gizmo every selected beam carries: how long each of its three axes is drawn,
+    // in points. Its colours are the fixed x/y/z palette, so the row holds the one field.
+    let gizmo_width = row_width(
+        ui,
+        [t.beams_frame_gizmo, t.beams_frame_size],
+        [0.0, field_width(ui, WIDEST_BEAM_GIZMO_SIZE)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        gizmo_width,
+        |ui, _commands| {
+            ui.label(t.beams_frame_gizmo);
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.gizmo_size,
+                beams.gizmo_size(),
+                beam_gizmo_size_control(t.beams_frame_size),
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
     // The line over the beam under the pointer, then the one over a selected beam: both read
-    // `Over width:` and `Color:`, so the group reads down as member, hover, selection.
+    // `Over width:` and `Color:`, so the group reads down as member, gizmo, hover, selection.
     let line_width = row_width(
         ui,
         [t.beams_frame_over_width, t.beams_frame_color],
@@ -1023,6 +1056,18 @@ fn beam_width_control(label: &'static str, command: fn(f32) -> String) -> Number
         min: BEAM_WIDTH_MIN,
         max: BEAM_WIDTH_MAX,
         command,
+    }
+}
+
+/// The `Size:` field of the local-gizmo row: points, `8 … 120`.
+fn beam_gizmo_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: BEAM_GIZMO_SIZE_MIN,
+        max: BEAM_GIZMO_SIZE_MAX,
+        command: beam_gizmo_size_command,
     }
 }
 
@@ -1804,6 +1849,77 @@ mod tests {
             .find(|(caption, _)| caption == text)
             .map(|(_, pos)| *pos)
             .unwrap_or_else(|| panic!("`{text}` is not painted: {painted:?}"))
+    }
+
+    /// Every caption the `Beams` frame paints at `width`, with where it was painted.
+    fn beams_frame_captions(width: f32, beams: BeamDisplay) -> Vec<(String, egui::Pos2)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let t = Language::default().translations();
+        let mut commands = Vec::new();
+        let mut node_style = NodeDrafts::default();
+        let mut beam_style = BeamDrafts::default();
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            let mut pane = PaneData {
+                frames: GeometryFrames::default(),
+                tool: NodeTool::default(),
+                beam_tool: BeamTool::default(),
+                table: NodeTableLayout::default(),
+                beam_table: BeamTableLayout::default(),
+                nodes: NodeDisplay::default(),
+                beams,
+                node_style: &mut node_style,
+                beam_style: &mut beam_style,
+                t,
+                colors: GuiColors::default(),
+                commands: &mut commands,
+            };
+            beams_frame(ui, &mut pane);
+        });
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+        assert!(commands.is_empty(), "drawing the frame queued {commands:?}");
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_beams_frame_shows_the_local_gizmo_size_of_the_display() {
+        let t = Language::default().translations();
+        let painted = beams_frame_captions(
+            272.0,
+            BeamDisplay {
+                gizmo_size: 60.0,
+                ..BeamDisplay::default()
+            },
+        );
+
+        // The row sits between the member's row and the hover row, and its field is a read-out
+        // of the length the display draws a selected beam's local gizmo with.
+        let gizmo = caption_at(&painted, t.beams_frame_gizmo);
+        let size = caption_at(&painted, t.beams_frame_size);
+        let hover = caption_at(&painted, t.beams_frame_hover);
+        assert!(size.y < gizmo.y, "{painted:?}");
+        assert!(gizmo.y < hover.y, "{painted:?}");
+        // The field reads the length the display draws with, on the row of its own label.
+        assert!(
+            painted
+                .iter()
+                .any(|(text, pos)| text == "60.0" && (pos.y - gizmo.y).abs() < 1.0),
+            "the field does not show 60: {painted:?}"
+        );
     }
 
     #[test]

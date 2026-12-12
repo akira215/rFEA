@@ -166,6 +166,7 @@ beams_frame_color = "Color:"
 beams_frame_hover = "Hover"
 beams_frame_selected = "Selected"
 beams_frame_over_width = "Over width:"
+beams_frame_gizmo = "Local gizmo:"
 
 beam_table_start = "start"
 beam_table_end = "end"

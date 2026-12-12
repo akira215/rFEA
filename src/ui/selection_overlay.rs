@@ -1,10 +1,10 @@
 //! The selection overlay: what the pointer is on and what the user picked, drawn over the
 //! 3D view.
 //!
-//! A ring and an id mark every selected **node**, a thicker line and an id mark every
-//! selected **beam**, the beam being drawn is previewed as a line from the point the first
+//! A ring and an id mark every selected **node**, a thicker line and an id **beside it** mark
+//! every selected **beam**, the beam being drawn is previewed as a line from the point the first
 //! click landed on to the point the next one would use, and every selected beam carries its
-//! **local frame** - three arrows from its start node: `x` along the member, `y` the
+//! **local gizmo** - three arrows from its start node: `x` along the member, `y` the
 //! reference axis the orientation angle turns and `z` normal to both, standing up at zero.
 //!
 //! It is an egui overlay on the background layer, like the orientation gizmo, and for the
@@ -38,6 +38,13 @@ const SELECTED_RING_WIDTH: f32 = 2.0;
 /// Space between a ring and the id of a selected node above it, in points.
 const TAG_GAP: f32 = 6.0;
 
+/// Space between a member and the id of a selected beam, in points.
+///
+/// The id is never lettered on the member: it is pushed off the line along the member's
+/// **screen perpendicular** by this gap, plus half the width the highlight line is drawn with
+/// and the text's own half extent across it.
+const BEAM_TAG_GAP: f32 = 6.0;
+
 /// Size of an id, relative to the menu font.
 const TAG_SCALE: f32 = 0.85;
 
@@ -53,13 +60,7 @@ const MIN_MARKER_RADIUS: f32 = 2.0;
 /// beam could not be seen to be selected.
 const MIN_BEAM_WIDTH: f32 = 1.0;
 
-/// Length of one axis of a beam's local frame, in points.
-///
-/// A fixed screen length, so the frame reads the same at any zoom - the angle it shows is a
-/// direction, not a measurement.
-const LOCAL_AXIS: f32 = 34.0;
-
-/// Stroke width of an axis of a local frame, in points.
+/// Stroke width of an axis of a local gizmo, in points.
 const LOCAL_AXIS_WIDTH: f32 = 1.6;
 
 /// Length of the arrowhead of an axis, in points.
@@ -68,7 +69,7 @@ const LOCAL_ARROW: f32 = 7.0;
 /// Half-angle of an arrowhead, in radians.
 const LOCAL_ARROW_ANGLE: f32 = 0.45;
 
-/// Radius of the dot on the origin of a local frame, in points.
+/// Radius of the dot on the origin of a local gizmo, in points.
 const LOCAL_ORIGIN_DOT: f32 = 2.0;
 
 /// Shortest axis that is still drawn, in points.
@@ -178,18 +179,51 @@ struct Span {
 }
 
 impl Span {
-    /// Where the id of the beam is centred: halfway along it.
+    /// The middle of the member on screen, which its id is pushed away from.
     fn middle(self) -> egui::Pos2 {
         self.start + (self.end - self.start) * 0.5
     }
+
+    /// Unit vector across the member on the screen.
+    ///
+    /// It is the member's own screen direction turned a quarter turn, on the side that reads
+    /// as **above** the member. A member standing straight up on the screen has no such side,
+    /// so its id goes to its right; a member pointing at the viewer collapses onto a point and
+    /// has no direction at all, so its id is simply put above it.
+    fn normal(self) -> egui::Vec2 {
+        let along = self.end - self.start;
+        let length = along.length();
+        if length <= f32::EPSILON {
+            return egui::vec2(0.0, -1.0);
+        }
+        let normal = egui::vec2(-along.y, along.x) / length;
+        // Screen `y` grows downwards, so "above" is the negative `y`.
+        if normal.y < 0.0 || (normal.y == 0.0 && normal.x > 0.0) {
+            normal
+        } else {
+            -normal
+        }
+    }
+
+    /// Where the id of the beam is centred, in points from the top-left of the window.
+    ///
+    /// The id never sits on the member: it is moved off the middle along [`Self::normal`] by
+    /// half the highlight line's width, [`BEAM_TAG_GAP`] and half the text's own extent across
+    /// that direction, then kept inside `area`.
+    fn tag_centre(self, size: egui::Vec2, line_width: f32, area: egui::Rect) -> egui::Pos2 {
+        let normal = self.normal();
+        let half_extent = 0.5 * (size.x * normal.x.abs() + size.y * normal.y.abs());
+        let offset = 0.5 * line_width + BEAM_TAG_GAP + half_extent;
+        clamp_to_band(self.middle() + normal * offset, size, area)
+    }
 }
 
-/// The local frame of one selected beam, as the overlay draws it.
+/// The local gizmo of one selected beam, as the overlay draws it.
 ///
 /// `x` runs from the start node towards the end node, `y` is the reference axis the
 /// orientation angle turns and `z = x × y` closes the frame - see [`Beam::local_axes`].
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct LocalFrame {
+struct LocalGizmo {
     /// The start node of the member, where the three axes meet, in points.
     origin: egui::Pos2,
     /// The tips of `x`, `y` and `z`, in that order, in points.
@@ -310,14 +344,14 @@ pub(crate) fn selection_overlay(
         draw(&painter, node, Emphasis::Hovered, camera, look);
     }
 
-    // The local frame of every selected beam, drawn after the rings so a selected start node
+    // The local gizmo of every selected beam, drawn after the rings so a selected start node
     // never covers the axes: `x` along the member, `y` the reference axis the orientation
     // angle turns and `z` normal to both, so `z` stands up at zero orientation.
     for id in selection.iter_beams() {
         if let Some(beam) = model.beam(id)
-            && let Some(frame) = local_frame(beam, &model, camera, look)
+            && let Some(gizmo) = local_gizmo(beam, &model, camera, look)
         {
-            draw_local_frame(&painter, frame, look);
+            draw_local_gizmo(&painter, gizmo, look);
         }
     }
 
@@ -360,23 +394,22 @@ fn draw_beam(
         egui::Stroke::new(width.max(MIN_BEAM_WIDTH), line.color(look.beams)),
     );
     if line == Line::Selected {
-        paint_tag(
-            painter,
-            span.middle(),
-            span.id.to_string(),
-            line.color(look.beams),
-            look,
-        );
+        paint_span_tag(painter, span, width, line.color(look.beams), look);
     }
 }
 
-/// The local frame of `beam`, or `None` when its start node is behind the camera or its
+/// The local gizmo of `beam`, or `None` when its start node is behind the camera or its
 /// origin is outside the band the 3D view keeps.
 ///
-/// The frame is `x` along the member, `y` the reference axis the orientation angle turns and
-/// `z = x × y`, all projected on the camera basis at a fixed screen length - so an axis
-/// pointing at the viewer collapses onto the origin instead of lying about the depth.
-fn local_frame(beam: &Beam, model: &Model, camera: &OrbitCamera, look: Look) -> Option<LocalFrame> {
+/// The gizmo is `x` along the member, `y` the reference axis the orientation angle turns and
+/// `z = x × y`. Each tip is the **projection of a world point** on that axis, at the world
+/// length the camera draws `beams gizmo size` points long at the origin - not the direction
+/// dotted against the camera basis. That is what keeps `x` exactly on the drawn member: under
+/// a perspective view the member's screen direction is not the basis projection of its
+/// direction, so a gizmo built from dots visibly leaves the member as soon as the view is
+/// turned. An axis pointing at the viewer still collapses onto the origin instead of lying
+/// about the depth.
+fn local_gizmo(beam: &Beam, model: &Model, camera: &OrbitCamera, look: Look) -> Option<LocalGizmo> {
     let (from, to) = model.beam_ends(beam)?;
     let axis = Beam::axis(from, to)?;
     let origin = camera.project(world(from), look.screen.size(), look.mode)?;
@@ -385,27 +418,40 @@ fn local_frame(beam: &Beam, model: &Model, camera: &OrbitCamera, look: Look) -> 
         return None;
     }
     let (y, z) = beam.local_axes(axis);
-    let tips = [axis, y, z].map(|direction| origin + axis_offset(camera, direction, LOCAL_AXIS));
-    Some(LocalFrame { origin, tips })
+    let length = gizmo_length(camera, world(from), look)?;
+    let tips =
+        [axis, y, z].map(|direction| tip(camera, from, direction, length, look).unwrap_or(origin));
+    Some(LocalGizmo { origin, tips })
 }
 
-/// Offset of the tip of a world direction from the origin, in points.
+/// The world length one axis of a local gizmo stands for.
 ///
-/// The direction is dotted against the camera's right and up vectors - the corner gizmo's
-/// projection - so the frame is foreshortened by the view and never scaled by the member's
-/// distance or its length.
-fn axis_offset(camera: &OrbitCamera, direction: DVec3, length: f32) -> egui::Vec2 {
-    let (right, up, _) = camera.basis();
-    let direction = world(direction);
-    // Clip space has `+Y` up, a screen has it down.
-    egui::vec2(direction.dot(right), -direction.dot(up)) * length
+/// `beams gizmo size` is a screen length, so the gizmo keeps its size at any zoom: the world
+/// length is the one the camera draws that many points long at the origin's distance.
+fn gizmo_length(camera: &OrbitCamera, origin: Vec3, look: Look) -> Option<f32> {
+    let points_per_metre = camera.project_radius(origin, 1.0, look.screen.size(), look.mode)?;
+    (points_per_metre > f32::EPSILON).then(|| look.beams.gizmo_size() / points_per_metre)
 }
 
-/// Draws `frame`: a dot on its origin and one arrow per axis, in the fixed axis palette.
-fn draw_local_frame(painter: &egui::Painter, frame: LocalFrame, look: Look) {
-    painter.circle_filled(frame.origin, LOCAL_ORIGIN_DOT, look.beams.selection_color());
-    for (index, tip) in frame.tips.into_iter().enumerate() {
-        paint_arrow(painter, frame.origin, tip, frame_color(index));
+/// Where `length` metres along `direction` from `from` are drawn, or `None` when that tip is
+/// behind the camera.
+fn tip(
+    camera: &OrbitCamera,
+    from: DVec3,
+    direction: DVec3,
+    length: f32,
+    look: Look,
+) -> Option<egui::Pos2> {
+    let point = from + direction * f64::from(length);
+    let point = camera.project(world(point), look.screen.size(), look.mode)?;
+    Some(look.screen.at(point.position))
+}
+
+/// Draws `gizmo`: a dot on its origin and one arrow per axis, in the fixed axis palette.
+fn draw_local_gizmo(painter: &egui::Painter, gizmo: LocalGizmo, look: Look) {
+    painter.circle_filled(gizmo.origin, LOCAL_ORIGIN_DOT, look.beams.selection_color());
+    for (index, tip) in gizmo.tips.into_iter().enumerate() {
+        paint_arrow(painter, gizmo.origin, tip, frame_color(index));
     }
 }
 
@@ -551,17 +597,20 @@ fn paint_ring(
     );
 }
 
-/// Draws the id of a selected beam at `at`, kept inside the band.
-fn paint_tag(
+/// Draws the id of the beam `span` stands for: beside the member, never on it.
+///
+/// `line_width` is how thick the highlight line is drawn, which the id clears along with
+/// [`BEAM_TAG_GAP`] - see [`Span::tag_centre`].
+fn paint_span_tag(
     painter: &egui::Painter,
-    at: egui::Pos2,
-    text: String,
+    span: Span,
+    line_width: f32,
     color: egui::Color32,
     look: Look,
 ) {
     let font = egui::FontId::proportional(look.font_size * TAG_SCALE);
-    let galley = painter.layout_no_wrap(text, font, color);
-    let centre = clamp_to_band(at, galley.size(), look.screen.area);
+    let galley = painter.layout_no_wrap(span.id.to_string(), font, color);
+    let centre = span.tag_centre(galley.size(), line_width, look.screen.area);
     painter.galley(centre - galley.size() * 0.5, galley, color);
 }
 
@@ -598,6 +647,29 @@ mod tests {
         for (id, position) in [
             (1, DVec3::new(0.0, 0.0, 0.9)),
             (2, DVec3::new(0.0, 2.0, 0.9)),
+        ] {
+            model
+                .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
+                .expect("the id is free");
+        }
+        model
+            .apply(&ModelEdit::AddBeam(Beam::between(
+                BeamId::new(1),
+                NodeId::new(1),
+                NodeId::new(2),
+            )))
+            .expect("both ends exist");
+        model
+    }
+
+    /// A model with nodes 1 and 2 and the beam that joins them, both **off the focus** of the
+    /// default camera - which is where a gizmo built from dots against the camera basis left
+    /// the member.
+    fn model_with_an_offset_beam() -> Model {
+        let mut model = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(2.0, 0.0, 0.9)),
+            (2, DVec3::new(2.0, 2.0, 0.9)),
         ] {
             model
                 .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
@@ -670,6 +742,21 @@ mod tests {
                 egui::Shape::Text(text) => {
                     Some((text.galley.text().to_owned(), text.fallback_color))
                 }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The texts a paint pass drew, with their centre and their size, in points.
+    fn placed_texts(shapes: &[egui::Shape]) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() * 0.5,
+                    text.galley.size(),
+                )),
                 _ => None,
             })
             .collect()
@@ -831,7 +918,7 @@ mod tests {
 
         let shapes =
             painted(|painter| draw_beam(painter, beam, Line::Selected, &model, &camera, look));
-        // One line - the member itself. Its local frame is a pass of its own, drawn after the
+        // One line - the member itself. Its local gizmo is a pass of its own, drawn after the
         // node rings so a selected start node never covers it.
         let segments = segments(&shapes);
         assert_eq!(segments.len(), 1, "the member line");
@@ -841,13 +928,90 @@ mod tests {
             assert_eq!(stroke.color, look.beams.selection_color());
             assert!(stroke.width >= look.beams.selection_width());
         }
-        // ... and the id of the beam, at its middle, in the same colour.
+        // ... and the id of the beam, in the same colour, **beside** the member.
         assert_eq!(
             texts(&shapes),
             [("1".to_owned(), look.beams.selection_color())]
         );
         let middle = line.start + (line.end - line.start) * 0.5;
         assert!((line.middle() - middle).length() < 1e-6);
+
+        let placed = placed_texts(&shapes);
+        assert_eq!(placed.len(), 1, "one id");
+        let (text, centre, size) = &placed[0];
+        assert_eq!(text, "1");
+        let offset = *centre - middle;
+        // The id never sits on the member: it is displaced along the perpendicular alone ...
+        let along = offset.dot((line.end - line.start).normalized());
+        assert!(
+            along.abs() < 1e-3,
+            "the id slid along the member: {offset:?}"
+        );
+        assert!(
+            offset.length() > BEAM_TAG_GAP,
+            "the id sits on the member: {offset:?}"
+        );
+        // ... on the side that reads as "above" it on the screen ...
+        assert!(offset.y <= 0.0, "the id is below the member: {offset:?}");
+        // ... by the gap, the text's own half extent and half the highlight line.
+        let normal = offset.normalized();
+        let expected = 0.5 * segments[0].1.width
+            + BEAM_TAG_GAP
+            + 0.5 * (size.x * normal.x.abs() + size.y * normal.y.abs());
+        assert!(
+            (offset.length() - expected).abs() < 1e-3,
+            "{offset:?} {size:?}"
+        );
+    }
+
+    #[test]
+    fn the_id_of_a_selected_beam_is_pushed_across_the_member() {
+        let area = look().screen.area;
+        let size = egui::vec2(18.0, 12.0);
+        let across = Span {
+            id: BeamId::new(1),
+            start: egui::pos2(100.0, 300.0),
+            end: egui::pos2(500.0, 300.0),
+        };
+
+        // A member running across the screen gets its id above it, never on it.
+        let normal = across.normal();
+        assert!(normal.y < 0.0 && normal.x.abs() < 1e-6, "{normal:?}");
+        let tag = across.tag_centre(size, 0.0, area);
+        assert!((tag.x - across.middle().x).abs() < 1e-3);
+        assert!(tag.y < across.middle().y - BEAM_TAG_GAP);
+
+        // A member standing straight up on the screen has no "above" side, so its id goes to
+        // its right - whichever end is the start.
+        for (start, end) in [
+            (egui::pos2(300.0, 500.0), egui::pos2(300.0, 100.0)),
+            (egui::pos2(300.0, 100.0), egui::pos2(300.0, 500.0)),
+        ] {
+            let up = Span {
+                id: BeamId::new(1),
+                start,
+                end,
+            };
+            let tag = up.tag_centre(size, 0.0, area);
+            assert!(tag.x > up.middle().x, "{tag:?}");
+            assert!((tag.y - up.middle().y).abs() < 1e-3, "{tag:?}");
+        }
+
+        // The offset is the gap, the text's own half extent across the member and half the
+        // highlight line's width - so a thick line is cleared too.
+        let offset = across.tag_centre(size, 4.0, area) - across.middle();
+        let expected = 2.0 + BEAM_TAG_GAP + 0.5 * size.y;
+        assert!((offset.length() - expected).abs() < 1e-6, "{offset:?}");
+
+        // A member pointing at the viewer collapses onto a point: its id still stands above
+        // it instead of vanishing with the direction.
+        let collapsed = Span {
+            end: across.start,
+            ..across
+        };
+        assert_eq!(collapsed.normal(), egui::vec2(0.0, -1.0));
+        let tag = collapsed.tag_centre(size, 0.0, area);
+        assert!(tag.y < collapsed.middle().y);
     }
 
     #[test]
@@ -866,63 +1030,99 @@ mod tests {
     }
 
     #[test]
-    fn a_world_direction_is_projected_on_the_camera_basis() {
+    fn the_x_axis_lies_on_the_member_it_describes() {
+        // A perspective view turned away from the axes, with the member **off the focus**:
+        // that is where a gizmo built by dotting the direction against the camera basis left
+        // the member, because that dot is the perspective tangent at the screen centre only.
+        let model = model_with_an_offset_beam();
         let camera = OrbitCamera::default_pose();
-        let (right, up, forward) = camera.basis();
-        let offset = |direction: Vec3| axis_offset(&camera, direction.as_dvec3(), LOCAL_AXIS);
+        let look = look();
+        let beam = model.beam(BeamId::new(1)).expect("the beam exists");
+        let gizmo = local_gizmo(beam, &model, &camera, look).expect("on screen");
+        let span = span(beam, &model, &camera, look).expect("on screen");
 
-        // Along the camera's own right vector the tip is a full axis to the right ...
-        let along_right = offset(right);
-        assert!((along_right.x - LOCAL_AXIS).abs() < 1e-3, "{along_right:?}");
-        assert!(along_right.y.abs() < 1e-3, "{along_right:?}");
-        // ... along its up vector it goes up the screen, whose `y` grows downwards ...
-        let along_up = offset(up);
-        assert!(along_up.x.abs() < 1e-3, "{along_up:?}");
-        assert!((along_up.y + LOCAL_AXIS).abs() < 1e-3, "{along_up:?}");
-        // ... and straight at the viewer it collapses onto the origin.
-        assert!(offset(forward).length() < 1e-3);
+        let member = span.end - span.start;
+        let to_tip = gizmo.tips[0] - span.start;
+        let cross = (member.x * to_tip.y - member.y * to_tip.x).abs();
+        assert!(
+            cross < 1e-2 * member.length() * to_tip.length(),
+            "the x axis leaves the member: {cross}"
+        );
+        // ... and it runs from the start node towards the end node, not the other way.
+        assert!(to_tip.dot(member) > 0.0, "x runs backwards: {to_tip:?}");
     }
 
     #[test]
-    fn the_local_frame_starts_on_the_start_node_with_x_along_the_member() {
+    fn the_gizmo_size_is_the_screen_length_of_its_axes() {
+        let model = model_with_a_vertical_beam();
+        let camera = OrbitCamera::default_pose();
+        let beam = model.beam(BeamId::new(1)).expect("the beam exists");
+
+        // In the parallel view a world length projects at one scale everywhere, so doubling
+        // `beams gizmo size` exactly doubles the length every axis is drawn with.
+        let parallel = Look {
+            mode: ViewProjection::Parallel,
+            ..look()
+        };
+        let doubled = Look {
+            beams: BeamDisplay {
+                gizmo_size: 2.0 * parallel.beams.gizmo_size(),
+                ..parallel.beams
+            },
+            ..parallel
+        };
+        let small = local_gizmo(beam, &model, &camera, parallel).expect("on screen");
+        let large = local_gizmo(beam, &model, &camera, doubled).expect("on screen");
+        for index in 0..3 {
+            let one = (small.tips[index] - small.origin).length();
+            let two = (large.tips[index] - large.origin).length();
+            assert!(
+                (two - 2.0 * one).abs() < 1e-2 * one,
+                "axis {index}: {one} -> {two}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_local_gizmo_starts_on_the_start_node_with_x_along_the_member() {
         let model = model_with_a_vertical_beam();
         let camera = OrbitCamera::default_pose();
         let look = look();
         let beam = model.beam(BeamId::new(1)).expect("the beam exists");
 
-        let frame = local_frame(beam, &model, &camera, look).expect("on screen");
+        let gizmo = local_gizmo(beam, &model, &camera, look).expect("on screen");
         // The origin is the start node, drawn where the camera draws it.
         let start = camera
             .project(world(DVec3::ZERO), look.screen.size(), look.mode)
             .expect("in front of the camera");
-        assert_eq!(frame.origin, look.screen.at(start.position));
+        assert_eq!(gizmo.origin, look.screen.at(start.position));
 
         // `x` runs from the start towards the end - up the screen for a vertical member -
         // foreshortened by the view, so it is at most one whole axis long.
-        let along = frame.tips[0] - frame.origin;
+        let along = gizmo.tips[0] - gizmo.origin;
         assert!(along.y < 0.0, "x does not run towards the end: {along:?}");
         assert!(
-            (1.0..=LOCAL_AXIS + 1e-3).contains(&along.length()),
+            (1.0..=look.beams.gizmo_size() + 1e-3).contains(&along.length()),
             "{along:?}"
         );
-        // Every axis of the frame is drawn, and `y` and `z` are not the same line.
-        for tip in frame.tips {
-            assert!((tip - frame.origin).length() > 1.0, "{tip:?}");
+        // Every axis of the gizmo is drawn, and `y` and `z` are not the same line.
+        for tip in gizmo.tips {
+            assert!((tip - gizmo.origin).length() > 1.0, "{tip:?}");
         }
-        assert_ne!(frame.tips[1], frame.tips[2]);
+        assert_ne!(gizmo.tips[1], gizmo.tips[2]);
     }
 
     #[test]
-    fn a_selected_beam_carries_its_local_frame_in_the_axis_colours() {
+    fn a_selected_beam_carries_its_local_gizmo_in_the_axis_colours() {
         let model = model_with_a_vertical_beam();
         let camera = OrbitCamera::default_pose();
         let look = look();
         let beam = model.beam(BeamId::new(1)).expect("the beam exists");
-        let frame = local_frame(beam, &model, &camera, look).expect("on screen");
+        let gizmo = local_gizmo(beam, &model, &camera, look).expect("on screen");
 
         let shapes = painted(|painter| {
             draw_beam(painter, beam, Line::Selected, &model, &camera, look);
-            draw_local_frame(painter, frame, look);
+            draw_local_gizmo(painter, gizmo, look);
         });
         // The member first, then three arrows of a stroke and a two-stroke head each.
         let segments = segments(&shapes);
@@ -951,7 +1151,7 @@ mod tests {
     #[test]
     fn an_axis_pointing_at_the_viewer_paints_nothing() {
         let at = egui::pos2(100.0, 120.0);
-        let tip = at + egui::vec2(LOCAL_AXIS, 0.0);
+        let tip = at + egui::vec2(look().beams.gizmo_size(), 0.0);
         let color = frame_color(0);
 
         // An axis that collapsed onto its origin is a dot, and a dot is not an arrow.
