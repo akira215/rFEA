@@ -271,7 +271,7 @@ fn preview_node(
     capture: Res<UiPointerCapture>,
     aim: Res<AimConstraint>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     grid: Res<GridSettings>,
     snap: Res<SnapSettings>,
     nodes: Res<NodeDisplay>,
@@ -341,7 +341,10 @@ fn pointer_away(armed: bool, pointer: Option<Vec2>, over_ui: bool) -> bool {
 }
 
 /// The ray through `pointer`, in world space.
-fn pointer_ray(cameras: &Query<(&Camera, &GlobalTransform)>, pointer: Vec2) -> Option<Ray3d> {
+fn pointer_ray(
+    cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    pointer: Vec2,
+) -> Option<Ray3d> {
     let (camera, transform) = cameras.single().ok()?;
     camera.viewport_to_world(transform, pointer).ok()
 }

@@ -70,6 +70,9 @@ Everything listed here can be typed into the command-line console panel
 | `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
+| workspace, drag a pane's tab | moves the pane to another edge or stacks it in a tab group (gesture); the arrangement and the split shares are written to `[tiles]` in `current.toml` |
+| workspace, drag a tile separator | resizes the panes on either side (gesture); the new shares are written to `[tiles]` |
+| workspace, pane tab close button | none: a pane has no close button - `console hide`, `sidebar hide`, `nodetable hide` and `beamtable hide` put it down, and its tab leaves the workspace |
 | status bar, right edge | the display units of the project, e.g. `Unit: m \| deg \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
 | status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode (`snap grid toggle`), the second the node snapping mode (`snap node toggle`), the third the ortho lock (`snap ortho toggle`, the perpendicular-lines symbol); each is lit while its mode is on |
 | status bar, right click on the node-snap icon | opens its radius popup; the field queues `snap node radius <points>` once the drag or the typed edit ends |
@@ -99,8 +102,8 @@ Everything listed here can be typed into the command-line console panel
 | beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-beam selection**, one line per selected beam the angle really turns, so all of them take the typed angle at once |
 | beam table, `×` | `model beam delete <id>` (its nodes stay) |
 | beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row |
-| beam table edge drag | the same gesture as the node table's: it writes `BeamTableLayout.width` directly, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
-| node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
+| beam table pane, tile separator | resizes the pane (gesture); it writes `BeamTableLayout.width`, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
+| node table pane, tile separator | resizes the pane (gesture) and writes `NodeTableLayout.width`, the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the separator is drawn in the **drag edge color** while hovered or dragged |
 | 3D view, creation tool armed, pointer over the view | the pointer becomes the creation crosshair, with the tool's name (`Node`, `Beam`) and the three coordinate fields `X`, `Y`, `Z` beside it - the point the crosshair stands on, in the project unit (see [`cursor`](#cursor)); `X` takes the keystrokes as soon as the tool is armed |
 | 3D view, creation tool armed, pointer moved off the view (a panel, another window, outside the window) | the crosshair, the tool's name and the preview line **stay where they were** - frozen on the last point - and that frame's keystrokes are dropped; the entry is paused, not cancelled, so the fields, the locks and, for the beam tool, the member's first end and its ortho axis are kept, and coming back to the view resumes the member being drawn instead of starting it over; `Esc` (or arming the other tool) is what throws it away |
 | 3D view, creation tool armed, digits / `.` / `-` typed (top row or numpad) | fills the field taking the keystrokes - nothing is logged, the point is not created yet; `Backspace` erases the last character |
@@ -124,7 +127,7 @@ Everything listed here can be typed into the command-line console panel
 | Beam orientation dialog, `OK` | one `model beam orientation <id> <angle>` per selected beam the angle turns, in the project angle unit |
 | `Esc`, while an editing tool is armed | `model node tool off` / `model beam tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard. With the beam tool it also **cancels the member the chain is drawing** |
 | `Esc`, while no tool is armed and something is selected | `select clear` |
-| tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
+| tool sidedock pane, tile separator | resizes the pane (gesture) and writes `SidebarLayout.width`, the same field `sidebar width` writes; the separator is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
 | `Settings ▸ UI Settings…` | `ui settings` |
@@ -151,7 +154,7 @@ Everything listed here can be typed into the command-line console panel
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
 | console prompt `Enter` | the typed line, verbatim |
-| console edge drag | writes `ConsoleLayout.size` directly (gesture), same field `console size` writes; the edge is drawn in the **drag edge color** while hovered or dragged |
+| console pane, tile separator | writes `ConsoleLayout.size` directly (gesture), the same field `console size` writes; the separator is drawn in the **drag edge color** while hovered or dragged |
 | settings file picker, `Open`/`Save` | `settings load "<file>"` / `settings save as "<file>"` - the picker only queues the command |
 | settings file picker, drag its title bar | moves the dialog (gesture, the same title-bar move as `ui settings`) and never changes a setting |
 | window move / resize / maximize | written to `current.toml` directly (gesture), restored on the next start |
@@ -188,9 +191,9 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   markers are drawn with, the beams' thickness and colour with both highlight widths, the creation
   crosshair's span and colour with the size and colour of its text and the two plates with their
   transparency, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
-  text colour and text size, the ground grid's fading distance and two grey levels, the window size and
-  position and whether it is maximized. The camera pose, the projection and the console history are
-  **not** stored.
+  text colour and text size, the ground grid's fading distance and two grey levels, the arrangement of
+  the tiled workspace with its split shares (`[tiles]`), the window size and position and whether it is
+  maximized. The camera pose, the projection and the console history are **not** stored.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - they are session state
   until `io/` saves them with the project file (see [`grid`](#grid)).
@@ -322,6 +325,10 @@ console <show|hide|toggle|dock <side>|size <points>|focus>
 | `size` | positive number of egui points | Thickness along the dock axis; clamped to `80 … 85 %` of the viewport. Applies to a hidden panel when it is shown again. |
 | `focus` | - | Moves keyboard focus to the prompt. |
 
+- The console is a pane of the tiled workspace: it opens under the 3D view by default, and dragging its
+  tab moves it to another edge or into a tab group. `dock` moves the pane and `size` sets its share of
+  the split; the arrangement is persisted in `[tiles]` and the thickness is mirrored into `[console]`.
+
 Effects: `Console(ConsoleLayout)` and/or `FocusConsole`.
 
 ### `sidebar`
@@ -349,7 +356,8 @@ sidebar [show|hide|toggle | dock <left|right> | tab <tab> | width <points>]
 - The chrome colours are fixed: icon strip `#181818`, tab and pane `#303030` (the open tab merges with
   the pane) and, for the resize edge under the pointer or being dragged, `#CCCCCC`.
 - The side, the tab, the width and the visibility are stored in the `[sidebar]` table of the
-  active user settings file, so the bar reopens where it was left.
+  active user settings file, and the bar's place in the workspace in `[tiles]`, so it reopens
+  where it was left.
 - The content pane shows the tab's title and, once the tab has one, that tab's editor - the chrome never
   carries explanatory text - and it is where the domain editors land (`model/`). The `geometry` pane is
   the first one with an editor: it stacks four collapsible frames - `Nodes`, `Beams`, `Helpers` and
@@ -378,10 +386,10 @@ nodetable [show|hide|toggle | width <points>]
 | `nodetable show` \| `hide` \| `toggle` | - | Shows, hides or flips the node table - the docked spreadsheet of the model's nodes. |
 | `nodetable width <points>` | positive number of egui points, clamped to `200 … 720` | Width of the panel **and shows it**. |
 
-- The table is docked to the **left edge** of the window, between the application bar and the status
-  bar, on the `background dialog` surface; the spreadsheet itself sits in a recessed well on the
-  **background intermediate** surface. A left-docked tool bar takes the outer column first, so the
-  table hugs the room beside it, and the console and the orientation gizmo keep clear of the table.
+- The table is a pane of the tiled workspace - on the **left band** by default, between the menu strip
+  and the status bar - drawn on the `background dialog` surface; the spreadsheet itself sits in a
+  recessed well on the **background intermediate** surface. Dragging its tab moves it anywhere in the
+  workspace.
 - One row per node: its id (the model's own number, **read-only**), its `x`/`y`/`z` coordinates in the
   project unit and a `×` button that deletes it. The sheet's **last row** (`+`) creates a node at the
   coordinates typed beside its `Add` button. A coordinate reaches the model when the gesture ends - one
@@ -463,6 +471,27 @@ beamtable [show|hide|toggle | width <points>]
   exactly like the node table.
 
 Effect: `BeamTable(BeamTableLayout)`.
+
+### `layout`
+
+```
+layout [reset]
+```
+
+| Sub-command | Arguments | Behaviour |
+|---|---|---|
+| `layout` | - | Prints the line that restores the default arrangement: `layout reset`. |
+| `layout reset` | - | Restores the default workspace: the console on its dock side, the two sheets on the left, the tool sidedock on its side and the 3D view taking the rest. |
+
+- The workspace is a tree of panes: the 3D view, the console, the tool sidedock, the node table and the
+  beam table. Every pane has a tab, so a drag moves it to any edge or stacks it with another pane, and
+  dragging a separator resizes the split. The arrangement and the relative sizes are persisted in the
+  `[tiles]` table of the active user settings file.
+- The menu strip and the status bar stay fixed; the panes live in the room between them.
+- `console dock`, `sidebar dock`, `console size`, `sidebar width`, `nodetable width` and `beamtable width`
+  still work: they move the pane to the requested edge and set its share of the split.
+
+Effect: `Tiles(TilesFile)`.
 
 ### `nodes`
 

@@ -298,10 +298,11 @@ pub(crate) fn selection_overlay(
 
     // The overlay stays inside the part of the window the 3D view really shows, so no
     // ring, line or id can ever be painted over the console, the tool bar or a table.
-    let window = ctx.viewport_rect();
-    let area = bands.view_area(window, *fonts);
+    // The camera viewport is that rectangle now, so it is also the projection's origin
+    // and size.
+    let area = bands.view_area(ctx.viewport_rect(), *fonts);
     let look = Look {
-        screen: Screen { window, area },
+        screen: Screen { window: area, area },
         mode: *projection,
         nodes: *nodes,
         beams: *beams,

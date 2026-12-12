@@ -30,7 +30,12 @@
   and the content it opens, so an open tab runs into its content like a real tab. Both are user settings
   (`colors set frame|dialog`), never hard-coded (see `.clinerules/20-bevy.md` → *Colour scheme*).
 - **One drag edge colour (STRICT):** `drag edge color` (`#CCCCCC`, `colors set edge`) is the highlight of
-  **every** edge the user can drag (console panel, tool sidedock); a new draggable edge reuses it.
+  **every** edge the user can drag (tile separators, the console panel fallback, the tool sidedock); a
+  new draggable edge reuses it.
+- **Tiled workspace (STRICT):** the menu strip and the status bar stay fixed; the room between them is
+  an `egui_tiles` tree of five panes - the 3D view, the console, the tool sidedock and the two model
+  sheets. A pane is dragged by its tab and sized by the separators; the arrangement and the shares are
+  view state persisted in `[tiles]`, and `layout reset` restores the default workspace.
 - Project architecture should be divided by subsystem with separated folder to be able to isolate the subsystem during the development to get focus on the current items
 - Plugin interface to run scripts (python), and develop at a later stage modules. Interface shall be documented with example and boilerplate so that the community could developp their own modules
 

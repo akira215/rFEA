@@ -22,6 +22,7 @@ use super::app_bar::bar_height;
 use super::chrome;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
+use super::tiles::PaneSlot;
 use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::app::input::UiPointerCapture;
@@ -163,6 +164,9 @@ pub(crate) struct NodeTablePanel {
     /// The node whose row the pointer was over in the last pass, so the row can light its
     /// band *before* its cells exist (`egui_extras` dresses the cells added after the flag).
     hovered_row: Option<NodeId>,
+    /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
+    /// keeps the sheet computing its own docked strip.
+    pub(crate) pane: PaneSlot,
 }
 
 impl NodeTablePanel {
@@ -230,7 +234,7 @@ pub(crate) fn node_table_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    if !layout.visible {
+    if !layout.visible || panel.pane == PaneSlot::Hidden {
         panel.rect = None;
         return;
     }
@@ -240,22 +244,34 @@ pub(crate) fn node_table_panel(
     let ctx = ctx.clone();
     let t = language.translations();
 
-    // The bar owns the top strip and the status bar the bottom one; the table hugs the
-    // left edge of the room that is left once a left-docked tool bar took its column.
-    let viewport = ctx.viewport_rect();
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
-        egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
-    );
-    let strip = sidebar::clear_of(
-        sidebar_layout.side,
-        sidebar_layout.visible,
-        sidebar.rect(),
-        strip,
-    );
+    // The tile workspace owns the rectangle when it is running; only a sheet drawn
+    // on its own (a headless test, the old dock) computes the strip itself.
+    let tiled = panel.pane.is_tiled();
+    let strip = match panel.pane {
+        PaneSlot::At(rect) => rect,
+        _ => {
+            // The bar owns the top strip and the status bar the bottom one; the table hugs the
+            // left edge of the room that is left once a left-docked tool bar took its column.
+            let viewport = ctx.viewport_rect();
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
+                egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
+            );
+            sidebar::clear_of(
+                sidebar_layout.side,
+                sidebar_layout.visible,
+                sidebar.rect(),
+                strip,
+            )
+        }
+    };
     // A window too narrow to hold the panel is left to the 3D viewport instead of
     // squeezing a clipped table into it.
-    if strip.width() <= NODE_TABLE_WIDTH_MIN {
+    if strip.width() <= NODE_TABLE_WIDTH_MIN && !tiled {
+        panel.rect = None;
+        return;
+    }
+    if tiled && (strip.width() <= 1.0 || strip.height() <= 1.0) {
         panel.rect = None;
         return;
     }
@@ -281,7 +297,15 @@ pub(crate) fn node_table_panel(
         colors: *colors,
         commands: &mut commands,
     };
-    let rect = draw_node_table(&ctx, *layout, *fonts, apply_width.take(), strip, &mut data);
+    let rect = draw_node_table(
+        &ctx,
+        *layout,
+        *fonts,
+        apply_width.take(),
+        strip,
+        tiled,
+        &mut data,
+    );
 
     // One commit is one command, so the log and the undo history record the edit once -
     // exactly as if the line had been typed.
@@ -371,6 +395,7 @@ fn draw_node_table(
     fonts: FontSettings,
     apply_width: Option<f32>,
     strip: egui::Rect,
+    tiled: bool,
     data: &mut TableData<'_>,
 ) -> egui::Rect {
     let colors = data.colors;
@@ -390,20 +415,31 @@ fn draw_node_table(
     style.visuals.widgets.active.fg_stroke = edge;
 
     let max_width = (strip.width() * NODE_TABLE_MAX_FRACTION).max(NODE_TABLE_WIDTH_MIN);
-    let mut builder = egui::Panel::left(PANEL_ID)
-        .resizable(true)
-        .show_separator_line(false)
-        .default_size(layout.width())
-        // The edge travels almost to the window edge; the panel is put down when it
-        // gets there instead of being pinned to a usable width.
-        .size_range(NODE_TABLE_COLLAPSE_WIDTH..=max_width)
-        // No inner margin on the *panel* frame: the rect `show` reports is then the
-        // panel's own, which is the width the edge drag mirrors back into the layout.
-        // A margin here would report the content rect - ~16 points narrower - and the
-        // panel would shrink a little on every reuse of the stored width.
-        .frame(egui::Frame::NONE.fill(colors.background_dialog));
+    let mut builder = if tiled {
+        // The pane rectangle is the whole sheet: a left panel sized to the whole
+        // width fills it, and the tile separators own resizing.
+        egui::Panel::left(PANEL_ID)
+            .exact_size(strip.width())
+            .resizable(false)
+    } else {
+        egui::Panel::left(PANEL_ID)
+            .resizable(true)
+            .default_size(layout.width())
+            // The edge travels almost to the window edge; the panel is put down when it
+            // gets there instead of being pinned to a usable width.
+            .size_range(NODE_TABLE_COLLAPSE_WIDTH..=max_width)
+    }
+    .show_separator_line(false)
+    // No inner margin on the *panel* frame: the rect `show` reports is then the
+    // panel's own, which is the width the edge drag mirrors back into the layout.
+    // A margin here would report the content rect - ~16 points narrower - and the
+    // panel would shrink a little on every reuse of the stored width.
+    .frame(egui::Frame::NONE.fill(colors.background_dialog));
     if let Some(width) = apply_width {
-        builder = builder.exact_size(width.clamp(NODE_TABLE_COLLAPSE_WIDTH, max_width));
+        // A tiled pane takes its size from the tree, not from the sheet request.
+        if !tiled {
+            builder = builder.exact_size(width.clamp(NODE_TABLE_COLLAPSE_WIDTH, max_width));
+        }
     }
 
     let response = builder.show(&mut root, |ui| {
@@ -1033,6 +1069,7 @@ mod tests {
                 FontSettings::default(),
                 None,
                 screen,
+                false,
                 &mut data,
             );
         });
@@ -1187,6 +1224,7 @@ mod tests {
                 FontSettings::default(),
                 None,
                 screen,
+                false,
                 &mut data,
             );
         });
@@ -1329,6 +1367,7 @@ mod tests {
                     FontSettings::default(),
                     None,
                     viewport,
+                    false,
                     &mut data,
                 );
             });
@@ -2086,6 +2125,7 @@ mod tests {
                     FontSettings::default(),
                     None,
                     viewport,
+                    false,
                     &mut data,
                 );
                 measured = rect.width();

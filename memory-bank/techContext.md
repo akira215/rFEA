@@ -9,11 +9,13 @@
 | Engine | bevy 0.20.1, `default-features = false` |
 | GUI | bevy_egui 0.43.1 (features `render`, `default_fonts` only) -> egui 0.36.2 |
 | Spreadsheet | egui_extras 0.36.2 (`TableBuilder` of the node table; no default features, no loaders) |
+| Tiles | egui_tiles 0.17.1 (no default features - the 0.17 line is the one on egui 0.36) |
 | Renderer | wgpu 30.0.2 |
 | Math | glam 0.33.12 |
 | License | GPL-3.0 |
 
-Direct dependencies: `bevy`, `bevy_egui`, `winit` 0.30 (`default-features = false`, used for the
+Direct dependencies: `bevy`, `bevy_egui`, `egui_tiles` 0.17 (the tiled workspace), `winit` 0.30
+(`default-features = false`, used for the
 `Icon` type and `Window::is_maximized()`), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app
 boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/app/persist.rs`, and
 build-time parsing of `res/i18n/*.toml`). Build dependencies: `toml` 1.2 (i18n codegen, all targets)
@@ -369,6 +371,41 @@ cargo add <crate>                                  # add deps; never hand-edit v
   language is a `match` to `&'static Translations`, reading a string is a field load.
 - `bevy_egui` 0.43 is built with `default-features = false, features = ["render", "default_fonts"]`;
   clipboard, `open_url` and the bevy_ui/picking integration stay off.
+- **`egui_tiles` is pinned by egui**: 0.17 depends on egui 0.36 (bevy_egui 0.43's version), 0.18 needs
+  0.37 and 0.19 needs 0.38 - a later line would resolve a second egui. Keep `default-features = false`:
+  the crate's serde format keys maps by `TileId`, which TOML cannot hold, so the app persists its own
+  flat `[tiles]` schema (`TilesFile`).
+- **The tiled workspace** (`src/ui/tiles.rs`): `Tree::ui` fills the `Ui` it is given and records every
+  visible pane in `Tiles::rect` (only after the call - read the rects afterwards). Panes are wrapped in
+  tabs by `SimplificationOptions::all_panes_must_have_tabs`, so a pane always has a tab to drag. The
+  behavior's `pane_ui` is a no-op: `tiles_panel` publishes each pane's rect as `PaneSlot::At` and the
+  panel systems draw their own bodies; `PaneSlot::Unmanaged` is the fallback the headless tests use.
+  `Behavior::on_edit` fires for tab clicks, drags and separator resizes - convert the tree with
+  `file_from_tree` and persist only when the file really changed. A pane whose tab is inactive has no
+  rect; hiding is `console hide`/`sidebar hide`/... (no close button, which would delete the tile).
+- **The 3D camera renders a sub-viewport**: `apply_viewport_to_camera` writes `Camera.viewport` in
+  physical pixels from `TilesView` and sets `is_active = false` while the 3D pane has no rect (a
+  zero-size viewport panics `Projection::update`). On a viewport change it also re-derives the
+  `Projection` for the pane's logical size and writes `Camera.computed.clip_from_view`: `camera_system`
+  may already have run for the previous viewport in this `PostUpdate`, so without that the first frame
+  after a resize would render with the old aspect. The **grid** reads the same
+  `camera.computed.clip_from_view` (`grid::grid_matrix`); a grid matrix rebuilt from the window makes a
+  parallel view's ground lines diverge from the members. `sync_grid` therefore runs in `PostUpdate`
+  after `CameraUpdateSystems` and `EguiPostUpdateSet::EndPass`, never in `Update`. Every `Query<&mut Camera>`/`(&Camera, ...)` in the
+  app filters `With<Camera3d>`: `WindowClear` is a second, `Camera2d` camera ordered `-1` that clears the
+  whole window with `GuiColors::background_frame`, since the 3D pass only writes its own viewport and
+  the gaps between panes would keep older frames otherwise. A third, `EguiHost` `Camera2d` ordered `+1`
+  owns the egui context (`PrimaryEguiContext`, no clear): `EguiGlobalSettings::auto_create_primary_context`
+  is turned off, because the first camera found would otherwise host the UI - the clearing camera draws
+  it *before* the 3D scene (hiding the overlays) and the 3D camera would clip it to its pane. Screen-space
+  helpers take the pane rect:
+  `OrbitCamera::project` measures from the pane's top-left, `Camera::viewport_to_world` already subtracts
+  the camera viewport min from window points.
+- **`Context::is_pointer_over_egui` does not see the background-layer tile tree**: for a background
+  layer it returns `!root_ui_available_rect.contains(pointer)`, and bevy_egui's root ui covers the
+  window, so `EguiWantsInput::wants_pointer_input()` is only true while egui is actually dragging. The
+  tiles publish `UiPointerCapture` themselves (everything in the tiled area except the 3D pane body, so
+  tab bars and separators capture too).
 - egui 0.36 has **no** `TopBottomPanel`/`SidePanel`: build a root `Ui`
   (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(rect))`) and show
   `egui::Panel::{top,bottom,left,right}(id)` inside it. `ui.close()` replaced `close_menu`, and the

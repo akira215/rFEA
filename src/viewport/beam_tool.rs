@@ -26,7 +26,7 @@ use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy::winit::WINIT_WINDOWS;
 use winit::dpi::LogicalPosition;
 
-use crate::app::input::UiPointerCapture;
+use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamTool, GridSettings, NodeDisplay, SnapSettings};
 use crate::model::Model;
 
@@ -69,7 +69,8 @@ fn preview_beam(
     capture: Res<UiPointerCapture>,
     aim: Res<AimConstraint>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
+    view: Res<TilesView>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     poses: Query<&OrbitCamera>,
     model: Res<Model>,
     display: Res<NodeDisplay>,
@@ -81,6 +82,7 @@ fn preview_beam(
     let aim = if tool.armed && !capture.over_ui() {
         point_under_pointer(
             &windows,
+            &view,
             &cameras,
             &poses,
             &model,
@@ -128,6 +130,7 @@ fn magnetize_cursor(
     tool: Res<BeamTool>,
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
+    view: Res<TilesView>,
     poses: Query<&OrbitCamera>,
     projection: Res<ViewProjection>,
     // The window is reachable through `WINIT_WINDOWS` only, which pins the system to the main
@@ -143,12 +146,15 @@ fn magnetize_cursor(
     let Ok(pose) = poses.single() else {
         return;
     };
-    // The camera renders the whole window: its viewport is the window's size in points, the space
-    // both the pointer and the projection are measured in.
-    let size = Vec2::new(window.width(), window.height());
+    // The camera renders the 3D tile: its viewport is that pane's rectangle, the space both the
+    // projection and the warp are measured in (the warp takes window points).
+    let Some(viewport) = view.viewport() else {
+        return;
+    };
+    let size = Vec2::new(viewport.width(), viewport.height());
     let node = pose
         .project(world(captured), size, *projection)
-        .map(|centre| centre.position);
+        .map(|centre| centre.position + Vec2::new(viewport.min.x, viewport.min.y));
     let held = buttons.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle]);
     let Some(target) = magnet_target(tool.armed, node, pointer, held) else {
         return;
@@ -199,7 +205,8 @@ struct Aim {
 #[allow(clippy::too_many_arguments)]
 fn point_under_pointer(
     windows: &Query<&Window, With<PrimaryWindow>>,
-    cameras: &Query<(&Camera, &GlobalTransform)>,
+    view: &TilesView,
+    cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     poses: &Query<&OrbitCamera>,
     model: &Model,
     display: NodeDisplay,
@@ -209,10 +216,11 @@ fn point_under_pointer(
     constraint: AimConstraint,
 ) -> Option<Aim> {
     let pointer = pointer_position(windows)?;
-    let window = windows.single().ok()?;
-    // The camera renders the whole window: its viewport is the window's size in points,
-    // which is the space the pointer is reported in as well.
-    let size = Vec2::new(window.width(), window.height());
+    // The camera renders the 3D tile: the projection measures from its top-left, so
+    // the pointer is read in the pane's space.
+    let viewport = view.viewport()?;
+    let size = Vec2::new(viewport.width(), viewport.height());
+    let local = pointer - Vec2::new(viewport.min.x, viewport.min.y);
     if constraint.is_free()
         && snap.node
         && let Ok(pose) = poses.single()
@@ -222,7 +230,7 @@ fn point_under_pointer(
             pose,
             size,
             projection,
-            pointer,
+            local,
             snap.node_radius(),
         )
         && let Some(node) = model.node(id)

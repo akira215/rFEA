@@ -52,8 +52,13 @@
 //! the project file rather than per user. [`NodeTableLayout`] is the opposite: where
 //! the node table sits is **view** state, persisted with the other panel layouts.
 //!
+//! [`TilesFile`] is the arrangement of the tiled workspace: the `egui_tiles` tree
+//! the panes live in, flattened into a list of nodes with their shares. It is
+//! **view** state persisted as `[tiles]`, next to the panel layouts it was built
+//! from when it is still empty.
+//!
 //! The structs are serialized as the `[colors]`, `[console]`, `[sidebar]`,
-//! `[fonts]`, `[menu]`, `[gizmo]` and `[grid]` tables of the per-user
+//! `[fonts]`, `[menu]`, `[gizmo]`, `[grid]` and `[tiles]` tables of the per-user
 //! `settings.toml`, and [`NavigationStyle`] as its top-level `navigation` key (see
 //! [`super::persist`]), so a new field on any of them is persisted automatically. A
 //! brand-new settings struct only has to be reachable from
@@ -737,6 +742,106 @@ pub(crate) fn clamp_beam_table_width(width: f32) -> f32 {
         width.clamp(BEAM_TABLE_WIDTH_MIN, BEAM_TABLE_WIDTH_MAX)
     } else {
         BEAM_TABLE_WIDTH_DEFAULT
+    }
+}
+
+/// One pane of the tiled workspace.
+///
+/// The tiled area between the menu strip and the status strip is a tree of
+/// [`TilesFile`] nodes; every leaf is one of these panes. A pane is unique in
+/// the workspace: the tile tree holds exactly one of each, so the commands that
+/// show, hide, dock or resize one always find it by this kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PaneKind {
+    /// The 3D view.
+    Viewport,
+    /// The command-line console.
+    Console,
+    /// The docked tool sidedock (icon strip and content pane).
+    ToolSidedock,
+    /// The node table.
+    NodeTable,
+    /// The beam table.
+    BeamTable,
+}
+
+/// One node of the saved tile tree.
+///
+/// Children are indices into [`TilesFile::nodes`] rather than nested tables, so
+/// the file stays a flat, readable list of TOML tables and a malformed entry can
+/// be rejected without walking a recursive document. The node list is written in
+/// pre-order (a parent before its children), which is also the order the tree is
+/// rebuilt in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub(crate) enum TileNode {
+    /// A leaf: one of the workspace panes.
+    Pane {
+        /// Which pane this leaf is.
+        pane: PaneKind,
+        /// Whether the pane is shown (a hidden pane keeps its place in the tree).
+        visible: bool,
+    },
+    /// A tab group: one child is open at a time.
+    Tabs {
+        /// The tabs, in order.
+        children: Vec<usize>,
+        /// Index of the open child, if any.
+        active: Option<usize>,
+    },
+    /// A left-to-right split.
+    Horizontal {
+        /// The split children, left to right.
+        children: Vec<usize>,
+        /// Relative width of each child, in the same order.
+        shares: Vec<f32>,
+    },
+    /// A top-down split.
+    Vertical {
+        /// The split children, top to bottom.
+        children: Vec<usize>,
+        /// Relative height of each child, in the same order.
+        shares: Vec<f32>,
+    },
+}
+
+/// The persisted arrangement of the tiled workspace.
+///
+/// This is **view** state, like the panel layouts: where a pane sits and how large
+/// it is says how the user works, not what the model is. An empty file means "no
+/// arrangement has been saved yet", and the workspace is built from the panel
+/// layouts (`[console]`, `[sidebar]`, `[node-table]`, `[beam-table]`) instead, so
+/// a settings file written before the tile tree existed still opens where its
+/// panels were left.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct TilesFile {
+    /// Every node of the tree, a parent before its children.
+    pub(crate) nodes: Vec<TileNode>,
+    /// Index of the root node.
+    pub(crate) root: Option<usize>,
+}
+
+impl TilesFile {
+    /// Whether no arrangement has been saved yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root.is_none() || self.nodes.is_empty()
+    }
+
+    /// The node index and visibility of `pane`, if the tree holds it.
+    #[cfg(test)]
+    pub(crate) fn pane(&self, pane: PaneKind) -> Option<(usize, bool)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .find_map(|(index, node)| match node {
+                TileNode::Pane {
+                    pane: kind,
+                    visible,
+                } if *kind == pane => Some((index, *visible)),
+                _ => None,
+            })
     }
 }
 

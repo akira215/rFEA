@@ -17,7 +17,7 @@ use crate::app::settings::{
     DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings,
     GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
     NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarSide,
-    SidebarTab, SnapSettings, UnitSettings, clamp_beam_gizmo_size, clamp_beam_size,
+    SidebarTab, SnapSettings, TilesFile, UnitSettings, clamp_beam_gizmo_size, clamp_beam_size,
     clamp_beam_table_width, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
     clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
     clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
@@ -49,6 +49,9 @@ const NODETABLE_USAGE: &str = "nodetable [show|hide|toggle | width <points>]";
 
 /// Usage line of the `beamtable` command.
 const BEAMTABLE_USAGE: &str = "beamtable [show|hide|toggle | width <points>]";
+
+/// Usage line of the `layout` command.
+const LAYOUT_USAGE: &str = "layout [reset]";
 
 /// Usage line of the `nodes` command.
 const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
@@ -209,6 +212,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Show, hide or resize the beam table.",
             scope: Scope::View,
             run: beamtable,
+        },
+        CommandSpec {
+            name: "layout",
+            usage: LAYOUT_USAGE,
+            summary: "Print or restore the arrangement of the tiled workspace.",
+            scope: Scope::View,
+            run: layout,
         },
         CommandSpec {
             name: "nodes",
@@ -676,6 +686,23 @@ fn describe_beam_table(layout: BeamTableLayout) -> CommandOutcome {
         outcome = outcome.line(command);
     }
     outcome
+}
+
+/// `layout [reset]`: prints the arrangement command, or restores the default
+/// workspace.
+///
+/// The arrangement is changed by dragging the panes themselves; the command line
+/// only offers the way back, so a workspace dragged into an unusable shape can be
+/// restored without deleting the settings file.
+fn layout(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    match args.first().map(String::as_str) {
+        None => Ok(CommandOutcome::text("layout reset")),
+        Some("reset") => {
+            no_more_args(&args[1..], LAYOUT_USAGE)?;
+            Ok(CommandOutcome::text("layout reset").effect(Effect::Tiles(TilesFile::default())))
+        }
+        _ => Err(usage(LAYOUT_USAGE)),
+    }
 }
 
 /// `nodes [size <centimetres> | color <#rrggbb> | hover … | selection …]`: prints or

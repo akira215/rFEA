@@ -14,7 +14,7 @@ use bevy::prelude::*;
 use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
-use crate::app::input::UiPointerCapture;
+use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamTool, NodeTool};
 use crate::command::CommandRequest;
 use crate::viewport::Selection;
@@ -36,6 +36,7 @@ pub(crate) mod settings_file_dialog;
 pub(crate) mod shortcuts_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
+pub(crate) mod tiles;
 pub(crate) mod tool_cursor;
 pub(crate) mod ui_settings;
 pub(crate) mod units_dialog;
@@ -55,6 +56,7 @@ use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{SnapPopup, status_bar};
+use tiles::{TilesState, apply_viewport_to_camera, tiles_panel};
 use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
@@ -64,8 +66,15 @@ pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(EguiPlugin::default())
-            .init_resource::<UiSettingsDialog>()
+        app.add_plugins(EguiPlugin::default());
+        // The egui context is hosted by a dedicated full-window camera ordered after
+        // the 3D view (`viewport::spawn_scene`), never by the first camera the plugin
+        // happens to find: the 3D camera renders into the 3D pane only, and the
+        // clearing camera runs before it.
+        app.world_mut()
+            .resource_mut::<bevy_egui::EguiGlobalSettings>()
+            .auto_create_primary_context = false;
+        app.init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<SettingsFileDialog>()
             .init_resource::<UnitsDialog>()
@@ -80,6 +89,11 @@ impl Plugin for UiPlugin {
             .init_resource::<NodeTablePanel>()
             .init_resource::<BeamTablePanel>()
             .init_resource::<ViewportGizmo>()
+            // The tile tree and the rectangle the 3D view takes. The tree is laid
+            // out first in the pass below; the panels are then drawn into the
+            // rectangles it published.
+            .init_resource::<TilesState>()
+            .init_resource::<TilesView>()
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
             // from `FontSettings` directly). The bar runs next, so a click on its
@@ -103,6 +117,11 @@ impl Plugin for UiPlugin {
                         // it in the same frame it captured, instead of one frame late.
                         capture_modal_pointer,
                         escape_tool,
+                        // The workspace layout comes first: the tile tree decides where
+                        // every pane sits and the camera viewport is the 3D pane, before
+                        // any panel body is drawn or any pointer capture is published.
+                        tiles_panel,
+                        apply_viewport_to_camera,
                         app_bar,
                         status_bar,
                         sidebar_panel,
