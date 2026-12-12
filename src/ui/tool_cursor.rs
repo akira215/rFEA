@@ -1,0 +1,1321 @@
+//! The creation crosshair: the gesture that places a point.
+//!
+//! While a creation tool is in the user's hand the pointer over the 3D view is replaced by a
+//! crosshair standing on the point the tool would create - the ground point under the pointer, on the
+//! grid while `snap grid` is on, or the node `snap node` captured. The tool's own name (`Node`,
+//! `Beam`) is written against it and, below that name, the point reads in three fields, `X`, `Y` and
+//! `Z`, in the project length unit.
+//!
+//! **The fields are the input.** `X` takes the keystrokes as soon as the tool is armed; a digit, a
+//! `.` or a `-` fills it, on the top row or on the numpad. `,` locks the field it was typed in and
+//! hands the keystrokes to the next one, so `1.5 , -2 , 0` fills the whole point from the keyboard.
+//! `Enter` - or a left click in the view - places the point: the node tool queues one `model node
+//! add` and starts another node, the beam tool takes the end and asks for its pair, then queues one
+//! `model beam add` and starts the next member. `Backspace` erases, and a value that is not a length
+//! keeps its field open instead of placing something else.
+//!
+//! **A locked field constrains the pointer, it does not freeze it**: the locks are published as an
+//! `AimConstraint`, and the tools aim inside what is left free - a locked `X` keeps the crosshair (and
+//! the node tool's ghost) on the vertical plane `x = value` while `Y` and `Z` keep following the mouse,
+//! a locked `Y` as well leaves only `Z` moving, and three locks leave the pointer nothing.
+//!
+//! Two settings govern the whole thing (`CursorDisplay`): the span and the colour of the crosshair
+//! with the size and the colour of its text, and the plates of the three fields - the one being
+//! entered, the ones already locked, and the transparency they share.
+//!
+//! It is an egui overlay, like the selection overlay and the orientation gizmo: crisp text at any DPI,
+//! nothing added to the scene, no picking pass. It draws what the tools publish in `NodeTool::cursor`
+//! and `BeamTool::cursor`, and the only things it writes are its own transients (the three fields, the
+//! beam's first end, the `AimConstraint` the locks describe) and the OS pointer's visibility. **Every
+//! change to the model is a queued command**, exactly like the line a user types into the console.
+
+use bevy::ecs::system::SystemParam;
+use bevy::input::keyboard::{KeyCode, KeyboardInput};
+use bevy::input::mouse::MouseButton;
+use bevy::math::DVec3;
+use bevy::prelude::*;
+use bevy::window::{CursorOptions, PrimaryWindow, RequestRedraw};
+use bevy_egui::input::EguiWantsInput;
+use bevy_egui::{EguiContexts, egui};
+
+use super::gizmo::PanelBands;
+use crate::app::input::UiPointerCapture;
+use crate::app::settings::{
+    BeamDisplay, BeamTool, CursorDisplay, FontSettings, GuiColors, LengthUnit, NodeTool,
+    UnitSettings,
+};
+use crate::command::{CommandRequest, beam_add_command, node_add_command};
+use crate::i18n::Language;
+use crate::model::units::{format_length, parse_length};
+use crate::viewport::{AimConstraint, OrbitCamera, ViewProjection, world};
+
+/// Id of the egui layer the crosshair is painted in.
+const LAYER_ID: &str = "rfea_tool_cursor";
+
+/// Id of the area the tool name and the three fields are laid out in.
+const BLOCK_ID: &str = "rfea_tool_cursor_block";
+
+/// Width of the crosshair strokes, in points.
+const CROSSHAIR_WIDTH: f32 = 1.4;
+
+/// Distance between the centre of the crosshair and the inner end of each stroke, in points.
+///
+/// The gap keeps the exact point the click uses readable instead of painted over.
+const CROSSHAIR_GAP: f32 = 2.0;
+
+/// Space between the crosshair and the block of text, in points.
+const BLOCK_GAP: f32 = 8.0;
+
+/// Space between two rows of the block, in points.
+const ROW_GAP: f32 = 2.0;
+
+/// Width the plate of one coordinate field is laid out in, in points.
+///
+/// A constant, wide enough for a coordinate in millimetres: the block does not jump as the digits
+/// of a value arrive.
+const FIELD_WIDTH: f32 = 72.0;
+
+/// Width the block is laid out in, in points: an axis letter, the gap after it and its field.
+const BLOCK_WIDTH: f32 = 100.0;
+
+/// Padding of a plate, in points.
+const PLATE_PADDING: i8 = 4;
+
+/// Width of the line previewing the end a typed beam started from, in points.
+const PREVIEW_WIDTH: f32 = 1.6;
+
+/// How many rows the block has: the tool's name and the three coordinates.
+const ROWS: f32 = 4.0;
+
+/// The letters the three fields are labelled with.
+///
+/// Axis letters are not translated: `X`, `Y` and `Z` are the same in every language, like the SI
+/// symbols of the units.
+const AXES: [&str; 3] = ["X", "Y", "Z"];
+
+/// Which creation tool is in the user's hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    /// One point creates a node where the crosshair stands.
+    Node,
+    /// Two points create a beam between them.
+    Beam,
+}
+
+impl Tool {
+    /// The name written against the crosshair, in the interface language.
+    fn label(self, language: &crate::i18n::Translations) -> &'static str {
+        match self {
+            Self::Node => language.cursor_node,
+            Self::Beam => language.cursor_beam,
+        }
+    }
+}
+
+/// The armed creation tool, or `None` while none is in hand.
+///
+/// Only one tool is ever armed - the command bus enforces it - so this is also the answer to "which
+/// name does the crosshair write".
+fn armed(tool: NodeTool, beam_tool: BeamTool) -> Option<Tool> {
+    if tool.armed {
+        Some(Tool::Node)
+    } else if beam_tool.armed {
+        Some(Tool::Beam)
+    } else {
+        None
+    }
+}
+
+/// The point `tool` publishes as the one it would create at, in metres.
+fn aim(tool: Tool, node_tool: NodeTool, beam_tool: BeamTool) -> Option<DVec3> {
+    match tool {
+        Tool::Node => node_tool.cursor,
+        Tool::Beam => beam_tool.cursor,
+    }
+}
+
+/// What one coordinate field of the crosshair holds.
+#[derive(Debug, Clone, PartialEq)]
+enum Axis {
+    /// Not reached yet: the field reads the point the tool publishes.
+    Live,
+    /// Taking the keystrokes: what the user typed, `None` while nothing was.
+    Entering(Option<String>),
+    /// Locked with `,`: the value the point will be placed with, in metres.
+    Locked(f64),
+}
+
+impl Axis {
+    /// The text the field shows, from the coordinate the crosshair stands on.
+    fn text(&self, live: f64, unit: LengthUnit) -> String {
+        match self {
+            Self::Live | Self::Entering(None) => format_length(unit, live),
+            Self::Entering(Some(text)) => text.clone(),
+            Self::Locked(metres) => format_length(unit, *metres),
+        }
+    }
+
+    /// The value the field would place, in metres; `None` when what was typed is not a length.
+    fn value(&self, live: f64, unit: LengthUnit) -> Option<f64> {
+        match self {
+            Self::Live | Self::Entering(None) => Some(live),
+            Self::Entering(Some(text)) => parse_length(unit, text),
+            Self::Locked(metres) => Some(*metres),
+        }
+    }
+
+    /// Whether the field is the one taking the keystrokes.
+    fn is_entering(&self) -> bool {
+        matches!(self, Self::Entering(_))
+    }
+}
+
+/// What the crosshair is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    /// The point itself.
+    #[default]
+    First,
+    /// The far end of a beam whose first end is already placed.
+    Second,
+}
+
+/// One thing the user asked the crosshair to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stroke {
+    /// A digit, a `.` or a `-` added to the field being entered.
+    Type(char),
+    /// Drop the last character of that field.
+    Erase,
+    /// `,`: lock that field and hand the keystrokes to the next one.
+    Next,
+    /// `Enter`: place the point.
+    Place,
+}
+
+/// Every key the entry understands, as the stroke it stands for.
+///
+/// The numpad and the top row are the same strokes: which one the user reaches for is not the
+/// crosshair's business. `NumpadDecimal` is a decimal point - the key is labelled so - while `,` and
+/// the numpad separator both move on to the next field.
+fn stroke_of(key: KeyCode) -> Option<Stroke> {
+    Some(match key {
+        KeyCode::Digit0 | KeyCode::Numpad0 => Stroke::Type('0'),
+        KeyCode::Digit1 | KeyCode::Numpad1 => Stroke::Type('1'),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Stroke::Type('2'),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Stroke::Type('3'),
+        KeyCode::Digit4 | KeyCode::Numpad4 => Stroke::Type('4'),
+        KeyCode::Digit5 | KeyCode::Numpad5 => Stroke::Type('5'),
+        KeyCode::Digit6 | KeyCode::Numpad6 => Stroke::Type('6'),
+        KeyCode::Digit7 | KeyCode::Numpad7 => Stroke::Type('7'),
+        KeyCode::Digit8 | KeyCode::Numpad8 => Stroke::Type('8'),
+        KeyCode::Digit9 | KeyCode::Numpad9 => Stroke::Type('9'),
+        KeyCode::Period | KeyCode::NumpadDecimal => Stroke::Type('.'),
+        KeyCode::Minus | KeyCode::NumpadSubtract => Stroke::Type('-'),
+        KeyCode::Backspace => Stroke::Erase,
+        KeyCode::Comma | KeyCode::NumpadComma => Stroke::Next,
+        KeyCode::Enter | KeyCode::NumpadEnter => Stroke::Place,
+        _ => return None,
+    })
+}
+
+/// Whether `character` may be appended to what the user typed so far.
+///
+/// One decimal point and a minus sign in front of the number keep a slip from producing a value that
+/// can never be read back.
+fn types(character: char, typed: &str) -> bool {
+    match character {
+        '.' => !typed.contains('.'),
+        '-' => typed.is_empty(),
+        _ => true,
+    }
+}
+
+/// Publishes what the locked fields leave free, so the tools aim inside it.
+///
+/// The crosshair owns the locks; the viewport owns the ray. Handing the constraint over is what makes
+/// the aim - and with it the crosshair and the node tool's ghost - slide on the locked plane or line
+/// instead of standing still. It is written only when it changes: a resource that reports a change on
+/// every frame would wake every system that reads it, and the idle shell would never sleep.
+fn publish(
+    state: &ToolCursor,
+    constraint: &mut AimConstraint,
+    redraw: &mut MessageWriter<RequestRedraw>,
+) {
+    let wanted = state.constraint();
+    if *constraint != wanted {
+        *constraint = wanted;
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Applies one stroke to the entry and reports whether it asked for the point to be placed.
+///
+/// `live` is the point the crosshair stands on: what a field that was never typed in reads, and what
+/// `,` locks a field to.
+fn apply(state: &mut ToolCursor, stroke: Stroke, live: DVec3, unit: LengthUnit) -> bool {
+    // Placing is never refused by the fields: what the point is worth is decided when it is read
+    // back, so a value that was locked cannot be unplaced by a later stroke.
+    if stroke == Stroke::Place {
+        return true;
+    }
+    // With all three fields locked there is nothing left to type into - `Enter` still places.
+    let Some(axis) = state.entering() else {
+        return false;
+    };
+    match stroke {
+        Stroke::Type(character) => {
+            let Axis::Entering(text) = &mut state.fields[axis] else {
+                return false;
+            };
+            let mut typed = text.take().unwrap_or_default();
+            if types(character, &typed) {
+                typed.push(character);
+            }
+            *text = (!typed.is_empty()).then_some(typed);
+            false
+        }
+        Stroke::Erase => {
+            if let Axis::Entering(Some(text)) = &mut state.fields[axis] {
+                text.pop();
+                if text.is_empty() {
+                    state.fields[axis] = Axis::Entering(None);
+                }
+            }
+            false
+        }
+        Stroke::Next => {
+            let Some(value) = state.fields[axis].value(coordinate(live, axis), unit) else {
+                // What was typed is not a length: nothing is locked, so the field stays the one
+                // taking the keystrokes and the user can fix it.
+                return false;
+            };
+            state.fields[axis] = Axis::Locked(value);
+            if let Some(next) = state.fields.get_mut(axis + 1) {
+                *next = Axis::Entering(None);
+            }
+            false
+        }
+        Stroke::Place => true,
+    }
+}
+
+/// One coordinate of `point`, by field index.
+fn coordinate(point: DVec3, axis: usize) -> f64 {
+    match axis {
+        0 => point.x,
+        1 => point.y,
+        _ => point.z,
+    }
+}
+
+/// The point the three fields describe, in metres, or `None` when one of them is not a length.
+///
+/// A field that was never typed in places the coordinate the crosshair stands on, so a click with
+/// nothing entered places exactly the point the tool published.
+fn point_of(state: &ToolCursor, live: DVec3, unit: LengthUnit) -> Option<DVec3> {
+    Some(DVec3::new(
+        state.fields[0].value(live.x, unit)?,
+        state.fields[1].value(live.y, unit)?,
+        state.fields[2].value(live.z, unit)?,
+    ))
+}
+
+/// Places a validated point and reports the line it queues, if any.
+///
+/// The entry always restarts, ready for the next point - except for a beam whose far end landed on
+/// its first one: the model refuses a member with no length, so nothing is queued and the far end
+/// stays open for another try.
+fn place(state: &mut ToolCursor, tool: Tool, point: DVec3, unit: LengthUnit) -> Option<String> {
+    match (tool, state.phase) {
+        (Tool::Node, _) => {
+            state.restart();
+            Some(node_add_command(point, unit))
+        }
+        (Tool::Beam, Phase::First) => {
+            // The end is taken; the crosshair now asks for its pair.
+            state.origin = Some(point);
+            state.phase = Phase::Second;
+            state.restart();
+            None
+        }
+        (Tool::Beam, Phase::Second) => {
+            let from = state.origin?;
+            if from == point {
+                return None;
+            }
+            state.phase = Phase::First;
+            state.origin = None;
+            state.restart();
+            Some(beam_add_command(from, point, unit))
+        }
+    }
+}
+
+/// Where the block of text goes: beside the crosshair, never on it.
+///
+/// Right and below by default; each axis flips to the other side when the block would leave the band
+/// the 3D view keeps, so it stays out of the panels and out of the crosshair's way. A view too small
+/// for either side keeps it inside the band anyway.
+fn anchor(centre: egui::Pos2, block: egui::Vec2, area: egui::Rect, gap: f32) -> egui::Pos2 {
+    let x = if centre.x + gap + block.x <= area.max.x {
+        centre.x + gap
+    } else {
+        centre.x - gap - block.x
+    };
+    let y = if centre.y + gap + block.y <= area.max.y {
+        centre.y + gap
+    } else {
+        centre.y - gap - block.y
+    };
+    egui::pos2(
+        x.clamp(area.min.x, (area.max.x - block.x).max(area.min.x)),
+        y.clamp(area.min.y, (area.max.y - block.y).max(area.min.y)),
+    )
+}
+
+/// What the block takes, estimated before it is laid out: four rows of text, one field wide.
+fn block_size(display: CursorDisplay) -> egui::Vec2 {
+    egui::vec2(BLOCK_WIDTH, ROWS * (display.text_size() + ROW_GAP))
+}
+
+/// The screen position of `point`, or `None` when it is behind the camera.
+fn screen_point(
+    camera: &OrbitCamera,
+    window: egui::Rect,
+    mode: ViewProjection,
+    point: DVec3,
+) -> Option<egui::Pos2> {
+    let size = Vec2::new(window.width(), window.height());
+    let projected = camera.project(world(point), size, mode)?;
+    Some(egui::pos2(
+        window.min.x + projected.position.x,
+        window.min.y + projected.position.y,
+    ))
+}
+
+/// The plate a coordinate field is drawn on: the surface it represents, translucent.
+///
+/// The fills come from the crosshair settings - and, for a field that was never reached, from the
+/// colour scheme - so nothing in the block is a colour of its own.
+fn plate(surface: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), alpha)
+}
+
+/// Shows or hides the OS pointer, writing the window only when the state really changes.
+///
+/// The crosshair *is* the pointer while a tool is armed, so the system one is hidden to keep the two
+/// from showing at once. Bevy reacts to a changed [`CursorOptions`] by asking the platform, so writing
+/// it every frame would keep the shell awake for nothing.
+fn set_pointer_hidden(
+    pointers: &mut Query<&mut CursorOptions, With<PrimaryWindow>>,
+    hidden: bool,
+    redraw: &mut MessageWriter<RequestRedraw>,
+) {
+    let Ok(mut options) = pointers.single_mut() else {
+        return;
+    };
+    if options.visible == !hidden {
+        return;
+    }
+    options.visible = !hidden;
+    redraw.write(RequestRedraw);
+}
+
+/// What the crosshair reads and draws with.
+///
+/// Grouped into one [`SystemParam`] so the system keeps a handful of parameters, and so the set of
+/// resources the overlay is allowed to look at stays in one auditable place.
+#[derive(SystemParam)]
+pub(crate) struct CursorScene<'w> {
+    /// Span and colour of the crosshair, size and colour of the text, the two plates.
+    display: Res<'w, CursorDisplay>,
+    /// The colour scheme: the plate of a field that was never reached.
+    colors: Res<'w, GuiColors>,
+    /// The menu font size, which the band the 3D view keeps is measured from.
+    fonts: Res<'w, FontSettings>,
+    /// The project length unit the coordinates are shown and typed in.
+    units: Res<'w, UnitSettings>,
+    /// The node tool: armed flag and the point it would create at.
+    tool: Res<'w, NodeTool>,
+    /// The beam tool: armed flag and the point it would create at.
+    beam_tool: Res<'w, BeamTool>,
+    /// The beam colour the preview of the end already taken is drawn with.
+    beams: Res<'w, BeamDisplay>,
+    /// The projection the point is projected with.
+    projection: Res<'w, ViewProjection>,
+    /// The band the docked panels leave to the 3D view.
+    bands: PanelBands<'w>,
+    /// The panels' hit test: a panel under the pointer owns it, not the crosshair.
+    capture: Res<'w, UiPointerCapture>,
+}
+
+/// Draws the creation crosshair, its tool name and its three coordinate fields, and turns the keys
+/// and the clicks into the command a creation is made of.
+///
+/// The model is never written from here: a validated point becomes one `model … add` line, queued
+/// like any other command, so a typed coordinate and a click are the same action and the same history
+/// entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tool_cursor(
+    mut contexts: EguiContexts,
+    mut state: ResMut<ToolCursor>,
+    scene: CursorScene,
+    mut constraint: ResMut<AimConstraint>,
+    language: Res<Language>,
+    egui_wants: Res<EguiWantsInput>,
+    mut keyboard: MessageReader<KeyboardInput>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    cameras: Query<&OrbitCamera>,
+    mut pointers: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut requests: MessageWriter<CommandRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let hand = armed(*scene.tool, *scene.beam_tool);
+    // A change of tool throws the entry away: a point typed for a node is not a member's end.
+    state.hand(hand);
+    // The keys belong to the crosshair unless a dialog, a popup or the console prompt owns the
+    // keyboard - and they are drained every frame either way, so a keystroke typed into the prompt is
+    // never replayed into a field once the prompt is gone.
+    if hand.is_none() || egui_wants.wants_any_keyboard_input() {
+        keyboard.clear();
+    }
+    let Some(tool) = hand else {
+        state.abandon();
+        publish(&state, &mut constraint, &mut redraw);
+        set_pointer_hidden(&mut pointers, false, &mut redraw);
+        return;
+    };
+
+    let Ok(ctx) = contexts.ctx_mut() else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let window = ctx.viewport_rect();
+    let area = scene.bands.view_area(window, *scene.fonts);
+
+    // The point the crosshair stands on is the point the tool aimed at: the pointer's ray cut by the
+    // axes the user has locked, so the free coordinates keep following the mouse.
+    let point = aim(tool, *scene.tool, *scene.beam_tool);
+    // A panel under the pointer takes the crosshair away with it.
+    let point = point.filter(|_| !scene.capture.over_ui());
+    let Some(live) = point else {
+        // Nothing to type into: the keys are dropped rather than replayed later.
+        keyboard.clear();
+        state.abandon();
+        publish(&state, &mut constraint, &mut redraw);
+        set_pointer_hidden(&mut pointers, false, &mut redraw);
+        return;
+    };
+
+    let unit = scene.units.length;
+    let mut validate = false;
+    // The keys are applied in the order they arrived: one frame can carry several, and a value typed
+    // fast must still read the way it was typed.
+    for key in keyboard.read() {
+        if !key.state.is_pressed() {
+            continue;
+        }
+        if let Some(stroke) = stroke_of(key.key_code) {
+            validate |= apply(&mut state, stroke, live, unit);
+        }
+    }
+    // A left click in the view places the point as well: the crosshair is the creation gesture.
+    let clicked = buttons.just_pressed(MouseButton::Left)
+        && !egui_wants.wants_pointer_input()
+        && ctx
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|pos| area.contains(pos));
+    if clicked {
+        validate = true;
+    }
+    if validate && let Some(placed) = point_of(&state, live, unit) {
+        if let Some(line) = place(&mut state, tool, placed, unit) {
+            requests.write(CommandRequest::new(line));
+        }
+        redraw.write(RequestRedraw);
+    }
+    // What the locked fields leave free is what the tools aim inside - published after the keys, so a
+    // `,` constrains the aim from the next frame on, and after a placement, so the crosshair goes back
+    // to the ground plane with the fields.
+    publish(&state, &mut constraint, &mut redraw);
+
+    let Ok(camera) = cameras.single() else {
+        set_pointer_hidden(&mut pointers, false, &mut redraw);
+        return;
+    };
+    let Some(centre) = screen_point(camera, window, *scene.projection, live)
+        .filter(|centre| area.contains(*centre))
+    else {
+        set_pointer_hidden(&mut pointers, false, &mut redraw);
+        return;
+    };
+
+    let display = scene.display.clamped();
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new(LAYER_ID),
+        ))
+        .with_clip_rect(area);
+
+    // The end already taken, drawn the way the tool previews it: it is the only feedback that end has
+    // until the member exists.
+    if tool == Tool::Beam
+        && state.phase == Phase::Second
+        && let Some(from) = state.origin
+        && let Some(from) = screen_point(camera, window, *scene.projection, from)
+    {
+        painter.line_segment(
+            [from, centre],
+            egui::Stroke::new(PREVIEW_WIDTH, scene.beams.color()),
+        );
+    }
+    paint_crosshair(&painter, centre, display);
+
+    // The block of text: the tool's name, then the three fields, in an area of its own. It takes no
+    // pointer and no keyboard - the crosshair itself does.
+    draw_block(
+        &ctx,
+        Block {
+            label: tool.label(language.translations()),
+            centre,
+            point: live,
+            area,
+            display,
+            colors: *scene.colors,
+            unit,
+            fields: &state.fields,
+        },
+    );
+    set_pointer_hidden(&mut pointers, true, &mut redraw);
+}
+
+/// What one pass of the block of text draws.
+struct Block<'a> {
+    /// The tool's name, already translated.
+    label: &'static str,
+    /// Where the crosshair stands, in points.
+    centre: egui::Pos2,
+    /// The point the crosshair stands on, in metres: what the untouched fields read.
+    point: DVec3,
+    /// The band the 3D view keeps: the block never leaves it.
+    area: egui::Rect,
+    /// The span, colour, text and plate settings of the crosshair.
+    display: CursorDisplay,
+    /// The colour scheme, for the plate of a field that was never reached.
+    colors: GuiColors,
+    /// The unit the coordinates are shown and typed in.
+    unit: LengthUnit,
+    /// The three fields, left to right.
+    fields: &'a [Axis; 3],
+}
+
+/// Draws the tool name and the three coordinate fields beside the crosshair.
+///
+/// Split from the system so a headless pass can lay the block out and read its text back.
+fn draw_block(ctx: &egui::Context, block: Block<'_>) {
+    let Block {
+        label,
+        centre,
+        point,
+        area,
+        display,
+        colors,
+        unit,
+        fields,
+    } = block;
+    let gap = display.half_span().max(CROSSHAIR_GAP) + BLOCK_GAP;
+    let position = anchor(centre, block_size(display), area, gap);
+    let font = egui::FontId::proportional(display.text_size());
+
+    egui::Area::new(egui::Id::new(BLOCK_ID))
+        .order(egui::Order::Middle)
+        .fixed_pos(position)
+        .constrain_to(area)
+        .interactable(false)
+        // No fade-in: the block is a read-out that has to be legible the frame the crosshair
+        // appears, and a fade would multiply the transparency the user chose - and keep the
+        // reactive shell repainting while it runs.
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_width(BLOCK_WIDTH);
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(font.clone())
+                        .color(display.text_color()),
+                )
+                .selectable(false),
+            );
+            for (axis, letter) in AXES.into_iter().enumerate() {
+                row(
+                    ui,
+                    letter,
+                    &fields[axis],
+                    coordinate(point, axis),
+                    unit,
+                    display,
+                    colors,
+                );
+            }
+        });
+}
+
+/// Draws one row of the block: the axis letter, then the value on the plate its state calls for.
+///
+/// The field taking the keystrokes is plated with the crosshair's `field` colour, a field the user has
+/// locked with its `locked` colour, and a field that still reads the pointer with the frame surface -
+/// all three at the one transparency the crosshair settings share.
+fn row(
+    ui: &mut egui::Ui,
+    letter: &str,
+    axis: &Axis,
+    live: f64,
+    unit: LengthUnit,
+    display: CursorDisplay,
+    colors: GuiColors,
+) {
+    let surface = if axis.is_entering() {
+        display.field_color()
+    } else if matches!(axis, Axis::Locked(_)) {
+        display.locked_color()
+    } else {
+        colors.background_frame
+    };
+    let font = egui::FontId::proportional(display.text_size());
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(letter)
+                    .font(font.clone())
+                    .color(display.text_color()),
+            )
+            .selectable(false),
+        );
+        egui::Frame::NONE
+            .fill(plate(surface, display.plate_alpha()))
+            .inner_margin(egui::Margin::symmetric(PLATE_PADDING, 1))
+            .show(ui, |ui| {
+                // A constant width, so the block does not jump as the digits of a value arrive.
+                ui.set_min_width(FIELD_WIDTH);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(axis.text(live, unit))
+                            .font(font)
+                            .color(display.text_color()),
+                    )
+                    .selectable(false),
+                );
+            });
+    });
+}
+
+/// Paints the crosshair: four strokes around the point, in the colour and at the span the user chose.
+fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2, display: CursorDisplay) {
+    let half = display.half_span().max(CROSSHAIR_GAP);
+    let stroke = egui::Stroke::new(CROSSHAIR_WIDTH, display.color());
+    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let direction = egui::vec2(dx, dy);
+        painter.line_segment(
+            [
+                centre + direction * CROSSHAIR_GAP,
+                centre + direction * half,
+            ],
+            stroke,
+        );
+    }
+}
+
+/// The entry of the creation crosshair: the three fields, the point they stand on and the member's
+/// first end.
+///
+/// Widget-owned transient state: nothing here is persisted, undoable or a setting - the crosshair
+/// draws what the tools published and what the user is typing, and every creation leaves here as a
+/// queued command.
+#[derive(Resource, Debug)]
+pub(crate) struct ToolCursor {
+    /// The tool the entry belongs to; a change of hand throws the entry away.
+    tool: Option<Tool>,
+    /// The three fields, left to right.
+    fields: [Axis; 3],
+    /// What the crosshair is waiting for.
+    phase: Phase,
+    /// The first end of the member being drawn, in metres.
+    origin: Option<DVec3>,
+}
+
+impl Default for ToolCursor {
+    /// Nothing typed, nothing taken, and the crosshair following the pointer.
+    fn default() -> Self {
+        Self {
+            tool: None,
+            fields: fresh(),
+            phase: Phase::First,
+            origin: None,
+        }
+    }
+}
+
+/// The three fields of an entry that has not started: `X` takes the keystrokes.
+fn fresh() -> [Axis; 3] {
+    [Axis::Entering(None), Axis::Live, Axis::Live]
+}
+
+impl ToolCursor {
+    /// Records the tool in hand, throwing the entry away when it changes.
+    fn hand(&mut self, tool: Option<Tool>) {
+        if self.tool != tool {
+            self.tool = tool;
+            self.abandon();
+        }
+    }
+
+    /// The index of the field taking the keystrokes: the first one that is not locked.
+    fn entering(&self) -> Option<usize> {
+        self.fields
+            .iter()
+            .position(|axis| !matches!(axis, Axis::Locked(_)))
+    }
+
+    /// The value a field holds, when the user has locked it.
+    fn locked(&self, axis: usize) -> Option<f64> {
+        match self.fields[axis] {
+            Axis::Locked(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// What the locked fields pin the aim to - the crosshair's half of the aiming.
+    ///
+    /// The fields lock left to right, so the four cases are the only ones that can happen, and the
+    /// type says so: nothing locked leaves the pointer the ground plane, one lock leaves a vertical
+    /// plane, two leave a vertical line, and three leave nothing at all.
+    fn constraint(&self) -> AimConstraint {
+        match (self.locked(0), self.locked(1), self.locked(2)) {
+            (None, _, _) => AimConstraint::Ground,
+            (Some(x), None, _) => AimConstraint::Plane(x),
+            (Some(x), Some(y), None) => AimConstraint::Line { x, y },
+            (Some(x), Some(y), Some(z)) => AimConstraint::Point(DVec3::new(x, y, z)),
+        }
+    }
+
+    /// Puts the fields back to the start of an entry - `X` taking the keystrokes again.
+    fn restart(&mut self) {
+        self.fields = fresh();
+    }
+
+    /// Throws the whole entry away: no fields, no pending end.
+    fn abandon(&mut self) {
+        self.restart();
+        self.phase = Phase::First;
+        self.origin = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A view band of `width` x `height` points, starting at the top-left corner.
+    fn area(width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height))
+    }
+
+    /// The point the tool publishes in these tests, in metres.
+    fn target() -> DVec3 {
+        DVec3::new(1.5, -2.0, 0.5)
+    }
+
+    /// One stroke applied against [`target`].
+    fn stroke(state: &mut ToolCursor, stroke: Stroke) -> bool {
+        apply(state, stroke, target(), LengthUnit::Meter)
+    }
+
+    /// Types `text` into the entry, one character at a time.
+    fn type_text(state: &mut ToolCursor, text: &str) {
+        for character in text.chars() {
+            stroke(state, Stroke::Type(character));
+        }
+    }
+
+    #[test]
+    fn only_one_tool_is_ever_in_hand_and_it_names_the_crosshair() {
+        assert_eq!(armed(NodeTool::default(), BeamTool::default()), None);
+        assert_eq!(
+            armed(
+                NodeTool {
+                    armed: true,
+                    ..NodeTool::default()
+                },
+                BeamTool::default()
+            ),
+            Some(Tool::Node)
+        );
+        assert_eq!(
+            armed(
+                NodeTool::default(),
+                BeamTool {
+                    armed: true,
+                    ..BeamTool::default()
+                }
+            ),
+            Some(Tool::Beam)
+        );
+    }
+
+    #[test]
+    fn the_crosshair_stands_on_the_point_the_tool_would_create_at() {
+        let point = DVec3::new(1.0, 2.0, 3.0);
+        let node = NodeTool {
+            armed: true,
+            cursor: Some(point),
+        };
+        let beam = BeamTool {
+            armed: true,
+            cursor: Some(point),
+            ..BeamTool::default()
+        };
+        assert_eq!(aim(Tool::Node, node, beam), Some(point));
+        assert_eq!(aim(Tool::Beam, node, beam), Some(point));
+        // A tool with nothing to aim at (the pointer left the view) publishes nothing.
+        assert_eq!(aim(Tool::Node, NodeTool::default(), beam), None);
+    }
+
+    #[test]
+    fn a_fresh_entry_hands_the_keystrokes_to_x() {
+        let state = ToolCursor::default();
+        assert_eq!(state.fields[0], Axis::Entering(None));
+        assert_eq!(&state.fields[1..], [Axis::Live, Axis::Live]);
+        assert_eq!(state.entering(), Some(0));
+        // Nothing is locked, so the pointer still has the whole ground plane.
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn typing_fills_the_field_taking_the_keystrokes() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "12.5");
+        assert_eq!(state.fields[0], Axis::Entering(Some("12.5".to_owned())));
+        // A value being typed is not a locked one: only `,` pins the axis.
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+        // The fields that were not reached keep reading the point the crosshair stands on.
+        assert_eq!(state.fields[1].text(-2.0, LengthUnit::Meter), "-2");
+    }
+
+    #[test]
+    fn a_slip_cannot_produce_a_value_that_never_reads_back() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "1.2.3");
+        assert_eq!(state.fields[0], Axis::Entering(Some("1.23".to_owned())));
+        // A minus sign only opens the number ...
+        type_text(&mut state, "-");
+        assert_eq!(state.fields[0], Axis::Entering(Some("1.23".to_owned())));
+        // ... and starts one in an empty field.
+        let mut negative = ToolCursor::default();
+        type_text(&mut negative, "-2");
+        assert_eq!(negative.fields[0], Axis::Entering(Some("-2".to_owned())));
+    }
+
+    #[test]
+    fn erasing_puts_the_field_back_to_the_pointer() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "1");
+        stroke(&mut state, Stroke::Erase);
+        assert_eq!(state.fields[0], Axis::Entering(None));
+        // An erased field leaves nothing locked, so the pointer keeps the ground plane.
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn the_locked_fields_say_what_the_pointer_may_still_do() {
+        let mut state = ToolCursor::default();
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+
+        // Typing alone locks nothing: the crosshair still follows the pointer over the ground.
+        type_text(&mut state, "1.5");
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+
+        // The first `,` pins `x` - `y` and `z` keep following the pointer, on the plane `x = 1.5`.
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.constraint(), AimConstraint::Plane(1.5));
+
+        // The second pins `y` too: only `z` is left to move.
+        type_text(&mut state, "-2");
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.constraint(), AimConstraint::Line { x: 1.5, y: -2.0 });
+
+        // The third leaves the pointer nothing at all.
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(
+            state.constraint(),
+            AimConstraint::Point(DVec3::new(1.5, -2.0, 0.5))
+        );
+
+        // Placing the point hands the aim back to the ground plane with the fields.
+        state.restart();
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn a_comma_locks_the_field_and_hands_over_to_the_next() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "1.5");
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.fields[0], Axis::Locked(1.5));
+        assert_eq!(state.entering(), Some(1));
+
+        // The second field takes the keystrokes now.
+        type_text(&mut state, "-2");
+        assert_eq!(state.fields[1], Axis::Entering(Some("-2".to_owned())));
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.fields[1], Axis::Locked(-2.0));
+        assert_eq!(state.entering(), Some(2));
+
+        // A lock on the last field leaves nothing to type into - the point is still placeable.
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.fields[2], Axis::Locked(0.5));
+        assert_eq!(state.entering(), None);
+        assert_eq!(
+            point_of(&state, target(), LengthUnit::Meter),
+            Some(DVec3::new(1.5, -2.0, 0.5))
+        );
+    }
+
+    #[test]
+    fn a_comma_without_a_value_locks_the_point_the_crosshair_stands_on() {
+        let mut state = ToolCursor::default();
+        stroke(&mut state, Stroke::Next);
+        assert_eq!(state.fields[0], Axis::Locked(1.5));
+        assert_eq!(state.entering(), Some(1));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_length_keeps_its_field_open() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "-");
+        // `,` cannot lock it, so the field keeps the keystrokes for the user to fix ...
+        assert!(!stroke(&mut state, Stroke::Next));
+        assert_eq!(state.fields[0], Axis::Entering(Some("-".to_owned())));
+        // ... and the point cannot be read back while it holds that text.
+        assert_eq!(point_of(&state, target(), LengthUnit::Meter), None);
+    }
+
+    #[test]
+    fn a_point_mixes_locked_typed_and_live_coordinates() {
+        let mut state = ToolCursor::default();
+        type_text(&mut state, "10");
+        stroke(&mut state, Stroke::Next);
+        type_text(&mut state, "20");
+        // `Z` was never touched: it places the coordinate the crosshair stands on.
+        assert_eq!(
+            point_of(&state, target(), LengthUnit::Meter),
+            Some(DVec3::new(10.0, 20.0, 0.5))
+        );
+    }
+
+    #[test]
+    fn a_value_is_typed_in_the_project_unit() {
+        let mut state = ToolCursor::default();
+        // The same keystrokes, in a project measured in millimetres.
+        let unit = LengthUnit::Millimeter;
+        for character in "10".chars() {
+            apply(&mut state, Stroke::Type(character), target(), unit);
+        }
+        apply(&mut state, Stroke::Next, target(), unit);
+        assert_eq!(
+            point_of(&state, target(), unit),
+            Some(DVec3::new(0.01, -2.0, 0.5))
+        );
+    }
+
+    #[test]
+    fn enter_places_the_point_even_with_every_field_locked() {
+        let mut state = ToolCursor::default();
+        assert!(stroke(&mut state, Stroke::Place));
+        for _ in 0..3 {
+            stroke(&mut state, Stroke::Next);
+        }
+        assert_eq!(state.entering(), None);
+        assert!(stroke(&mut state, Stroke::Place));
+    }
+
+    #[test]
+    fn the_node_point_queues_one_add_and_starts_another_node() {
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Node));
+        type_text(&mut state, "1");
+        assert_eq!(
+            place(
+                &mut state,
+                Tool::Node,
+                DVec3::new(1.0, 2.0, 0.0),
+                LengthUnit::Meter
+            )
+            .as_deref(),
+            Some("model node add 1 2 0")
+        );
+        // The crosshair is ready for the next node, with the whole ground plane again.
+        assert_eq!(state.fields, fresh());
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn the_beam_takes_its_first_end_then_queues_the_member() {
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Beam));
+        let from = DVec3::new(0.0, 0.0, 0.0);
+        let to = DVec3::new(1.5, -2.0, 0.0);
+        // The first end queues nothing: the crosshair asks for its pair.
+        assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
+        assert_eq!(state.phase, Phase::Second);
+        assert_eq!(state.origin, Some(from));
+        assert_eq!(state.fields, fresh());
+        // ... and the far end queues the member, ready for the next one.
+        assert_eq!(
+            place(&mut state, Tool::Beam, to, LengthUnit::Meter).as_deref(),
+            Some("model beam add 0 0 0 1.5 -2 0")
+        );
+        assert_eq!(state.phase, Phase::First);
+        assert_eq!(state.origin, None);
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn a_far_end_on_its_first_one_keeps_the_entry_open() {
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Beam));
+        let end = DVec3::new(1.0, 0.0, 0.0);
+        assert_eq!(place(&mut state, Tool::Beam, end, LengthUnit::Meter), None);
+        type_text(&mut state, "3");
+        // The model refuses a member with no length: nothing is queued ...
+        assert_eq!(place(&mut state, Tool::Beam, end, LengthUnit::Meter), None);
+        // ... and the far end stays the one being entered, with what the user typed.
+        assert_eq!(state.phase, Phase::Second);
+        assert_eq!(state.fields[0], Axis::Entering(Some("3".to_owned())));
+    }
+
+    #[test]
+    fn a_change_of_tool_throws_the_entry_away() {
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Node));
+        type_text(&mut state, "1");
+        stroke(&mut state, Stroke::Next);
+        state.hand(Some(Tool::Beam));
+        assert_eq!(state.fields, fresh());
+        assert_eq!(state.entering(), Some(0));
+        assert_eq!(state.constraint(), AimConstraint::Ground);
+        // ... while the same tool kept in hand leaves the entry alone.
+        type_text(&mut state, "2");
+        state.hand(Some(Tool::Beam));
+        assert_eq!(state.fields[0], Axis::Entering(Some("2".to_owned())));
+    }
+
+    #[test]
+    fn the_top_row_and_the_numpad_are_the_same_strokes() {
+        for (top, numpad) in [
+            (KeyCode::Digit0, KeyCode::Numpad0),
+            (KeyCode::Digit1, KeyCode::Numpad1),
+            (KeyCode::Digit2, KeyCode::Numpad2),
+            (KeyCode::Digit3, KeyCode::Numpad3),
+            (KeyCode::Digit4, KeyCode::Numpad4),
+            (KeyCode::Digit5, KeyCode::Numpad5),
+            (KeyCode::Digit6, KeyCode::Numpad6),
+            (KeyCode::Digit7, KeyCode::Numpad7),
+            (KeyCode::Digit8, KeyCode::Numpad8),
+            (KeyCode::Digit9, KeyCode::Numpad9),
+            (KeyCode::Period, KeyCode::NumpadDecimal),
+            (KeyCode::Minus, KeyCode::NumpadSubtract),
+            (KeyCode::Comma, KeyCode::NumpadComma),
+            (KeyCode::Enter, KeyCode::NumpadEnter),
+        ] {
+            assert_eq!(stroke_of(top), stroke_of(numpad), "{top:?} != {numpad:?}");
+            assert!(stroke_of(top).is_some(), "{top:?} is no stroke at all");
+        }
+
+        // The strokes themselves, on the keys a user reaches for.
+        assert_eq!(stroke_of(KeyCode::Digit3), Some(Stroke::Type('3')));
+        assert_eq!(stroke_of(KeyCode::NumpadDecimal), Some(Stroke::Type('.')));
+        assert_eq!(stroke_of(KeyCode::Minus), Some(Stroke::Type('-')));
+        assert_eq!(stroke_of(KeyCode::Backspace), Some(Stroke::Erase));
+        assert_eq!(stroke_of(KeyCode::Comma), Some(Stroke::Next));
+        assert_eq!(stroke_of(KeyCode::Enter), Some(Stroke::Place));
+        // A key the entry has no use for types nothing.
+        assert_eq!(stroke_of(KeyCode::KeyQ), None);
+        assert_eq!(stroke_of(KeyCode::Tab), None);
+    }
+
+    #[test]
+    fn strokes_arrive_in_the_order_they_were_typed() {
+        // One frame can carry a whole value, and it has to read the way it was typed: the strokes
+        // are applied in the order the keys arrived, never in the order of a key table.
+        let mut state = ToolCursor::default();
+        for key in [
+            KeyCode::Digit1,
+            KeyCode::Numpad2,
+            KeyCode::Period,
+            KeyCode::Numpad5,
+        ] {
+            if let Some(typed) = stroke_of(key) {
+                stroke(&mut state, typed);
+            }
+        }
+        assert_eq!(state.fields[0], Axis::Entering(Some("12.5".to_owned())));
+    }
+
+    /// Every piece of text a pass wrote, with where it starts.
+    ///
+    /// `Shape::Vec` is walked too: an area may paint its children nested.
+    fn written(shapes: &[egui::Shape]) -> Vec<(String, egui::Pos2)> {
+        let mut found = Vec::new();
+        for shape in shapes {
+            match shape {
+                egui::Shape::Text(text) => found.push((text.galley.text().to_owned(), text.pos)),
+                egui::Shape::Vec(children) => found.extend(written(children)),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The fill of every rectangle a pass painted - the plates of the three fields.
+    fn fills(shapes: &[egui::Shape]) -> Vec<egui::Color32> {
+        let mut found = Vec::new();
+        for shape in shapes {
+            match shape {
+                egui::Shape::Rect(rect) => found.push(rect.fill),
+                egui::Shape::Vec(children) => found.extend(fills(children)),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// One headless pass of the block with `fields`, returning what it painted.
+    fn pass(ctx: &egui::Context, fields: &[Axis; 3]) -> Vec<egui::Shape> {
+        let view = area(800.0, 600.0);
+        let input = egui::RawInput {
+            screen_rect: Some(view),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_block(
+                ui.ctx(),
+                Block {
+                    label: "Node",
+                    centre: egui::pos2(200.0, 200.0),
+                    point: target(),
+                    area: view,
+                    display: CursorDisplay::default(),
+                    colors: GuiColors::default(),
+                    unit: LengthUnit::Meter,
+                    fields,
+                },
+            );
+        });
+        // The glyphs the block asked for are rasterized by a renderer this test does not have.
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    #[test]
+    fn the_block_writes_the_tool_name_and_the_three_coordinates() {
+        let ctx = egui::Context::default();
+        let fields = [
+            Axis::Locked(1.5),
+            Axis::Entering(Some("7".to_owned())),
+            Axis::Live,
+        ];
+        // An area is laid out and painted from its second pass on.
+        pass(&ctx, &fields);
+        let shapes = pass(&ctx, &fields);
+
+        let all: Vec<String> = written(&shapes).into_iter().map(|(text, _)| text).collect();
+        for expected in ["Node", "X", "Y", "Z", "1.5", "7", "0.5"] {
+            assert!(
+                all.iter().any(|text| text == expected),
+                "{expected} missing from {all:?}"
+            );
+        }
+
+        // Each field is plated with the surface its state calls for, at the one transparency.
+        let display = CursorDisplay::default();
+        let alpha = display.plate_alpha();
+        let painted = fills(&shapes);
+        for expected in [
+            plate(display.locked_color(), alpha),
+            plate(display.field_color(), alpha),
+            plate(GuiColors::default().background_frame, alpha),
+        ] {
+            assert!(
+                painted.contains(&expected),
+                "no plate {expected:?} in {painted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_block_stays_beside_the_crosshair_and_inside_the_view() {
+        let view = area(400.0, 300.0);
+        let block = egui::vec2(100.0, 60.0);
+        let gap = 20.0;
+
+        // Room on both sides: the block sits right and below, clear of the crosshair.
+        let placed = anchor(egui::pos2(100.0, 100.0), block, view, gap);
+        assert_eq!(placed, egui::pos2(120.0, 120.0));
+        assert!(!egui::Rect::from_min_size(placed, block).contains(egui::pos2(100.0, 100.0)));
+
+        // Against the right and the bottom edge it flips to the other side ...
+        let placed = anchor(egui::pos2(390.0, 290.0), block, view, gap);
+        assert!(placed.x + block.x <= 390.0, "{placed:?}");
+        assert!(placed.y + block.y <= 290.0, "{placed:?}");
+
+        // ... and a view barely bigger than the block still holds it.
+        let tiny = area(120.0, 80.0);
+        let placed = anchor(egui::pos2(60.0, 40.0), block, tiny, gap);
+        assert_eq!(placed, tiny.min);
+    }
+
+    #[test]
+    fn the_block_is_sized_from_the_text_it_holds() {
+        let small = CursorDisplay {
+            text_size: 10.0,
+            ..CursorDisplay::default()
+        };
+        let large = CursorDisplay {
+            text_size: 30.0,
+            ..CursorDisplay::default()
+        };
+        assert!(block_size(large).y > block_size(small).y);
+        // Whatever the text size, the estimate is as wide as the block is laid out.
+        assert_eq!(block_size(small).x, BLOCK_WIDTH);
+    }
+
+    #[test]
+    fn a_plate_is_the_surface_it_stands_for_at_the_chosen_alpha() {
+        let opaque = CursorDisplay {
+            opacity: 1.0,
+            ..CursorDisplay::default()
+        };
+        assert_eq!(opaque.plate_alpha(), 255);
+        let surface = egui::Color32::from_rgb(0x30, 0x30, 0x30);
+        assert_eq!(plate(surface, opaque.plate_alpha()), surface);
+
+        // A translucent plate keeps the colour it was asked for and takes the alpha from the
+        // setting - `Color32` stores it premultiplied, so the check goes through the unmultiplied
+        // value.
+        let half = CursorDisplay {
+            opacity: 0.5,
+            ..CursorDisplay::default()
+        };
+        let plate = plate(surface, half.plate_alpha());
+        assert_eq!(half.plate_alpha(), 128);
+        assert_eq!(plate.a(), 128);
+        assert_eq!(plate.to_srgba_unmultiplied(), [0x30, 0x30, 0x30, 128]);
+    }
+}

@@ -53,9 +53,6 @@ const MIN_MARKER_RADIUS: f32 = 2.0;
 /// beam could not be seen to be selected.
 const MIN_BEAM_WIDTH: f32 = 1.0;
 
-/// Width of the line previewing the beam being drawn, in points.
-const PREVIEW_WIDTH: f32 = 1.6;
-
 /// Length of one axis of a beam's local frame, in points.
 ///
 /// A fixed screen length, so the frame reads the same at any zoom - the angle it shows is a
@@ -250,12 +247,11 @@ pub(crate) fn selection_overlay(
     tool: Res<BeamTool>,
     cameras: Query<&OrbitCamera>,
 ) {
-    let drawing = tool.pending.is_some() && tool.cursor.is_some();
+    let drawing = tool.snap.is_some();
     if selection.is_empty()
         && selection.hovered_node().is_none()
         && selection.hovered_beam().is_none()
         && !drawing
-        && tool.snap.is_none()
     {
         return;
     }
@@ -325,11 +321,6 @@ pub(crate) fn selection_overlay(
         }
     }
 
-    // The beam being drawn: from the point the first click landed on to the point the next
-    // click would use - which is what the tool is about to turn into a member.
-    if let (Some(from), Some(to)) = (tool.pending, tool.cursor) {
-        draw_preview(&painter, from, to, camera, look);
-    }
     // The node the beam tool is snapped to: the same ring a hover paints, so the user sees
     // which node the member is about to end on.
     if let Some(point) = tool.snap {
@@ -458,26 +449,6 @@ fn draw_snap(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: 
     let emphasis = Emphasis::Hovered;
     let radius = radius.max(MIN_MARKER_RADIUS) + 0.5 * emphasis.diameter(look.nodes);
     paint_ring(painter, centre, radius, emphasis, look);
-}
-
-/// The line previewing the beam between `from` and `to`, in the beam colour.
-fn draw_preview(
-    painter: &egui::Painter,
-    from: bevy::math::DVec3,
-    to: bevy::math::DVec3,
-    camera: &OrbitCamera,
-    look: Look,
-) {
-    let (Some(start), Some(end)) = (
-        camera.project(world(from), look.screen.size(), look.mode),
-        camera.project(world(to), look.screen.size(), look.mode),
-    ) else {
-        return;
-    };
-    painter.line_segment(
-        [look.screen.at(start.position), look.screen.at(end.position)],
-        egui::Stroke::new(PREVIEW_WIDTH, look.beams.hover_color()),
-    );
 }
 
 /// `node` as the overlay draws it, or `None` when it has no screen position or its marker

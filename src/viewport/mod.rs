@@ -25,6 +25,7 @@ use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 use selection::NodeSelectPlugin;
 
+pub(crate) use node_tool::AimConstraint;
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 pub(crate) use selection::{Focus, Selection, world, world_of};
 
@@ -45,6 +46,9 @@ impl Plugin for ViewportPlugin {
         ))
         .init_resource::<ViewProjection>()
         .init_resource::<ViewTransition>()
+        // What the creation crosshair pins the aim to: the crosshair writes it, the two tools aim
+        // inside it.
+        .init_resource::<AimConstraint>()
         .add_systems(Startup, spawn_scene)
         // The camera systems run in this order: user input first, then the
         // command-driven flight, then the derived transform and projection.

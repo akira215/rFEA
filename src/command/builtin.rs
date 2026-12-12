@@ -13,12 +13,13 @@ use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{BeamHighlight, CommandError, Effect};
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, BeamTableLayout, DockSide,
-    FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings, GradientDirection,
-    GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings, NavigationStyle,
-    NodeDisplay, NodeTableLayout, SidebarLayout, SidebarSide, SidebarTab, SnapSettings,
-    UnitSettings, clamp_beam_size, clamp_beam_table_width, clamp_beam_width, clamp_font_size,
-    clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, BeamTableLayout, CursorDisplay,
+    DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings,
+    GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
+    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarSide,
+    SidebarTab, SnapSettings, UnitSettings, clamp_beam_size, clamp_beam_table_width,
+    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
+    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
     clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_node_table_width,
     clamp_sidebar_width, clamp_snap_radius,
 };
@@ -57,6 +58,12 @@ const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
 const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | \
                            hover [width <points> | color <#rrggbb>] | \
                            selection [width <points> | color <#rrggbb>]]";
+
+/// Usage line of the `cursor` command.
+const CURSOR_USAGE: &str = "cursor [size <points> | color <#rrggbb> | \
+                            text [size <points> | color <#rrggbb>] | \
+                            field [color <#rrggbb> | opacity <0…1>] | \
+                            locked [color <#rrggbb>] | reset]";
 
 /// Usage line of the `select` command.
 const SELECT_USAGE: &str =
@@ -200,6 +207,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Print or change how the beams are drawn: their size, colour and highlights.",
             scope: Scope::View,
             run: beams,
+        },
+        CommandSpec {
+            name: "cursor",
+            usage: CURSOR_USAGE,
+            summary: "Print or change how the creation crosshair and its coordinates are drawn.",
+            scope: Scope::View,
+            run: cursor,
         },
         CommandSpec {
             name: "select",
@@ -810,6 +824,188 @@ fn parse_beam_width(text: &str) -> Result<f32, CommandError> {
         Ok(width) if width.is_finite() => {
             let width = clamp_beam_width(width);
             Ok((width * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// `cursor [size <points> | color <#rrggbb> | text [size … | color …] | reset]`: prints
+/// or changes how the creation crosshair and the text beside it are drawn.
+///
+/// An armed creation tool replaces the pointer with a crosshair, names itself against it
+/// (`Node`, `Beam`) and shows the point the next click would use in three coordinate
+/// fields. None of that belongs to the model: the span and the colour of the crosshair,
+/// and the size and the colour of the text, are display preferences stored per user in
+/// `[cursor]`, and the fields of the `Crosshair` tab of the UI Settings dialog queue the
+/// very lines the user could have typed.
+///
+/// `text` names the second pair - the tool name and its three fields - so `cursor text
+/// size 18` reads like `nodes hover diameter`; naming it without an attribute prints the
+/// pair. `field` plates the field being entered and `locked` a field the user has finished,
+/// both at the transparency `cursor field opacity` sets. `reset` puts all seven values back
+/// to the defaults and prints them.
+fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut display = context.cursor.clamped();
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_cursor(display));
+    };
+    let rest = &args[1..];
+
+    let line = match subcommand {
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(CURSOR_USAGE));
+            };
+            display.size = parse_cursor_size(size)?;
+            super::cursor_size_command(display.size())
+        }
+        "color" => {
+            let [color] = rest else {
+                return Err(usage(CURSOR_USAGE));
+            };
+            display.color = parse_color(color)?;
+            super::cursor_color_command(display.color())
+        }
+        "text" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the text without an attribute only asks for its pair.
+                return Ok(describe_cursor_text(display));
+            };
+            let [value] = value else {
+                return Err(usage(CURSOR_USAGE));
+            };
+            match attribute.as_str() {
+                "size" => {
+                    display.text_size = parse_cursor_text_size(value)?;
+                    super::cursor_text_size_command(display.text_size())
+                }
+                "color" => {
+                    display.text_color = parse_color(value)?;
+                    super::cursor_text_color_command(display.text_color())
+                }
+                _ => return Err(usage(CURSOR_USAGE)),
+            }
+        }
+        "reset" => {
+            no_more_args(rest, CURSOR_USAGE)?;
+            display = CursorDisplay::default();
+            // Every value changed, so the whole set is printed - like `grid reset`.
+            return Ok(describe_cursor(display).effect(Effect::Cursor(display)));
+        }
+        "field" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the plates without an attribute only asks for their pair.
+                return Ok(describe_cursor_field(display));
+            };
+            let [value] = value else {
+                return Err(usage(CURSOR_USAGE));
+            };
+            match attribute.as_str() {
+                "color" => {
+                    display.field_color = parse_color(value)?;
+                    super::cursor_field_color_command(display.field_color())
+                }
+                "opacity" => {
+                    display.opacity = parse_cursor_opacity(value)?;
+                    super::cursor_field_opacity_command(display.opacity())
+                }
+                _ => return Err(usage(CURSOR_USAGE)),
+            }
+        }
+        "locked" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                return Ok(describe_cursor_locked(display));
+            };
+            let [value] = value else {
+                return Err(usage(CURSOR_USAGE));
+            };
+            match attribute.as_str() {
+                "color" => {
+                    display.locked_color = parse_color(value)?;
+                    super::cursor_locked_color_command(display.locked_color())
+                }
+                _ => return Err(usage(CURSOR_USAGE)),
+            }
+        }
+        _ => return Err(usage(CURSOR_USAGE)),
+    };
+    Ok(CommandOutcome::text(line).effect(Effect::Cursor(display)))
+}
+
+/// Prints how the creation crosshair is drawn as the commands that would set it again.
+fn describe_cursor(display: CursorDisplay) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::cursor_commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Prints the crosshair's text - its size and its colour - as the two lines that set it again.
+fn describe_cursor_text(display: CursorDisplay) -> CommandOutcome {
+    CommandOutcome::default()
+        .line(super::cursor_text_size_command(display.text_size()))
+        .line(super::cursor_text_color_command(display.text_color()))
+}
+
+/// Prints the plates of the coordinate fields - the one being entered, then the transparency both
+/// share - as the two lines that set them again.
+fn describe_cursor_field(display: CursorDisplay) -> CommandOutcome {
+    CommandOutcome::default()
+        .line(super::cursor_field_color_command(display.field_color()))
+        .line(super::cursor_field_opacity_command(display.opacity()))
+}
+
+/// Prints the plate of a locked field as the line that sets it again.
+fn describe_cursor_locked(display: CursorDisplay) -> CommandOutcome {
+    CommandOutcome::text(super::cursor_locked_color_command(display.locked_color()))
+}
+
+/// Parses the span of the creation crosshair, in points, rounded to a tenth.
+///
+/// The value is clamped into [`CURSOR_SIZE_MIN`]..=[`CURSOR_SIZE_MAX`] and rounded like
+/// every other field of the shell, so the line the command prints reproduces exactly what
+/// it stored, whatever the user typed.
+fn parse_cursor_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_cursor_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the size of the crosshair's text, in points, rounded to a tenth.
+fn parse_cursor_text_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_cursor_text_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the transparency of the coordinate plates, clamped into its range and rounded to a
+/// hundredth - the resolution the field of the `Crosshair` tab offers.
+fn parse_cursor_opacity(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "an opacity from 0 to 1",
+    };
+    match text.parse::<f32>() {
+        Ok(opacity) if opacity.is_finite() => {
+            let opacity = clamp_cursor_opacity(opacity);
+            Ok((opacity * 100.0).round() / 100.0)
         }
         _ => Err(invalid()),
     }
@@ -1917,7 +2113,13 @@ fn node_tool(
     context: &CommandContext<'_>,
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
-    let mut tool = context.tool;
+    // The armed flag is the whole command: the point the pointer aims at is a transient of
+    // the viewport, so it never travels through a command line - and arming or putting the
+    // tool down starts from a clean one.
+    let mut tool = NodeTool {
+        cursor: None,
+        ..context.tool
+    };
     match args {
         [] => {}
         [action] => {
@@ -2079,8 +2281,9 @@ fn delete_beam(
 /// `model beam tool [on|off|toggle]`: prints or arms the beam tool.
 ///
 /// Arming it puts the node tool down (one tool is ever in hand) and brings the beam table
-/// up, which is what the user is about to fill. The tool itself lives in the viewport: two
-/// clicks queue the `model beam add` line the user could have typed.
+/// up, which is what the user is about to fill. The tool itself lives in the viewport: it
+/// publishes the point the next end would use, and the creation crosshair queues the
+/// `model beam add` line the user could have typed.
 fn beam_tool(
     context: &CommandContext<'_>,
     args: &[String],
@@ -2095,9 +2298,8 @@ fn beam_tool(
                 "toggle" => !tool.armed,
                 _ => return Err(usage(MODEL_USAGE)),
             };
-            // The point a beam is being drawn from belongs to the tool: arming it or
-            // putting it down starts a fresh member.
-            tool.pending = None;
+            // The point the tool aims at belongs to the tool: arming it or putting it down
+            // starts a fresh member.
             tool.cursor = None;
             tool.snap = None;
         }
@@ -2357,6 +2559,7 @@ mod tests {
             tool: NodeTool::default(),
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
+            cursor: CursorDisplay::default(),
             beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
@@ -4250,20 +4453,32 @@ mod tests {
         );
         let outcome = run("model", &["node", "tool", "on"]).unwrap();
         assert_eq!(outcome.lines, ["model node tool on"]);
-        assert_eq!(only_effect(outcome), Effect::Tool(NodeTool { armed: true }));
+        assert_eq!(
+            only_effect(outcome),
+            Effect::Tool(NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            })
+        );
 
         // `toggle` flips whatever mode is in use.
         let registry = CommandRegistry::default();
         let model = Model::default();
         let context = CommandContext {
-            tool: NodeTool { armed: true },
+            tool: NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
             ..context_of(&registry, &model)
         };
         let args = ["node", "tool", "toggle"].map(str::to_owned);
         let outcome = (registry.find("model").expect("registered").run)(&context, &args).unwrap();
         assert_eq!(
             only_effect(outcome),
-            Effect::Tool(NodeTool { armed: false })
+            Effect::Tool(NodeTool {
+                armed: false,
+                ..NodeTool::default()
+            })
         );
     }
 
@@ -4585,6 +4800,103 @@ mod tests {
             selection_of(run_select_beams(&["clear"], &model, reading).unwrap()).focus(),
             Focus::Beam
         );
+    }
+
+    #[test]
+    fn cursor_prints_and_sets_the_creation_crosshair() {
+        // The bare form prints the seven canonical lines, the crosshair first.
+        assert_eq!(
+            run("cursor", &[]).unwrap().lines,
+            [
+                "cursor size 24",
+                "cursor color #FFFFFF",
+                "cursor text size 13",
+                "cursor text color #FFFFFF",
+                "cursor field color #00FF00",
+                "cursor field opacity 0.75",
+                "cursor locked color #FF0000",
+            ]
+        );
+        // Every form prints the line it stored, and returns one effect.
+        for (args, line) in [
+            (vec!["size", "40.5"], "cursor size 40.5"),
+            (vec!["color", "#102030"], "cursor color #102030"),
+            (vec!["text", "size", "18"], "cursor text size 18"),
+            (
+                vec!["text", "color", "#405060"],
+                "cursor text color #405060",
+            ),
+            (
+                vec!["field", "color", "#708090"],
+                "cursor field color #708090",
+            ),
+            (vec!["field", "opacity", "0.4"], "cursor field opacity 0.40"),
+            (
+                vec!["locked", "color", "#A0B0C0"],
+                "cursor locked color #A0B0C0",
+            ),
+        ] {
+            let outcome = run("cursor", &args).unwrap();
+            assert_eq!(outcome.lines, [line], "{args:?}");
+            assert!(
+                matches!(only_effect(outcome), Effect::Cursor(_)),
+                "{args:?}"
+            );
+        }
+        // Naming the text or the plates alone prints their pair.
+        assert_eq!(
+            run("cursor", &["text"]).unwrap().lines,
+            ["cursor text size 13", "cursor text color #FFFFFF"]
+        );
+        assert_eq!(
+            run("cursor", &["field"]).unwrap().lines,
+            ["cursor field color #00FF00", "cursor field opacity 0.75"]
+        );
+        assert_eq!(
+            run("cursor", &["locked"]).unwrap().lines,
+            ["cursor locked color #FF0000"]
+        );
+        // `reset` puts every value back to the default and says so.
+        assert_eq!(
+            run("cursor", &["reset"]).unwrap().lines,
+            [
+                "cursor size 24",
+                "cursor color #FFFFFF",
+                "cursor text size 13",
+                "cursor text color #FFFFFF",
+                "cursor field color #00FF00",
+                "cursor field opacity 0.75",
+                "cursor locked color #FF0000",
+            ]
+        );
+        // Out-of-range values are clamped, and junk is refused.
+        assert_eq!(
+            run("cursor", &["size", "999"]).unwrap().lines,
+            ["cursor size 120"]
+        );
+        assert_eq!(
+            run("cursor", &["text", "size", "1"]).unwrap().lines,
+            ["cursor text size 8"]
+        );
+        assert_eq!(
+            run("cursor", &["field", "opacity", "9"]).unwrap().lines,
+            ["cursor field opacity 1.00"]
+        );
+        for args in [
+            vec!["size"],
+            vec!["size", "big"],
+            vec!["color", "green"],
+            vec!["text", "diameter", "3"],
+            vec!["text", "size"],
+            vec!["field", "size", "3"],
+            vec!["field", "opacity", "opaque"],
+            vec!["locked", "opacity", "0.5"],
+            vec!["locked", "color"],
+            vec!["width", "3"],
+            vec!["reset", "now"],
+        ] {
+            assert!(run("cursor", &args).is_err(), "accepted {args:?}");
+        }
     }
 
     #[test]

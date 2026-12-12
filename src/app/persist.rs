@@ -72,8 +72,8 @@ use serde::{Deserialize, Serialize};
 use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
-    BeamDisplay, BeamTableLayout, ConsoleLayout, FontSettings, GizmoSettings, GridLook,
-    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
+    BeamDisplay, BeamTableLayout, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings,
+    GridLook, GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
     SidebarLayout,
 };
 use crate::i18n::Language;
@@ -536,6 +536,9 @@ pub(crate) struct SettingsFile {
     nodes: NodeDisplay,
     /// How large the beams are drawn, in colour, and how they are highlighted.
     beams: BeamDisplay,
+    /// How the crosshair of an armed creation tool is drawn: its span and colour, and
+    /// the size and colour of the tool's name and coordinate fields.
+    cursor: CursorDisplay,
     /// Size of the UI text.
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
@@ -568,6 +571,7 @@ impl Default for SettingsFile {
             beam_table: BeamTableLayout::default(),
             nodes: NodeDisplay::default(),
             beams: BeamDisplay::default(),
+            cursor: CursorDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -619,6 +623,11 @@ impl SettingsFile {
         self.beams
     }
 
+    /// How the crosshair of an armed creation tool is drawn.
+    pub(crate) fn cursor(&self) -> CursorDisplay {
+        self.cursor
+    }
+
     /// Size of the UI text.
     pub(crate) fn fonts(&self) -> FontSettings {
         self.fonts
@@ -662,6 +671,7 @@ impl SettingsFile {
         self.beam_table = self.beam_table.clamped();
         self.nodes = self.nodes.clamped();
         self.beams = self.beams.clamped();
+        self.cursor = self.cursor.clamped();
         self
     }
 }
@@ -840,6 +850,16 @@ impl ConfigStore {
         let nodes = nodes.clamped();
         if self.file.nodes != nodes {
             self.file.nodes = nodes;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces how the creation crosshair is drawn, marking the file dirty when it
+    /// differs.
+    pub(crate) fn set_cursor(&mut self, cursor: CursorDisplay) {
+        let cursor = cursor.clamped();
+        if self.file.cursor != cursor {
+            self.file.cursor = cursor;
             self.dirty = true;
         }
     }
@@ -1311,6 +1331,8 @@ struct PersistedSettings<'w> {
     nodes: Res<'w, NodeDisplay>,
     /// How the beams are drawn and highlighted.
     beams: Res<'w, BeamDisplay>,
+    /// How the creation crosshair is drawn.
+    cursor: Res<'w, CursorDisplay>,
     /// Menu and console font sizes.
     fonts: Res<'w, FontSettings>,
     /// Interface language.
@@ -1360,6 +1382,9 @@ fn capture_settings(
     }
     if settings.beams.is_changed() {
         store.set_beams(*settings.beams);
+    }
+    if settings.cursor.is_changed() {
+        store.set_cursor(*settings.cursor);
     }
     if settings.fonts.is_changed() {
         store.set_fonts(*settings.fonts);
@@ -1608,6 +1633,17 @@ mod tests {
                 hover_color: Color32::from_rgb(0x44, 0x55, 0x66),
                 selection_width: 5.0,
                 selection_color: Color32::from_rgb(0x77, 0x88, 0x99),
+            },
+            // ... and the creation crosshair: its span and colour, the size and colour of the tool
+            // name and of the three coordinate fields, and the two plates with their transparency.
+            cursor: CursorDisplay {
+                size: 48.0,
+                color: Color32::from_rgb(0xAA, 0xBB, 0xCC),
+                text_size: 18.0,
+                text_color: Color32::from_rgb(0xDD, 0xEE, 0xF0),
+                field_color: Color32::from_rgb(0x11, 0x22, 0x33),
+                locked_color: Color32::from_rgb(0x44, 0x55, 0x66),
+                opacity: 0.4,
             },
             fonts: FontSettings {
                 menu: 22.0,

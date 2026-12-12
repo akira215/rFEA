@@ -1,14 +1,15 @@
 //! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language`,
-//! `View control`, `Gizmo`, `Context menu` and `Grid` tabs.
+//! `View control`, `Gizmo`, `Context menu`, `Grid` and `Crosshair` tabs.
 //!
 //! Edits are previewed live: the drafts are copied into [`GuiColors`],
 //! [`FontSettings`], [`Language`], [`NavigationStyle`], [`GizmoSettings`],
-//! [`MenuSettings`] and [`GridSettings`] on every change, so the viewport
-//! background, the frame clear color, the console, the size of the menu text, the
-//! language, the mouse bindings of the 3D view, the corner and size of the
-//! orientation gizmo, the appearance of the contextual menus and the ground grid
-//! follow the controls while the dialog is open. Cancel - or `Esc`, or a click on
-//! the backdrop - puts back the values that were applied when the dialog opened.
+//! [`MenuSettings`], [`GridSettings`] and [`CursorDisplay`] on every change, so the
+//! viewport background, the frame clear color, the console, the size of the menu text,
+//! the language, the mouse bindings of the 3D view, the corner and size of the
+//! orientation gizmo, the appearance of the contextual menus, the ground grid and the
+//! creation crosshair follow the controls while the dialog is open. Cancel - or `Esc`,
+//! or a click on the backdrop - puts back the values that were applied when the dialog
+//! opened.
 //!
 //! `OK` does not write anything itself: it sends the accepted colors, font sizes,
 //! language, navigation style, gizmo placement, context menu appearance and grid
@@ -26,14 +27,16 @@ use bevy_egui::egui::widgets::color_picker::{Alpha, color_edit_button_srgba};
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
-    BackgroundMode, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN,
-    GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_MAX, GRID_SCALE_MIN, GRID_SUBDIVISION_MAX,
-    GRID_SUBDIVISION_MIN, GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget,
-    GridSettings, GuiColors, MENU_OPACITY_MAX, MENU_OPACITY_MIN, MenuSettings, NavigationStyle,
+    BackgroundMode, CURSOR_OPACITY_MAX, CURSOR_OPACITY_MIN, CURSOR_SIZE_MAX, CURSOR_SIZE_MIN,
+    CURSOR_TEXT_SIZE_MAX, CURSOR_TEXT_SIZE_MIN, CursorDisplay, FONT_SIZE_MAX, FONT_SIZE_MIN,
+    FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_MAX,
+    GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GizmoCorner, GizmoSettings,
+    GradientDirection, GridColorTarget, GridSettings, GuiColors, MENU_OPACITY_MAX,
+    MENU_OPACITY_MIN, MenuSettings, NavigationStyle,
 };
 use crate::command::{
-    CommandRequest, color_commands, font_commands, gizmo_commands, grid_commands, language_command,
-    menu_commands, navigation_command,
+    CommandRequest, color_commands, cursor_commands, font_commands, gizmo_commands, grid_commands,
+    language_command, menu_commands, navigation_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -43,8 +46,8 @@ use super::modal_drag;
 /// Width of the dialog contents in egui points.
 ///
 /// Wide enough for the four-column navigation table of the `View control` tab and
-/// for the seven tab labels on one row.
-const DIALOG_WIDTH: f32 = 560.0;
+/// for the eight tab labels on one row.
+const DIALOG_WIDTH: f32 = 640.0;
 
 /// Id of the modal, used by egui to key the dialog area.
 const MODAL_ID: &str = "rfea_ui_settings_modal";
@@ -85,11 +88,13 @@ enum SettingsTab {
     ContextMenu,
     /// Visibility, cell size, subdivisions and colours of the ground grid.
     Grid,
+    /// Span and colour of the creation crosshair, size and colour of its text.
+    Crosshair,
 }
 
 impl SettingsTab {
     /// Every tab, in the order the tab row lists them.
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Colors,
         Self::Fonts,
         Self::Language,
@@ -97,6 +102,7 @@ impl SettingsTab {
         Self::Gizmo,
         Self::ContextMenu,
         Self::Grid,
+        Self::Crosshair,
     ];
 
     /// Translated label of the tab.
@@ -109,6 +115,7 @@ impl SettingsTab {
             Self::Gizmo => t.tab_gizmo,
             Self::ContextMenu => t.tab_context_menu,
             Self::Grid => t.tab_grid,
+            Self::Crosshair => t.tab_crosshair,
         }
     }
 }
@@ -164,6 +171,10 @@ pub(crate) struct UiSettingsDialog {
     draft_grid: GridSettings,
     /// Ground grid as applied when the dialog opened, restored on cancel.
     applied_grid: GridSettings,
+    /// Creation crosshair being edited, previewed live into [`CursorDisplay`].
+    draft_cursor: CursorDisplay,
+    /// Creation crosshair as applied when the dialog opened, restored on cancel.
+    applied_cursor: CursorDisplay,
 }
 
 impl UiSettingsDialog {
@@ -183,6 +194,7 @@ impl UiSettingsDialog {
         gizmo: GizmoSettings,
         menu: MenuSettings,
         grid: GridSettings,
+        cursor: CursorDisplay,
     ) {
         self.open = true;
         self.offset = egui::Vec2::ZERO;
@@ -201,6 +213,8 @@ impl UiSettingsDialog {
         self.applied_menu = menu;
         self.draft_grid = grid;
         self.applied_grid = grid;
+        self.draft_cursor = cursor;
+        self.applied_cursor = cursor;
     }
 
     /// Closes the dialog and keeps the edited values.
@@ -223,6 +237,7 @@ impl UiSettingsDialog {
             SettingsTab::Gizmo => self.draft_gizmo = GizmoSettings::default(),
             SettingsTab::ContextMenu => self.draft_menu = MenuSettings::default(),
             SettingsTab::Grid => self.draft_grid = GridSettings::default(),
+            SettingsTab::Crosshair => self.draft_cursor = CursorDisplay::default(),
         }
     }
 
@@ -237,6 +252,7 @@ impl UiSettingsDialog {
         gizmo: &mut GizmoSettings,
         menu: &mut MenuSettings,
         grid: &mut GridSettings,
+        cursor: &mut CursorDisplay,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
@@ -245,6 +261,7 @@ impl UiSettingsDialog {
         *gizmo = self.applied_gizmo;
         *menu = self.applied_menu;
         *grid = self.applied_grid;
+        *cursor = self.applied_cursor;
         self.open = false;
     }
 
@@ -320,6 +337,7 @@ pub(crate) fn ui_settings_dialog(
     mut gizmo: ResMut<GizmoSettings>,
     mut menu: ResMut<MenuSettings>,
     mut grid: ResMut<GridSettings>,
+    mut cursor: ResMut<CursorDisplay>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -393,6 +411,9 @@ pub(crate) fn ui_settings_dialog(
                         context_menu_tab(ui, &mut dialog.draft_menu, scheme, t);
                     }
                     SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, scheme, t),
+                    SettingsTab::Crosshair => {
+                        crosshair_tab(ui, &mut dialog.draft_cursor, scheme, t)
+                    }
                 }
 
                 ui.separator();
@@ -469,6 +490,12 @@ pub(crate) fn ui_settings_dialog(
         *grid = dialog.draft_grid.clamped();
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_cursor != *cursor {
+        // The crosshair is drawn from the resource too, so the next point an armed
+        // creation tool aims at already uses the new span and colours.
+        *cursor = dialog.draft_cursor.clamped();
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -492,6 +519,9 @@ pub(crate) fn ui_settings_dialog(
         for command in grid_commands(dialog.draft_grid) {
             requests.write(CommandRequest::new(command));
         }
+        for command in cursor_commands(dialog.draft_cursor) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
         dialog.cancel(
@@ -502,6 +532,7 @@ pub(crate) fn ui_settings_dialog(
             &mut gizmo,
             &mut menu,
             &mut grid,
+            &mut cursor,
         );
         redraw.write(RequestRedraw);
     }
@@ -1102,6 +1133,102 @@ fn grid_tab(ui: &mut egui::Ui, grid: &mut GridSettings, colors: GuiColors, t: &T
     });
 }
 
+/// Id of the table of the `Crosshair` tab's controls.
+const CROSSHAIR_FIELDS_ID: &str = "rfea_crosshair_fields";
+
+/// Id of the table of the text controls of the `Crosshair` tab.
+const CURSOR_TEXT_FIELDS_ID: &str = "rfea_cursor_text_fields";
+
+/// Id of the table of the plate controls of the `Crosshair` tab.
+const CURSOR_PLATE_FIELDS_ID: &str = "rfea_cursor_plate_fields";
+
+/// Suffix of the two size fields of the `Crosshair` tab: both are in points, like every other
+/// screen-space number of the shell.
+const POINTS_SUFFIX: &str = " pt";
+
+/// Draws the `Crosshair` tab: the crosshair an armed creation tool aims with, the text written
+/// beside it, and the plates of the three coordinate fields.
+///
+/// The tab is its own preview - every control edits the draft that is copied into the resource the
+/// overlay draws from, so a tool already in the user's hand aims with the new span, colours and
+/// transparency while they are being set. Nothing is applied from here: `OK` sends the seven
+/// `cursor …` lines, so the console keeps the exact commands that reproduce the crosshair.
+fn crosshair_tab(
+    ui: &mut egui::Ui,
+    cursor: &mut CursorDisplay,
+    colors: GuiColors,
+    t: &Translations,
+) {
+    chrome::section(ui, colors, t.crosshair_section_crosshair, |ui| {
+        egui::Grid::new(CROSSHAIR_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.label_cursor_size);
+                ui.add(
+                    egui::DragValue::new(&mut cursor.size)
+                        .speed(0.5)
+                        .range(CURSOR_SIZE_MIN..=CURSOR_SIZE_MAX)
+                        .max_decimals(1)
+                        .suffix(POINTS_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.label_color);
+                color_edit_button_srgba(ui, &mut cursor.color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.crosshair_section_text, |ui| {
+        egui::Grid::new(CURSOR_TEXT_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.label_cursor_text_size);
+                ui.add(
+                    egui::DragValue::new(&mut cursor.text_size)
+                        .speed(0.1)
+                        .range(CURSOR_TEXT_SIZE_MIN..=CURSOR_TEXT_SIZE_MAX)
+                        .max_decimals(1)
+                        .suffix(POINTS_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.label_text);
+                color_edit_button_srgba(ui, &mut cursor.text_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.crosshair_section_field, |ui| {
+        egui::Grid::new(CURSOR_PLATE_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.label_cursor_field_color);
+                color_edit_button_srgba(ui, &mut cursor.field_color, Alpha::Opaque);
+                ui.end_row();
+
+                ui.label(t.label_cursor_locked_color);
+                color_edit_button_srgba(ui, &mut cursor.locked_color, Alpha::Opaque);
+                ui.end_row();
+
+                // One transparency governs all three plates, so the block reads as one group.
+                ui.label(t.label_menu_opacity);
+                ui.add(
+                    egui::Slider::new(&mut cursor.opacity, CURSOR_OPACITY_MIN..=CURSOR_OPACITY_MAX)
+                        .fixed_decimals(2),
+                );
+                ui.end_row();
+            });
+    });
+}
+
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
 fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
     let rect = response.rect;
@@ -1195,6 +1322,19 @@ mod tests {
         }
     }
 
+    /// A creation crosshair that differs from the defaults in every field.
+    fn sample_cursor() -> CursorDisplay {
+        CursorDisplay {
+            size: 40.0,
+            color: egui::Color32::from_rgb(10, 20, 30),
+            text_size: 20.0,
+            text_color: egui::Color32::from_rgb(40, 50, 60),
+            field_color: egui::Color32::from_rgb(70, 80, 90),
+            locked_color: egui::Color32::from_rgb(100, 110, 120),
+            opacity: 0.4,
+        }
+    }
+
     #[test]
     fn open_starts_from_the_applied_values() {
         let mut dialog = UiSettingsDialog::default();
@@ -1206,7 +1346,16 @@ mod tests {
         let menu = sample_menu();
         let grid = sample_grid();
 
-        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
+        dialog.open(
+            colors,
+            fonts,
+            language,
+            navigation,
+            gizmo,
+            menu,
+            grid,
+            CursorDisplay::default(),
+        );
 
         assert!(dialog.open);
         assert_eq!(dialog.draft, colors);
@@ -1237,7 +1386,10 @@ mod tests {
         let mut gizmo = GizmoSettings::default();
         let mut menu = MenuSettings::default();
         let mut grid = GridSettings::default();
-        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
+        let mut cursor = CursorDisplay::default();
+        dialog.open(
+            colors, fonts, language, navigation, gizmo, menu, grid, cursor,
+        );
 
         dialog.draft = sample_colors();
         dialog.draft_fonts = sample_fonts();
@@ -1246,6 +1398,7 @@ mod tests {
         dialog.draft_gizmo = sample_gizmo();
         dialog.draft_menu = sample_menu();
         dialog.draft_grid = sample_grid();
+        dialog.draft_cursor = sample_cursor();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
@@ -1253,6 +1406,7 @@ mod tests {
         gizmo = dialog.draft_gizmo;
         menu = dialog.draft_menu;
         grid = dialog.draft_grid;
+        cursor = dialog.draft_cursor;
         dialog.accept();
 
         assert!(!dialog.open);
@@ -1263,6 +1417,7 @@ mod tests {
         assert_eq!(gizmo, sample_gizmo());
         assert_eq!(menu, sample_menu());
         assert_eq!(grid, sample_grid());
+        assert_eq!(cursor, sample_cursor());
     }
 
     #[test]
@@ -1274,6 +1429,7 @@ mod tests {
         let original_gizmo = GizmoSettings::default();
         let original_menu = MenuSettings::default();
         let original_grid = GridSettings::default();
+        let original_cursor = CursorDisplay::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
@@ -1282,7 +1438,10 @@ mod tests {
         let mut gizmo = original_gizmo;
         let mut menu = original_menu;
         let mut grid = original_grid;
-        dialog.open(colors, fonts, language, navigation, gizmo, menu, grid);
+        let mut cursor = original_cursor;
+        dialog.open(
+            colors, fonts, language, navigation, gizmo, menu, grid, cursor,
+        );
 
         // Simulate a live preview of edits that the user then abandons.
         dialog.draft = sample_colors();
@@ -1292,6 +1451,7 @@ mod tests {
         dialog.draft_gizmo = sample_gizmo();
         dialog.draft_menu = sample_menu();
         dialog.draft_grid = sample_grid();
+        dialog.draft_cursor = sample_cursor();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
@@ -1299,6 +1459,7 @@ mod tests {
         gizmo = dialog.draft_gizmo;
         menu = dialog.draft_menu;
         grid = dialog.draft_grid;
+        cursor = dialog.draft_cursor;
         dialog.cancel(
             &mut colors,
             &mut fonts,
@@ -1307,6 +1468,7 @@ mod tests {
             &mut gizmo,
             &mut menu,
             &mut grid,
+            &mut cursor,
         );
 
         assert!(!dialog.open);
@@ -1317,6 +1479,7 @@ mod tests {
         assert_eq!(gizmo, original_gizmo);
         assert_eq!(menu, original_menu);
         assert_eq!(grid, original_grid);
+        assert_eq!(cursor, original_cursor);
     }
 
     #[test]
@@ -1330,10 +1493,13 @@ mod tests {
             sample_gizmo(),
             sample_menu(),
             sample_grid(),
+            sample_cursor(),
         );
 
-        // The `Grid` tab's `Reset to defaults` button (and the dialog's own `Reset`
-        // while that tab is visible) goes through this: the grid draft is back to
+        // Every draft holds something the user edited ...
+        dialog.draft_cursor = sample_cursor();
+        // ... and the `Grid` tab's `Reset to defaults` button (and the dialog's own
+        // `Reset` while that tab is visible) goes through this: the grid draft is back to
         // every default value, the other tabs are untouched.
         dialog.tab = SettingsTab::Grid;
         dialog.reset_draft();
@@ -1370,6 +1536,14 @@ mod tests {
         assert_eq!(dialog.draft_menu, MenuSettings::default());
         // ... leaving the already-reset grid draft alone.
         assert_eq!(dialog.draft_grid, GridSettings::default());
+        // ... and the crosshair of the `Crosshair` tab, which the loop above skipped, is
+        // still exactly what the user set.
+        assert_eq!(dialog.draft_cursor, sample_cursor());
+
+        // The `Crosshair` tab resets its own draft too - and nothing else.
+        dialog.tab = SettingsTab::Crosshair;
+        dialog.reset_draft();
+        assert_eq!(dialog.draft_cursor, CursorDisplay::default());
     }
 
     #[test]
@@ -1383,6 +1557,7 @@ mod tests {
             GizmoSettings::default(),
             MenuSettings::default(),
             GridSettings::default(),
+            CursorDisplay::default(),
         );
         dialog.tab = SettingsTab::ViewControl;
 
@@ -1397,6 +1572,7 @@ mod tests {
             GizmoSettings::default(),
             MenuSettings::default(),
             GridSettings::default(),
+            CursorDisplay::default(),
         );
         assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
         assert_eq!(dialog.tab, SettingsTab::ViewControl);
@@ -1413,6 +1589,7 @@ mod tests {
             GizmoSettings::default(),
             MenuSettings::default(),
             GridSettings::default(),
+            CursorDisplay::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -1425,6 +1602,7 @@ mod tests {
             GizmoSettings::default(),
             MenuSettings::default(),
             GridSettings::default(),
+            CursorDisplay::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
     }
@@ -1556,7 +1734,7 @@ mod tests {
     fn every_settings_tab_has_a_distinct_label_in_row_order() {
         let t = Language::English.translations();
         let labels = SettingsTab::ALL.map(|tab| tab.label(t));
-        assert_eq!(labels.len(), 7);
+        assert_eq!(labels.len(), 8);
         for (index, label) in labels.iter().enumerate() {
             assert!(!label.is_empty(), "tab {index} has an empty label");
             let duplicates = labels.iter().filter(|other| *other == label).count();
@@ -1636,6 +1814,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_crosshair_tab_lays_out_its_three_sections_and_keeps_its_draft() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let mut cursor = sample_cursor();
+        let shown = cursor;
+
+        // A `Grid` discards its first pass while it measures the columns.
+        for pass in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                crosshair_tab(ui, &mut cursor, GuiColors::default(), t);
+            });
+            // The glyphs are rasterized by a renderer this test does not have, and a dropped
+            // `textures_delta` aborts the process: it is emptied before anything is asserted.
+            output.textures_delta.clear();
+            let shapes = std::mem::take(&mut output.shapes);
+            assert!(!shapes.is_empty(), "pass {pass} drew nothing");
+
+            // `Crosshair`, `Text` and `Field`: three sections on the top-level surface.
+            let colors = GuiColors::default();
+            let sections = shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == colors.background_top && rect.rect.width() > 100.0
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(sections, 3, "pass {pass} drew {sections} sections");
+
+            // Both sizes, both colours and the plates are labelled - the name of each control and
+            // nothing else.
+            let written: Vec<String> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                t.crosshair_section_crosshair,
+                t.crosshair_section_text,
+                t.crosshair_section_field,
+                t.label_cursor_size,
+                t.label_cursor_text_size,
+                t.label_cursor_field_color,
+                t.label_cursor_locked_color,
+                t.label_menu_opacity,
+                t.label_color,
+                t.label_text,
+            ] {
+                assert!(
+                    written.iter().any(|text| text == expected),
+                    "pass {pass} did not write {expected:?}: {written:?}"
+                );
+            }
+        }
+
+        // Laying the tab out never changes the settings it shows.
+        assert_eq!(cursor, shown, "the tab changed the crosshair it shows");
+    }
+
     /// The screen the headless dialog tests lay out in.
     fn test_screen() -> egui::Rect {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
@@ -1694,6 +1935,7 @@ mod tests {
                 GizmoSettings::default(),
                 MenuSettings::default(),
                 GridSettings::default(),
+                CursorDisplay::default(),
             );
         };
 
@@ -1806,6 +2048,7 @@ mod tests {
             GizmoSettings::default(),
             MenuSettings::default(),
             GridSettings::default(),
+            CursorDisplay::default(),
         );
 
         // Nothing grabbed: the dialog sits where it was left.

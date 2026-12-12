@@ -7,9 +7,9 @@ use bevy::prelude::*;
 use super::{CommandError, Effect};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
-    BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, FontSettings, GizmoSettings,
-    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
-    SidebarLayout, SnapSettings, UnitSettings,
+    BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
+    GizmoSettings, GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay,
+    NodeTableLayout, NodeTool, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::Model;
@@ -120,6 +120,9 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) beam_tool: BeamTool,
     /// How the beams are drawn and highlighted.
     pub(crate) beams: BeamDisplay,
+    /// How the crosshair of an armed creation tool is drawn: its span and colour, and
+    /// the size and colour of the tool name and its coordinate fields.
+    pub(crate) cursor: CursorDisplay,
     /// Whether the beam table is shown and how wide it is.
     pub(crate) beam_table: BeamTableLayout,
     /// Display units of the project (length, angle, force).

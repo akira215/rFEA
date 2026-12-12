@@ -323,6 +323,26 @@ cargo add <crate>                                  # add deps; never hand-edit v
   windows live in the `bevy::winit::WINIT_WINDOWS` thread-local. To touch them, take a
   `bevy::ecs::system::NonSendMarker` param (pins the system to the main thread) and call
   `WINIT_WINDOWS.with_borrow(|w| w.get_window(entity))`. `NonSend<WinitWindows>` panics.
+- **Moving the OS cursor is the same route** (`viewport::beam_tool::magnetize_cursor`):
+  `window.set_cursor_position(winit::dpi::LogicalPosition::new(x, y))` takes **logical points in the
+  client area** - exactly the space `OrbitCamera::project` returns and `Window::cursor_position()`
+  reports, so no conversion is needed - and lands on `ClientToScreen` + `SetCursorPos` on Windows.
+  winit 0.30.13 returns `Result` (Wayland refuses a warp unless the cursor is grabbed, so drop the
+  error with `let _ =`), the `winit` in `Cargo.toml` is the same 0.30.13 instance `bevy_winit` uses
+  (one entry in `cargo tree -i winit`: no type mismatch on `Position`), and `maybe_wait_on_main` is a
+  plain call on Windows. **Round-trip guard:** the warp is rounded to whole pixels, so the pointer
+  lands a fraction of a point off its target and a plain "is it on the node?" test would warp again on
+  every frame, keeping the reactive shell from ever sleeping - compare with a margin (`MAGNET_REST`
+  1 pt) instead. A `SetCursorPos` post its own `WM_MOUSEMOVE`, which wakes the app for exactly one
+  more frame; that frame lands inside the margin, so there is no loop.
+- **Hiding the OS pointer** (the creation crosshair, `ui::tool_cursor`) goes through
+  `bevy::window::CursorOptions.visible` on the primary window entity - **`egui::CursorIcon::None` is
+  not an option**: `bevy_egui`'s `egui_to_winit_cursor_icon` has no arm for it and falls back to
+  `SystemCursorIcon::Default`, so the pointer stays on screen. `bevy_winit::system::changed_cursor_options`
+  reacts to `Changed<CursorOptions>` and calls `set_cursor_visible`, so the flag must be written **only
+  when it really flips** (a write every frame keeps the reactive shell from sleeping). A size- and
+  colour-configurable crosshair therefore has to be *painted* by the app, with the system pointer hidden
+  underneath it.
 - Runtime icon path: `Icon::from_rgba` needs RGBA8, so decode the embedded PNG with
   `Image::from_buffer(.., CompressedImageFormats::NONE, ..)` then
   `Image::convert(TextureFormat::Rgba8UnormSrgb)`. It only sets `ICON_SMALL` (title bar /

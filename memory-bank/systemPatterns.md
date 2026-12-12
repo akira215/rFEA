@@ -19,8 +19,12 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            NodeTableLayout / BeamTableLayout = the two docked sheets (one band),
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
                            (size, colour, hover/selection emphasis),
+                           CursorDisplay = the creation crosshair's span and colour, the size and colour
+                           of its text and the two plates of the coordinate fields with the transparency
+                           they share (persisted too),
                            UnitSettings = project display units, SnapSettings and the two armed tools
-                           NodeTool / BeamTool (the last three session-only, not persisted)
+                           NodeTool / BeamTool (the last three session-only, not persisted; both also
+                           publish the point the next click would use)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
@@ -44,7 +48,8 @@ src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-
                            and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
                            zero-trimmed formatting
-src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer,
+src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
+                           (first in the pass, so an overlay sees a modal in the same frame),
                            escape_tool (Esc puts the armed editing tool down through its own command,
                            else queues `select clear`)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
@@ -62,9 +67,18 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
                            highlight line and id for every selected beam plus its **local frame**
-                           (`x` along the member, `y`/`z` turned by the orientation angle), and the
-                           beam being drawn (egui painter on the background layer, projected with
-                           `OrbitCamera::project`, clipped to the band the panels leave)
+                           (`x` along the member, `y`/`z` turned by the orientation angle), and the ring
+                           of the node `snap node` captured (egui painter on the background layer,
+                           projected with `OrbitCamera::project`, clipped to the band the panels leave)
+src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
+                           armed the pointer over the 3D view becomes a painted crosshair on the point
+                           the tool published, with its name (`Node`/`Beam`) and three fields
+                           `X`/`Y`/`Z` beside it. `X` takes the keystrokes (digits, `.`, `-`, numpad or
+                           top row), `,` locks a field, hands over to the next and pins the aim to the
+                           plane/line the locks leave - published as `AimConstraint` - and `Enter` or a
+                           left click queues the `model … add` line a click used to; ToolCursor = the
+                           three axes (live / entering / locked) and the beam's first end; it also
+                           hides the OS pointer while it draws
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
                            (sticky header, stripes, hover band tracked by the panel) over the model's
                            nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
@@ -110,12 +124,18 @@ src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (
 src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
                            beam, between the positions of its two nodes, rebuilt on change)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
-                           preview, and the `model node add` line a click queues (ground_point,
-                           snap_point and scale_of are shared with the beam tool)
-src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - two clicks (a node captured by `snap node`,
-                           at its exact position, or a ground point), the preview kept in `BeamTool`
-                           (`pending`/`cursor`/`snap`), and the `model beam add` line the second click
-                           queues
+                           preview, `AimConstraint` (what the creation crosshair has locked: the ground
+                           plane, a vertical plane, a vertical line, or the point) and `aim_point`, which
+                           cuts the pointer's ray with it - plus the aim it publishes in
+                           `NodeTool::cursor` (ground_point, snap_point and scale_of are shared with the
+                           beam tool). It creates nothing: the creation crosshair queues the
+                           `model node add` line
+src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the pointer (a node captured by
+                           `snap node`, at its exact position, or the point `aim_point` gives), kept in
+                           `BeamTool` as `cursor` (the live aim the creation crosshair reads) and `snap`
+                           (the captured node the overlay rings), and the magnet that moves the OS cursor
+                           onto that node - off while the crosshair has an axis locked. It creates
+                           nothing: the crosshair queues `model beam add`
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
                            screen-space node and beam picking, the latched hover, the
                            `select node|beam`/`select clear` lines a click queues, the `snap_node`
@@ -141,6 +161,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   prompt both send a `CommandRequest` (`Message`) into `src/command`; `dispatch_commands` runs it
   and is the *only* place that writes resources, through `Effect` values
   (`Colors`, `Fonts`, `Language`, `Navigation`, `Gizmo`, `Menu`, `Grid`, `Snap`, `Tool`, `Units`,
+  `Cursor`, `Nodes`, `Beams`,
   `Model { edit, label }`, `Undo`, `Redo`,
   `Projection`,
   `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
@@ -242,6 +263,16 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     placed, so the magnet is visible and usable for the first click too; only the preview line waits
     for the first point (`transients`, one owner per transient: `pending` from the click pass,
     `cursor`/`snap` from the aiming pass). With the mode off it always uses the ground point.
+  - **the magnet is the pointer, not only the ring**: `magnetize_cursor` (same file, last in the
+    `place_beam`/`preview_beam` chain) projects `BeamTool::snap` back on screen and warps the **OS
+    cursor** onto it through `WINIT_WINDOWS` + `window.set_cursor_position(..)` (hence `NonSendMarker`),
+    so the click lands on the node instead of a few points off it. Three guards keep it honest: an
+    unarmed tool captures nothing, a **held button** suppresses the warp (press and release must land on
+    one spot, or `CLICK_TOLERANCE` turns the click into a drag), and a pointer already within
+    `MAGNET_REST` (1 pt) of the node is left alone - that margin is what stops the platform's
+    pixel rounding from re-triggering the warp every frame and keeping the reactive shell awake. The
+    pure `magnet_target` is unit-tested; a Wayland session simply keeps the pointer (the error is
+    dropped), and no redraw is written because the ring was already on that node.
   - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
     tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
     armed tool), never by writing the armed flag - so the log records the escape like any other action.

@@ -1133,7 +1133,10 @@ mod tests {
         );
 
         // The node tool armed: the same place says what the next click will do.
-        let armed = NodeTool { armed: true };
+        let armed = NodeTool {
+            armed: true,
+            ..NodeTool::default()
+        };
         let (_, _, shapes) = pass_with(&ctx, Vec::new(), SnapSettings::default(), armed);
         let lines = captions(&shapes);
         let (creating, creating_at) = lines
@@ -1153,7 +1156,13 @@ mod tests {
 
     #[test]
     fn the_read_out_is_translated_for_every_tool_state() {
-        for tool in [NodeTool::default(), NodeTool { armed: true }] {
+        for tool in [
+            NodeTool::default(),
+            NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
+        ] {
             for language in Language::ALL {
                 let text = active_tool_text(tool, BeamTool::default(), language.translations());
                 assert!(!text.is_empty(), "{tool:?} has no line in {language:?}");
@@ -1163,7 +1172,14 @@ mod tests {
         for language in Language::ALL {
             let t = language.translations();
             let select = active_tool_text(NodeTool::default(), BeamTool::default(), t);
-            let node = active_tool_text(NodeTool { armed: true }, BeamTool::default(), t);
+            let node = active_tool_text(
+                NodeTool {
+                    armed: true,
+                    ..NodeTool::default()
+                },
+                BeamTool::default(),
+                t,
+            );
             let beam = active_tool_text(
                 NodeTool::default(),
                 BeamTool {
@@ -1183,7 +1199,14 @@ mod tests {
             "Select"
         );
         assert_eq!(
-            active_tool_text(NodeTool { armed: true }, BeamTool::default(), t),
+            active_tool_text(
+                NodeTool {
+                    armed: true,
+                    ..NodeTool::default()
+                },
+                BeamTool::default(),
+                t
+            ),
             "Creating Node"
         );
         assert_eq!(

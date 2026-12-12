@@ -54,6 +54,7 @@ Everything listed here can be typed into the command-line console panel
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
 | Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; the hover circle `6` points wider than the marker in `#F6C16C`, the selection circle `10` points wider in `#FFFFFF` (both `0 … 40`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
+| Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
 | Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -98,8 +99,13 @@ Everything listed here can be typed into the command-line console panel
 | beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row |
 | beam table edge drag | the same gesture as the node table's: it writes `BeamTableLayout.width` directly, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
 | node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
-| 3D view, node tool armed, left click | `model node add <x> <y> 0` for the point under the pointer (on the grid while `snap grid` is on) |
-| 3D view, beam tool armed, left click | the first click remembers its point, the second one queues `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` for the pair - a point that lands on a node is taken at that node's exact position, and an end with no node gets one |
+| 3D view, creation tool armed, pointer over the view | the pointer becomes the creation crosshair, with the tool's name (`Node`, `Beam`) and the three coordinate fields `X`, `Y`, `Z` beside it - the point the crosshair stands on, in the project unit (see [`cursor`](#cursor)); `X` takes the keystrokes as soon as the tool is armed |
+| 3D view, creation tool armed, digits / `.` / `-` typed (top row or numpad) | fills the field taking the keystrokes - nothing is logged, the point is not created yet; `Backspace` erases the last character |
+| 3D view, creation tool armed, `,` (or the numpad `,`) | locks that field at the value it shows and hands the keystrokes to the next one: `1.5 , -2 , 0` fills the whole point from the keyboard; on `Z` it does nothing; the lock also constrains the aim, so the crosshair keeps following the pointer inside the plane (one lock) or the line (two) it leaves free |
+| 3D view, creation tool armed, pointer moved while an axis is locked | the crosshair and the node tool's ghost slide on the locked plane (`X` alone) or up and down the locked line (`X` and `Y`), and the free fields read the moving point; with every axis locked the pointer changes nothing |
+| 3D view, creation tool armed, `Enter` (or numpad `Enter`) | places the point the three fields hold - `model node add <x> <y> <z>` for the node tool, and for the beam tool the first `Enter` takes the first end while the second queues one `model beam add <x1> <y1> <z1> <x2> <y2> <z2>`; the entry then restarts at `X` for the next point (or the next member) |
+| 3D view, node tool armed, left click | places the point the three fields hold - with nothing typed, exactly the point under the pointer (on the grid while `snap grid` is on): `model node add <x> <y> <z>` |
+| 3D view, beam tool armed, left click | places the end the crosshair stands on - the first one is taken and the crosshair asks for its pair, the second queues `model beam add <x1> <y1> <z1> <x2> <y2> <z2>`; an end that lands on a node is taken at that node's exact position, and an end with no node gets one |
 | 3D view, no tool armed, pointer over a node or a beam | highlights it (a pointer transient of the viewport - no command, nothing in the log) |
 | 3D view, no tool armed, left click on a node | `select node <id>` - the previous selection is dropped |
 | 3D view, no tool armed, left click on a beam | `select beam <id>` - the previous selection is dropped; a node under the pointer wins over the beam it belongs to |
@@ -119,13 +125,14 @@ Everything listed here can be typed into the command-line console panel
 | `Settings ▸ UI Settings…` | `ui settings` |
 | Units dialog `OK` | three lines, one per family: `units length …` + `units angle …` + `units force …` (the lines `units` prints) |
 | `Help ▸ Command Reference` | `help` |
-| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo` and `menu` print) |
+| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` + `cursor size …` + `cursor color …` + `cursor text size …` + `cursor text color …` + `cursor field color …` + `cursor field opacity …` + `cursor locked color …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo`, `menu` and `cursor` print) |
 | UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog`, `Background top level`, `Background intermediate`, `Background highlighted` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>`, `colors set top <#rrggbb>`, `colors set intermediate <#rrggbb>`, `colors set highlighted <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
 | UI Settings ▸ `Context menu` tab | `menu background <#rrggbb> <opacity>` + `menu text <#rrggbb>` + `menu font size <points>` on `OK`; previews the appearance and the text size live while the dialog is open |
 | UI Settings ▸ `Grid` tab | `grid show`/`grid hide` + `grid scale <units>` + `grid subdivision <cells>` + `grid fade <units>` + the two `grid color …` lines on `OK`; previews the grid live while the dialog is open, and its `Reset to defaults` button puts every control of the tab back to the `grid reset` values (applied on `OK`) |
+| UI Settings ▸ `Crosshair` tab | `cursor size <points>` + `cursor color <#rrggbb>` + `cursor text size <points>` + `cursor text color <#rrggbb>` + `cursor field color <#rrggbb>` + `cursor field opacity <0…1>` + `cursor locked color <#rrggbb>` on `OK`; previews the crosshair live while the dialog is open, so an armed creation tool already aims with the new span, colours, text and plate transparency |
 | orientation gizmo, click a ball | `view axis <x\|-x\|y\|-y\|z\|-z>` |
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
@@ -163,7 +170,9 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
   interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
   visibility, dock, tab and width, the node table's visibility and width, the size and colour the node
-  markers are drawn with, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
+  markers are drawn with, the beams' thickness and colour with both highlight widths, the creation
+  crosshair's span and colour with the size and colour of its text and the two plates with their
+  transparency, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
   text colour and text size, the ground grid's fading distance and two grey levels, the window size and
   position and whether it is maximized. The camera pose, the projection and the console history are
   **not** stored.
@@ -518,6 +527,66 @@ beams [size <centimetres> | color <#rrggbb>
 
 Effect: `Beams(BeamDisplay)`.
 
+### `cursor`
+
+```
+cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
+      | field [color <#rrggbb> | opacity <0…1>] | locked [color <#rrggbb>] | reset]
+```
+
+| Form | Behaviour |
+|---|---|
+| `cursor` | Prints the seven canonical commands that reproduce the creation crosshair, its text and its plates: `cursor size …`, `cursor color …`, the text pair, the field pair, then `cursor locked color …`. |
+| `cursor size <points>` | **Span** of the crosshair - the end-to-end length of each of its two strokes - in points; clamped to `6 … 120` and rounded to a tenth. |
+| `cursor color <#rrggbb>` | Colour the crosshair is painted with. `#` is optional on input and the line prints it uppercase. |
+| `cursor text` | Prints the two canonical commands of the text written beside the crosshair: `cursor text size …` then `cursor text color …`. |
+| `cursor text size <points>` | Size of the tool's name (`Node`, `Beam`) **and** of its three coordinate fields, in points; clamped to `8 … 32`. |
+| `cursor text color <#rrggbb>` | Colour of the tool's name and of its three coordinate fields. |
+| `cursor field` | Prints the two canonical commands of the plate the field being entered is drawn on: `cursor field color …` then `cursor field opacity …`. |
+| `cursor field color <#rrggbb>` | Colour of the plate under the field that takes the keystrokes. |
+| `cursor field opacity <0…1>` | Transparency **all three plates** share - the field being entered, the locked ones and the untouched ones - clamped to `0.1 … 1` and rounded to a hundredth. |
+| `cursor locked color <#rrggbb>` | Colour of the plate under a field the user has locked with `,`. |
+| `cursor reset` | Puts all seven values back to the defaults (`24` points, `#FFFFFF`, `13` points, `#FFFFFF`, `#00FF00`, `0.75`, `#FF0000`) and prints them. |
+
+- While a creation tool is armed the pointer over the 3D view is replaced by a **crosshair**
+  standing exactly on the point the tool would create - the ground point under the pointer (on the
+  grid while `snap grid` is on), or the node `snap node` captured. The tool's own name is written
+  against it and, below that name, the point reads in three fields, `X`, `Y` and `Z`, in the project
+  length unit, each on a translucent plate.
+- **The fields are the input.** `X` takes the keystrokes the moment the tool is armed; a digit, a
+  `.` or a `-` fills it, typed on the top row or on the numpad. `,` locks the field it is in at the
+  value it shows (what was typed, or the coordinate the crosshair stands on) and hands the keystrokes
+  to the next one, so `1.5 , -2 , 0` fills the whole point. `Backspace` erases the last character.
+- **A locked field constrains the pointer, it does not freeze it.** The crosshair (and the node tool's
+  ghost) keeps moving with the mouse, clamped to what is still free:
+
+  | locked | the pointer moves the point | the fields show |
+  |---|---|---|
+  | nothing | on the ground plane `z = 0`, on the grid while `snap grid` is on | `X`, `Y`, `Z` live |
+  | `X` | along the vertical plane `x = value`: `y` on the grid, `z` free - a node may leave the ground | `X` locked, `Y` and `Z` live |
+  | `X`, `Y` | up and down the vertical line `(c, d, ·)`: `z` is the height of that line closest to the pointer | `X`, `Y` locked, `Z` live |
+  | `X`, `Y`, `Z` | nothing at all | all locked |
+
+  A locked value is never re-snapped, and typing into a field does not lock it - only `,` does. A view
+  exactly parallel to the locked plane (`X` locked while looking straight down) or along the locked
+  line (`X` and `Y` locked, looking down the `z` line) has no answer, so the crosshair is not drawn
+  rather than inventing a point. While an axis is locked the `snap node` magnet is off: the lock owns
+  its coordinate, so nothing may promise an end the member cannot land on.
+- `Enter` - or a left click in the view - **places** the point: the node tool queues one `model node
+  add <x> <y> <z>` and starts another node, the beam tool takes the end and asks for its pair, then
+  queues one `model beam add …` and starts the next member. A point with nothing typed is exactly the
+  point the tool published, so a plain click still creates where the crosshair stands. A field holding
+  something that is not a length keeps the keystrokes and places nothing.
+- The field taking the keystrokes is plated with `field color`, a locked field with `locked color`,
+  and a field that still reads the pointer with the frame surface - all three at the one transparency.
+- Every value is a **display** preference: the model carries none of them, so nothing here is a
+  `Scope::Model` change and nothing here can be undone. They are stored in the `[cursor]` table of
+  the active user settings file as `size`, `color`, `text_size`, `text_color`, `field_color`,
+  `locked_color` and `opacity`; the `Crosshair` tab of `UI Settings…` holds the same seven controls,
+  in a `Crosshair` section, a `Text` one and a `Field` one.
+
+Effect: `Cursor(CursorDisplay)`.
+
 ### `select`
 
 ```
@@ -832,8 +901,13 @@ snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]
   "a beam always has one node at each end" needs. The capture zone is the marker's own on-screen radius
   **or** the radius above, whichever is larger, and the overlay rings the captured node from the moment
   the tool is armed: the **first** end shows where it will land before it is placed, not only once the
-  member is being drawn. With the mode off the tool always uses the ground point, so a click next to a
-  node creates a node there.
+  member is being drawn. The capture also **moves the pointer**: the moment a node is captured the cursor
+  is put on that node's own position, so the click that follows lands on the node instead of a few points
+  off it, and it stays there while the pointer is inside the capture zone. Nothing moves while a mouse
+  button is held - a press and its release have to land on one spot for the gesture to be a click - and
+  a platform that cannot move the pointer (Wayland, unless the pointer is grabbed) simply keeps it where
+  it is. With the mode off the tool always uses the ground point, so a click next to a node creates a
+  node there.
 - Both modes are **project** state, not user settings: they describe the model being edited, so they are
   **not** written to the live settings file and start off on every launch until `io/` saves them with
   the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
@@ -916,8 +990,9 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 - **A beam always has one node at each end**, and the model enforces it: a beam never names a node that is not there, its two ends must differ, and deleting a node takes its beams with it. That is why a beam created from two points creates the nodes it needs.
 - A beam also carries an **orientation**: the angle between the horizontal and its local reference axis - a rotation about the member's own axis, measured positive from its start towards its end. Nothing consumes it yet; the sections will.
 - A node carries its **position and nothing else**, a beam its ends and its orientation: no per-node or per-beam colour. One display paints every marker (see [`nodes`](#nodes)) and one every member (see [`beams`](#beams)).
-- The **node tool** places nodes with the pointer: while it is armed, a click on the ground plane (`z = 0`) queues the `model node add` line for the point under the cursor. The **beam tool** draws members: while it is armed, the first click remembers a point - a node under the pointer, exactly where it is, or else the ground point - and the second queues `model beam add` for the pair. A dragging gesture never creates anything, a view exactly edge-on to the ground has no point to click, and the overlay previews the beam being drawn.
-- With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so the first end shows where it will land before the click.
+- The **node tool** and the **beam tool** arm the *aiming*: while one is armed, the creation crosshair ([`cursor`](#cursor)) stands on the point the next click would use - the ground point (`z = 0`) under the pointer, or a node under it while `snap node` is on - and the point is placed by `Enter` or a left click. The node tool places one node; the beam tool takes an end and then its pair, so a member is two placements. A view exactly edge-on to the ground has no point to aim at, and the overlay previews the member being drawn.
+- With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a ring must never promise an end the member cannot land on.
+- What the crosshair has locked also decides where the pointer can still aim: nothing locked is the ground plane, a locked `X` is the vertical plane `x = value` (so `y` and `z` follow the pointer and a node may leave the ground), a locked `Y` as well is the vertical line `(c, d, ·)` where only `z` moves, and three locks leave the pointer nothing. The locked values themselves are never re-snapped.
 - **`Esc` puts the tool down**: the shortcut queues `model node tool off` or `model beam tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
 - Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies.
 - Nodes and beams are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.

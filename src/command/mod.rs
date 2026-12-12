@@ -26,10 +26,10 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout, FontSettings,
-    GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool, SidebarLayout, SidebarTab,
-    SnapSettings, UnitSettings,
+    AngleUnit, BackgroundMode, BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout,
+    CursorDisplay, FontSettings, GizmoSettings, GridColorTarget, GridSettings, GuiColors,
+    LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
+    SidebarLayout, SidebarTab, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::units::format_length;
@@ -224,6 +224,8 @@ pub(crate) enum Effect {
     Selection(Selection),
     /// Replace how the beams are drawn and highlighted.
     Beams(BeamDisplay),
+    /// Replace how the crosshair of an armed creation tool is drawn.
+    Cursor(CursorDisplay),
     /// Change the model; the change is recorded on the undo history under `label`.
     Model {
         /// The reversible change to apply.
@@ -512,6 +514,21 @@ pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 6] {
     ]
 }
 
+/// The command that creates a node at `position`, in the project unit.
+///
+/// Built from metres, so the 3D view's click, the typed coordinates of the creation
+/// crosshair and the `+` row of the node table write the same line for the same point:
+/// the console log then holds the exact command that recreates the node, and the
+/// history holds one entry per creation.
+pub(crate) fn node_add_command(position: DVec3, unit: LengthUnit) -> String {
+    format!(
+        "model node add {} {} {}",
+        format_length(unit, position.x),
+        format_length(unit, position.y),
+        format_length(unit, position.z)
+    )
+}
+
 /// The command that moves node `id` to `position`, in the project unit.
 ///
 /// Built from metres, so the dialog that moves a whole selection and the node table that
@@ -623,6 +640,63 @@ pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 6] {
     ]
 }
 
+/// The commands that would restore `display`, crosshair first, then its text and its plates.
+///
+/// Like [`beams_commands`], these are the lines the console prints and the lines the fields of the
+/// `Crosshair` tab of the UI Settings dialog stand for, so the log always contains the exact
+/// commands that reproduce what the creation tools draw.
+pub(crate) fn cursor_commands(display: CursorDisplay) -> [String; 7] {
+    let display = display.clamped();
+    [
+        cursor_size_command(display.size()),
+        cursor_color_command(display.color()),
+        cursor_text_size_command(display.text_size()),
+        cursor_text_color_command(display.text_color()),
+        cursor_field_color_command(display.field_color()),
+        cursor_field_opacity_command(display.opacity()),
+        cursor_locked_color_command(display.locked_color()),
+    ]
+}
+
+/// The command that sets the span of the creation crosshair, in points.
+pub(crate) fn cursor_size_command(size: f32) -> String {
+    format!("cursor size {}", tenths(size))
+}
+
+/// The command that paints the creation crosshair with `color`.
+pub(crate) fn cursor_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("cursor color {}", format_color(color))
+}
+
+/// The command that sets the size of the tool name and of its coordinate fields, in
+/// points.
+pub(crate) fn cursor_text_size_command(size: f32) -> String {
+    format!("cursor text size {}", tenths(size))
+}
+
+/// The command that colours the tool name and its coordinate fields.
+pub(crate) fn cursor_text_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("cursor text color {}", format_color(color))
+}
+
+/// The command that plates the field the user is entering with `color`.
+pub(crate) fn cursor_field_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("cursor field color {}", format_color(color))
+}
+
+/// The command that sets the transparency the three plates are drawn with.
+///
+/// Rounded to a hundredth, the resolution the field of the `Crosshair` tab offers, so a dragged
+/// value and a typed one produce the same line.
+pub(crate) fn cursor_field_opacity_command(opacity: f32) -> String {
+    format!("cursor field opacity {:.2}", opacity)
+}
+
+/// The command that plates a locked field with `color`.
+pub(crate) fn cursor_locked_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("cursor locked color {}", format_color(color))
+}
+
 /// The commands that would restore the beam table, visibility first.
 pub(crate) fn beam_table_commands(layout: BeamTableLayout) -> [String; 2] {
     let layout = layout.clamped();
@@ -630,6 +704,23 @@ pub(crate) fn beam_table_commands(layout: BeamTableLayout) -> [String; 2] {
         format!("beamtable {}", if layout.visible { "show" } else { "hide" }),
         format!("beamtable width {}", layout.width()),
     ]
+}
+
+/// The command that creates a beam between `from` and `to`, in the project unit.
+///
+/// Like [`node_add_command`], this is the line two clicks and two typed ends both
+/// produce, so a click pair and a typed pair are one action and one history entry - and
+/// an end that lands on a node is resolved to it by the command itself.
+pub(crate) fn beam_add_command(from: DVec3, to: DVec3, unit: LengthUnit) -> String {
+    format!(
+        "model beam add {} {} {} {} {} {}",
+        format_length(unit, from.x),
+        format_length(unit, from.y),
+        format_length(unit, from.z),
+        format_length(unit, to.x),
+        format_length(unit, to.y),
+        format_length(unit, to.z)
+    )
 }
 
 /// The command that sets the orientation of beam `id`, in the project angle unit.
@@ -775,6 +866,8 @@ pub(crate) struct CommandTargets<'w> {
     beam_tool: ResMut<'w, BeamTool>,
     /// How the beams are drawn and highlighted.
     beams: ResMut<'w, BeamDisplay>,
+    /// How the crosshair of an armed creation tool is drawn.
+    cursor: ResMut<'w, CursorDisplay>,
     /// Whether the beam table is shown and how wide it is.
     beam_table: ResMut<'w, BeamTableLayout>,
     /// Display units of the project (length, angle, force).
@@ -874,6 +967,7 @@ pub(crate) fn dispatch_commands(
             tool: *targets.tool,
             beam_tool: *targets.beam_tool,
             beams: *targets.beams,
+            cursor: *targets.cursor,
             beam_table: *targets.beam_table,
             units: *targets.units,
             projection: *targets.projection,
@@ -903,7 +997,6 @@ pub(crate) fn dispatch_commands(
                     // One tool is ever in the user's hand.
                     if next.armed {
                         targets.beam_tool.armed = false;
-                        targets.beam_tool.pending = None;
                         targets.beam_tool.cursor = None;
                         targets.beam_tool.snap = None;
                     }
@@ -916,6 +1009,7 @@ pub(crate) fn dispatch_commands(
                     *targets.beam_tool = next;
                 }
                 Effect::Beams(next) => *targets.beams = next.clamped(),
+                Effect::Cursor(next) => *targets.cursor = next.clamped(),
                 Effect::Units(next) => *targets.units = next,
                 Effect::Selection(next) => {
                     // The open sheet follows the last thing picked - a beam brings the beam
@@ -1004,6 +1098,7 @@ pub(crate) fn dispatch_commands(
                     *targets.gizmo,
                     *targets.menu,
                     *targets.grid,
+                    *targets.cursor,
                 ),
                 Effect::OpenHelpDialog => panels.help.open(),
                 Effect::OpenUnitsDialog => panels.units.open(*targets.units),
@@ -1372,6 +1467,7 @@ mod tests {
             tool: NodeTool::default(),
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
+            cursor: CursorDisplay::default(),
             beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
@@ -1781,6 +1877,73 @@ mod tests {
             let (_, effects) = run_line(&registry, &line, &context);
             let [Effect::Nodes(next)] = effects.as_slice() else {
                 panic!("`{line}` does not restore the node display");
+            };
+            replay = *next;
+        }
+        assert_eq!(replay, expected);
+    }
+
+    #[test]
+    fn cursor_commands_reproduce_the_crosshair_its_text_and_its_plates() {
+        assert_eq!(
+            cursor_commands(CursorDisplay::default()),
+            [
+                "cursor size 24",
+                "cursor color #FFFFFF",
+                "cursor text size 13",
+                "cursor text color #FFFFFF",
+                "cursor field color #00FF00",
+                "cursor field opacity 0.75",
+                "cursor locked color #FF0000",
+            ]
+        );
+
+        // A size finer than the field offers is echoed at the resolution it stores, and an
+        // out-of-range one is echoed clamped - the line always reproduces the value.
+        let display = |size: f32, text_size: f32| CursorDisplay {
+            size,
+            text_size,
+            ..CursorDisplay::default()
+        };
+        assert_eq!(
+            &cursor_commands(display(3.333, 1.0))[..2],
+            ["cursor size 6", "cursor color #FFFFFF"]
+        );
+        assert_eq!(
+            &cursor_commands(display(999.0, 30.25))[2..4],
+            ["cursor text size 30.3", "cursor text color #FFFFFF"]
+        );
+        // The transparency is rounded to the hundredth the field offers.
+        let translucent = CursorDisplay {
+            opacity: 0.75,
+            ..CursorDisplay::default()
+        };
+        assert_eq!(
+            cursor_commands(translucent)[5],
+            "cursor field opacity 0.75",
+            "the plate transparency is not the one the field shows"
+        );
+
+        // ... and replaying the seven lines rebuilds the same crosshair from the defaults.
+        let registry = CommandRegistry::default();
+        let expected = CursorDisplay {
+            size: 40.0,
+            color: bevy_egui::egui::Color32::from_rgb(0x11, 0x22, 0x33),
+            text_size: 18.0,
+            text_color: bevy_egui::egui::Color32::from_rgb(0x44, 0x55, 0x66),
+            field_color: bevy_egui::egui::Color32::from_rgb(0x77, 0x88, 0x99),
+            locked_color: bevy_egui::egui::Color32::from_rgb(0xAA, 0xBB, 0xCC),
+            opacity: 0.42,
+        };
+        let mut replay = CursorDisplay::default();
+        for line in cursor_commands(expected) {
+            let context = CommandContext {
+                cursor: replay,
+                ..context(&registry)
+            };
+            let (_, effects) = run_line(&registry, &line, &context);
+            let [Effect::Cursor(next)] = effects.as_slice() else {
+                panic!("`{line}` does not restore the creation crosshair");
             };
             replay = *next;
         }

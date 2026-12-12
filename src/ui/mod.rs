@@ -34,6 +34,7 @@ pub(crate) mod selection_overlay;
 pub(crate) mod settings_file_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
+pub(crate) mod tool_cursor;
 pub(crate) mod ui_settings;
 pub(crate) mod units_dialog;
 
@@ -51,6 +52,7 @@ use selection_overlay::selection_overlay;
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{SnapPopup, status_bar};
+use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
 
@@ -68,6 +70,7 @@ impl Plugin for UiPlugin {
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<ToolCursor>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
@@ -91,6 +94,10 @@ impl Plugin for UiPlugin {
                     (
                         apply_font_size,
                         reset_pointer_capture,
+                        // A modal owns the whole viewport, so the pointer capture is published
+                        // before anything is drawn: an overlay that draws after the panels reads
+                        // it in the same frame it captured, instead of one frame late.
+                        capture_modal_pointer,
                         escape_tool,
                         app_bar,
                         status_bar,
@@ -104,6 +111,10 @@ impl Plugin for UiPlugin {
                         // overlay on the 3D view, drawn after the panels so it knows the
                         // band they left and before the dialogs, which must cover it.
                         selection_overlay,
+                        // The creation crosshair, drawn last of the overlays: it stands where
+                        // the armed tool would create something, writes the tool's name
+                        // against it and lets the point be typed instead of clicked.
+                        tool_cursor,
                     )
                         .chain(),
                     (
@@ -113,7 +124,6 @@ impl Plugin for UiPlugin {
                         beam_orientation_dialog,
                         help_dialog,
                         settings_file_dialog,
-                        capture_modal_pointer,
                         orientation_gizmo,
                         // The selection context menu is drawn last: it must see the pointer
                         // the panels and the gizmo already claimed, so a right-click on any
@@ -306,7 +316,13 @@ mod tests {
 
     #[test]
     fn escape_puts_the_armed_tool_down_through_its_own_command() {
-        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
+        let mut app = escape_app(
+            NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
+            BeamTool::default(),
+        );
         // Nothing is queued until the key is pressed.
         assert!(queued(&mut app).is_empty());
 
@@ -339,7 +355,13 @@ mod tests {
 
     #[test]
     fn escape_is_inert_while_a_dialog_owns_the_keyboard() {
-        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
+        let mut app = escape_app(
+            NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
+            BeamTool::default(),
+        );
         app.world_mut().resource_mut::<HelpDialog>().open();
 
         // `Esc` closes the dialog; it must not put the tool down on the way out.
@@ -358,7 +380,10 @@ mod tests {
     fn every_armed_tool_has_one_escape_line() {
         assert_eq!(
             escape_commands(
-                NodeTool { armed: true },
+                NodeTool {
+                    armed: true,
+                    ..NodeTool::default()
+                },
                 BeamTool::default(),
                 &Selection::default()
             )
@@ -407,7 +432,13 @@ mod tests {
 
     #[test]
     fn a_tool_in_hand_escapes_before_the_selection_does() {
-        let mut app = escape_app(NodeTool { armed: true }, BeamTool::default());
+        let mut app = escape_app(
+            NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
+            BeamTool::default(),
+        );
         let mut selection = Selection::default();
         selection.replace(
             [crate::model::NodeId::new(1)].into_iter().collect(),

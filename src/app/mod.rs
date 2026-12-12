@@ -94,6 +94,9 @@ impl Plugin for AppShellPlugin {
         let nodes = store.settings().nodes();
         // How the beams are drawn and highlighted, for the same reason.
         let beams = store.settings().beams();
+        // How the crosshair of an armed creation tool is drawn: its span and colour,
+        // and the size and colour of the tool's name and coordinate fields.
+        let cursor = store.settings().cursor();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
@@ -132,6 +135,9 @@ impl Plugin for AppShellPlugin {
             .insert_resource(nodes)
             // How large the beams are drawn, in which colour, and how they are highlighted.
             .insert_resource(beams)
+            // How the crosshair of an armed creation tool is drawn, with the size and
+            // colour of the tool's name and its three coordinate fields.
+            .insert_resource(cursor)
             // The UI text size the egui layer derives its styles from.
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.

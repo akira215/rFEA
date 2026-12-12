@@ -1478,6 +1478,240 @@ pub(crate) fn clamp_beam_width(width: f32) -> f32 {
     }
 }
 
+/// Smallest span the creation crosshair may be drawn with, in points.
+pub(crate) const CURSOR_SIZE_MIN: f32 = 6.0;
+
+/// Largest span the creation crosshair may be drawn with, in points.
+pub(crate) const CURSOR_SIZE_MAX: f32 = 120.0;
+
+/// Span the creation crosshair starts with, in points.
+///
+/// A span just wider than the node marker at the default camera distance: it marks
+/// the point the next click would use without covering what is already there.
+pub(crate) const CURSOR_SIZE_DEFAULT: f32 = 24.0;
+
+/// Colour the creation crosshair starts with.
+pub(crate) const CURSOR_COLOR_DEFAULT: Color32 = Color32::WHITE;
+
+/// Smallest size the creation tool's name and its three fields may be drawn with, in
+/// points.
+pub(crate) const CURSOR_TEXT_SIZE_MIN: f32 = 8.0;
+
+/// Largest size the creation tool's name and its three fields may be drawn with, in
+/// points.
+pub(crate) const CURSOR_TEXT_SIZE_MAX: f32 = 32.0;
+
+/// Size the creation tool's name and its three fields start with, in points.
+///
+/// The menu font size, so the crosshair's text reads like the rest of the chrome.
+pub(crate) const CURSOR_TEXT_SIZE_DEFAULT: f32 = FONT_SIZE_DEFAULT;
+
+/// Colour of the creation tool's name and of the coordinates beside it.
+pub(crate) const CURSOR_TEXT_COLOR_DEFAULT: Color32 = Color32::WHITE;
+
+/// Colour the plate of the field being entered starts with.
+///
+/// Green: the field that takes the keystrokes reads as "go ahead, type here" at a glance, next to the
+/// red of the fields already locked and the frame surface of the ones not reached yet.
+pub(crate) const CURSOR_FIELD_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x00, 0xFF, 0x00);
+
+/// Colour the plate of a locked field starts with.
+///
+/// Red: a field the user has locked with `,` reads as "done, out of reach" - the counterpart of the
+/// green of the field taking the keystrokes.
+pub(crate) const CURSOR_LOCKED_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFF, 0x00, 0x00);
+
+/// Smallest transparency the plates of the coordinate fields may be drawn with.
+pub(crate) const CURSOR_OPACITY_MIN: f32 = 0.1;
+
+/// Largest transparency the plates of the coordinate fields may be drawn with.
+pub(crate) const CURSOR_OPACITY_MAX: f32 = 1.0;
+
+/// Transparency the plates of the coordinate fields start with.
+///
+/// Three quarters: the colours stay clearly readable while the 3D view still shows through them.
+pub(crate) const CURSOR_OPACITY_DEFAULT: f32 = 0.75;
+
+/// How the crosshair of an armed creation tool is drawn.
+///
+/// A creation tool replaces the pointer over the 3D view with a crosshair, names itself against it
+/// (`Node`, `Beam`) and shows the point it will create in three fields, `X`, `Y` and `Z`. `size` is
+/// the **span** of the crosshair, in points - the end-to-end length of each of its two strokes - and
+/// `color` is the colour they are painted in; `text_size` and `text_color` are the size and the
+/// colour of the tool's name **and** of its three coordinate fields, so one pair governs the whole
+/// block.
+///
+/// The three fields are entered one after the other: the field taking the keystrokes is plated with
+/// `field_color`, a field the user has locked with `,` with `locked_color`, and a field that still
+/// reads the pointer with the frame surface; `opacity` is the transparency **all three** share, so
+/// the block reads as one group over the 3D view.
+///
+/// All seven values are display preferences, not project state: they belong to the user, are stored
+/// in the `[cursor]` table of the settings file, and `cursor size 40` / `cursor field color
+/// #00FF00` mean exactly what the fields of the `Crosshair` tab of the UI Settings dialog mean.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct CursorDisplay {
+    /// Span of the crosshair, in points, kept inside
+    /// [`CURSOR_SIZE_MIN`]..=[`CURSOR_SIZE_MAX`].
+    pub(crate) size: f32,
+    /// Colour the crosshair is painted with.
+    #[serde(with = "hex_color", default = "cursor_color_default")]
+    pub(crate) color: Color32,
+    /// Size of the tool's name and of its coordinate fields, in points, kept inside
+    /// [`CURSOR_TEXT_SIZE_MIN`]..=[`CURSOR_TEXT_SIZE_MAX`].
+    pub(crate) text_size: f32,
+    /// Colour of the tool's name and of its coordinate fields.
+    #[serde(with = "hex_color", default = "cursor_text_color_default")]
+    pub(crate) text_color: Color32,
+    /// Colour of the plate of the field the user is entering.
+    #[serde(with = "hex_color", default = "cursor_field_color_default")]
+    pub(crate) field_color: Color32,
+    /// Colour of the plate of a field the user has locked.
+    #[serde(with = "hex_color", default = "cursor_locked_color_default")]
+    pub(crate) locked_color: Color32,
+    /// Transparency of every plate, kept inside
+    /// [`CURSOR_OPACITY_MIN`]..=[`CURSOR_OPACITY_MAX`].
+    pub(crate) opacity: f32,
+}
+
+/// The crosshair colour a settings file without a `color` key is painted with.
+fn cursor_color_default() -> Color32 {
+    CURSOR_COLOR_DEFAULT
+}
+
+/// The text colour a settings file without a `text-color` key is drawn with.
+fn cursor_text_color_default() -> Color32 {
+    CURSOR_TEXT_COLOR_DEFAULT
+}
+
+/// The plate colour a settings file without a `field-color` key is drawn with.
+fn cursor_field_color_default() -> Color32 {
+    CURSOR_FIELD_COLOR_DEFAULT
+}
+
+/// The plate colour a settings file without a `locked-color` key is drawn with.
+fn cursor_locked_color_default() -> Color32 {
+    CURSOR_LOCKED_COLOR_DEFAULT
+}
+
+impl CursorDisplay {
+    /// Every value floored and capped into its allowed range, the colours unchanged.
+    ///
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so each
+    /// value is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            size: clamp_cursor_size(self.size),
+            color: self.color,
+            text_size: clamp_cursor_text_size(self.text_size),
+            text_color: self.text_color,
+            field_color: self.field_color,
+            locked_color: self.locked_color,
+            opacity: clamp_cursor_opacity(self.opacity),
+        }
+    }
+
+    /// Span of the crosshair, in points, inside the allowed range.
+    pub(crate) fn size(self) -> f32 {
+        self.clamped().size
+    }
+
+    /// Colour the crosshair is painted with.
+    pub(crate) fn color(self) -> Color32 {
+        self.color
+    }
+
+    /// Half the span: how far each of the crosshair's four arms reaches, in points.
+    pub(crate) fn half_span(self) -> f32 {
+        0.5 * self.size()
+    }
+
+    /// Size of the tool's name and of its coordinate fields, in points, inside the
+    /// allowed range.
+    pub(crate) fn text_size(self) -> f32 {
+        self.clamped().text_size
+    }
+
+    /// Colour of the tool's name and of its coordinate fields.
+    pub(crate) fn text_color(self) -> Color32 {
+        self.text_color
+    }
+
+    /// Colour of the plate of the field the user is entering.
+    pub(crate) fn field_color(self) -> Color32 {
+        self.field_color
+    }
+
+    /// Colour of the plate of a field the user has locked.
+    pub(crate) fn locked_color(self) -> Color32 {
+        self.locked_color
+    }
+
+    /// Transparency of every plate, inside the allowed range.
+    pub(crate) fn opacity(self) -> f32 {
+        self.clamped().opacity
+    }
+
+    /// The alpha every plate is drawn with, from [`Self::opacity`].
+    pub(crate) fn plate_alpha(self) -> u8 {
+        (self.opacity() * 255.0).round().clamp(0.0, 255.0) as u8
+    }
+}
+
+impl Default for CursorDisplay {
+    /// A white crosshair at the default size, its name and its coordinates at the menu font size,
+    /// and three plates that read as one group over the 3D view.
+    fn default() -> Self {
+        Self {
+            size: CURSOR_SIZE_DEFAULT,
+            color: CURSOR_COLOR_DEFAULT,
+            text_size: CURSOR_TEXT_SIZE_DEFAULT,
+            text_color: CURSOR_TEXT_COLOR_DEFAULT,
+            field_color: CURSOR_FIELD_COLOR_DEFAULT,
+            locked_color: CURSOR_LOCKED_COLOR_DEFAULT,
+            opacity: CURSOR_OPACITY_DEFAULT,
+        }
+    }
+}
+
+/// `size` floored and capped into [`CURSOR_SIZE_MIN`]..=[`CURSOR_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`CURSOR_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_cursor_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
+    } else {
+        CURSOR_SIZE_DEFAULT
+    }
+}
+
+/// `size` floored and capped into
+/// [`CURSOR_TEXT_SIZE_MIN`]..=[`CURSOR_TEXT_SIZE_MAX`].
+///
+/// A non-finite value falls back to [`CURSOR_TEXT_SIZE_DEFAULT`], for the same reason
+/// as [`clamp_cursor_size`].
+pub(crate) fn clamp_cursor_text_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(CURSOR_TEXT_SIZE_MIN, CURSOR_TEXT_SIZE_MAX)
+    } else {
+        CURSOR_TEXT_SIZE_DEFAULT
+    }
+}
+
+/// `opacity` floored and capped into [`CURSOR_OPACITY_MIN`]..=[`CURSOR_OPACITY_MAX`].
+///
+/// A non-finite value falls back to [`CURSOR_OPACITY_DEFAULT`], for the same reason as the two
+/// sizes above.
+pub(crate) fn clamp_cursor_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(CURSOR_OPACITY_MIN, CURSOR_OPACITY_MAX)
+    } else {
+        CURSOR_OPACITY_DEFAULT
+    }
+}
+
 /// Smallest cell size the ground grid can be set to, in world units.
 pub(crate) const GRID_SCALE_MIN: f32 = 0.001;
 
@@ -1828,39 +2062,42 @@ pub(crate) fn clamp_snap_radius(radius: f32) -> f32 {
 ///
 /// Only one tool is ever in the user's hand: arming [`BeamTool`] puts this one down and
 /// the other way round, which the command dispatcher - the single writer - enforces.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct NodeTool {
     /// Whether a click on the ground plane creates a node.
     pub(crate) armed: bool,
+    /// The point the next click would use, in metres.
+    ///
+    /// A pointer transient of the viewport, written by the tool every frame and cleared
+    /// when the tool is put down - never a command and never persisted. The creation
+    /// crosshair (`crate::ui::tool_cursor`) reads it to draw itself where the node would
+    /// land and to fill its three coordinate fields.
+    pub(crate) cursor: Option<bevy::math::DVec3>,
 }
 
 /// The second modelling tool: the one that draws beams between two points.
 ///
 /// Project state like [`NodeTool`], and its sibling resource: `model beam tool
 /// on|off|toggle` switches it, the beam tool (`crate::viewport::beam_tool`) reads it and
-/// the `Beams` frame's first icon shows it. With it armed, two clicks create a beam - and
-/// a node at any end that has none, so a member always ends on a node.
+/// the `Beams` frame's first icon shows it. With it armed, the creation crosshair places the
+/// two ends of a member - and a node at any end that has none, so a member always ends on a
+/// node.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct BeamTool {
-    /// Whether two clicks on the 3D view create a beam.
+    /// Whether the crosshair places a member's two ends.
     pub(crate) armed: bool,
-    /// The point the first click of a running beam landed on, in metres.
+    /// The point the next validated end would use, in metres.
     ///
-    /// A pointer transient of the viewport, written by the tool and cleared when the
-    /// beam is created or the tool is put down - never a command and never persisted. The
-    /// overlay reads it to draw the beam being drawn.
-    pub(crate) pending: Option<bevy::math::DVec3>,
-    /// The point the next click would use, while a beam is being drawn, in metres.
-    ///
-    /// The other end of the preview line: the node under the pointer, or the ground point
-    /// under it. Written by the tool every frame and cleared with [`Self::pending`].
+    /// Live from the moment the tool is armed: the node under the pointer, or the ground point
+    /// under it. Written by the tool every frame and cleared when the tool is put down; the
+    /// creation crosshair (`crate::ui::tool_cursor`) reads it to draw itself, to fill its three
+    /// coordinate fields and to place the end.
     pub(crate) cursor: Option<bevy::math::DVec3>,
     /// The node the pointer is snapped to, in metres, while `snap node` is on.
     ///
-    /// The magnet, and what the overlay rings: it is live as soon as the beam tool is armed -
-    /// before the first click, so the user sees where the member's first end will land - and it
-    /// follows the pointer until the tool is put down. A transient like the two points above,
-    /// written by the tool every frame.
+    /// The magnet, and what the overlay rings: it is live as soon as the beam tool is armed - so
+    /// the user sees where an end will land - and it follows the pointer until the tool is put
+    /// down. A transient like the point above, written by the tool every frame.
     pub(crate) snap: Option<bevy::math::DVec3>,
 }
 
@@ -2701,6 +2938,87 @@ mod tests {
             ..default
         };
         assert_eq!(green.clamped().color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+    }
+
+    #[test]
+    fn the_creation_crosshair_defaults_and_clamps_its_two_sizes() {
+        let default = CursorDisplay::default();
+        assert_eq!(default.size(), CURSOR_SIZE_DEFAULT);
+        assert_eq!(default.half_span(), 12.0);
+        assert_eq!(default.color(), CURSOR_COLOR_DEFAULT);
+        assert_eq!(default.text_size(), CURSOR_TEXT_SIZE_DEFAULT);
+        assert_eq!(default.text_color(), CURSOR_TEXT_COLOR_DEFAULT);
+
+        // Out-of-range sizes are pulled back into their ranges.
+        let sized = |size: f32, text_size: f32| CursorDisplay {
+            size,
+            text_size,
+            ..default
+        };
+        assert_eq!(sized(1.0, 1.0).size(), CURSOR_SIZE_MIN);
+        assert_eq!(sized(1.0, 1.0).text_size(), CURSOR_TEXT_SIZE_MIN);
+        assert_eq!(sized(9_999.0, 9_999.0).size(), CURSOR_SIZE_MAX);
+        assert_eq!(sized(9_999.0, 9_999.0).text_size(), CURSOR_TEXT_SIZE_MAX);
+
+        // A non-finite value falls back to the default instead of poisoning it.
+        assert_eq!(
+            sized(f32::NAN, f32::NAN).clamped(),
+            CursorDisplay::default()
+        );
+        assert_eq!(
+            sized(f32::INFINITY, f32::INFINITY).size(),
+            CURSOR_SIZE_DEFAULT
+        );
+
+        // The colours are never touched by the size clamps.
+        let painted = CursorDisplay {
+            size: 10_000.0,
+            color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            text_size: 0.0,
+            text_color: Color32::from_rgb(0x00, 0x00, 0xFF),
+            ..default
+        };
+        assert_eq!(
+            painted.clamped().color(),
+            Color32::from_rgb(0x00, 0xFF, 0x00)
+        );
+        assert_eq!(
+            painted.clamped().text_color(),
+            Color32::from_rgb(0x00, 0x00, 0xFF)
+        );
+    }
+
+    #[test]
+    fn the_field_plates_clamp_their_transparency_and_draw_at_it() {
+        let default = CursorDisplay::default();
+        assert_eq!(default.opacity(), CURSOR_OPACITY_DEFAULT);
+        assert_eq!(default.plate_alpha(), 191);
+        assert_eq!(default.field_color(), CURSOR_FIELD_COLOR_DEFAULT);
+        assert_eq!(default.locked_color(), CURSOR_LOCKED_COLOR_DEFAULT);
+        // Green marks the field taking the keystrokes, red the ones already locked.
+        assert_eq!(default.field_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+        assert_eq!(default.locked_color(), Color32::from_rgb(0xFF, 0x00, 0x00));
+
+        // Out-of-range and non-finite transparencies are pulled back into the range.
+        let translucent = |opacity: f32| CursorDisplay { opacity, ..default };
+        assert_eq!(translucent(0.0).opacity(), CURSOR_OPACITY_MIN);
+        assert_eq!(translucent(5.0).opacity(), CURSOR_OPACITY_MAX);
+        assert_eq!(translucent(f32::NAN).opacity(), CURSOR_OPACITY_DEFAULT);
+        // A fully opaque plate carries every bit of its colour.
+        assert_eq!(translucent(1.0).plate_alpha(), 255);
+        assert_eq!(translucent(0.5).plate_alpha(), 128);
+    }
+
+    #[test]
+    fn a_settings_table_without_the_crosshair_keys_keeps_the_default_colours() {
+        // A file written before the crosshair existed: the numbers fall back to the defaults and
+        // the colours must not come back transparent - that would draw an invisible crosshair.
+        let display: CursorDisplay = toml::from_str("").expect("the defaults cover every key");
+        assert_eq!(display, CursorDisplay::default());
+        assert_eq!(display.color().a(), 255);
+        assert_eq!(display.text_color().a(), 255);
+        assert_eq!(display.field_color().a(), 255);
+        assert_eq!(display.locked_color().a(), 255);
     }
 
     #[test]
