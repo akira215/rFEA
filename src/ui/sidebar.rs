@@ -17,6 +17,7 @@ use bevy_egui::{EguiContexts, egui};
 use super::app_bar::bar_height;
 use super::chrome;
 use super::status_bar::status_height;
+use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX,
@@ -339,6 +340,9 @@ pub(crate) struct SidebarPanel {
     node_style: NodeDrafts,
     /// Values the `Beams` frame's controls are editing, while they are editing them.
     beam_style: BeamDrafts,
+    /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
+    /// keeps the bar computing its own docked strip.
+    pub(crate) pane: PaneSlot,
 }
 
 impl SidebarPanel {
@@ -401,7 +405,7 @@ pub(crate) fn sidebar_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    if !layout.visible {
+    if !layout.visible || panel.pane == PaneSlot::Hidden {
         panel.rect = None;
         // A gesture cannot outlive the bar: the fields start from the applied values
         // when the bar comes back.
@@ -416,17 +420,29 @@ pub(crate) fn sidebar_panel(
     // Only the chrome is translated; the command a click queues stays English.
     let t = language.translations();
 
-    // The app bar owns the top strip and the status bar the bottom one; the tool bar
-    // is built in the rest of the window.
-    let viewport = ctx.viewport_rect();
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
-        egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
-    );
+    // The tile workspace owns the rectangle when it is running; only a bar drawn on
+    // its own (a headless test, the old dock) computes the strip itself.
+    let tiled = panel.pane.is_tiled();
+    let strip = match panel.pane {
+        PaneSlot::At(rect) => rect,
+        _ => {
+            // The app bar owns the top strip and the status bar the bottom one; the
+            // tool bar is built in the rest of the window.
+            let viewport = ctx.viewport_rect();
+            egui::Rect::from_min_max(
+                egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
+                egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
+            )
+        }
+    };
     let columns = strip_width(*fonts);
     // A window too narrow to hold the bar is left to the 3D viewport instead of
     // squeezing a clipped strip into it.
-    if strip.width() <= columns {
+    if strip.width() <= columns && !tiled {
+        panel.rect = None;
+        return;
+    }
+    if tiled && (strip.width() <= 1.0 || strip.height() <= 1.0) {
         panel.rect = None;
         return;
     }
@@ -457,21 +473,32 @@ pub(crate) fn sidebar_panel(
     style.visuals.widgets.hovered.fg_stroke = edge;
     style.visuals.widgets.active.fg_stroke = edge;
 
-    let mut builder = match side {
-        SidebarSide::Left => egui::Panel::left(panel_id),
-        SidebarSide::Right => egui::Panel::right(panel_id),
+    let mut builder = if tiled {
+        // The pane rectangle is the whole bar: a left panel sized to the whole
+        // width fills it, and the tile separators own resizing.
+        egui::Panel::left(panel_id)
+            .exact_size(strip.width())
+            .resizable(false)
+    } else {
+        match side {
+            SidebarSide::Left => egui::Panel::left(panel_id),
+            SidebarSide::Right => egui::Panel::right(panel_id),
+        }
+        .resizable(true)
+        .default_size(layout.width())
+        .size_range(SIDEBAR_WIDTH_MIN..=max_width)
     }
-    .resizable(true)
-    .default_size(layout.width())
-    .size_range(SIDEBAR_WIDTH_MIN..=max_width)
     .frame(
         egui::Frame::NONE
             .fill(chrome_colors.background_dialog)
             .inner_margin(egui::Margin::ZERO),
     );
     if let Some(width) = panel.apply_width.take() {
-        // A width command can name more than a narrow window can hold.
-        builder = builder.exact_size(width.min(max_width));
+        // A tiled pane takes its size from the tree, not from the bar request.
+        if !tiled {
+            // A width command can name more than a narrow window can hold.
+            builder = builder.exact_size(width.min(max_width));
+        }
     }
 
     // Filled inside the closure; sent once the egui pass is over, so the bar only
@@ -572,6 +599,8 @@ pub(crate) fn sidebar_panel(
     let outer = response.response.rect;
     let actual = outer.width();
     let dragging = ctx.input(|input| input.pointer.any_down());
+    // A drag on a tile separator writes the same width a `sidebar width` command
+    // writes; the panel's own edge drag does not exist while the tree is running.
     if dragging && (layout.width() - actual).abs() > 0.5 {
         layout.width = clamp_sidebar_width(actual);
         redraw.write(RequestRedraw);

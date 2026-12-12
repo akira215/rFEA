@@ -10,6 +10,50 @@
 //! it.
 
 use bevy::prelude::*;
+use bevy_egui::egui;
+
+/// The part of the window the 3D view takes this frame.
+///
+/// The tile workspace publishes the 3D pane's body rectangle here after it has laid
+/// the window out. The render camera takes that rectangle as its viewport, and the
+/// screen-space overlays (the selection rings, the creation crosshair, the
+/// orientation gizmo) clip to it - so moving the 3D view to another tile moves
+/// everything with it.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub(crate) struct TilesView {
+    /// Whether a tile workspace has laid the window out at least once.
+    ///
+    /// This is what tells "there is no tile tree" (the old docked bands, the
+    /// headless overlay tests) from "the tree is running but the 3D pane is on an
+    /// inactive tab": the overlays must draw nothing in the second case, not fall
+    /// back to the whole window.
+    managed: bool,
+    /// The 3D pane's body, `None` while it is hidden or another tab is open.
+    viewport: Option<egui::Rect>,
+}
+
+impl TilesView {
+    /// Whether a tile workspace decides the layout.
+    pub(crate) fn is_managed(&self) -> bool {
+        self.managed
+    }
+
+    /// The rectangle the 3D view takes, in window points.
+    pub(crate) fn viewport(&self) -> Option<egui::Rect> {
+        self.viewport
+    }
+
+    /// Whether `pos` is on the 3D view.
+    pub(crate) fn contains(&self, pos: egui::Pos2) -> bool {
+        self.viewport.is_some_and(|rect| rect.contains(pos))
+    }
+
+    /// Publishes the rectangle the layout pass gave the 3D pane.
+    pub(crate) fn set_viewport(&mut self, viewport: Option<egui::Rect>) {
+        self.managed = true;
+        self.viewport = viewport;
+    }
+}
 
 /// Whether the pointer currently sits on top of an egui panel.
 #[derive(Resource, Debug, Clone, Copy, Default)]

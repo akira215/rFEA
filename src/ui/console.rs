@@ -15,6 +15,7 @@ use super::beam_table::BeamTablePanel;
 use super::node_table::NodeTablePanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
+use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BeamTableLayout, CONSOLE_MAX_FRACTION, CONSOLE_MIN_SIZE, ConsoleLayout, DockSide, FontSettings,
@@ -91,6 +92,9 @@ pub(crate) struct ConsolePanel {
     /// Outer rectangle the panel occupied in the last layout pass, `None` while it
     /// is hidden. The orientation gizmo anchors inside the room this leaves.
     rect: Option<egui::Rect>,
+    /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
+    /// keeps the panel computing its own docked strip.
+    pub(crate) pane: PaneSlot,
 }
 
 impl ConsolePanel {
@@ -180,7 +184,7 @@ pub(crate) fn console_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
-    if !layout.visible {
+    if !layout.visible || panel.pane == PaneSlot::Hidden {
         panel.shown = false;
         panel.focused = false;
         panel.rect = None;
@@ -200,30 +204,44 @@ pub(crate) fn console_panel(
     // built in the rest of the window, minus the column the docked tool bar takes.
     // The tool bar and the status bar are drawn before this system, so the rectangle
     // the bar reports is this frame's.
-    let viewport = ctx.viewport_rect();
-    let strip = egui::Rect::from_min_max(
-        egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
-        egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
-    );
-    let strip = sidebar::clear_of(
-        sidebar_layout.side,
-        sidebar_layout.visible,
-        sidebar.rect(),
-        strip,
-    );
-    // The node table is docked to the left edge, so a docked console gives it room too.
-    let strip = sidebar::clear_of(SidebarSide::Left, table_layout.visible, table.rect(), strip);
-    // ... and so is the beam table, which shares that band.
-    let strip = sidebar::clear_of(
-        SidebarSide::Left,
-        beam_table_layout.visible,
-        beam_table.rect(),
-        strip,
-    );
+    // The tile workspace owns the rectangle when it is running; only a panel drawn
+    // on its own (a headless test, the old dock) computes the strip itself.
+    let tiled = panel.pane.is_tiled();
+    let strip = match panel.pane {
+        PaneSlot::At(rect) => rect,
+        _ => {
+            let viewport = ctx.viewport_rect();
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(viewport.min.x, viewport.min.y + bar_height(*fonts)),
+                egui::pos2(viewport.max.x, viewport.max.y - status_height(*fonts)),
+            );
+            let strip = sidebar::clear_of(
+                sidebar_layout.side,
+                sidebar_layout.visible,
+                sidebar.rect(),
+                strip,
+            );
+            // The node table is docked to the left edge, so a docked console gives it room too.
+            let strip =
+                sidebar::clear_of(SidebarSide::Left, table_layout.visible, table.rect(), strip);
+            // ... and so is the beam table, which shares that band.
+            sidebar::clear_of(
+                SidebarSide::Left,
+                beam_table_layout.visible,
+                beam_table.rect(),
+                strip,
+            )
+        }
+    };
     let dock = layout.dock;
     // A window too small to hold the minimum panel is left to the 3D viewport
     // instead of squeezing a clipped console into it.
-    if strip.size_along(dock.axis()) <= CONSOLE_MIN_SIZE {
+    if strip.size_along(dock.axis()) <= CONSOLE_MIN_SIZE && !tiled {
+        panel.shown = false;
+        panel.rect = None;
+        return;
+    }
+    if tiled && (strip.width() <= 1.0 || strip.height() <= 1.0) {
         panel.shown = false;
         panel.rect = None;
         return;
@@ -253,16 +271,24 @@ pub(crate) fn console_panel(
     style.visuals.widgets.hovered.fg_stroke = edge;
     style.visuals.widgets.active.fg_stroke = edge;
 
-    let mut builder = match dock {
-        DockSide::Bottom => egui::Panel::bottom(panel_id),
-        DockSide::Top => egui::Panel::top(panel_id),
-        DockSide::Left => egui::Panel::left(panel_id),
-        DockSide::Right => egui::Panel::right(panel_id),
+    let mut builder = if tiled {
+        // The pane rectangle is the whole panel: a left panel sized to the whole
+        // width fills it, and the tile separators own resizing.
+        egui::Panel::left(panel_id)
+            .exact_size(strip.width())
+            .resizable(false)
+    } else {
+        match dock {
+            DockSide::Bottom => egui::Panel::bottom(panel_id),
+            DockSide::Top => egui::Panel::top(panel_id),
+            DockSide::Left => egui::Panel::left(panel_id),
+            DockSide::Right => egui::Panel::right(panel_id),
+        }
+        .resizable(true)
+        .default_size(layout.size)
+        .size_range(CONSOLE_MIN_SIZE..=max_size)
     }
-    .resizable(true)
     .show_separator_line(false)
-    .default_size(layout.size)
-    .size_range(CONSOLE_MIN_SIZE..=max_size)
     .frame(
         egui::Frame::NONE
             .fill(palette.background)
@@ -271,7 +297,10 @@ pub(crate) fn console_panel(
     );
 
     if let Some(size) = panel.apply_size.take() {
-        builder = builder.exact_size(size);
+        // A tiled pane takes its size from the tree, not from the panel request.
+        if !tiled {
+            builder = builder.exact_size(size);
+        }
     }
     if !panel.shown {
         // A console that just opened is ready for typing.
@@ -399,7 +428,10 @@ pub(crate) fn console_panel(
     // size on every pass would shrink the panel by that margin per frame - and
     // the size is persisted, which would make the shrinkage permanent.
     let outer = response.response.rect;
-    let actual = outer.size_along(dock.axis());
+    // The panel keeps its own thickness in step while the user drags a tile
+    // separator: the pane is taller or wider than it is thick, so the short side is
+    // the console's thickness whatever edge the tile ended up on.
+    let actual = outer.width().min(outer.height());
     let dragging = ctx.input(|input| input.pointer.any_down());
     if dragging && (layout.size - actual).abs() > 0.5 {
         layout.size = actual;

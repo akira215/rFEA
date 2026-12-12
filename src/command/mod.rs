@@ -29,7 +29,7 @@ use crate::app::settings::{
     AngleUnit, BackgroundMode, BeamDisplay, BeamTableLayout, BeamTool, ConsoleLayout,
     CursorDisplay, FontSettings, GizmoSettings, GridColorTarget, GridSettings, GuiColors,
     LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout, NodeTool,
-    SidebarLayout, SidebarTab, SnapSettings, UnitSettings,
+    SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::units::format_length;
@@ -44,6 +44,7 @@ use crate::ui::node_table::NodeTablePanel;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
+use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
 use crate::viewport::{Focus, Selection, ViewAxis, ViewProjection};
@@ -253,6 +254,8 @@ pub(crate) enum Effect {
     NodeTable(NodeTableLayout),
     /// Show, hide or resize the beam table.
     BeamTable(BeamTableLayout),
+    /// Rebuild the tiled workspace from a saved arrangement (`layout reset`).
+    Tiles(TilesFile),
     /// Open the `UI Settings…` dialog.
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
@@ -928,6 +931,8 @@ pub(crate) struct CommandTargets<'w> {
     nodes: ResMut<'w, NodeDisplay>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
+    /// The tiled workspace: where every pane sits and how large it is.
+    tiles: ResMut<'w, TilesState>,
     /// The console log.
     log: ResMut<'w, CommandLog>,
 }
@@ -1107,6 +1112,19 @@ pub(crate) fn dispatch_commands(
                         // The panel is the only place that knows how thick it
                         // really is, so a size change travels through it.
                         panels.console.request_size(next.size);
+                        targets.tiles.request(LayoutRequest::Extent {
+                            pane: Pane::Console,
+                            points: next.size,
+                        });
+                    }
+                    if next.dock != targets.layout.dock && next.visible {
+                        // `console dock` moves the pane to that edge of the workspace;
+                        // the tree keeps the arrangement from then on.
+                        targets.tiles.request(LayoutRequest::Dock {
+                            pane: Pane::Console,
+                            side: TileSide::of_console(next.dock),
+                            points: next.size,
+                        });
                     }
                     *targets.layout = next;
                 }
@@ -1116,6 +1134,17 @@ pub(crate) fn dispatch_commands(
                         // Like the console: only the panel knows how wide the bar
                         // really is, so a width change travels through it.
                         panels.tool_bar.request_width(next.width);
+                        targets.tiles.request(LayoutRequest::Extent {
+                            pane: Pane::ToolSidedock,
+                            points: next.width,
+                        });
+                    }
+                    if next.side != targets.sidebar.side && next.visible {
+                        targets.tiles.request(LayoutRequest::Dock {
+                            pane: Pane::ToolSidedock,
+                            side: TileSide::of_sidebar(next.side),
+                            points: next.width,
+                        });
                     }
                     *targets.sidebar = next;
                 }
@@ -1124,6 +1153,10 @@ pub(crate) fn dispatch_commands(
                     if (next.width() - targets.node_table.width()).abs() > f32::EPSILON {
                         // Same again: the panel owns the real width of its edge.
                         panels.node_table.request_width(next.width());
+                        targets.tiles.request(LayoutRequest::Extent {
+                            pane: Pane::NodeTable,
+                            points: next.width(),
+                        });
                     }
                     // The two sheets share the left band of the window: showing one puts
                     // the other down.
@@ -1136,11 +1169,24 @@ pub(crate) fn dispatch_commands(
                     let next = next.clamped();
                     if (next.width() - targets.beam_table.width()).abs() > f32::EPSILON {
                         panels.beam_table.request_width(next.width());
+                        targets.tiles.request(LayoutRequest::Extent {
+                            pane: Pane::BeamTable,
+                            points: next.width(),
+                        });
                     }
                     if next.visible {
                         targets.node_table.visible = false;
                     }
                     *targets.beam_table = next;
+                }
+                Effect::Tiles(next) => {
+                    targets.tiles.rebuild_from(
+                        &next,
+                        *targets.layout,
+                        *targets.sidebar,
+                        *targets.node_table,
+                        *targets.beam_table,
+                    );
                 }
                 Effect::OpenUiSettingsDialog => panels.ui_settings.open(
                     *targets.colors,
@@ -1350,7 +1396,7 @@ fn apply_loaded_settings(
     panels: &mut CommandPanels<'_>,
     windows: &mut MessageWriter<ApplyWindow>,
 ) {
-    let file = *targets.store.settings();
+    let file = targets.store.settings().clone();
 
     *targets.colors = file.colors();
     *targets.fonts = file.fonts();
@@ -1400,6 +1446,16 @@ fn apply_loaded_settings(
     if beam_table.visible {
         targets.node_table.visible = false;
     }
+
+    // The workspace arrangement is restored last, from the file when it holds one
+    // and from the panel layouts above while it does not.
+    targets.tiles.rebuild_from(
+        file.tiles(),
+        *targets.layout,
+        *targets.sidebar,
+        *targets.node_table,
+        *targets.beam_table,
+    );
 
     // The window belongs to the shell, which applies the geometry in `Last`.
     windows.write(ApplyWindow(file.window()));

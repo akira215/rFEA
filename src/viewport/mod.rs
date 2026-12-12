@@ -14,7 +14,12 @@ mod nodes;
 pub(crate) mod orbit;
 mod selection;
 
+use bevy::camera::ClearColorConfig;
+use bevy::color::Color;
 use bevy::prelude::*;
+use bevy_egui::PrimaryEguiContext;
+
+use crate::app::settings::GuiColors;
 
 use background::BackgroundPlugin;
 use beam_tool::BeamToolPlugin;
@@ -50,6 +55,11 @@ impl Plugin for ViewportPlugin {
         // inside it.
         .init_resource::<AimConstraint>()
         .add_systems(Startup, spawn_scene)
+        // The chrome colour is a setting, so the full-window clear follows it.
+        .add_systems(
+            Update,
+            sync_window_clear.run_if(resource_changed::<GuiColors>),
+        )
         // The camera systems run in this order: user input first, then the
         // command-driven flight, then the derived transform and projection.
         .add_systems(
@@ -66,16 +76,49 @@ impl Plugin for ViewportPlugin {
     }
 }
 
-/// Spawns a camera with orbit controls and the key light.
+/// Marks the camera that clears the whole window behind the tiled workspace.
 ///
-/// The visible geometry is the model: the viewport draws nothing of its own, so an
-/// empty model is an empty view (see `nodes`).
-fn spawn_scene(mut commands: Commands) {
+/// The 3D camera renders into its tile only, so the window outside that viewport is
+/// never written by it; this camera fills the gaps between panes, the tab strips and
+/// the window around the workspace with the chrome frame colour.
+#[derive(Component)]
+struct WindowClear;
+
+/// Spawns the window-clearing camera with the 3D camera and the key light.
+fn spawn_scene(mut commands: Commands, colors: Res<GuiColors>) {
+    commands.spawn((
+        Name::new("WindowClear"),
+        WindowClear,
+        // A 2D camera with no entities: one full-window pass that clears, drawn
+        // before the 3D view.
+        Camera2d,
+        Camera {
+            order: -1,
+            clear_color: ClearColorConfig::Custom(chrome_color(*colors)),
+            ..default()
+        },
+    ));
+
     // The camera transform is derived from `OrbitCamera` on the first update.
     commands.spawn((
         Name::new("ViewportCamera"),
         Camera3d::default(),
         OrbitCamera::default_pose(),
+    ));
+
+    // The egui context lives on its own full-window camera, ordered after the 3D
+    // one: the UI is drawn over the whole window (the tab strips, the panels and the
+    // overlays over the 3D pane) and never clipped to the 3D viewport. It clears
+    // nothing - `WindowClear` has already painted the surface.
+    commands.spawn((
+        Name::new("EguiHost"),
+        Camera2d,
+        Camera {
+            order: 1,
+            clear_color: ClearColorConfig::None,
+            ..default()
+        },
+        PrimaryEguiContext,
     ));
 
     // Key light. Shadow mapping is opt-in per light in Bevy 0.20.
@@ -90,4 +133,20 @@ fn spawn_scene(mut commands: Commands) {
 
     // The `z = 0` plane stays an implied reference only: there is no ground slab,
     // so the model floats over the background and the grid.
+}
+
+/// Keeps the full-window clear on the chrome frame colour the user picked.
+fn sync_window_clear(colors: Res<GuiColors>, mut cameras: Query<&mut Camera, With<WindowClear>>) {
+    for mut camera in &mut cameras {
+        camera.clear_color = ClearColorConfig::Custom(chrome_color(*colors));
+    }
+}
+
+/// The chrome frame surface as a renderer colour.
+///
+/// The egui settings hold `Color32`; a camera clear takes Bevy's `Color`, so the
+/// eight-bit channels are carried over unchanged.
+fn chrome_color(colors: GuiColors) -> Color {
+    let surface = colors.background_frame;
+    Color::srgb_u8(surface.r(), surface.g(), surface.b())
 }

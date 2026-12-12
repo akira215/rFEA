@@ -577,8 +577,7 @@ pub(crate) fn tool_cursor(
         return;
     };
     let ctx = ctx.clone();
-    let window = ctx.viewport_rect();
-    let area = scene.bands.view_area(window, *scene.fonts);
+    let area = scene.bands.view_area(ctx.viewport_rect(), *scene.fonts);
 
     // The pointer is away from the 3D view - over a panel, over another window, or outside the window
     // altogether (the window reports no cursor position then) - so nothing about it is read this
@@ -618,9 +617,9 @@ pub(crate) fn tool_cursor(
     // drawn. A missing camera (no viewport yet) or a pointer outside the window leaves the last axis.
     let camera = cameras.single().ok();
     let pointer = ctx.input(|input| input.pointer.latest_pos());
-    let size = Vec2::new(window.width(), window.height());
+    let size = Vec2::new(area.width(), area.height());
     let pick = |state: &ToolCursor| -> Option<AxisDirection> {
-        let offset = pointer? - window.min.to_vec2();
+        let offset = pointer? - area.min.to_vec2();
         pick_axis(
             Vec2::new(offset.x, offset.y),
             state.ortho_origin()?,
@@ -689,7 +688,7 @@ pub(crate) fn tool_cursor(
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;
     };
-    let Some(centre) = screen_point(camera, window, *scene.projection, standing)
+    let Some(centre) = screen_point(camera, area, *scene.projection, standing)
         .filter(|centre| area.contains(*centre))
     else {
         set_pointer_hidden(&mut pointers, false, &mut redraw);
@@ -710,7 +709,7 @@ pub(crate) fn tool_cursor(
     // end would leave the member the user just drew off screen until the scene derives it. The
     // member just placed stands in for it while the chain preview is that short (`preview_line`).
     if tool == Tool::Beam && state.phase == Phase::Second {
-        let project = |point: DVec3| screen_point(camera, window, *scene.projection, point);
+        let project = |point: DVec3| screen_point(camera, area, *scene.projection, point);
         let chain = state.origin.and_then(project).map(|from| [from, centre]);
         let placed = state
             .placed

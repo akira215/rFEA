@@ -74,9 +74,10 @@ use crate::command::{CommandLog, LogKind, LogLine};
 use super::settings::{
     BeamDisplay, BeamTableLayout, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings,
     GridLook, GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTableLayout,
-    SidebarLayout,
+    SidebarLayout, TilesFile,
 };
 use crate::i18n::Language;
+use crate::ui::tiles::TilesState;
 
 /// Version of the settings schema; raised when an old file needs migrating.
 const SETTINGS_VERSION: u32 = 1;
@@ -515,7 +516,7 @@ impl LoadStatus {
 ///
 /// This is the schema: a setting that is not reachable from here is not
 /// persisted (see the module documentation).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub(crate) struct SettingsFile {
     /// Schema version, so a file from a newer rFEA is not mistaken for this one.
@@ -556,6 +557,9 @@ pub(crate) struct SettingsFile {
     /// and will be saved with the project file - not per user. The axis lines are
     /// not here either: the `X` axis is always red and the `Y` axis always green.
     grid: GridLook,
+    /// The arrangement of the tiled workspace: where every pane sits and how large
+    /// it is. View state, like the panel layouts above.
+    tiles: TilesFile,
 }
 
 impl Default for SettingsFile {
@@ -578,6 +582,7 @@ impl Default for SettingsFile {
             gizmo: GizmoSettings::default(),
             menu: MenuSettings::default(),
             grid: GridLook::default(),
+            tiles: TilesFile::default(),
         }
     }
 }
@@ -611,6 +616,11 @@ impl SettingsFile {
     /// Whether the beam table is shown and how wide it is.
     pub(crate) fn beam_table(&self) -> BeamTableLayout {
         self.beam_table
+    }
+
+    /// The arrangement of the tiled workspace.
+    pub(crate) fn tiles(&self) -> &TilesFile {
+        &self.tiles
     }
 
     /// How large the node markers are drawn, in centimetres.
@@ -662,17 +672,18 @@ impl SettingsFile {
     ///
     /// A hand-edited file can hold a font size of `0.0` or `nan`; normalizing it
     /// on the way in keeps the invalid value from ever reaching egui.
-    fn clamped(mut self) -> Self {
-        self.fonts = self.fonts.clamped();
-        self.gizmo = self.gizmo.clamped();
-        self.menu = self.menu.clamped();
-        self.sidebar = self.sidebar.clamped();
-        self.node_table = self.node_table.clamped();
-        self.beam_table = self.beam_table.clamped();
-        self.nodes = self.nodes.clamped();
-        self.beams = self.beams.clamped();
-        self.cursor = self.cursor.clamped();
-        self
+    fn clamped(&self) -> Self {
+        let mut clamped = self.clone();
+        clamped.fonts = self.fonts.clamped();
+        clamped.gizmo = self.gizmo.clamped();
+        clamped.menu = self.menu.clamped();
+        clamped.sidebar = self.sidebar.clamped();
+        clamped.node_table = self.node_table.clamped();
+        clamped.beam_table = self.beam_table.clamped();
+        clamped.nodes = self.nodes.clamped();
+        clamped.beams = self.beams.clamped();
+        clamped.cursor = self.cursor.clamped();
+        clamped
     }
 }
 
@@ -806,6 +817,15 @@ impl ConfigStore {
         let beam_table = beam_table.clamped();
         if self.file.beam_table != beam_table {
             self.file.beam_table = beam_table;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the arrangement of the tiled workspace, marking the file dirty
+    /// when it differs.
+    pub(crate) fn set_tiles(&mut self, tiles: TilesFile) {
+        if self.file.tiles != tiles {
+            self.file.tiles = tiles;
             self.dirty = true;
         }
     }
@@ -1239,7 +1259,12 @@ pub struct PersistPlugin;
 impl Plugin for PersistPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ApplyWindow>()
-            .add_systems(Startup, (apply_saved_window, report_settings))
+            // The tiled workspace is restored from the file before the first pass,
+            // like the window geometry: the panes open where they were left.
+            .add_systems(
+                Startup,
+                (apply_saved_window, report_settings, restore_tiles),
+            )
             // `Last` runs after `PostUpdate`, so an edit made by an egui panel is
             // captured in the same frame it happened, next to the exit check.
             .add_systems(
@@ -1254,6 +1279,22 @@ fn report_settings(store: Res<ConfigStore>, mut log: ResMut<CommandLog>) {
     if let Some(line) = store.status().line(store.current_path()) {
         log.push(line);
     }
+}
+
+/// Builds the tiled workspace from the arrangement the settings file holds.
+///
+/// A file written before the tile tree existed has no `[tiles]` table: the
+/// workspace is then built from the panel layouts, so an installation that has
+/// been running for a while still opens with its console and bars where they were.
+fn restore_tiles(store: Res<ConfigStore>, mut tiles: ResMut<TilesState>) {
+    let file = store.settings();
+    tiles.rebuild_from(
+        file.tiles(),
+        file.console(),
+        file.sidebar(),
+        file.node_table(),
+        file.beam_table(),
+    );
 }
 
 /// Applies the window geometry of a settings file loaded while the app runs.
@@ -1348,6 +1389,8 @@ struct PersistedSettings<'w> {
     menu: Res<'w, MenuSettings>,
     /// The ground grid.
     grid: Res<'w, GridSettings>,
+    /// The arrangement of the tiled workspace.
+    tiles: ResMut<'w, TilesState>,
 }
 
 /// Copies the state of every persisted setting into the store.
@@ -1359,7 +1402,7 @@ struct PersistedSettings<'w> {
 /// with [`NonSendMarker`].
 fn capture_settings(
     mut store: ResMut<ConfigStore>,
-    settings: PersistedSettings,
+    mut settings: PersistedSettings,
     mut moved: MessageReader<WindowMoved>,
     mut resized: MessageReader<WindowResized>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
@@ -1409,6 +1452,11 @@ fn capture_settings(
         // subdivision or a visibility change is project state and leaves the file
         // untouched.
         store.set_grid(settings.grid.look());
+    }
+    // The tile tree changes on a gesture (a drag, a resize), not on a setting
+    // change, so it hands over the arrangement it has when it has really moved.
+    if let Some(tiles) = settings.tiles.take_dirty() {
+        store.set_tiles(tiles);
     }
 
     if moved.read().count() + resized.read().count() == 0 {
@@ -1490,7 +1538,8 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection, GridColors, SidebarSide, SidebarTab,
+        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, SidebarSide, SidebarTab,
+        TileNode,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -1678,6 +1727,25 @@ mod tests {
                     major: Color32::from_rgb(0xA0, 0xA0, 0xA0),
                 },
             },
+            // The workspace arrangement is view state too: a visibility and a share
+            // that are not the defaults prove it round-trips.
+            tiles: TilesFile {
+                nodes: vec![
+                    TileNode::Pane {
+                        pane: PaneKind::Viewport,
+                        visible: true,
+                    },
+                    TileNode::Pane {
+                        pane: PaneKind::Console,
+                        visible: false,
+                    },
+                    TileNode::Vertical {
+                        children: vec![0, 1],
+                        shares: vec![3.0, 1.0],
+                    },
+                ],
+                root: Some(2),
+            },
         }
     }
 
@@ -1826,6 +1894,15 @@ mod tests {
             "opacity = 0.6",
             "text = \"#F0E0D0\"",
             "font-size = 15.0",
+            "[tiles]",
+            "[[tiles.nodes]]",
+            "kind = \"pane\"",
+            "pane = \"viewport\"",
+            "[[tiles.nodes]]",
+            "kind = \"pane\"",
+            "visible = false",
+            "kind = \"vertical\"",
+            "shares = [",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }
@@ -2058,6 +2135,46 @@ mod tests {
         });
         assert!(store.save_if_dirty(start).is_some());
         assert!(store.save_if_dirty(start).is_none());
+    }
+
+    #[test]
+    fn the_startup_restore_builds_a_workspace_for_a_file_without_one() {
+        let dir = TempDir::new("tiles-restore");
+        let store = ConfigStore::open(Some(dir.current()), Instant::now());
+
+        let mut app = App::new();
+        app.insert_resource(store)
+            .init_resource::<TilesState>()
+            .add_systems(Startup, restore_tiles);
+        app.update();
+
+        // The built arrangement is handed to the store, so the first save writes a
+        // `[tiles]` table the next start restores.
+        let laid_out = app
+            .world_mut()
+            .resource_mut::<TilesState>()
+            .take_dirty()
+            .expect("the restored workspace is written");
+        assert!(!laid_out.is_empty());
+        assert!(laid_out.pane(PaneKind::Viewport).is_some());
+    }
+
+    #[test]
+    fn a_tile_arrangement_is_written_with_the_other_settings() {
+        let dir = TempDir::new("tiles-save");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        let layout = TilesFile {
+            nodes: vec![TileNode::Pane {
+                pane: PaneKind::Viewport,
+                visible: true,
+            }],
+            root: Some(0),
+        };
+        store.set_tiles(layout.clone());
+        let saved = store.save_if_dirty(now).expect("the file is written");
+        assert!(saved.is_ok());
+        assert_eq!(read_settings(&dir.current()).0.tiles(), &layout);
     }
 
     #[test]

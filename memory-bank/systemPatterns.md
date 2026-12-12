@@ -26,10 +26,14 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            UnitSettings = project display units, SnapSettings (grid snapping, node
                            snapping with its capture radius, and the ortho lock of the beam tool) and the
                            two armed tools NodeTool / BeamTool (the last three session-only, not persisted;
-                           both also publish the point the next click would use)
+                           both also publish the point the next click would use),
+                           TilesFile / PaneKind / TileNode = the saved arrangement of the tiled workspace
+                           (flat nodes, children as indices, shares and visibility)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
-                           ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
-src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
+                           ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin,
+                           restore_tiles (the workspace opens on startup where it was left)
+src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours; TilesView: the
+                           rectangle the tile workspace gave the 3D pane
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
@@ -61,6 +65,12 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
+src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tiles` Tree + the saved
+                           TilesFile + pane requests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
+                           TilesBehavior (titles, tab/separator colours, tab drags), tiles_panel (lays
+                           the tree out between the two fixed strips, publishes the pane slots and the
+                           3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
+                           pane is the render camera's viewport)
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
                            edge (`Select` / `Creating Node` / `Creating Beam`, active_tool_text), the
                            selection count beside it (`3 nodes`, `2 beams`, `5 multiple items`), the
@@ -69,7 +79,8 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            `snap grid toggle`, StatusIcon::NodeSnap `snap node toggle` and opens the
                            radius popup on a right click (SnapPopup: position, value in flight, rect),
                            StatusIcon::Ortho (the perpendicular-lines glyph) `snap ortho toggle`
-src/ui/console.rs          docked console: log, prompt, edge drag
+src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
+                           keeps its old docked strip for the panel tests
 src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
                            highlight line and id for every selected beam - the id pushed off the
                            member along its **screen perpendicular** (`Span::normal`) so it never
@@ -103,7 +114,7 @@ src/ui/beam_table.rs       docked beam table (`beamtable`): the same sheet idiom
                            id, the two (read-only) ends, an editable orientation, delete, and a `+` row
                            that joins two typed node ids; a committed orientation fills every beam selected
                            in the 3D view when the edited row is one of them; it shares the node table's band
-src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
+src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
                            `Beams` frames) with their marker/member size and colour swatches, clear_of
@@ -147,8 +158,10 @@ src/shortcut/file.rs       ShortcutStore: the user file `shortcuts.toml` (load o
                            `parse`/`to_text`, and the test that keeps `res/shortcuts/default.toml`
                            equal to the actions in code
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
-src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), plugin chain, camera
-                           system order
+src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), the WindowClear `Camera2d`
+                           that paints the window behind the tiled workspace, the EguiHost `Camera2d`
+                           that owns the egui context (rendered after the 3D view), plugin chain,
+                           camera system order
 src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture;
                            project/project_radius (world -> screen points, from the pose itself)
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
@@ -508,9 +521,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     itself as `.bak` - a settings problem never stops the app, it produces one console line. Paths are
     compared through `persist::same_file` (lexical, then canonicalized).
 - **egui layering (Bevy 0.20 / egui 0.36)**: systems run on `EguiPrimaryContextPass`; a panel is a root
-  `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(..))`) - the bar
-  owns the top strip, the status bar the bottom one, the console the strip between them (below
-  `app_bar::bar_height(fonts)`, above `status_bar::status_height(fonts)`). Menus use
+  `Ui` (`Ui::new(ctx, id, UiBuilder::new().layer_id(LayerId::background()).max_rect(..))`). `tiles_panel`
+  runs first and lays the tile tree out in the strip between the menu bar (`app_bar::bar_height`) and the
+  status bar (`status_bar::status_height`), then each panel draws its body with the `max_rect` that
+  layout published. Menus use
   `MenuBar`/`ui.menu_button` + `ui.close()`, dialogs `egui::Modal` (`Order::Foreground`). The chain ends
   with the orientation gizmo, drawn last on the background layer. Every UI system returns early when its
   panel is closed. `ui settings` has seven tabs (`Colors`, `Fonts`, `Language`, `View control`, `Gizmo`,
@@ -548,15 +562,36 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
-- **The shell has two fixed strips and the panels dock between them** (`src/ui/status_bar.rs`): the
-  application bar owns the top (`app_bar::bar_height`), the status bar the bottom
-  (`status_bar::status_height`, which *is* `bar_height`, so both scale with `FontSettings::menu` and
-  share the frame surface). Every other panel computes its strip as "below the app bar, above the status
-  bar" - the `console`, the `sidebar` and the `node_table` all subtract `status_height` - because each
-  panel builds its own root `Ui` with its own `max_rect`, so egui never shares the space they consume;
-  the chain is therefore explicit: `sidebar` (a docked column) → `node_table` (the left band, drawn
-  after the bar so a left-docked bar keeps its column) → `console`, each applying `sidebar::clear_of` for
-  the bands drawn before it. A new docked panel must subtract both strips and clear the same bands.
+- **Tiled workspace between two fixed strips** (`src/ui/tiles.rs`, `egui_tiles` 0.17, `TilesFile`): the
+  menu strip owns the top (`app_bar::bar_height`) and the status bar the bottom (`status_height`, which
+  *is* `bar_height`); everything between them is one `egui_tiles::Tree`. The panes are `Viewport`,
+  `Console`, `ToolSidedock`, `NodeTable`, `BeamTable`, and `TilesBehavior::simplification_options` sets
+  `all_panes_must_have_tabs`, so every pane has a tab to drag it by. The tree only paints its chrome:
+  each panel system still draws its own body into the rect `tiles_panel` publishes as `PaneSlot::At`
+  (`Hidden` while it is not laid out; `Unmanaged` is the panel's own dock math, used by the headless
+  tests). `tiles_panel` runs first in the egui pass, so the panels, the overlays and the gizmo can read
+  this frame's rectangles. The tree owns *where* a pane sits and the split shares; the layout resources
+  keep *whether* it is shown and the requested size, mirrored back while a separator is dragged, so a
+  command and the tree cannot disagree. Commands drive the tree through `LayoutRequest::{Dock,Extent}`,
+  queued by the dispatcher on `TilesState` (the request is kept while the pane has no rect, e.g. hidden).
+  A pane has **no close button**: closing would delete it from the tree, so `console hide` and friends
+  own hiding.
+- **The 3D pane is the render camera's viewport**: `TilesView` (`app/input.rs`) carries the 3D pane's
+  body rect; `apply_viewport_to_camera` writes `Camera.viewport` in physical pixels (and `is_active =
+  false` when the pane has no rect - a zero-size viewport panics `Projection::update`). When the viewport
+  changes (or the camera is activated) it also re-derives the `Projection` for the pane's logical size
+  and writes `Camera.computed.clip_from_view`, so the frame rendered right after a resize already has
+  the pane's aspect instead of waiting for the next `camera_system`. `OrbitCamera`
+  projections, the selection picking and the magnet read the pane rect and add its origin; picking still
+  hands `Camera::viewport_to_world` window points, which already subtracts the viewport min. A `Camera2d`
+  ordered `-1` (`WindowClear`) clears the whole window with `GuiColors::background_frame`, because the 3D
+  camera only writes its own viewport and the gaps between panes would otherwise keep older frames. The
+  egui context lives on a third, full-window `Camera2d` ordered `+1` (`EguiHost`,
+  `PrimaryEguiContext`, `ClearColorConfig::None`): with auto-create turned off it never attaches to the
+  clearing camera (which would draw the UI before the 3D scene) nor to the 3D camera (which would clip
+  it to the 3D pane).
+- **Status bar** (`src/ui/status_bar.rs`, `status_height = bar_height`, the frame surface): the bottom
+  strip of the shell.
   The status bar's **left edge** is the read-out of the tool in hand (`active_tool_text`: `Select` while
   none is armed, `Creating Node` while the node tool is). Its **right edge** carries the display units
   of the project (`units_text`: `Unit: m | deg | kN`, read from `UnitSettings`; the symbols are SI, only
@@ -573,11 +608,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Radius:` field in points, `Esc` or a click outside closes it, and the value becomes a command only
   when the gesture ends. egui reports an area's rect (and paints it) from the **second pass** on, so a
   headless test checks it one pass after the click.
-- **Docked tool bar = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a Blender-style
-  column of icon-only tabs on a vertical edge (`right` by default), drawn *before* the console so the
-  console is laid out in the room it leaves (both use `sidebar::clear_of`, and so does
-  `gizmo::view_area`, so nothing ever draws under the bar). The strip sits on the **viewport side** of
-  the bar and the pane runs out to the window edge; the panel frame is `Frame::NONE` filled with
+- **Tool sidedock = icon strip + content pane** (`src/ui/sidebar.rs`, `SidebarLayout`): a pane of the
+  tiled workspace (a Blender-style column of icon-only tabs on a vertical edge, `right` by default).
+  The strip sits on the **viewport side** of the bar and the pane runs out to the pane edge; the panel
+  frame is `Frame::NONE` filled with
   `TAB_FILL` and no margin, because the bar paints its own surfaces: **the strip is `STRIP_FILL`
   (`#181818`), the tabs and the pane are `TAB_FILL` (`#303030`), the selected tab is filled with that same
   colour and reaches the pane (square corners on that side), the inactive icons are `FOREGROUND_IDLE`
@@ -619,8 +653,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   both controls stacks the swatch under the field instead of clipping it - `horizontal_wrapped` cannot do
   that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
   `Helpers` and `Settings` frames are still empty.
-- **The node table is a docked spreadsheet** (`src/ui/node_table.rs`, `NodeTableLayout`, `nodetable`): a
-  left-docked `Panel` on the dialog surface, its sheet an `egui_extras` **`TableBuilder`** in a
+- **The node table is a spreadsheet pane** (`src/ui/node_table.rs`, `NodeTableLayout`, `nodetable`): a
+  pane of the tiled workspace (left band by default) on the dialog surface, its sheet an `egui_extras`
+  **`TableBuilder`** in a
   `chrome::intermediate` well - a centred, sticky header row (`#`, `x`, `y`, `z`, one unlabelled action
   column), striped rows, one row per node (the model's id, read-only, three `DragValue`s in the project
   unit and a `×` that deletes it) and, as the **sheet's last row**, the `+` row whose
@@ -768,8 +803,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.
-- **Infinite ground grid** (`src/viewport/grid.rs`, same fullscreen-triangle pattern): the fragment
-  stage unprojects its own pixel with the *inverse* clip-from-world matrix, intersects the `z = 0`
+- **Infinite ground grid** (`src/viewport/grid.rs`, same fullscreen-triangle pattern): the matrix the
+  grid unprojects with is **the camera's own `clip_from_view`** (`grid_matrix`, uploaded by `sync_grid`
+  in `PostUpdate` after `CameraUpdateSystems` and `EguiPostUpdateSet::EndPass`), never one rebuilt from
+  the window: the beams render with the camera's pane-aspect matrix, and a window-aspect grid visibly
+  broke the parallelism of a parallel view. The fragment stage unprojects its own pixel with the *inverse* clip-from-world matrix, intersects the `z = 0`
   plane and shades the grid in world space, writing the plane's real `@builtin(frag_depth)` so opaque
   geometry occludes it correctly. Do not replace it with a big quad: a finite plane shows its edge and
   the fade must be per pixel. **A parallel camera starts its rays on the plane through the camera**:

@@ -22,13 +22,14 @@
 
 use std::collections::BTreeSet;
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::MouseButton;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy_egui::input::EguiWantsInput;
 
-use crate::app::input::UiPointerCapture;
+use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamDisplay, BeamTool, NodeDisplay, NodeTool};
 use crate::command::CommandRequest;
 use crate::model::{BeamId, Model, Node, NodeId};
@@ -233,6 +234,23 @@ impl Pick {
 /// click and a typed `select node 3` are one action and one log line. What it does own is
 /// the aiming - which object the pointer is over - and the hover, which is a pointer
 /// transient and is therefore written here directly.
+/// The view state the picker reads, in one parameter.
+///
+/// The selection system already takes the input devices, the camera and the model;
+/// grouping the display settings keeps it inside the parameter count a Bevy system
+/// may hold.
+#[derive(SystemParam)]
+struct PickContext<'w> {
+    /// The rectangle the 3D view takes this frame.
+    view: Res<'w, TilesView>,
+    /// How large the node markers are drawn.
+    nodes: Res<'w, NodeDisplay>,
+    /// How thick the beams are drawn.
+    beams: Res<'w, BeamDisplay>,
+    /// The projection in use.
+    projection: Res<'w, ViewProjection>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_tool(
     tool: Res<NodeTool>,
@@ -244,9 +262,7 @@ fn select_tool(
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<&OrbitCamera>,
     model: Res<Model>,
-    display: Res<NodeDisplay>,
-    beams: Res<BeamDisplay>,
-    projection: Res<ViewProjection>,
+    pick_context: PickContext,
     mut selection: ResMut<Selection>,
     mut press: Local<Option<Vec2>>,
     mut requests: MessageWriter<CommandRequest>,
@@ -271,10 +287,21 @@ fn select_tool(
     let Ok(camera) = cameras.single() else {
         return;
     };
-    // The camera renders the whole window: its viewport is the window's size in points,
-    // which is the space the pointer is reported in as well.
-    let size = Vec2::new(window.width(), window.height());
-    let mode = *projection;
+    // The camera renders the 3D tile: its viewport is that pane's rectangle, and the
+    // projection measures from the pane's top-left, so the pointer is read in the
+    // pane's space as well.
+    let Some(viewport) = pick_context.view.viewport() else {
+        *press = None;
+        let node = selection.set_hovered_node(None);
+        let beam = selection.set_hovered_beam(None);
+        if node || beam {
+            redraw.write(RequestRedraw);
+        }
+        return;
+    };
+    let size = Vec2::new(viewport.width(), viewport.height());
+    let pointer = pointer - Vec2::new(viewport.min.x, viewport.min.y);
+    let mode = *pick_context.projection;
 
     // `wants_pointer_input` also covers a panel edge the pointer is dragging, which
     // sits half outside the panel it resizes.
@@ -283,7 +310,15 @@ fn select_tool(
     let picked = if armed || over_ui || pressed {
         Pick::default()
     } else {
-        pick(&model, *display, *beams, camera, size, mode, pointer)
+        pick(
+            &model,
+            *pick_context.nodes,
+            *pick_context.beams,
+            camera,
+            size,
+            mode,
+            pointer,
+        )
     };
     let current = Pick {
         node: selection.hovered_node(),
@@ -314,8 +349,16 @@ fn select_tool(
     // drag is a camera gesture in every navigation style, so a `Shift` click never moves
     // the view.
     let additive = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let line = match pick(&model, *display, *beams, camera, size, mode, pointer)
-        .selection_line(additive)
+    let line = match pick(
+        &model,
+        *pick_context.nodes,
+        *pick_context.beams,
+        camera,
+        size,
+        mode,
+        pointer,
+    )
+    .selection_line(additive)
     {
         Some(line) => line,
         // A click on the empty view clears the selection, and logs nothing while there

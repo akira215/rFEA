@@ -16,19 +16,26 @@
 - **Non-Blocking Event Loop:** Keep the main thread strictly focused on window events, input polling, and GPU command submission. Offload heavy compute, asset decoding, or network tasks to a thread pool (`rayon` or `std::thread`).
 - **Surface Resizing:** Always handle `WindowEvent::Resized` and `SurfaceError::Lost` / `Outdated` gracefully by reconfiguring the swapchain/surface and guarding against zero-width or zero-height dimensions (e.g., when minimized).
 - **GUI Integration:** If using an immediate-mode UI overlay (`egui`), keep UI state decoupled from simulation state and avoid heavy layout calculations when panels are collapsed.
-- **Docked panels: the edge follows the pointer, and a drag onto the window edge puts the panel down.**
-  A resize writes its width back to the panel's layout only while the pointer is down, and the width
-  the panel keeps after the release is the one the drag left. Two mechanics make that work and are
-  easy to get wrong: **never put an inner margin on the *panel* frame** (`Frame::show` then reports
-  the content rect, ~16 points short, and every reuse of the stored width shrinks the panel) and **keep
-  the body's reported width bounded** - content wider than the panel pins that rect, so the edge stops
-  moving and the panel springs back on release. Two ways to bound it: the body in a `ScrollArea` (a
-  `both`/`horizontal` area's content ui is *infinitely* wide, so hand it the width it really has instead
-  of letting it read `available_width`), or an `egui_extras` `TableBuilder` whose columns are **all**
-  `clip(true)` - a `remainder` column otherwise remembers the widest cell it ever held and the sheet
-  can never shrink again. A drag that reaches the window edge queues the panel's own `… hide` line
-  (`nodetable hide`), so the panel never lingers as a sliver, the console records the gesture and its
-  toggle icon goes dark.
+- **Tiled workspace: the strips are fixed, the panes are tiles.** The menu strip (`app_bar`) and the
+  status bar stay put; the 3D view, the console, the tool sidedock and the two sheets live in an
+  `egui_tiles` tree between them (`src/ui/tiles.rs`). A pane is dragged by its tab and sized by the
+  separators; `TilesBehavior::simplification_options().all_panes_must_have_tabs` keeps a tab on every
+  pane, and `tiles_panel` publishes the body rects the panel systems draw into (`PaneSlot`). The tree
+  owns *where*, the layout resources keep *whether* and the requested size, mirrored while a separator
+  is dragged; `console dock/size`, `sidebar dock/width` and the sheet widths drive `LayoutRequest`s.
+  Hiding is a command (`console hide`, `nodetable hide`, …) - there is no close button, because closing
+  a tab would delete the pane from the tree. The 3D pane is the render camera's viewport
+  (`Camera::viewport`, `is_active=false` without a rect) and a `Camera2d` ordered `-1` clears the whole
+  window, so the gaps never show an older frame.
+- **A panel body reported to its own layout still follows the pointer when it is drawn on its own.**
+  The `PaneSlot::Unmanaged` fallback (the headless panel tests, a panel without a tree) keeps the old
+  dock math: never put an inner margin on the *panel* frame (`Frame::show` then reports the content
+  rect, ~16 points short, and every reuse of the stored width shrinks the panel) and keep the body's
+  reported width bounded - content wider than the panel pins that rect. Two ways to bound it: a
+  `ScrollArea` shield (`both`/`horizontal` content ui is *infinitely* wide, so hand it the width it
+  really has), or an `egui_extras` `TableBuilder` whose columns are **all** `clip(true)` - a
+  `remainder` column otherwise remembers the widest cell it ever held. A drag that reaches the window
+  edge queues the panel's own `… hide` line (`nodetable hide`).
 
 ## Editing Tools (STRICT)
 - **Every editing tool is escapable.** `Esc` puts the tool in the user's hand down - it queues the

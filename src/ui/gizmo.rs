@@ -482,6 +482,8 @@ fn paint_ball(
 /// of: the console, the tool bar and the node table.
 #[derive(SystemParam)]
 pub(crate) struct PanelBands<'w> {
+    /// The rectangle the tile workspace gave the 3D view this frame.
+    view: Res<'w, crate::app::input::TilesView>,
     /// Where the console sits and how thick it is.
     console_layout: Res<'w, ConsoleLayout>,
     /// The rectangle the console reported, `None` while it is hidden.
@@ -508,6 +510,13 @@ impl PanelBands<'_> {
     /// orientation gizmo and the node rings - so a new overlay cannot drift from the
     /// band the others use.
     pub(crate) fn view_area(&self, viewport: egui::Rect, fonts: FontSettings) -> egui::Rect {
+        // The tile workspace is the truth while it runs: the 3D pane is whatever
+        // rectangle the tree gave it - and nothing at all when it is on an inactive
+        // tab, so no overlay draws over another pane. The band arithmetic below is
+        // the fallback for a panel drawn without a tree (the headless overlay tests).
+        if self.view.is_managed() {
+            return self.view.viewport().unwrap_or(egui::Rect::NOTHING);
+        }
         let band = self
             .sidebar
             .rect()

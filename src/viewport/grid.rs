@@ -15,7 +15,7 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::NoFrustumCulling;
-use bevy::camera::{CameraProjection, Projection};
+use bevy::camera::{CameraUpdateSystems, Projection};
 use bevy::light::NotShadowCaster;
 use bevy::material::AlphaMode;
 use bevy::material::specialize::SpecializedMeshPipelineError;
@@ -24,10 +24,11 @@ use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType};
 use bevy::shader::ShaderRef;
-use bevy::window::{PrimaryWindow, RequestRedraw};
+use bevy::window::RequestRedraw;
+use bevy_egui::EguiPostUpdateSet;
 use bevy_egui::egui::Color32;
 
-use super::orbit::{OrbitCamera, sync_camera};
+use super::orbit::OrbitCamera;
 use crate::app::settings::{GridSettings, to_color};
 
 /// Shader that draws the grid.
@@ -216,9 +217,15 @@ impl Plugin for GridPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(MaterialPlugin::<GridMaterial>::default())
             .add_systems(Startup, spawn_grid)
-            // After `sync_camera`, so the pose the uniform is built from is the one
-            // about to be rendered.
-            .add_systems(Update, sync_grid.after(sync_camera));
+            // After the camera update *and* the egui pass: the tile viewport is
+            // written in that pass, and the grid must use the very matrix the frame
+            // is rendered with - not one rebuilt from a window size.
+            .add_systems(
+                PostUpdate,
+                sync_grid
+                    .after(CameraUpdateSystems)
+                    .after(EguiPostUpdateSet::EndPass),
+            );
     }
 }
 
@@ -248,36 +255,28 @@ fn spawn_grid(
     commands.insert_resource(GridMaterialHandle(material));
 }
 
-/// Pushes the camera pose, the window shape and the settings into the grid.
+/// Pushes the camera matrix, camera pose and settings into the grid.
+///
+/// The grid takes the **camera's own** `clip_from_view`: it is the matrix the
+/// renderer uses for the frame, whatever rectangle the 3D pane takes. Rebuilding a
+/// matrix from the window - as this used to do - made the grid's aspect the
+/// window's while the beams' was the pane's, so a parallel view showed the two
+/// families of lines at different slopes.
 ///
 /// The uniform is only written when it actually changed, so an idle application
 /// neither touches the material nor asks for a redraw.
 fn sync_grid(
     settings: Res<GridSettings>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&OrbitCamera, &Projection)>,
+    cameras: Query<(&Camera, &OrbitCamera, &Projection), With<Camera3d>>,
     handle: Res<GridMaterialHandle>,
     mut materials: ResMut<Assets<GridMaterial>>,
     mut grids: Query<&mut Visibility, With<GroundGrid>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    // A minimized window has no area to draw into, and Bevy's projection update
-    // rejects a zero-sized viewport.
-    let Ok(window) = windows.single() else {
+    let Ok((camera, orbit, projection)) = cameras.single() else {
         return;
     };
-    let (width, height) = (window.width(), window.height());
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let Ok((orbit, projection)) = cameras.single() else {
-        return;
-    };
-
-    // `camera_system` refreshes the aspect ratio (and the orthographic area) in
-    // `PostUpdate`, so it is refreshed here instead: the grid then matches the
-    // frame being rendered, even on the frame a resize happens.
-    let Some((clip_from_view, parallel)) = clip_from_view(projection, width, height) else {
+    let Some((clip_from_view, parallel)) = grid_matrix(camera, projection) else {
         return;
     };
 
@@ -316,15 +315,26 @@ fn sync_grid(
     redraw.write(RequestRedraw);
 }
 
-/// The clip matrix of `projection` for a `width` x `height` viewport, and whether
-/// it is a parallel projection.
+/// The matrix the grid draws with, and whether the view is parallel.
 ///
-/// Refreshing the copy keeps the grid exact on the frame a resize happens, and
-/// [`Projection::Custom`] - a projection this module cannot describe - returns
-/// `None`, so the grid keeps the uniform it already has instead of guessing.
-/// `width` and `height` must be non-zero: Bevy's own projection update rejects an
-/// empty viewport, and the caller returns early in that case.
+/// It is the camera's own render matrix, so the grid and every mesh share one
+/// projection by construction; an inactive camera (the 3D pane is on an inactive
+/// tab) has nothing to draw and reports `None`.
+fn grid_matrix(camera: &Camera, projection: &Projection) -> Option<(Mat4, bool)> {
+    camera
+        .is_active
+        .then(|| (camera.computed.clip_from_view, !projection.is_perspective()))
+}
+
+/// The reference matrix of `projection` for a `width` x `height` viewport.
+///
+/// This is what Bevy's `camera_system` computes for a viewport, kept as the tests'
+/// independent implementation: production reads the camera's matrix instead, and a
+/// test compares the two so the two can never drift apart.
+#[cfg(test)]
 fn clip_from_view(projection: &Projection, width: f32, height: f32) -> Option<(Mat4, bool)> {
+    use bevy::camera::CameraProjection;
+
     match projection {
         Projection::Perspective(perspective) => {
             let mut perspective = perspective.clone();
@@ -534,6 +544,47 @@ mod tests {
         // almost gone - the same curve for every level.
         assert_eq!(fade_at(150.0, 200.0), 0.5);
         assert!(fade_at(180.0, 200.0) < 0.2);
+    }
+
+    #[test]
+    fn the_grid_draws_with_the_camera_matrix_and_never_rebuilds_one() {
+        // Production must take the camera's matrix: it is the one the beams are
+        // rendered with. A matrix rebuilt from the window is what made a parallel
+        // view show the grid at another aspect than the members.
+        let mut camera = Camera::default();
+        camera.computed.clip_from_view = Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0));
+        let projection = Projection::Orthographic(OrthographicProjection::default_3d());
+
+        let (matrix, parallel) =
+            grid_matrix(&camera, &projection).expect("an active camera draws the grid");
+        assert_eq!(
+            matrix, camera.computed.clip_from_view,
+            "the grid must draw with the camera's matrix"
+        );
+        assert!(parallel, "an orthographic camera is a parallel view");
+
+        camera.is_active = false;
+        assert!(
+            grid_matrix(&camera, &projection).is_none(),
+            "an inactive camera has no grid to draw"
+        );
+    }
+
+    #[test]
+    fn an_orthographic_matrix_follows_the_viewport_aspect() {
+        // The regression: the window and a non-square pane do not share a matrix,
+        // so rebuilding the grid from the window put it at another aspect.
+        let projection = tilted_parallel_projection();
+        let pane = clip_from_view(&projection, 700.0, 300.0)
+            .expect("the test projection is supported")
+            .0;
+        let window = clip_from_view(&projection, 1200.0, 800.0)
+            .expect("the test projection is supported")
+            .0;
+        assert!(
+            !pane.abs_diff_eq(window, 1e-3),
+            "the pane and the window must not share an orthographic matrix"
+        );
     }
 
     #[test]
