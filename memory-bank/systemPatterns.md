@@ -22,9 +22,10 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
-                           UnitSettings = project display units, SnapSettings and the two armed tools
-                           NodeTool / BeamTool (the last three session-only, not persisted; both also
-                           publish the point the next click would use)
+                           UnitSettings = project display units, SnapSettings (grid snapping, node
+                           snapping with its capture radius, and the ortho lock of the beam tool) and the
+                           two armed tools NodeTool / BeamTool (the last three session-only, not persisted;
+                           both also publish the point the next click would use)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours
@@ -63,7 +64,8 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            project's display units on its right edge (`Unit: m | rad | kN`) and the
                            icon-only controls after that one - StatusIcon::GridSnap queues
                            `snap grid toggle`, StatusIcon::NodeSnap `snap node toggle` and opens the
-                           radius popup on a right click (SnapPopup: position, value in flight, rect)
+                           radius popup on a right click (SnapPopup: position, value in flight, rect),
+                           StatusIcon::Ortho (the perpendicular-lines glyph) `snap ortho toggle`
 src/ui/console.rs          docked console: log, prompt, edge drag
 src/ui/selection_overlay.rs the selection overlay: a ring and an id for every selected node, a
                            highlight line and id for every selected beam plus its **local frame**
@@ -73,12 +75,17 @@ src/ui/selection_overlay.rs the selection overlay: a ring and an id for every se
 src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
                            the tool published, with its name (`Node`/`Beam`) and three fields
-                           `X`/`Y`/`Z` beside it. `X` takes the keystrokes (digits, `.`, `-`, numpad or
+                           `X`/`Y`/`Z` beside it (`+X`/`-Y`/… and one field while the ortho lock draws a
+                           member). `X` takes the keystrokes (digits, `.`, `-`, numpad or
                            top row), `,` locks a field, hands over to the next and pins the aim to the
-                           plane/line the locks leave - published as `AimConstraint` - and `Enter` or a
-                           left click queues the `model … add` line a click used to; ToolCursor = the
-                           three axes (live / entering / locked) and the beam's first end; it also
-                           hides the OS pointer while it draws
+                           plane/line the locks leave - published as `AimConstraint` - and on the last
+                           field (`Z`) it places the point like `Enter` (`apply`, `Stroke::Next`); `Enter`
+                           or a left click queues the `model … add` line a click used to; a finished member
+                           hands its far end to the next one (`place`, members chain, `Esc` ends the
+                           chain); ToolCursor = the three axes (live / entering / locked), the beam's
+                           first end, the ortho direction (`pick_axis`, read on the screen every frame)
+                           and the mode flags, and it also hides the OS pointer while it draws; a pointer
+                           away from the view freezes it on its last point (`held`), never cancels it
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
                            (sticky header, stripes, hover band tracked by the panel) over the model's
                            nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
@@ -125,9 +132,13 @@ src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (
                            beam, between the positions of its two nodes, rebuilt on change)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
                            preview, `AimConstraint` (what the creation crosshair has locked: the ground
-                           plane, a vertical plane, a vertical line, or the point) and `aim_point`, which
-                           cuts the pointer's ray with it - plus the aim it publishes in
-                           `NodeTool::cursor` (ground_point, snap_point and scale_of are shared with the
+                           plane, a vertical plane, a vertical line, the point, or one world axis through
+                           a member's first end - the ortho lock) and `aim_point`, which cuts the
+                           pointer's ray with it; `AxisDirection` (the six axis directions the ortho lock
+                           picks: `+X`/`-X`/… , unit vector, label, offset, `towards` - the pick itself)
+                           and `pick_axis`, which projects the three axes at the first end and takes the
+                           line the pointer runs along, **in screen space** - plus the aim it publishes
+                           in `NodeTool::cursor` (ground_point, snap_point and scale_of are shared with the
                            beam tool). It creates nothing: the creation crosshair queues the
                            `model node add` line
 src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the pointer (a node captured by
@@ -263,6 +274,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     placed, so the magnet is visible and usable for the first click too; only the preview line waits
     for the first point (`transients`, one owner per transient: `pending` from the click pass,
     `cursor`/`snap` from the aiming pass). With the mode off it always uses the ground point.
+  - **the ortho lock is a constraint, like a locked field** (`snap ortho`, `SnapSettings::ortho`, the
+    status bar's third icon): while a member is half drawn the crosshair publishes
+    `AimConstraint::Ortho { origin, axis }`, where `axis` is **picked on the screen** (`pick_axis`):
+    the three world axes are projected at the first end and the one the pointer runs along is taken,
+    sign from the side the pointer is on - so "toward the top of the first end" reaches `+Z`, which a
+    rule working on the ground point can never do (that plane turns vertical pointer motion into
+    depth). `aim_point` then keeps the point of that axis nearest the ray, grid-snaps only the free
+    ground coordinate, and clamps the end to the side the label names. `ToolCursor::ortho_point` places
+    `origin + unit · value`, so the field, the label and the aiming agree by construction. The node
+    tool, a member's first end and the `snap node` magnet never see the lock: `Ortho` is not `is_free`,
+    so nothing captures a node the member could not land on, an axis aiming at the camera is drawn as
+    a dot and is therefore unpickable (a plan view offers no `Z`), and a pick of nothing keeps the axis
+    it had instead of blinking the label out.
   - **the magnet is the pointer, not only the ring**: `magnetize_cursor` (same file, last in the
     `place_beam`/`preview_beam` chain) projects `BeamTool::snap` back on screen and warps the **OS
     cursor** onto it through `WINIT_WINDOWS` + `window.set_cursor_position(..)` (hence `NonSendMarker`),
@@ -600,6 +624,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   arming the beam tool also opens the beam table (`Effect::BeamTable`). The select tool is the
   mode of "no tool armed", so it stays inert while either flag is set (`select_tool`,
   `escape_tool` has one `… off` line per tool).
+- **A member chains** (`place` in `src/ui/tool_cursor.rs`): a finished member hands its far end on as
+  the next member's first end, so a run of members is a run of placements and the preview line never
+  waits for a fresh click. The chained end is the *raw* placed point, and `add_beam`'s coordinate form
+  resolves it to the node the previous command created there (`Model::node_at`, exact position, both
+  sides through the same format/parse round-trip), so chaining never duplicates a node. A click on the
+  end just placed hits the `from == point` guard and queues nothing - the model refuses a member with
+  no length. `Esc` is the whole cancel: `model beam tool off` puts the tool down and
+  `ToolCursor::abandon` drops the pending end with it (single-stage, no separate "end chain" verb). A
+  pointer that leaves the 3D view is a **pause**, not a cancel: the frame with no pointer on the view
+  only drains its own keystrokes and keeps drawing the ghost on the point the pointer left
+  (`ToolCursor::held`, `pointer_away` in `src/viewport/node_tool.rs`), so the first end, the fields and
+  the ortho axis are still in hand when the pointer returns - `hand` (a change of tool) is the only
+  caller of `abandon`.
 - **One left band, two sheets** (`NodeTableLayout`, `BeamTableLayout`): the node table and the beam
   table dock to the same edge, so `Effect::NodeTable`/`Effect::BeamTable` hide the other one -
   the dispatcher is the only place that rule lives, a settings load applies it too, and the console

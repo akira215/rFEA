@@ -60,6 +60,9 @@ const SNAP_GRID_COMMAND: &str = "snap grid toggle";
 /// The command the node-snap icon queues: the mode it shows, flipped.
 const SNAP_NODE_COMMAND: &str = "snap node toggle";
 
+/// The command the ortho icon queues: the lock it shows, flipped.
+const SNAP_ORTHO_COMMAND: &str = "snap ortho toggle";
+
 /// The command the display-units section queues: the `Settings ▸ Units…` item, whose
 /// `OK` then sends the three `units …` lines.
 const UNITS_DIALOG_COMMAND: &str = "units dialog";
@@ -88,17 +91,20 @@ pub(crate) enum StatusIcon {
     GridSnap,
     /// Toggles the node snapping mode of the beam tool.
     NodeSnap,
+    /// Toggles the ortho lock of the beam tool.
+    Ortho,
 }
 
 impl StatusIcon {
     /// Every icon, in the order they are placed from the right edge.
-    pub(crate) const ALL: [Self; 2] = [Self::GridSnap, Self::NodeSnap];
+    pub(crate) const ALL: [Self; 3] = [Self::GridSnap, Self::NodeSnap, Self::Ortho];
 
     /// The command a click queues.
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::GridSnap => SNAP_GRID_COMMAND,
             Self::NodeSnap => SNAP_NODE_COMMAND,
+            Self::Ortho => SNAP_ORTHO_COMMAND,
         }
     }
 
@@ -107,6 +113,7 @@ impl StatusIcon {
         match self {
             Self::GridSnap => t.status_snap_grid,
             Self::NodeSnap => t.status_snap_node,
+            Self::Ortho => t.status_ortho,
         }
     }
 
@@ -115,6 +122,7 @@ impl StatusIcon {
         match self {
             Self::GridSnap => snap.grid,
             Self::NodeSnap => snap.node,
+            Self::Ortho => snap.ortho,
         }
     }
 
@@ -576,6 +584,12 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
             painter.circle_stroke(point(0.68, 0.32), dot * 2.4, stroke);
             painter.circle_filled(point(0.68, 0.32), dot * 1.2, color);
         }
+        StatusIcon::Ortho => {
+            // The perpendicular-lines symbol: a line standing on another one, which is what the
+            // lock does to the member being drawn - one of its three coordinates stays put.
+            painter.line_segment([point(0.12, 0.84), point(0.88, 0.84)], stroke);
+            painter.line_segment([point(0.50, 0.84), point(0.50, 0.12)], stroke);
+        }
     }
 }
 
@@ -822,6 +836,32 @@ mod tests {
         assert_eq!(hit, ["snap grid toggle".to_owned()]);
     }
 
+    #[test]
+    fn clicking_the_ortho_icon_queues_its_command() {
+        let ctx = egui::Context::default();
+        // The lock is on, so its button is the only dialog-coloured rect: that is the control a user
+        // aims at, and it is the third one from the right edge.
+        let on = SnapSettings {
+            ortho: true,
+            ..SnapSettings::default()
+        };
+        let (_, _, shapes) = pass(&ctx, Vec::new(), on);
+        let target = lit_control(&shapes).expect("the bar drew no lit control");
+        let pos = target.center();
+
+        // egui hit-tests against the previous pass, so the pointer needs a warm-up first.
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
+        pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
+        pass(&ctx, vec![button(pos, true)], on);
+        let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        assert_eq!(
+            hit,
+            [StatusIcon::Ortho.command().to_owned()],
+            "the click on the ortho icon was not reported"
+        );
+        assert_eq!(hit, ["snap ortho toggle".to_owned()]);
+    }
+
     /// A secondary-button event at `pos`.
     fn right_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
@@ -1037,37 +1077,53 @@ mod tests {
     fn the_snap_icons_queue_typeable_commands() {
         assert_eq!(
             StatusIcon::ALL,
-            [StatusIcon::GridSnap, StatusIcon::NodeSnap]
+            [
+                StatusIcon::GridSnap,
+                StatusIcon::NodeSnap,
+                StatusIcon::Ortho
+            ]
         );
         // An icon is a control, not an implementation: it sends the line the user can
         // type, and that line is the one the command reference documents.
         assert_eq!(StatusIcon::GridSnap.command(), "snap grid toggle");
         assert_eq!(StatusIcon::NodeSnap.command(), "snap node toggle");
+        assert_eq!(StatusIcon::Ortho.command(), "snap ortho toggle");
         for icon in StatusIcon::ALL {
             assert!(icon.command().starts_with("snap"), "{icon:?}");
         }
         // The node-snap icon carries the radius, so it is the one a right click opens;
-        // the grid mode has nothing more to say.
+        // the other two have nothing more to say.
         assert!(StatusIcon::NodeSnap.has_settings());
         assert!(!StatusIcon::GridSnap.has_settings());
+        assert!(!StatusIcon::Ortho.has_settings());
     }
 
     #[test]
     fn the_icon_shows_the_mode_the_command_toggles() {
         assert!(!StatusIcon::GridSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::NodeSnap.is_on(SnapSettings::default()));
+        assert!(!StatusIcon::Ortho.is_on(SnapSettings::default()));
         let grid = SnapSettings {
             grid: true,
             ..SnapSettings::default()
         };
         assert!(StatusIcon::GridSnap.is_on(grid));
         assert!(!StatusIcon::NodeSnap.is_on(grid));
+        assert!(!StatusIcon::Ortho.is_on(grid));
         let node = SnapSettings {
             node: true,
             ..SnapSettings::default()
         };
         assert!(StatusIcon::NodeSnap.is_on(node));
         assert!(!StatusIcon::GridSnap.is_on(node));
+        // The ortho lock is a mode of its own: it lights its icon and nobody else's.
+        let ortho = SnapSettings {
+            ortho: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::Ortho.is_on(ortho));
+        assert!(!StatusIcon::GridSnap.is_on(ortho));
+        assert!(!StatusIcon::NodeSnap.is_on(ortho));
     }
 
     #[test]

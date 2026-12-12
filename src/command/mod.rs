@@ -809,17 +809,18 @@ pub(crate) fn snap_node_radius_command(radius: f32) -> String {
     format!("snap node radius {}", tenths(radius))
 }
 
-/// The commands that would restore the snapping modes, grid first.
+/// The commands that would restore the snapping modes and the ortho lock, grid first.
 ///
 /// Like [`grid_commands`], these are the lines the console prints and the commands the
 /// status bar's icons and the radius popup queue, so the log always contains the exact
 /// lines that reproduce the modes.
-pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 3] {
+pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 4] {
     let snap = snap.clamped();
     [
         format!("snap grid {}", if snap.grid { "on" } else { "off" }),
         format!("snap node {}", if snap.node { "on" } else { "off" }),
         snap_node_radius_command(snap.node_radius()),
+        format!("snap ortho {}", if snap.ortho { "on" } else { "off" }),
     ]
 }
 
@@ -2009,20 +2010,31 @@ mod tests {
 
     #[test]
     fn snap_commands_reproduce_the_current_modes() {
-        // Both modes are switched off to start with, and the radius is the default one.
+        // Every mode is switched off to start with, and the radius is the default one.
         assert_eq!(
             snap_commands(SnapSettings::default()),
-            ["snap grid off", "snap node off", "snap node radius 12"],
-            "the snapping modes start switched off"
+            [
+                "snap grid off",
+                "snap node off",
+                "snap node radius 12",
+                "snap ortho off"
+            ],
+            "the snapping modes and the ortho lock start switched off"
         );
         let moved = SnapSettings {
             grid: true,
             node: true,
+            ortho: true,
             radius: 24.0,
         };
         assert_eq!(
             snap_commands(moved),
-            ["snap grid on", "snap node on", "snap node radius 24"]
+            [
+                "snap grid on",
+                "snap node on",
+                "snap node radius 24",
+                "snap ortho on"
+            ]
         );
         // An out-of-range radius is echoed clamped, like every other number.
         let skewed = SnapSettings {

@@ -25,7 +25,7 @@ use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 use selection::NodeSelectPlugin;
 
-pub(crate) use node_tool::AimConstraint;
+pub(crate) use node_tool::{AimConstraint, AxisDirection, pick_axis};
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 pub(crate) use selection::{Focus, Selection, world, world_of};
 

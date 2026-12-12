@@ -175,6 +175,7 @@ label_angle = "Angle :"
 
 status_snap_grid = "Aimantation à la grille"
 status_snap_node = "Aimantation aux nœuds"
+status_ortho = "Ortho"
 label_snap_radius = "Rayon :"
 status_select = "Sélection"
 status_selected_node = "nœud"

@@ -43,11 +43,12 @@
 //! The axis lines are not part of it at all: the `X` axis is always red and the
 //! `Y` axis always green, because that pair is the orientation cue.
 //!
-//! [`SnapSettings`] owns the snapping modes of the editing tools and [`NodeTool`]
-//! which tool is armed in the 3D view. Both are **project** state like
-//! [`UnitSettings`]: `snap grid` - and the `Nodes` frame's icon, which queues it -
-//! toggles snapping, `model node tool` and the same frame's other icon arm the node
-//! tool, the node tool is what reads the snapping mode, and `io/` will save both with
+//! [`SnapSettings`] owns the snapping modes of the editing tools, the ortho lock of the
+//! beam tool and [`NodeTool`] which tool is armed in the 3D view. Both are **project**
+//! state like [`UnitSettings`]: `snap grid` - and the `Nodes` frame's icon, which queues
+//! it - toggles snapping, `snap ortho` locks the member being drawn on an axis,
+//! `model node tool` and the same frame's other icon arm the node tool, the node tool is
+//! what reads the snapping mode, and `io/` will save both with
 //! the project file rather than per user. [`NodeTableLayout`] is the opposite: where
 //! the node table sits is **view** state, persisted with the other panel layouts.
 //!
@@ -1990,12 +1991,16 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
 /// `node` makes the **beam tool** capture a node instead of the ground under the pointer, so
 /// a member ends exactly on a node; `radius` is how close the pointer has to be to that node's
 /// marker, in screen points, and it is what the radius field of the status bar edits.
+/// `ortho` locks the far end of a member being drawn on the `X`, `Y` or `Z` axis through its
+/// first end, so the member is drawn along one of the world axes.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SnapSettings {
     /// Whether the tools land on the nodes of the ground grid.
     pub(crate) grid: bool,
     /// Whether the beam tool snaps to the node under the pointer.
     pub(crate) node: bool,
+    /// Whether the beam tool locks the far end of a member on an axis of the world.
+    pub(crate) ortho: bool,
     /// How close the pointer has to be to a node to snap to it, in points, kept inside
     /// [`SNAP_RADIUS_MIN`]..=[`SNAP_RADIUS_MAX`].
     pub(crate) radius: f32,
@@ -2020,12 +2025,13 @@ impl SnapSettings {
 }
 
 impl Default for SnapSettings {
-    /// Both modes off, and a capture radius wide enough to aim at a marker without hunting
-    /// for it.
+    /// Every mode off, and a capture radius wide enough to aim at a marker without
+    /// hunting for it.
     fn default() -> Self {
         Self {
             grid: false,
             node: false,
+            ortho: false,
             radius: SNAP_RADIUS_DEFAULT,
         }
     }
@@ -3292,10 +3298,11 @@ mod tests {
         let skewed = SnapSettings {
             grid: true,
             node: true,
+            ortho: true,
             radius: -4.0,
         }
         .clamped();
-        assert!(skewed.grid && skewed.node);
+        assert!(skewed.grid && skewed.node && skewed.ortho);
         assert_eq!(skewed.radius, SNAP_RADIUS_MIN);
         // Reading the radius never hands out an out-of-range number either.
         assert_eq!(skewed.node_radius(), SNAP_RADIUS_MIN);

@@ -180,6 +180,7 @@ label_angle = "Angle:"
 
 status_snap_grid = "Grid snapping"
 status_snap_node = "Node snapping"
+status_ortho = "Ortho"
 label_snap_radius = "Radius:"
 status_select = "Select"
 status_selected_node = "node"

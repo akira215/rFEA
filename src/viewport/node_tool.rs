@@ -2,7 +2,9 @@
 //!
 //! The tool owns neither geometry nor behaviour of its own. What it owns is the *aiming*: it turns the
 //! pointer into a point of the `z = 0` plane, puts that point on the grid while the snapping mode is
-//! on, publishes it in [`NodeTool::cursor`] and keeps a ghost marker on it. The creation crosshair
+//! on, publishes it in [`NodeTool::cursor`] and keeps a ghost marker on it. A pointer that leaves the
+//! 3D view - over a panel, over another window, outside the window - is a pause, not a cancel: the
+//! ghost stays on the last point it stood on, exactly like the crosshair. The creation crosshair
 //! (`crate::ui::tool_cursor`) is what places the node: it reads that point, lets the user type the
 //! coordinates and queues the very `model node add <x> <y> <z>` line a user could have typed, so a
 //! click and a typed coordinate are one action and one entry on the undo history.
@@ -20,7 +22,7 @@ use bevy_egui::egui::Color32;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{GridSettings, NodeDisplay, NodeTool, SnapSettings};
 
-use super::orbit::sync_camera;
+use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 use super::selection::world;
 
 /// Alpha of the ghost: a hint of the point, not a node of its own.
@@ -32,6 +34,24 @@ const GHOST_ALPHA: u8 = 115;
 /// also keeps the division below away from zero.
 const GRAZING: f32 = 1e-4;
 
+/// How far the pointer has to leave the first end's own position before it picks an axis, in points.
+///
+/// Inside this circle every axis is as good as every other, so the last one is kept instead of
+/// flipping between them.
+const AXIS_PICK_DEAD_ZONE: f32 = 6.0;
+
+/// How long an axis has to be drawn before it can be picked, in points.
+///
+/// An axis aiming at (or away from) the camera lands on its own end: a pointer cannot run along it,
+/// and the direction read off it would be noise.
+const AXIS_PICK_MIN_LENGTH: f32 = 2.0;
+
+/// Fraction of the first end's depth an axis is sampled at to measure the direction it is drawn in.
+///
+/// A fixed fraction of the distance to the camera keeps the sample about the same length on screen at
+/// any zoom, in either projection.
+const AXIS_PICK_REACH: f32 = 0.08;
+
 /// What the creation crosshair pins the aim to.
 ///
 /// The crosshair locks its fields left to right - `X`, then `Y`, then `Z` - so what is left free is
@@ -39,6 +59,9 @@ const GRAZING: f32 = 1e-4;
 /// free leaves a plane, leaving only `z` free leaves a line, and nothing free leaves the point itself.
 /// The viewport aims inside it (`aim_point`), so the crosshair and the node tool's ghost keep moving
 /// along what the user has not locked yet.
+///
+/// [`Self::Ortho`] is the other kind of lock: the beam tool's far end stays on one of the three world
+/// axes through the member's first end, and which one is the pointer's (see [`AxisDirection`]).
 ///
 /// A widget-owned transient like [`NodeTool::cursor`](crate::app::settings::NodeTool): the creation
 /// crosshair writes it, the two tools read it, and nothing about it is persisted or undoable.
@@ -58,6 +81,14 @@ pub(crate) enum AimConstraint {
     },
     /// Every axis locked: the point is the pointer's master, not its slave.
     Point(DVec3),
+    /// The ortho lock: the aim stays on `axis`, the world axis through `origin` (the first end of the
+    /// member being drawn) the pointer is running along.
+    Ortho {
+        /// The first end of the member, in metres.
+        origin: DVec3,
+        /// The axis and the direction the pointer picked, in screen space (`pick_axis`).
+        axis: AxisDirection,
+    },
 }
 
 impl AimConstraint {
@@ -65,6 +96,137 @@ impl AimConstraint {
     pub(super) fn is_free(self) -> bool {
         self == Self::Ground
     }
+}
+
+/// One of the six axis directions the ortho lock can pick, as a unit vector and a label.
+///
+/// `+X`, `-Y`, … are geometry, not chrome: like the axis letters of the crosshair they are the same
+/// in every language, so nothing about them is translated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum AxisDirection {
+    /// Towards `+X`.
+    #[default]
+    PlusX,
+    /// Towards `-X`.
+    MinusX,
+    /// Towards `+Y`.
+    PlusY,
+    /// Towards `-Y`.
+    MinusY,
+    /// Towards `+Z`.
+    PlusZ,
+    /// Towards `-Z`.
+    MinusZ,
+}
+
+impl AxisDirection {
+    /// The axis the screen-space `offset` runs along, or `None` when it points nowhere in particular.
+    ///
+    /// `axes` are the three **positive** axes with the screen direction they are drawn in; the answer
+    /// is the one whose direction is closest to `offset`, and its sign is the side of that direction
+    /// `offset` is on. That is what makes "toward the top of the first end" reach `+Z` - a rule working
+    /// on the ground point could never express a height. A tie resolves in `X`, then `Y`, then `Z`
+    /// order, an axis drawn too short to have a direction is skipped, and an offset inside
+    /// [`AXIS_PICK_DEAD_ZONE`] points along nothing at all.
+    pub(crate) fn towards(offset: Vec2, axes: [(Self, Vec2); 3]) -> Option<Self> {
+        if offset.length() < AXIS_PICK_DEAD_ZONE {
+            return None;
+        }
+        let heading = offset.normalize();
+        let mut best: Option<(f32, Self)> = None;
+        for (axis, direction) in axes {
+            let length = direction.length();
+            if length < AXIS_PICK_MIN_LENGTH {
+                continue;
+            }
+            let along = heading.dot(direction / length);
+            if best.is_none_or(|(closest, _)| along.abs() > closest) {
+                best = Some((along.abs(), axis.turned(along < 0.0)));
+            }
+        }
+        best.map(|(_, axis)| axis)
+    }
+
+    /// The same axis walked the other way: `+X` for `false`, `-X` for `true`.
+    fn turned(self, backwards: bool) -> Self {
+        match (self, backwards) {
+            (Self::PlusX, true) => Self::MinusX,
+            (Self::MinusX, true) => Self::PlusX,
+            (Self::PlusY, true) => Self::MinusY,
+            (Self::MinusY, true) => Self::PlusY,
+            (Self::PlusZ, true) => Self::MinusZ,
+            (Self::MinusZ, true) => Self::PlusZ,
+            (axis, false) => axis,
+        }
+    }
+
+    /// The unit vector the direction stands for.
+    pub(crate) fn unit(self) -> DVec3 {
+        match self {
+            Self::PlusX => DVec3::X,
+            Self::MinusX => DVec3::NEG_X,
+            Self::PlusY => DVec3::Y,
+            Self::MinusY => DVec3::NEG_Y,
+            Self::PlusZ => DVec3::Z,
+            Self::MinusZ => DVec3::NEG_Z,
+        }
+    }
+
+    /// The label the crosshair writes in front of its one field: `+X`, `-Y`, …
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::PlusX => "+X",
+            Self::MinusX => "-X",
+            Self::PlusY => "+Y",
+            Self::MinusY => "-Y",
+            Self::PlusZ => "+Z",
+            Self::MinusZ => "-Z",
+        }
+    }
+
+    /// `origin` moved `distance` metres along the direction.
+    ///
+    /// A negative distance walks the other way, which is why the crosshair passes the value it read
+    /// straight in: the line the user types and the point it places are one number.
+    pub(crate) fn offset(self, origin: DVec3, distance: f64) -> DVec3 {
+        origin + self.unit() * distance
+    }
+}
+
+/// The world axis through `origin` the pointer is running along, picked in **screen space**.
+///
+/// The three axes are projected the way the overlay draws them, so the answer is the line the pointer
+/// runs along on the picture - straight up is `+Z`, straight down `-Z`, along the projected `X` or `Y`
+/// line is `±X` / `±Y`. Picking on the ground point instead could never reach a height, because the
+/// pointer's vertical motion is turned into depth by that plane.
+///
+/// `pointer` and `size` are in points, measured from the top-left corner of the viewport - the space
+/// [`OrbitCamera::project`] works in. A pointer standing on the first end, or one whose axis is drawn
+/// as a dot, picks nothing (the caller keeps the axis it had).
+pub(crate) fn pick_axis(
+    pointer: Vec2,
+    origin: DVec3,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+) -> Option<AxisDirection> {
+    let centre = camera.project(world(origin), size, mode)?;
+    // Sampled at the first end's own depth, so the length on screen does not depend on the zoom.
+    let reach = f64::from(centre.depth.max(0.0)) * f64::from(AXIS_PICK_REACH);
+    // An axis that cannot be projected lands on the first end: a zero direction `towards` skips.
+    let drawn = |axis: AxisDirection| -> Vec2 {
+        camera
+            .project(world(axis.offset(origin, reach)), size, mode)
+            .map_or(Vec2::ZERO, |tip| tip.position - centre.position)
+    };
+    AxisDirection::towards(
+        pointer - centre.position,
+        [
+            (AxisDirection::PlusX, drawn(AxisDirection::PlusX)),
+            (AxisDirection::PlusY, drawn(AxisDirection::PlusY)),
+            (AxisDirection::PlusZ, drawn(AxisDirection::PlusZ)),
+        ],
+    )
 }
 
 /// The ghost marker that previews where the next node would land.
@@ -100,6 +262,9 @@ impl Plugin for NodeToolPlugin {
 /// transform and it asks for a redraw only when the point it shows actually moved.
 /// The point is published in [`NodeTool::cursor`] as well, so the creation crosshair
 /// draws itself where the node would land and its three fields can read the coordinates.
+/// A pointer that is away from the view freezes the marker where it was (`pointer_away`)
+/// instead of hiding it, so the point the next click would use does not blink out while
+/// the user reaches for the console.
 #[allow(clippy::too_many_arguments)]
 fn preview_node(
     mut tool: ResMut<NodeTool>,
@@ -114,10 +279,17 @@ fn preview_node(
     mut shown: Local<Option<DVec3>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let target = if tool.armed && !capture.over_ui() {
+    let pointer = pointer_position(&windows);
+    // A pointer that is away from the 3D view is not read at all: the ghost keeps the point it shows,
+    // the way the crosshair does (`crate::ui::tool_cursor`), so the point the next click would use
+    // stays where the user left it instead of blinking out.
+    let away = pointer_away(tool.armed, pointer, capture.over_ui());
+    let target = if tool.armed && !away {
         // The axes the crosshair has locked decide where the pointer can still reach: the ground
         // plane, a vertical plane, a vertical line - or nowhere at all.
-        pointer_ray(&windows, &cameras).and_then(|ray| aim_point(ray, *aim, scale_of(&grid, &snap)))
+        pointer
+            .and_then(|pointer| pointer_ray(&cameras, pointer))
+            .and_then(|ray| aim_point(ray, *aim, scale_of(&grid, &snap)))
     } else {
         None
     };
@@ -145,6 +317,9 @@ fn preview_node(
                 redraw.write(RequestRedraw);
             }
         }
+        // The pointer is away from the view: the ghost keeps the point it shows, so the marker is
+        // still there - where the pointer left it - when the user comes back.
+        None if away => {}
         None => {
             *shown = None;
             if *visibility != Visibility::Hidden {
@@ -155,12 +330,18 @@ fn preview_node(
     }
 }
 
-/// The ray through the pointer, in world space.
-fn pointer_ray(
-    windows: &Query<&Window, With<PrimaryWindow>>,
-    cameras: &Query<(&Camera, &GlobalTransform)>,
-) -> Option<Ray3d> {
-    let pointer = pointer_position(windows)?;
+/// Whether the pointer is away from the 3D view, so the ghost keeps the point it shows.
+///
+/// Away means: over a panel (the panels publish their own hit test), over another window, or outside
+/// the window altogether - the window reports no cursor position then (`CursorLeft`). A tool that is
+/// put down owns no ghost to keep, and a pointer that *is* on the view always has something to say: a
+/// ray with no answer (a view edge-on to the ground) hides the ghost instead of freezing it.
+fn pointer_away(armed: bool, pointer: Option<Vec2>, over_ui: bool) -> bool {
+    armed && (pointer.is_none() || over_ui)
+}
+
+/// The ray through `pointer`, in world space.
+fn pointer_ray(cameras: &Query<(&Camera, &GlobalTransform)>, pointer: Vec2) -> Option<Ray3d> {
     let (camera, transform) = cameras.single().ok()?;
     camera.viewport_to_world(transform, pointer).ok()
 }
@@ -171,6 +352,12 @@ fn pointer_ray(
 /// snapping is on. A locked `x` pins the aim to the vertical plane it spans, so `y` and `z` keep
 /// following the pointer; a locked `y` as well pins it to the vertical line through the two, where only
 /// `z` moves; with every axis locked the pointer has nothing left to say.
+///
+/// The ortho lock (`AimConstraint::Ortho`) stays on the one axis the pointer picked (`pick_axis`): the
+/// aim is the point of that axis nearest the ray, so the far end of the member follows the pointer along
+/// the line - up and down for `±Z`, along the ground for `±X` / `±Y`. Only the free ground coordinate is
+/// grid-snapped, and the end stays on the side the field names, so the ghost never jumps behind its
+/// first end.
 ///
 /// A locked value is **never re-snapped**: it is exactly what the user typed.
 pub(super) fn aim_point(
@@ -197,6 +384,27 @@ pub(super) fn aim_point(
         }
         AimConstraint::Line { x, y } => Some(DVec3::new(x, y, line_height(ray, x, y)?)),
         AimConstraint::Point(point) => Some(point),
+        AimConstraint::Ortho { origin, axis } => {
+            let unit = axis.unit();
+            let point = origin + unit * axis_point(ray, origin, unit)?;
+            let point = match axis {
+                // Only the coordinate the pointer is free to move along goes on the grid.
+                AxisDirection::PlusX | AxisDirection::MinusX => {
+                    DVec3::new(snap_coordinate(point.x, scale), point.y, point.z)
+                }
+                AxisDirection::PlusY | AxisDirection::MinusY => {
+                    DVec3::new(point.x, snap_coordinate(point.y, scale), point.z)
+                }
+                AxisDirection::PlusZ | AxisDirection::MinusZ => point,
+            };
+            // The far end stays on the side the field names: a pointer that crossed over leaves it on
+            // the first end - the zero-length member the model refuses - instead of jumping behind it.
+            Some(if (point - origin).dot(unit) > 0.0 {
+                point
+            } else {
+                origin
+            })
+        }
     }
 }
 
@@ -234,20 +442,41 @@ fn plane_point(ray: Ray3d, value: f64) -> Option<Vec3> {
 /// means under the pointer. A ray running along the line (a view looking straight down it) says nothing
 /// about the height and has no answer.
 fn line_height(ray: Ray3d, x: f64, y: f64) -> Option<f64> {
-    // `Dir3` derefs to `Vec3`.
-    let direction = *ray.direction;
-    let depth = f64::from(direction.z);
-    let denominator = 1.0 - depth * depth;
+    axis_point(ray, DVec3::new(x, y, 0.0), DVec3::Z)
+}
+
+/// Where on the axis `origin + t · direction` the ray passes closest, as the parameter `t`.
+///
+/// The ray and the axis need not meet - the pointer is rarely exactly on the line - so the answer is
+/// the point of the axis nearest the ray, which is what "follow the pointer along this line" means.
+/// Both directions are unit vectors: solving the closest pair of the two lines gives `t` and the
+/// distance of that point along the ray, and a point **behind** the camera is no answer at all. A ray
+/// running along the axis (a view looking down it) does not say where on it the point is either, which
+/// is the `1 − (u·d)²` guard.
+fn axis_point(ray: Ray3d, origin: DVec3, direction: DVec3) -> Option<f64> {
+    // `Dir3` derefs to `Vec3`; the axis is an `f64` direction, so the solution is taken in `f64`.
+    let aim = DVec3::new(
+        ray.direction.x.into(),
+        ray.direction.y.into(),
+        ray.direction.z.into(),
+    );
+    let start = DVec3::new(
+        ray.origin.x.into(),
+        ray.origin.y.into(),
+        ray.origin.z.into(),
+    );
+    let offset = origin - start;
+    let along = direction.dot(aim);
+    let denominator = 1.0 - along * along;
     if denominator.abs() < f64::from(GRAZING) {
         return None;
     }
-    // The line through `(x, y, 0)` along `+Z`, and the ray `origin + t·direction`: solving the
-    // closest points of the two gives the ray parameter (`distance`) and the height (`height`).
-    let offset = ray.origin - Vec3::new(x as f32, y as f32, 0.0);
-    let along = f64::from(direction.dot(offset));
-    let height = f64::from(offset.z);
-    let distance = (depth * height - along) / denominator;
-    (distance > 0.0).then(|| (height - depth * along) / denominator)
+    let to_axis = direction.dot(offset);
+    let to_ray = aim.dot(offset);
+    let parameter = (along * to_ray - to_axis) / denominator;
+    // How far along the ray that closest point lies: behind the camera is no answer.
+    let depth = to_ray + along * parameter;
+    (depth > 0.0).then_some(parameter)
 }
 
 /// Spawns the single ghost entity the preview moves around.
@@ -352,6 +581,11 @@ mod tests {
     /// A ray from `origin` along `direction`, which need not be normalized.
     fn ray(origin: Vec3, direction: Vec3) -> Ray3d {
         Ray3d::new(origin, Dir3::new(direction).expect("a direction"))
+    }
+
+    /// Whether `a` and `b` are the same point, up to the `f32` precision a ray direction carries.
+    fn close(a: DVec3, b: DVec3) -> bool {
+        (a - b).length() < 1e-5
     }
 
     #[test]
@@ -466,6 +700,329 @@ mod tests {
         assert!(!AimConstraint::Plane(1.0).is_free());
         assert!(!AimConstraint::Line { x: 1.0, y: 2.0 }.is_free());
         assert!(!AimConstraint::Point(DVec3::ZERO).is_free());
+        // The ortho lock owns two of the three coordinates as well, so the magnet stays off.
+        assert!(
+            !AimConstraint::Ortho {
+                origin: DVec3::ZERO,
+                axis: AxisDirection::PlusX
+            }
+            .is_free()
+        );
+    }
+
+    #[test]
+    fn a_pointer_away_from_the_view_leaves_the_ghost_where_it_was() {
+        let on_the_view = Some(Vec2::new(120.0, 80.0));
+        // On the view the ghost follows the pointer ...
+        assert!(!pointer_away(true, on_the_view, false));
+        // ... over a panel, over another window or outside the window (no cursor position) it keeps
+        // the point it shows, so the marker is still there when the user comes back ...
+        assert!(pointer_away(true, on_the_view, true));
+        assert!(pointer_away(true, None, false));
+        assert!(pointer_away(true, None, true));
+        // ... and a tool that is put down has no ghost to keep: that one is hidden instead.
+        assert!(!pointer_away(false, on_the_view, false));
+        assert!(!pointer_away(false, None, true));
+    }
+
+    #[test]
+    fn the_axis_is_the_projected_line_the_pointer_runs_along() {
+        // `X` is drawn to the right, `Y` up and `Z` up and to the right, as a perspective camera draws
+        // them; the pointer then picks the line it runs along, never the one it merely points at.
+        let axes = [
+            (AxisDirection::PlusX, Vec2::new(60.0, 0.0)),
+            (AxisDirection::PlusY, Vec2::new(0.0, -60.0)),
+            (AxisDirection::PlusZ, Vec2::new(42.0, -42.0)),
+        ];
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(40.0, 0.0), axes),
+            Some(AxisDirection::PlusX)
+        );
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(0.0, -40.0), axes),
+            Some(AxisDirection::PlusY)
+        );
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(30.0, -30.0), axes),
+            Some(AxisDirection::PlusZ)
+        );
+        // The other side of a line is the other direction of the same axis.
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(-40.0, 0.0), axes),
+            Some(AxisDirection::MinusX)
+        );
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(0.0, 40.0), axes),
+            Some(AxisDirection::MinusY)
+        );
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(-30.0, 30.0), axes),
+            Some(AxisDirection::MinusZ)
+        );
+
+        // Two axes drawn the same way tie, and the tie resolves in `X`, then `Y`, then `Z` order.
+        let tied = [
+            (AxisDirection::PlusX, Vec2::new(60.0, 0.0)),
+            (AxisDirection::PlusY, Vec2::new(60.0, 0.0)),
+            (AxisDirection::PlusZ, Vec2::new(0.0, 60.0)),
+        ];
+        assert_eq!(
+            AxisDirection::towards(Vec2::new(40.0, 0.0), tied),
+            Some(AxisDirection::PlusX)
+        );
+
+        // A pointer on the first end points along nothing, and neither does an axis drawn as a dot.
+        assert_eq!(AxisDirection::towards(Vec2::new(2.0, -2.0), axes), None);
+        let flat = [
+            (AxisDirection::PlusX, Vec2::ZERO),
+            (AxisDirection::PlusY, Vec2::ZERO),
+            (AxisDirection::PlusZ, Vec2::ZERO),
+        ];
+        assert_eq!(AxisDirection::towards(Vec2::new(40.0, 0.0), flat), None);
+    }
+
+    #[test]
+    fn every_axis_direction_is_a_unit_vector_with_a_label_and_a_step() {
+        let directions = [
+            AxisDirection::PlusX,
+            AxisDirection::MinusX,
+            AxisDirection::PlusY,
+            AxisDirection::MinusY,
+            AxisDirection::PlusZ,
+            AxisDirection::MinusZ,
+        ];
+        let labels = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
+        for (direction, label) in directions.into_iter().zip(labels) {
+            assert_eq!(direction.label(), label);
+            assert!((direction.unit().length() - 1.0).abs() < 1e-9, "{label}");
+            // The two directions of an axis are each other's opposite, and a step is the offset the
+            // crosshair places its second end with - so the pair cannot drift apart.
+            let opposite = direction.turned(true);
+            assert_eq!(opposite.turned(true), direction);
+            assert_eq!(opposite.unit(), -direction.unit());
+            assert_eq!(direction.turned(false).label(), label);
+            let origin = DVec3::new(1.0, -2.0, 3.0);
+            assert_eq!(
+                direction.offset(origin, 2.0),
+                origin + direction.unit() * 2.0
+            );
+            // A negative distance walks the other way, which is what the field allows.
+            assert_eq!(
+                direction.offset(origin, -2.0),
+                origin - direction.unit() * 2.0
+            );
+        }
+    }
+
+    #[test]
+    fn the_ortho_aim_is_the_point_of_the_axis_nearest_the_ray() {
+        // A vertical ray two metres to the side of the `X` axis: the aim is the point of the axis right
+        // below it, not the ground point the ray would make.
+        let aim = aim_point(
+            ray(Vec3::new(4.0, 2.0, 4.0), Vec3::NEG_Z),
+            AimConstraint::Ortho {
+                origin: DVec3::ZERO,
+                axis: AxisDirection::PlusX,
+            },
+            None,
+        )
+        .expect("the axis is in front of the camera");
+        assert_eq!(aim, DVec3::new(4.0, 0.0, 0.0));
+
+        // The same for `-Y`: the member runs away from the first end, along the axis.
+        let aim = aim_point(
+            ray(Vec3::new(1.0, -3.0, 4.0), Vec3::NEG_Z),
+            AimConstraint::Ortho {
+                origin: DVec3::ZERO,
+                axis: AxisDirection::MinusY,
+            },
+            None,
+        )
+        .expect("the axis is in front of the camera");
+        assert_eq!(aim, DVec3::new(0.0, -3.0, 0.0));
+
+        // The vertical axis: the ray passes one metre above a first end three metres up, so the far end
+        // is the point of the axis nearest the pointer - the height the pointer shows, not the ground.
+        let aim = aim_point(
+            ray(Vec3::new(3.0, 2.0, 5.0), Vec3::new(-2.0, 0.0, -1.0)),
+            AimConstraint::Ortho {
+                origin: DVec3::new(1.0, 2.0, 3.0),
+                axis: AxisDirection::PlusZ,
+            },
+            None,
+        )
+        .expect("the ray passes the axis");
+        assert!(close(aim, DVec3::new(1.0, 2.0, 4.0)), "{aim:?}");
+
+        // A ray running along the axis says nothing about where on it the point is, and one pointing
+        // away from it has no closest point in front of the camera.
+        assert_eq!(
+            aim_point(
+                ray(Vec3::new(-3.0, 0.0, 0.0), Vec3::X),
+                AimConstraint::Ortho {
+                    origin: DVec3::ZERO,
+                    axis: AxisDirection::PlusX,
+                },
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            aim_point(
+                ray(Vec3::new(5.0, 2.0, 0.0), Vec3::Z),
+                AimConstraint::Ortho {
+                    origin: DVec3::ZERO,
+                    axis: AxisDirection::PlusX,
+                },
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_ortho_aim_stays_on_the_side_its_field_names() {
+        // The pointer is on the `+X` side while the field says `-X`: the far end stays on the first end
+        // rather than jumping behind it.
+        assert_eq!(
+            aim_point(
+                ray(Vec3::new(4.0, 2.0, 4.0), Vec3::NEG_Z),
+                AimConstraint::Ortho {
+                    origin: DVec3::ZERO,
+                    axis: AxisDirection::MinusX,
+                },
+                None
+            ),
+            Some(DVec3::ZERO)
+        );
+    }
+
+    #[test]
+    fn the_ortho_aim_snaps_only_the_coordinate_the_pointer_moves() {
+        // A ground axis: the free coordinate goes on the grid, like every other aim on the ground.
+        let aim = aim_point(
+            ray(Vec3::new(1.2, 0.0, 4.0), Vec3::NEG_Z),
+            AimConstraint::Ortho {
+                origin: DVec3::ZERO,
+                axis: AxisDirection::PlusX,
+            },
+            Some(0.5),
+        )
+        .expect("the axis is in front of the camera");
+        assert!((aim.x - 1.0).abs() < 1e-6, "{aim:?}");
+        assert_eq!((aim.y, aim.z), (0.0, 0.0));
+
+        // The height is never snapped: a member drawn upwards keeps the height the pointer shows.
+        let aim = aim_point(
+            ray(Vec3::new(3.0, 2.0, 5.0), Vec3::new(-2.0, 0.0, -1.0)),
+            AimConstraint::Ortho {
+                origin: DVec3::new(1.0, 2.0, 3.0),
+                axis: AxisDirection::PlusZ,
+            },
+            Some(1.0),
+        )
+        .expect("the ray passes the axis");
+        assert!(close(aim, DVec3::new(1.0, 2.0, 4.0)), "{aim:?}");
+    }
+
+    /// A viewport the picks are measured in, in points.
+    fn viewport() -> Vec2 {
+        Vec2::new(800.0, 600.0)
+    }
+
+    #[test]
+    fn the_axis_follows_the_pointer_on_screen() {
+        let camera = OrbitCamera::default_pose();
+        let origin = DVec3::ZERO;
+        let mode = ViewProjection::Perspective;
+        let centre = camera
+            .project(world(origin), viewport(), mode)
+            .expect("the first end is on screen")
+            .position;
+        for axis in [
+            AxisDirection::PlusX,
+            AxisDirection::PlusY,
+            AxisDirection::PlusZ,
+        ] {
+            // The pointer sits on the line the axis is drawn on, sixty points from the first end.
+            let tip = camera
+                .project(world(axis.offset(origin, 1.0)), viewport(), mode)
+                .expect("the axis is on screen")
+                .position;
+            let heading = (tip - centre).normalize();
+            assert_eq!(
+                pick_axis(centre + heading * 60.0, origin, &camera, viewport(), mode),
+                Some(axis),
+                "{axis:?} is not picked along its own line"
+            );
+            // The other side of the same line is the other direction of that axis.
+            assert_eq!(
+                pick_axis(centre - heading * 60.0, origin, &camera, viewport(), mode),
+                Some(axis.turned(true)),
+                "{axis:?} is not picked backwards"
+            );
+        }
+        // A pointer standing on the first end picks nothing: the crosshair keeps the axis it had.
+        assert_eq!(pick_axis(centre, origin, &camera, viewport(), mode), None);
+    }
+
+    #[test]
+    fn the_top_and_the_bottom_of_the_first_end_pick_the_height() {
+        // The request in one test: in the ordinary view, moving above the first end draws `+Z` and
+        // moving below it `-Z`. The projected `Z` axis is exactly vertical (`OrbitCamera::up` is the
+        // world `+Z`), so straight up is its own line.
+        let camera = OrbitCamera::default_pose();
+        let origin = DVec3::ZERO;
+        let mode = ViewProjection::Perspective;
+        let centre = camera
+            .project(world(origin), viewport(), mode)
+            .expect("the first end is on screen")
+            .position;
+        assert_eq!(
+            pick_axis(
+                centre + Vec2::new(0.0, -60.0),
+                origin,
+                &camera,
+                viewport(),
+                mode
+            ),
+            Some(AxisDirection::PlusZ)
+        );
+        assert_eq!(
+            pick_axis(
+                centre + Vec2::new(0.0, 60.0),
+                origin,
+                &camera,
+                viewport(),
+                mode
+            ),
+            Some(AxisDirection::MinusZ)
+        );
+    }
+
+    #[test]
+    fn an_axis_aiming_at_the_camera_is_not_pickable() {
+        use crate::viewport::orbit::ViewAxis;
+        // The top view: `Z` is drawn as a dot, so the pointer can only run along the ground axes.
+        let camera = OrbitCamera::default_pose().with_view_axis(ViewAxis::PosZ);
+        let origin = DVec3::ZERO;
+        let mode = ViewProjection::Perspective;
+        let centre = camera
+            .project(world(origin), viewport(), mode)
+            .expect("the first end is on screen")
+            .position;
+        let picked = pick_axis(
+            centre + Vec2::new(0.0, -80.0),
+            origin,
+            &camera,
+            viewport(),
+            mode,
+        );
+        assert!(
+            picked
+                .is_some_and(|axis| !matches!(axis, AxisDirection::PlusZ | AxisDirection::MinusZ)),
+            "{picked:?} was picked in a plan view"
+        );
     }
 
     #[test]

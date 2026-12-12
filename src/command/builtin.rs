@@ -98,7 +98,7 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
                           fade <units> | color <minor|major> <#rrggbb> | reset]";
 
 /// Usage line of the `snap` command.
-const SNAP_USAGE: &str = "snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]";
+const SNAP_USAGE: &str = "snap [grid|node|ortho [on|off|toggle] | node radius <points>]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
@@ -282,7 +282,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "snap",
             usage: SNAP_USAGE,
-            summary: "Print or change the snapping mode of the editing tools.",
+            summary: "Print or change the snapping and ortho modes of the editing tools.",
             scope: Scope::View,
             run: snap,
         },
@@ -1824,22 +1824,44 @@ fn parse_grid_fade(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// `snap [grid|node [on|off|toggle]]` / `snap node radius <points>`: prints or changes the
-/// snapping modes.
+/// The target of a `snap` line: which mode (and, for `node`, which part of it) it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapTarget {
+    /// Grid snapping.
+    Grid,
+    /// Node snapping, and its capture radius.
+    Node,
+    /// The ortho lock of the beam tool.
+    Ortho,
+}
+
+impl SnapTarget {
+    /// The target `word` names, or `None` for anything else.
+    fn of(word: &str) -> Option<Self> {
+        match word.to_lowercase().as_str() {
+            "grid" => Some(Self::Grid),
+            "node" => Some(Self::Node),
+            "ortho" => Some(Self::Ortho),
+            _ => None,
+        }
+    }
+}
+
+/// `snap [grid|node|ortho [on|off|toggle]]` / `snap node radius <points>`: prints or changes
+/// the snapping modes and the ortho lock.
 ///
 /// `grid` makes the editing tools land on the nodes of the ground grid; `node` makes the
 /// **beam tool** capture the node under the pointer instead of the ground, so a member ends
 /// exactly on a node, and `radius` is how close the pointer has to be to that node's marker,
-/// in screen points. Nothing here touches the model, so it is not on the undo history; the
-/// status bar's two icons and the radius popup are the GUI controls of this verb.
+/// in screen points. `ortho` locks the far end of the member being drawn on the `X`, `Y` or
+/// `Z` axis through its first end. Nothing here touches the model, so it is not on the undo
+/// history; the status bar's three icons and the radius popup are the GUI controls of this
+/// verb.
 fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(target) = args.first() else {
         return Ok(describe_snap(context.snap));
     };
-    let grid = target.eq_ignore_ascii_case("grid");
-    if !grid && !target.eq_ignore_ascii_case("node") {
-        return Err(usage(SNAP_USAGE));
-    }
+    let target = SnapTarget::of(target).ok_or_else(|| usage(SNAP_USAGE))?;
     let rest = &args[1..];
     let Some(action) = rest.first() else {
         // Naming the target without an action only asks for its state.
@@ -1847,12 +1869,18 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     };
 
     let mut settings = context.snap.clamped();
-    if grid {
-        no_more_args(&rest[1..], SNAP_USAGE)?;
-        settings.grid =
-            flip(&action.to_lowercase(), settings.grid).ok_or_else(|| usage(SNAP_USAGE))?;
-    } else {
-        match action.as_str() {
+    match target {
+        SnapTarget::Grid => {
+            no_more_args(&rest[1..], SNAP_USAGE)?;
+            settings.grid =
+                flip(&action.to_lowercase(), settings.grid).ok_or_else(|| usage(SNAP_USAGE))?;
+        }
+        SnapTarget::Ortho => {
+            no_more_args(&rest[1..], SNAP_USAGE)?;
+            settings.ortho =
+                flip(&action.to_lowercase(), settings.ortho).ok_or_else(|| usage(SNAP_USAGE))?;
+        }
+        SnapTarget::Node => match action.as_str() {
             "radius" => {
                 let [value] = &rest[1..] else {
                     return Err(usage(SNAP_USAGE));
@@ -1864,7 +1892,7 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
                 settings.node =
                     flip(&action.to_lowercase(), settings.node).ok_or_else(|| usage(SNAP_USAGE))?;
             }
-        }
+        },
     }
     Ok(describe_snap(settings).effect(Effect::Snap(settings)))
 }
@@ -3915,15 +3943,20 @@ mod tests {
         let outcome = run("snap", &[]).unwrap();
         assert_eq!(
             outcome.lines,
-            ["snap grid off", "snap node off", "snap node radius 12"]
+            [
+                "snap grid off",
+                "snap node off",
+                "snap node radius 12",
+                "snap ortho off"
+            ]
         );
         assert!(outcome.effects.is_empty(), "printing must change nothing");
 
         // Naming a target without an action only asks for its state - the whole state, so
         // one line of the read-out is never taken for the whole of it.
-        for target in ["grid", "node"] {
+        for target in ["grid", "node", "ortho"] {
             let asked = run("snap", &[target]).unwrap();
-            assert_eq!(asked.lines.len(), 3, "{target}");
+            assert_eq!(asked.lines.len(), 4, "{target}");
             assert!(asked.effects.is_empty(), "{target}");
         }
     }
@@ -3933,7 +3966,12 @@ mod tests {
         let on = run("snap", &["grid", "on"]).unwrap();
         assert_eq!(
             on.lines,
-            ["snap grid on", "snap node off", "snap node radius 12"]
+            [
+                "snap grid on",
+                "snap node off",
+                "snap node radius 12",
+                "snap ortho off"
+            ]
         );
         assert!(snap_of(on).grid);
 
@@ -3957,6 +3995,24 @@ mod tests {
 
         assert!(snap_of(run("snap", &["node", "on"]).unwrap()).node);
         assert!(!snap_of(run("snap", &["node", "off"]).unwrap()).node);
+    }
+
+    #[test]
+    fn snap_turns_the_ortho_lock_on_and_off() {
+        // The third status bar icon queues `snap ortho toggle`.
+        assert!(!SnapSettings::default().ortho);
+        let toggled = snap_of(run("snap", &["ortho", "toggle"]).unwrap());
+        assert!(toggled.ortho);
+        // ... and it leaves the two snapping modes alone.
+        assert!(!toggled.grid);
+        assert!(!toggled.node);
+
+        let on = run("snap", &["ortho", "on"]).unwrap();
+        assert_eq!(on.lines[3], "snap ortho on");
+        assert!(snap_of(on).ortho);
+        let off = run("snap", &["ortho", "off"]).unwrap();
+        assert_eq!(off.lines[3], "snap ortho off");
+        assert!(!snap_of(off).ortho);
     }
 
     #[test]
@@ -3992,6 +4048,10 @@ mod tests {
             vec!["node", "radius", "12", "extra"],
             vec!["node", "radius", "wide"],
             vec!["node", "sideways"],
+            // The ortho lock is a mode and nothing else: no radius, no extra argument.
+            vec!["ortho", "radius", "12"],
+            vec!["ortho", "on", "extra"],
+            vec!["ortho", "sideways"],
         ] {
             assert!(run("snap", &args).is_err(), "accepted {args:?}");
         }

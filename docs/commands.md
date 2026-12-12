@@ -44,7 +44,7 @@ Everything listed here can be typed into the command-line console panel
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
 | Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
-| Snapping | grid and node snapping `off`, node capture radius `12` points; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
+| Snapping | grid and node snapping `off`, node capture radius `12` points, ortho lock `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
 | Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Select` until a tool is armed, `Creating Node` while it is (see [`model`](#model)) |
 | Beam tool | disarmed; **project** state like the node tool, and the two are mutually exclusive - arming one puts the other down (see [`model`](#model)) |
 | Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
@@ -70,7 +70,7 @@ Everything listed here can be typed into the command-line console panel
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
 | status bar, right edge | the display units of the project, e.g. `Unit: m \| rad \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
-| status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode (`snap grid toggle`), the second the node snapping mode (`snap node toggle`); each is lit while its mode is on |
+| status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode (`snap grid toggle`), the second the node snapping mode (`snap node toggle`), the third the ortho lock (`snap ortho toggle`, the perpendicular-lines symbol); each is lit while its mode is on |
 | status bar, right click on the node-snap icon | opens its radius popup; the field queues `snap node radius <points>` once the drag or the typed edit ends |
 | status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`, `Creating Beam`) or `Select` while none is armed, followed by the selection (`3 nodes`, `2 beams`, or `5 multiple items` while both kinds are picked) |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
@@ -100,12 +100,15 @@ Everything listed here can be typed into the command-line console panel
 | beam table edge drag | the same gesture as the node table's: it writes `BeamTableLayout.width` directly, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
 | node table edge drag | follows the pointer and writes `NodeTableLayout.width` directly (gesture), the same field `nodetable width` writes; a drag that reaches the window edge queues `nodetable hide` instead of leaving a sliver; the edge is drawn in the **drag edge color** |
 | 3D view, creation tool armed, pointer over the view | the pointer becomes the creation crosshair, with the tool's name (`Node`, `Beam`) and the three coordinate fields `X`, `Y`, `Z` beside it - the point the crosshair stands on, in the project unit (see [`cursor`](#cursor)); `X` takes the keystrokes as soon as the tool is armed |
+| 3D view, creation tool armed, pointer moved off the view (a panel, another window, outside the window) | the crosshair, the tool's name and the preview line **stay where they were** - frozen on the last point - and that frame's keystrokes are dropped; the entry is paused, not cancelled, so the fields, the locks and, for the beam tool, the member's first end and its ortho axis are kept, and coming back to the view resumes the member being drawn instead of starting it over; `Esc` (or arming the other tool) is what throws it away |
 | 3D view, creation tool armed, digits / `.` / `-` typed (top row or numpad) | fills the field taking the keystrokes - nothing is logged, the point is not created yet; `Backspace` erases the last character |
-| 3D view, creation tool armed, `,` (or the numpad `,`) | locks that field at the value it shows and hands the keystrokes to the next one: `1.5 , -2 , 0` fills the whole point from the keyboard; on `Z` it does nothing; the lock also constrains the aim, so the crosshair keeps following the pointer inside the plane (one lock) or the line (two) it leaves free |
+| 3D view, creation tool armed, `,` (or the numpad `,`) | locks that field at the value it shows and hands the keystrokes to the next one: `1.5 , -2 , 0` fills the whole point from the keyboard; on `Z` it **places** the point, exactly like `Enter`, so a typed `1.5 , -2 , 0 ,` needs no separate validation key; the lock also constrains the aim, so the crosshair keeps following the pointer inside the plane (one lock) or the line (two) it leaves free |
 | 3D view, creation tool armed, pointer moved while an axis is locked | the crosshair and the node tool's ghost slide on the locked plane (`X` alone) or up and down the locked line (`X` and `Y`), and the free fields read the moving point; with every axis locked the pointer changes nothing |
-| 3D view, creation tool armed, `Enter` (or numpad `Enter`) | places the point the three fields hold - `model node add <x> <y> <z>` for the node tool, and for the beam tool the first `Enter` takes the first end while the second queues one `model beam add <x1> <y1> <z1> <x2> <y2> <z2>`; the entry then restarts at `X` for the next point (or the next member) |
+| 3D view, beam tool armed with `snap ortho on`, first end placed, pointer moved | the member is drawn on the `X`, `Y` or `Z` axis through its first end - the one the pointer runs along on screen, so toward the top of the first end is `+Z` and toward the bottom `-Z` - and the block replaces `X`/`Y`/`Z` with one field labelled `+X`, `-X`, `+Y`, `-Y`, `+Z` or `-Z`; its number is the distance from the first end, in the project unit |
+| 3D view, beam tool armed with `snap ortho on`, first end placed, value typed then `Enter` (or a left click) | places the second node that distance from the first one, on the axis and in the direction the field names: one `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` |
+| 3D view, creation tool armed, `Enter` (or numpad `Enter`) | places the point the three fields hold - `model node add <x> <y> <z>` for the node tool, and for the beam tool the first `Enter` takes the first end while the second queues one `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` **and starts the next member where that one ended, so members chain**; the entry then restarts at `X` for the next point (or the next member), and `Esc` puts the beam tool down |
 | 3D view, node tool armed, left click | places the point the three fields hold - with nothing typed, exactly the point under the pointer (on the grid while `snap grid` is on): `model node add <x> <y> <z>` |
-| 3D view, beam tool armed, left click | places the end the crosshair stands on - the first one is taken and the crosshair asks for its pair, the second queues `model beam add <x1> <y1> <z1> <x2> <y2> <z2>`; an end that lands on a node is taken at that node's exact position, and an end with no node gets one |
+| 3D view, beam tool armed, left click | places the end the crosshair stands on - the first one is taken and the crosshair asks for its pair, the second queues `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` **and the next member starts at that end (members chain)**; an end that lands on a node is taken at that node's exact position, and an end with no node gets one |
 | 3D view, no tool armed, pointer over a node or a beam | highlights it (a pointer transient of the viewport - no command, nothing in the log) |
 | 3D view, no tool armed, left click on a node | `select node <id>` - the previous selection is dropped |
 | 3D view, no tool armed, left click on a beam | `select beam <id>` - the previous selection is dropped; a node under the pointer wins over the beam it belongs to |
@@ -117,7 +120,7 @@ Everything listed here can be typed into the command-line console panel
 | context menu, `Orientation…` | `model beam orientation` - opens the **Beam orientation** dialog (beams only) |
 | Move nodes dialog, `OK` | one `model node move <id> <x> <y> <z>` per selected node that the offset moves, in the project unit |
 | Beam orientation dialog, `OK` | one `model beam orientation <id> <angle>` per selected beam the angle turns, in the project angle unit |
-| `Esc`, while an editing tool is armed | `model node tool off` / `model beam tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard |
+| `Esc`, while an editing tool is armed | `model node tool off` / `model beam tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard. With the beam tool it also **cancels the member the chain is drawing** |
 | `Esc`, while no tool is armed and something is selected | `select clear` |
 | tool sidedock edge drag | writes `SidebarLayout.width` directly (gesture), the same field `sidebar width` writes; the bar grows or shrinks over the 3D view, and the edge is drawn in the **drag edge color** while hovered or dragged |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
@@ -464,7 +467,8 @@ nodes [size <centimetres> | color <#rrggbb> | hover [diameter <points> | color <
   and nothing else. The glyph is a unit sphere scaled per marker, so a change costs a rebuild of the
   scene, not a new mesh.
 - The node tool's ghost marker takes the same size and colour, so the point about to be created looks
-  like the node it will become.
+  like the node it will become. It stays on its point while the pointer is away from the view, exactly
+  like the crosshair (see [`cursor`](#cursor)).
 - The two circles are the highlight the viewport draws (see [`select`](#select)): a ring around the node
   under the pointer and around every selected node, with the id of each selected one beside its ring.
   Their **diameter is how much wider than the marker** they are drawn, in screen points, so a circle
@@ -552,11 +556,14 @@ cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
   standing exactly on the point the tool would create - the ground point under the pointer (on the
   grid while `snap grid` is on), or the node `snap node` captured. The tool's own name is written
   against it and, below that name, the point reads in three fields, `X`, `Y` and `Z`, in the project
-  length unit, each on a translucent plate.
+  length unit, each on a translucent plate - one field, in the project length unit, while the ortho lock
+  draws a member (see below).
 - **The fields are the input.** `X` takes the keystrokes the moment the tool is armed; a digit, a
   `.` or a `-` fills it, typed on the top row or on the numpad. `,` locks the field it is in at the
   value it shows (what was typed, or the coordinate the crosshair stands on) and hands the keystrokes
-  to the next one, so `1.5 , -2 , 0` fills the whole point. `Backspace` erases the last character.
+  to the next one, so `1.5 , -2 , 0` fills the whole point - and on `Z`, the last field, it **places**
+  the point exactly like `Enter`, so a trailing `,` validates without a separate keystroke. `Backspace`
+  erases the last character.
 - **A locked field constrains the pointer, it does not freeze it.** The crosshair (and the node tool's
   ghost) keeps moving with the mouse, clamped to what is still free:
 
@@ -574,9 +581,26 @@ cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
   its coordinate, so nothing may promise an end the member cannot land on.
 - `Enter` - or a left click in the view - **places** the point: the node tool queues one `model node
   add <x> <y> <z>` and starts another node, the beam tool takes the end and asks for its pair, then
-  queues one `model beam add …` and starts the next member. A point with nothing typed is exactly the
+  queues one `model beam add …` **and starts the next member at that end** - a member chains, so a run
+  of members is a run of placements, and `Esc` (the beam tool's own `model beam tool off`) ends the
+  chain and drops the member being drawn. A point with nothing typed is exactly the
   point the tool published, so a plain click still creates where the crosshair stands. A field holding
-  something that is not a length keeps the keystrokes and places nothing.
+  something that is not a length keeps the keystrokes and places nothing, and a far end on the member's
+  own first end queues nothing - the model refuses a member with no length.
+- **Leaving the 3D view freezes the ghost, it does not cancel it.** While the pointer is over a panel,
+  over another window or outside the window nothing about it is read: that frame's keystrokes are
+  dropped and the aim is not recomputed, so the crosshair, the tool's name and the preview line stay
+  drawn on the last point they stood on - and the fields, the locks, the member's first end and the
+  ortho axis are kept, so a return to the view resumes the beam being drawn exactly where it stopped.
+  Only `Esc` (the tool's own `… off` line) and arming the other tool throw the entry away.
+- **With the ortho lock on, the beam tool's far end reads in one field instead of three** (see
+  [`snap`](#snap)): the member is drawn on the `X`, `Y` or `Z` axis through its first end - the one the
+  pointer runs along on the screen, so toward the top of the first end is `+Z` and toward the bottom
+  `-Z` - and the block labels that one field `+X`, `-X`, `+Y`, `-Y`, `+Z` or `-Z`. The
+  number in it is the **distance from the first end** in the project length unit, and placing it puts
+  the second node that far along the labelled direction: the lock says which way, the typed value says
+  how far. The node tool, and the first end of a member, keep the three coordinates - nothing about
+  their entry changes.
 - The field taking the keystrokes is plated with `field color`, a locked field with `locked color`,
   and a field that still reads the pointer with the frame surface - all three at the one transparency.
 - Every value is a **display** preference: the model carries none of them, so nothing here is a
@@ -881,16 +905,17 @@ Effect: `Grid(GridSettings)`.
 ### `snap`
 
 ```
-snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]
+snap [grid|node|ortho [on|off|toggle] | node radius <points>]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `snap` | Prints the three canonical commands that reproduce the snapping modes: `snap grid on`, `snap node off`, `snap node radius 12`. |
-| `snap grid` \| `snap node` | Names the target without changing it - same output as `snap`. |
+| `snap` | Prints the four canonical commands that reproduce the modes: `snap grid on`, `snap node off`, `snap node radius 12`, `snap ortho off`. |
+| `snap grid` \| `snap node` \| `snap ortho` | Names the target without changing it - same output as `snap`. |
 | `snap grid on` \| `off` \| `toggle` | Switches grid snapping on or off; `toggle` flips the mode in use. |
 | `snap node on` \| `off` \| `toggle` | Switches node snapping - the beam tool's capture of a node under the pointer - on or off. |
 | `snap node radius <points>` | How close the pointer has to be to a node's marker to capture it, in points; clamped to `1 … 60` and rounded to a tenth. It sets the radius only: the mode keeps its state. |
+| `snap ortho on` \| `off` \| `toggle` | Switches the ortho lock of the beam tool on or off: with it on, the far end of a member being drawn stays on one of the three world axes through its first end. |
 
 - `grid`: with it on, the editing tools land on the nodes of the ground grid. The [node tool](#model) is
   what reads it: a node it places lands on the nearest grid node instead of the exact point under the
@@ -908,17 +933,35 @@ snap [grid [on|off|toggle] | node [on|off|toggle | radius <points>]]
   a platform that cannot move the pointer (Wayland, unless the pointer is grabbed) simply keeps it where
   it is. With the mode off the tool always uses the ground point, so a click next to a node creates a
   node there.
-- Both modes are **project** state, not user settings: they describe the model being edited, so they are
-  **not** written to the live settings file and start off on every launch until `io/` saves them with
+- `ortho`: with it on, the **far end** of a member being drawn is locked on the `X`, `Y` or `Z` axis
+  through its first end, so a member is drawn along a world axis instead of towards an arbitrary point.
+  Which axis is the **pointer's answer, read on the screen**: the three axes are projected from the first
+  end and the one the pointer runs along is taken - toward the **top** of the first end is `+Z`, toward
+  the **bottom** `-Z`, and along one of the drawn ground axes is `±X` / `±Y`. An axis aiming straight at
+  the camera (the `Z` axis in a plan view) is drawn as a dot and cannot be picked, and a pointer standing
+  on the first end keeps the axis it had. The first end itself is placed like a node (free on
+  the ground, or on a captured node), so the lock starts with the second one. The [crosshair](#cursor)
+  then writes **one** field instead of `X`/`Y`/`Z`, labelled `+X`, `-X`, `+Y`, `-Y`, `+Z` or `-Z`: the
+  axis and the direction the member is taking. The number in it is the **distance from the first end**,
+  in the project length unit - typing `2` under `+Y` places the second node two metres along `+Y` from
+  the first one - and a plain click still places the point the crosshair stands on. A negative value
+  walks the other way. The far end keeps the exact point of the axis nearest the pointer, so only a
+  ground axis follows the grid; the height is never snapped. The `snap node` magnet is off while the lock
+  is on: a captured node is almost
+  never on the axis, so nothing may promise an end the member cannot land on.
+- Every mode is **project** state, not a user setting: it describes the model being edited, so it is
+  **not** written to the live settings file and starts off on every launch until `io/` saves it with
   the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
   and the [units](#units). The capture radius is project state for the same reason.
-- The GUI controls are the two icons of the **status bar**, the strip along the bottom edge of the
+- The GUI controls are the three icons of the **status bar**, the strip along the bottom edge of the
   window (below the console when it is docked at the bottom, drawn on the **background frame color**
   like the application bar). Its right edge carries the display units of the project (see
   [`units`](#units)), and the icons follow it towards the middle: the **first** is grid snapping, the
-  **second** node snapping. Each is lit while its mode is on - the raised dialog surface, like an open
-  tab - and a click queues `snap grid toggle` / `snap node toggle`, so clicking and typing the line are
-  the same action. A **right click** on the node-snap icon opens its radius popup (`Radius:` and one
+  **second** node snapping, the **third** the ortho lock (the perpendicular-lines symbol). Each is lit
+  while its mode is on - the raised dialog surface, like an open
+  tab - and a click queues `snap grid toggle` / `snap node toggle` / `snap ortho toggle`, so clicking
+  and typing the line are the same action. A **right click** on the node-snap icon opens its radius
+  popup (`Radius:` and one
   field in points); the field queues one `snap node radius <points>` when the drag or the typed edit
   ends, `Esc` or a click outside puts the popup away, and the camera never moves behind it. The controls
   are icon-only - the translated name is the hover text, no explanatory prose. The **left edge** of the
@@ -990,10 +1033,10 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 - **A beam always has one node at each end**, and the model enforces it: a beam never names a node that is not there, its two ends must differ, and deleting a node takes its beams with it. That is why a beam created from two points creates the nodes it needs.
 - A beam also carries an **orientation**: the angle between the horizontal and its local reference axis - a rotation about the member's own axis, measured positive from its start towards its end. Nothing consumes it yet; the sections will.
 - A node carries its **position and nothing else**, a beam its ends and its orientation: no per-node or per-beam colour. One display paints every marker (see [`nodes`](#nodes)) and one every member (see [`beams`](#beams)).
-- The **node tool** and the **beam tool** arm the *aiming*: while one is armed, the creation crosshair ([`cursor`](#cursor)) stands on the point the next click would use - the ground point (`z = 0`) under the pointer, or a node under it while `snap node` is on - and the point is placed by `Enter` or a left click. The node tool places one node; the beam tool takes an end and then its pair, so a member is two placements. A view exactly edge-on to the ground has no point to aim at, and the overlay previews the member being drawn.
-- With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a ring must never promise an end the member cannot land on.
+- The **node tool** and the **beam tool** arm the *aiming*: while one is armed, the creation crosshair ([`cursor`](#cursor)) stands on the point the next click would use - the ground point (`z = 0`) under the pointer, or a node under it while `snap node` is on - and the point is placed by `Enter` or a left click. The node tool places one node; the beam tool takes an end and then its pair, so a member is two placements, and each finished member **hands its far end to the next one** - members chain, so a run of members is a run of placements until `Esc` puts the tool down. A view exactly edge-on to the ground has no point to aim at, and the overlay previews the member being drawn.
+- With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a ring must never promise an end the member cannot land on. With [`snap ortho on`](#snap) the member's far end is locked on the `X`, `Y` or `Z` axis through its first end, and the crosshair writes that direction in one field instead of the three coordinates.
 - What the crosshair has locked also decides where the pointer can still aim: nothing locked is the ground plane, a locked `X` is the vertical plane `x = value` (so `y` and `z` follow the pointer and a node may leave the ground), a locked `Y` as well is the vertical line `(c, d, ·)` where only `z` moves, and three locks leave the pointer nothing. The locked values themselves are never re-snapped.
-- **`Esc` puts the tool down**: the shortcut queues `model node tool off` or `model beam tool off`, so the console records it like any other action - it is not a hidden path into the state. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
+- **`Esc` puts the tool down**: the shortcut queues `model node tool off` or `model beam tool off`, so the console records it like any other action - it is not a hidden path into the state. With the beam tool it also **cancels the member the chain is drawing**: the first end handed on by the last member goes with the tool. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
 - Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies.
 - Nodes and beams are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
 - GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [node table](#nodetable) and the [beam table](#beamtable) are where the objects are listed, created and deleted, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a table control: it is the swatch of the frame, which queues [`nodes color`](#nodes) or [`beams color`](#beams).
