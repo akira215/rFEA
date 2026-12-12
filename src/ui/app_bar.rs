@@ -71,6 +71,12 @@ const SAVE_SETTINGS_COMMAND: &str = "settings save as";
 /// `units …` lines. Units are project state, not a user setting.
 const UNITS_COMMAND: &str = "units dialog";
 
+/// The command `Help ▸ Keyboard Shortcuts…` queues.
+///
+/// The `dialog` form opens the Keyboard Shortcuts dialog; its `OK` then sends one
+/// `shortcut set …` (or `shortcut reset …`) line per row that changed.
+const SHORTCUTS_COMMAND: &str = "shortcut dialog";
+
 /// The command `View ▸ Tool bar` queues.
 ///
 /// The checkbox only shows the state the pass started from: the command is what
@@ -222,6 +228,12 @@ pub(crate) fn app_bar(
                         requests.write(CommandRequest::new("help"));
                         ui.close();
                     }
+                    // The key mapping is edited in its own dialog, not in a tab of
+                    // `ui settings`: it is a table of actions, not a look setting.
+                    if ui.button(t.keyboard_shortcuts_item).clicked() {
+                        requests.write(CommandRequest::new(SHORTCUTS_COMMAND));
+                        ui.close();
+                    }
                 });
             });
         });
@@ -292,6 +304,19 @@ mod tests {
         // ... and they queue the verbs the user can type, never a direct write.
         assert_eq!(UNDO_COMMAND, "undo");
         assert_eq!(REDO_COMMAND, "redo");
+    }
+
+    #[test]
+    fn the_help_menu_opens_the_shortcuts_dialog_through_the_command() {
+        let t = Language::English.translations();
+        let french = Language::French.translations();
+
+        // The item is translated like every other one ...
+        assert_eq!(t.keyboard_shortcuts_item, "Keyboard Shortcuts…");
+        assert_eq!(french.keyboard_shortcuts_item, "Raccourcis clavier…");
+        assert_ne!(t.keyboard_shortcuts_item, t.command_reference);
+        // ... and opens the dialog with the line the user can type.
+        assert_eq!(SHORTCUTS_COMMAND, "shortcut dialog");
     }
 
     #[test]

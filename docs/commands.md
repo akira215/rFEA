@@ -56,6 +56,7 @@ Everything listed here can be typed into the command-line console panel
 | Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
 | Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
 | Units | length `m`, angles `deg`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
+| Keyboard shortcuts | `F8` ortho lock, `F9` grid snapping, `F3` node snapping, `N` node tool, `B` beam tool, `Del` delete the selection; **view** state, stored in `shortcuts.toml` next to `current.toml` (see [`shortcut`](#shortcut)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
 
@@ -116,7 +117,7 @@ Everything listed here can be typed into the command-line console panel
 | 3D view, `Shift` + left click on a node or a beam | `select node <id> toggle` / `select beam <id> toggle` - adds it, or drops it when it is already selected |
 | 3D view, no tool armed, left click on the empty view | `select clear` (nothing is logged while nothing is selected) |
 | 3D view, right click while something is selected | opens the context menu at the pointer |
-| context menu, `Delete` | one `model beam delete <id>` per selected beam, then one `model node delete <id>` per selected node, in id order |
+| context menu, `Delete` | `delete` (one `model … delete` per object, beams first, so `undo` steps object by object) |
 | context menu, `Move…` | `model node move` - opens the **Move nodes** dialog (nodes only, and the multiple selection) |
 | context menu, `Orientation…` | `model beam orientation` - opens the **Beam orientation** dialog (beams only) |
 | Move nodes dialog, `OK` | one `model node move <id> <x> <y> <z>` per selected node that the offset moves, in the project unit |
@@ -129,6 +130,15 @@ Everything listed here can be typed into the command-line console panel
 | `Settings ▸ UI Settings…` | `ui settings` |
 | Units dialog `OK` | three lines, one per family: `units length …` + `units angle …` + `units force …` (the lines `units` prints) |
 | `Help ▸ Command Reference` | `help` |
+| `Help ▸ Keyboard Shortcuts…` | `shortcut dialog` |
+| Keyboard Shortcuts dialog, a `Keys` cell and then a key press | the draft of that row takes the chord (`Esc` cancels the capture); `OK` queues one `shortcut set <action> <chord>` per changed row, or `shortcut reset <action>` when the row goes back to its default |
+| Keyboard Shortcuts dialog, `Reset to defaults` | puts the draft back on the default chords - nothing is applied until `OK` queues the lines |
+| `F8` (the default of `toggle-ortho`) | `snap ortho toggle`, queued through the bus like the status bar's third icon (see [`shortcut`](#shortcut)) |
+| `F9` (`toggle-grid-snap`) | `snap grid toggle` - the status bar's first icon |
+| `F3` (`toggle-node-snap`) | `snap node toggle` - the status bar's second icon |
+| `N` (`node-tool`) | `model node tool toggle` - the `Nodes` frame's node-tool icon |
+| `B` (`beam-tool`) | `model beam tool toggle` - the `Beams` frame's beam-tool icon; arming it puts the node tool down and opens the beam table |
+| `Del` (`delete-selection`) | `delete` - the same line the context menu's `Delete` queues: every selected object, beams first, one change each |
 | UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` + `cursor size …` + `cursor color …` + `cursor text size …` + `cursor text color …` + `cursor field color …` + `cursor field opacity …` + `cursor locked color …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo`, `menu` and `cursor` print) |
 | UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog`, `Background top level`, `Background intermediate`, `Background highlighted` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>`, `colors set top <#rrggbb>`, `colors set intermediate <#rrggbb>`, `colors set highlighted <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
@@ -156,6 +166,7 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 |---|---|
 | `user_settings/current.toml` | **Live settings**: created on the first start and rewritten whenever a setting changes. Every change goes here, always. |
 | `user_settings/defaults.toml` | **Defaults of this build**, rewritten when it is out of date. It documents every key, can be loaded (`settings load defaults`) and is **never** written by a snapshot. |
+| `user_settings/shortcuts.toml` | **Keyboard shortcuts**: which key each action runs. Created from the defaults on the first start and rewritten the moment a binding changes (see [`shortcut`](#shortcut)). |
 | any other `*.toml` | **Snapshot** of the live settings, written by `settings save as <file>` and read back by `settings load <file>`. The application never writes it again. |
 
 | Platform | Folder |
@@ -203,6 +214,13 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   picker) is refused with `… holds the defaults of this build and is read-only - save under another
   name`. Loading it is the "back to the defaults" path: the values are applied and written into
   `current.toml`, which stays the live file.
+- **Keyboard shortcuts have a file of their own**, because they are a mapping rather than a set of
+  values: `shortcuts.toml` in the same folder is the one the application writes, and
+  `res/shortcuts/default.toml` - shipped with the application, never written - holds the defaults of
+  this build. An action missing from the user file keeps its default, an action or a chord this build
+  does not know is skipped with one console line, and a file that cannot be read is kept next to
+  itself as `.bak` while the defaults are used. Deleting `shortcuts.toml` therefore restores the
+  defaults on the next start, exactly like deleting `current.toml`.
 - Window geometry is stored in physical pixels and fitted to the monitors that exist at start, so a
   window saved on a screen that is no longer connected comes back on screen instead of off the
   desktop. Loading a snapshot also moves the window to the geometry it records.
@@ -594,6 +612,12 @@ cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
   point the tool published, so a plain click still creates where the crosshair stands. A field holding
   something that is not a length keeps the keystrokes and places nothing, and a far end on the member's
   own first end queues nothing - the model refuses a member with no length.
+- **The member just placed stays previewed until the pointer leaves its far end.** The queued line
+  reaches the model on the frame *after* the placement, so the frame that places the far end would
+  have nothing to draw at the end of its chain - its preview line is a point - and the member the
+  user just drew would blink out until the scene derived it. While the chain preview is that short
+  the member just placed is drawn in its place, so the member is on screen from the click to the
+  scene, with no gap.
 - **Leaving the 3D view freezes the ghost, it does not cancel it.** While the pointer is over a panel,
   over another window or outside the window nothing about it is read: that frame's keystrokes are
   dropped and the aim is not recomputed, so the crosshair, the tool's name and the preview line stay
@@ -642,12 +666,38 @@ select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear
 - The **local gizmo** of a selected beam is three arrows with their origin on its **start** node: `x` along the member towards its end, `y` the reference axis the orientation angle turns and `z = x × y`, which stands up at zero orientation - the angle is the rotation **about x**, so a quarter turn swings `z` down to the horizontal ([`model beam orientation`](#model) sets it). `x`, `y` and `z` are painted in the fixed axis colours (red, green, blue) used by the corner orientation gizmo, a dot in the selection colour marks the origin, and each arrow is [`beams gizmo size`](#beams) **points** long - a screen length, so the gizmo keeps its size at any zoom - and each tip is the projection of a world point on its axis, so the gizmo is foreshortened by the view and `x` stays exactly on the drawn member (an axis pointing at the camera collapses instead of lying about the depth). A member standing straight up has no horizontal normal, so its gizmo starts from the same fallback the model uses (`y` along `+X`). A hovered beam gets no gizmo - it is the mark of a selection.
 - The ids are the numbers [`model node list`](#model) and [`model beam list`](#model) print. A node or a beam the model does not hold fails the whole line with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`), and an object that disappears from the model - deleted, or left behind by an undone addition - leaves the selection with it.
 - `Esc` queues `select clear` while no tool is armed; with a tool in hand it puts the tool down first, and while the context menu is open it closes that menu instead.
-- The **context menu** is what the selection is for: a right-click on the 3D view opens it, and its items follow what is selected - nodes only: `Delete` and `Move…`; beams only: `Delete` and `Orientation…`; both: the multiple-selection menu, `Delete` and `Move…`. It closes on its own item, on `Esc`, on a click outside it, or as soon as the selection empties.
+- The **context menu** is what the selection is for: a right-click on the 3D view opens it, and its items follow what is selected - nodes only: `Delete` and `Move…`; beams only: `Delete` and `Orientation…`; both: the multiple-selection menu, `Delete` and `Move…`. Its `Delete` queues [`delete`](#delete). The menu closes on its own item, on `Esc`, on a click outside it, or as soon as the selection empties.
 - The **node table** and the **beam table** follow the selection, and drive it: the row of every selected object is the chosen line of its sheet, and a click on a row's **id** queues `select node <id>` / `select beam <id>` (`Shift`+click for the `toggle` form).
 - The two sheets **share one left band**, and the open one follows the kind picked last: the selection remembers whether the last group of the line named a `node` or a `beam`, and when that kind changes while one of the two sheets is open, the sheet of the new kind comes up and the other goes down (in the old selection order that is `select node 1 beam 2` → beams, `select beam 1 node 2` → nodes). Neither a `select clear` nor a pick with **both** sheets closed opens anything: the panels stay where the user put them, so a click only ever selects.
-- GUI controls: the 3D view itself, the two sheets (see the bindings table above).
+- What the selection is *for*: [`delete`](#delete) removes it, and the context menu offers that and its one dialog item.
+- Graphical controls: the 3D view itself, the two sheets (see the bindings table above).
 
 Effect: `Selection(<nodes and beams>)`.
+
+### `delete`
+
+```
+delete
+```
+
+| Form | Behaviour |
+|---|---|
+| `delete` | Deletes every object selected in the 3D view - or prints `nothing is selected - click an object in the 3D view first` while the selection is empty. |
+| `delete <anything>` | Rejected with `usage: delete`: the line takes no argument, because the objects are the selection. |
+
+- It is the **one** deletion the selection has: the context menu's `Delete` and the `Del` key
+  (`delete-selection`) queue this same line, so the three are one action.
+- **One object per change**: every beam gets its own `beam <id> deleted`, every node its own
+  `node <id> deleted` (or `… deleted with 2 beams` when the node takes members that are not
+  selected), so [`undo`](#undo) steps back through the selection object by object.
+- The **beams go first**, and the beams this command deletes are left out of a node's own
+  change: a beam deleted after its node would name a beam the model no longer holds. The
+  members a deleted node carried that were *not* selected travel in that node's change, so one
+  `undo` puts the node and its members back together.
+- It changes the model, so it is on the undo history; the **selection** it reads is view state
+  and is pruned afterwards, so a deleted object is never left selected.
+
+Effects: `Model { edit, label }` (one per deleted object).
 
 ### `colors`
 
@@ -960,6 +1010,9 @@ snap [grid|node|ortho [on|off|toggle] | node radius <points>]
   **not** written to the live settings file and starts off on every launch until `io/` saves it with
   the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
   and the [units](#units). The capture radius is project state for the same reason.
+- The three modes also have default keyboard shortcuts: `F9` grid snapping, `F3` node snapping and
+  `F8` the ortho lock (see [`shortcut`](#shortcut)). Each queues its own `snap … toggle` line, so the
+  key and the icon are one action.
 - The GUI controls are the three icons of the **status bar**, the strip along the bottom edge of the
   window (below the console when it is docked at the bottom, drawn on the **background frame color**
   like the application bar). Its right edge carries the display units of the project (see
@@ -1008,6 +1061,58 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
 
 Effect: `Units(UnitSettings)` (`length`/`angle`/`force`), `OpenUnitsDialog` (`dialog`).
 
+### `shortcut`
+
+```
+shortcut [set <action> <chord> | reset [<action>] | dialog]
+```
+
+| Form | Behaviour |
+|---|---|
+| `shortcut` | Prints one canonical line per action, e.g. `shortcut set toggle-ortho F8`. |
+| `shortcut set <action> <chord>` | Binds `chord` to the action. The action is named by its English id (one of the ids below); a chord is a key with optional modifiers, e.g. `F8`, `Ctrl+S`, `Ctrl+Shift+P`. A chord another action already holds is refused, naming its owner. |
+| `shortcut reset` | Puts every action back on the default chord of this build. |
+| `shortcut reset <action>` | Puts one action back on its default chord. |
+| `shortcut dialog` | Opens the **Keyboard Shortcuts** dialog (the `Help ▸ Keyboard Shortcuts…` item); its `OK` sends one `set`/`reset` line per row that changed. |
+
+- An action is **code, not text**: each one owns the command line(s) it queues, so a
+  shortcut runs a command - or a series of them - exactly as if it had been typed, and a
+  file can only say *which key* an action has. `toggle-ortho` queues `snap ortho toggle`.
+- The actions this build ships:
+
+  | Action id | Default | Runs |
+  |---|---|---|
+  | `toggle-ortho` | `F8` | `snap ortho toggle` |
+  | `toggle-grid-snap` | `F9` | `snap grid toggle` |
+  | `toggle-node-snap` | `F3` | `snap node toggle` |
+  | `node-tool` | `N` | `model node tool toggle` |
+  | `beam-tool` | `B` | `model beam tool toggle` |
+  | `delete-selection` | `Delete` | `delete` |
+
+  `N` and `B` are plain keys: each creation tool is a mode, so the key that arms it puts
+  it down again - the same `toggle` the tool icons send - and arming the beam tool puts the
+  node tool down, exactly as the icons do. `Del` queues the [`delete`](#delete) verb, which
+  expands the selection itself, so the key, the context menu's `Delete` and the typed line
+  are one action.
+- A shortcut is an ordinary command too: it queues the same line through the same bus, so
+  the console records it, and it is a view action like the one it sends - never a model
+  change, so `undo` never takes a shortcut back.
+- Key names: `A` … `Z`, `0` … `9`, `F1` … `F24`, `Esc`, `Space`, `Enter`, `Tab`,
+  `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Right`,
+  `Up`, `Down`, `Comma`, `Period`, `Minus`, `Equal`, `Slash`, `Backslash`, `Semicolon`,
+  `Quote`, `Backquote`, `BracketLeft`, `BracketRight`. The modifiers are `Ctrl`, `Shift`
+  and `Alt`, in any order and any case, so `ctrl+shift+f8` and `Ctrl+Shift+F8` are one
+  chord. A chord is printed in one fixed order (`Ctrl`, `Shift`, `Alt`, then the key).
+- A shortcut is **inert while the UI owns the keyboard** - an open dialog, a context menu,
+  the snap radius popup or a text field - so a bound key never types into a field or
+  closes a dialog behind the user.
+- The mapping is written the moment it changes, into `shortcuts.toml` next to
+  `current.toml`; the defaults ship in `res/shortcuts/default.toml`, which the application
+  never writes (see [Persistence](#persistence)). The files, the key names and the way to add
+  an action are described in [Keyboard shortcuts](shortcuts.md).
+
+Effect: `Shortcuts(ShortcutBindings)` (`set`, `reset`), `OpenShortcutsDialog` (`dialog`).
+
 ### `model`
 
 ```
@@ -1044,10 +1149,12 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 - With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay rings that node from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a ring must never promise an end the member cannot land on. With [`snap ortho on`](#snap) the member's far end is locked on the `X`, `Y` or `Z` axis through its first end, and the crosshair writes that direction in one field instead of the three coordinates.
 - What the crosshair has locked also decides where the pointer can still aim: nothing locked is the ground plane, a locked `X` is the vertical plane `x = value` (so `y` and `z` follow the pointer and a node may leave the ground), a locked `Y` as well is the vertical line `(c, d, ·)` where only `z` moves, and three locks leave the pointer nothing. The locked values themselves are never re-snapped.
 - **`Esc` puts the tool down**: the shortcut queues `model node tool off` or `model beam tool off`, so the console records it like any other action - it is not a hidden path into the state. With the beam tool it also **cancels the member the chain is drawing**: the first end handed on by the last member goes with the tool. It is inert while the UI owns the keyboard (a dialog, a popup or the console prompt), where `Esc` already means "close" or "release".
-- Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies.
+- Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies. The
+  `Nodes` and `Beams` frame icons queue the same two `… toggle` lines the default keys `N` and `B`
+  queue (see [`shortcut`](#shortcut)), so a tool can be picked with either hand.
 - Nodes and beams are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
 - GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [node table](#nodetable) and the [beam table](#beamtable) are where the objects are listed, created and deleted, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a table control: it is the swatch of the frame, which queues [`nodes color`](#nodes) or [`beams color`](#beams).
-- Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Delete` and `Move…`; beams → `Delete` and `Orientation…`; both → `Delete` and `Move…`. `Delete` queues one `model beam delete` / `model node delete` per selected object - **beams first**, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
+- Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Delete` and `Move…`; beams → `Delete` and `Orientation…`; both → `Delete` and `Move…`. `Delete` queues the [`delete`](#delete) verb, which removes every selected object - **beams first**, one change each, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
 - While a tool is armed the **status bar** names it on its **left edge**: `Creating Node` or `Creating Beam` instead of `Select`. Beside it, the strip counts the selection (`3 nodes`, `2 beams`, or `5 multiple items` when both kinds are picked).
 
 Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` / `BeamTool(BeamTool)` (`model node tool` / `model beam tool`), `BeamTable(BeamTableLayout)` (arming the beam tool opens the table), `OpenMoveNodesDialog` (`model node move` with no node), `OpenBeamOrientationDialog` (`model beam orientation` with no beam).

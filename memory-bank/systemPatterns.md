@@ -34,8 +34,9 @@ src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
                            helpers, COMMAND_REFERENCE
-src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes,
-                           beams, the two tables, the two tools, the two dialogs)
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams,
+                           the two tables, the two tools, the two dialogs, and `delete` - the
+                           selection expansion of the context menu and the `Del` key)
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            docs/commands.md sync test
@@ -52,8 +53,9 @@ src/model/units.rs         length and angle boundary: metres/radians <-> project
                            zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within)
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
-                           escape_tool (Esc puts the armed editing tool down through its own command,
-                           else queues `select clear`)
+                           Modals (the one owner of "does the UI own the keyboard?" - every dialog,
+                           the context menu and the snap popup), escape_tool (Esc puts the armed
+                           editing tool down through its own command, else queues `select clear`)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
@@ -86,8 +88,10 @@ src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a
                            field (`Z`) it places the point like `Enter` (`apply`, `Stroke::Next`); `Enter`
                            or a left click queues the `model … add` line a click used to; a finished member
                            hands its far end to the next one (`place`, members chain, `Esc` ends the
-                           chain); ToolCursor = the three axes (live / entering / locked), the beam's
-                           first end, the ortho direction (`pick_axis`, read on the screen every frame)
+                           chain, and `preview_line` keeps the member just placed drawn until the
+                           pointer leaves its far end); ToolCursor = the three axes (live / entering /
+                           locked), the beam's first end, the member last placed (`placed`) and the ortho
+                           direction (`pick_axis`, read on the screen every frame)
                            and the mode flags, and it also hides the OS pointer while it draws; a pointer
                            away from the view freezes it on its last point (`held`), never cancels it
 src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui_extras `TableBuilder`
@@ -120,10 +124,28 @@ src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-t
                            gizmo preview are the selectors (no listbox, no corner picker)
 src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
                            draggable via modal_drag; OK queues the `units …` lines)
+src/ui/shortcuts_dialog.rs `Help ▸ Keyboard Shortcuts…` dialog: one row per shortcut action -
+                           Action / Keys / Default / Commands - whose `Keys` cell captures the next
+                           key press into a widget-owned draft; OK queues one `shortcut set` /
+                           `shortcut reset` per changed row (changed_commands)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
 src/ui/gizmo.rs            orientation gizmo overlay + context-menu style; PanelBands::view_area (the
                            band the 3D view keeps, shared with the selection overlay)
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
+src/shortcut/mod.rs        ShortcutPlugin: the per-keystroke system (the chord the keyboard stands on
+                           -> the typed action -> its `&'static` command lines queued as
+                           CommandRequest, before dispatch_commands) + the startup report of the
+                           user file's status
+src/shortcut/action.rs     ShortcutAction (id, commands, default chord - one variant per action) and
+                           ShortcutBindings (one chord per action in a fixed array, `with` refusing a
+                           chord another action holds, `action_for` = the whole key lookup)
+src/shortcut/chord.rs      ShortcutChord (KeyCode + Ctrl/Shift/Alt, `Copy`/`Ord`), the key-name
+                           table both ways, `parse`/`to_text`, `pressed` (first just-pressed named
+                           non-modifier key with the held modifiers)
+src/shortcut/file.rs       ShortcutStore: the user file `shortcuts.toml` (load once / save on change,
+                           unknown action, unreadable chord and a taken key skipped with one line),
+                           `parse`/`to_text`, and the test that keeps `res/shortcuts/default.toml`
+                           equal to the actions in code
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
 src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), plugin chain, camera
                            system order
@@ -181,6 +203,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Model { edit, label }`, `Undo`, `Redo`,
   `Projection`,
   `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
+  `OpenShortcutsDialog`, `Shortcuts(ShortcutBindings)`,
   `FocusConsole`,
   `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
   `LoadSettings(Option<PathBuf>)`, `Exit`).
@@ -279,9 +302,21 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     points of the pointer - so a member ends exactly on a node instead of creating a twin, and the
     ground point is not consulted at all. The tool keeps the captured position in `BeamTool::snap`, and
     the overlay rings it **from the moment the tool is armed** - the first end is marked before it is
-    placed, so the magnet is visible and usable for the first click too; only the preview line waits
-    for the first point (`transients`, one owner per transient: `pending` from the click pass,
-    `cursor`/`snap` from the aiming pass). With the mode off it always uses the ground point.
+    placed, so the magnet is visible and usable for the first click too. `transients` publishes
+    `cursor`/`snap` from the aiming pass; the preview line is not the tool's - it belongs to the
+    creation crosshair, which is what places the ends. With the mode off it always uses the ground
+    point.
+  - **A member chains, and the member just placed never blinks out** (`place`/`preview_line` in
+    `src/ui/tool_cursor.rs`): a finished member hands its far end on as the next member's first end,
+    so the chain restarts exactly where the click landed - which means the frame that places the far
+    end would draw a preview line of no length, while the queued `model beam add` only reaches the
+    model on the *next* frame (the click is handled in the egui pass, `dispatch_commands` runs in
+    `Update`, and `rebuild_beam_markers` is unordered against it, so the scene follows one or two
+    frames later). `ToolCursor::placed` therefore keeps the member that was just queued, and
+    `preview_line` draws it while the chain preview is shorter than `PREVIEW_MIN` (1 pt) - the member
+    is on screen from the click to the scene, with no gap, and the pointer leaving that far end hands
+    the drawing back to the chain. The same rule covers the first member of a session, whose
+    `StandardMaterial` pipeline may take another frame to be prepared.
   - **the ortho lock is a constraint, like a locked field** (`snap ortho`, `SnapSettings::ortho`, the
     status bar's third icon): while a member is half drawn the crosshair publishes
     `AimConstraint::Ortho { origin, axis }`, where `axis` is **picked on the screen** (`pick_axis`):
@@ -310,6 +345,20 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     armed tool), never by writing the armed flag - so the log records the escape like any other action.
     The shortcut is inert while the UI owns the keyboard (`EguiWantsInput::wants_any_keyboard_input()`
     or an open dialog), where `Esc` means "close" or "release".
+  - **Keyboard shortcuts are a typed table, not a text map** (`src/shortcut/`): `ShortcutAction` is an
+    enum whose variants own the English id a file may name, the command line(s) they queue
+    (`&'static [&'static str]`, so a shortcut can be a series) and the chord they start on.
+    `ShortcutBindings` holds one chord per action in a fixed array, so the whole per-keystroke path is
+    `ShortcutChord::pressed` (the first just-pressed named non-modifier key plus the held modifiers) ->
+    `action_for` (one `Copy` comparison per action) -> the action's lines queued as `CommandRequest`s
+    before `dispatch_commands`. No command text is parsed, no text map is searched, nothing is
+    allocated. The files only say *which key* an action has: `res/shortcuts/default.toml` ships
+    read-only (a unit test keeps it equal to the actions in code - the `docs/commands.md` pattern) and
+    `shortcuts.toml` in the settings folder is the user's, written through `Effect::Shortcuts` the
+    moment a binding changes. Keys are named by one table read both ways (`F8`, `Ctrl+Shift+P`;
+    modifiers `Ctrl`/`Shift`/`Alt`), parsed once at load or in `shortcut set`. `Modals::ui_owns_keyboard`
+    is the single answer to "may a key mean anything right now?" - shared by `escape_tool`,
+    `capture_modal_pointer` and `apply_shortcuts`, so a new dialog is added once.
 - **World is Z-up**: `+X`/`+Y` span the ground plane, `+Z` points up - the structural-engineering
   convention the model will use. `OrbitCamera` measures `yaw` around `+Z` from `+X` and pans against
   `OrbitCamera::up()`, which falls back to the analytic pole limit `-flat(yaw)` so an exact top/bottom
@@ -336,8 +385,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   parts of the window the UI does not already own (`UiPointerCapture`, no modal - `node_menu` runs last in
   the egui chain for exactly that reason), draws a `Frame::menu` in an `Area` on `Order::Foreground` with
   `context_menu_style`, and puts itself away on its own item, on `Esc`, on a click outside its rect, or
-  when the selection empties. Its items are commands and nothing else: `Delete` queues one `model node
-  delete <id>` per selected node (so `undo` steps node by node), `Move…` queues `model node move`, the bare
+  when the selection empties. Its items are commands and nothing else: `Delete` queues the `delete` verb
+  (which expands the selection, beams first, one change per object, so `undo` steps node by node),
+  `Move…` queues `model node move`, the bare
   form that opens the move dialog (`Effect::OpenMoveNodesDialog`). The open state is a widget-owned
   transient (`NodeMenu`), and while it is open `Esc` closes the menu instead of clearing the selection
   (`escape_tool` treats it like a dialog), and a pointer on the menu is captured, so the camera and the
@@ -655,8 +705,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   user closed, and neither `select clear` nor a read moves the focus.
 - **The context menu has three shapes** (`src/ui/selection_menu.rs`): `MenuKind::of(&Selection)`
   picks nodes (`Delete`, `Move…`), beams (`Delete`, `Orientation…`) or mixed (`Delete`, `Move…`) -
-  a mixed selection is the multiple-selection menu, and its `Delete` queues the beams **before** the
-  nodes so a node's cascade never names a beam that is already gone.
+  a mixed selection is the multiple-selection menu, and its `Delete` queues the `delete` verb. That
+  verb is the **one** owner of the expansion - beams first, one `Effect::Model` per object, and the
+  beams it deletes itself are left out of a node's batch so nothing names a beam that is gone - which
+  is why the menu item, the `Del` key (`delete-selection`) and the typed line are one action.
 - **Selection is view state, and hovering is not a command** (`src/viewport/selection.rs`,
   `.clinerules/40-command-first.md` -> *allowed direct writes*): `Selection` holds the two `selected`
   sets (`nodes`, `beams`) and the two hovered ids, and they have different owners. The sets are
@@ -694,10 +746,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   gizmo anchors in), so no ring or id can be painted over the console, the tool bar or the table; a
   node behind the camera or its centre outside that band is skipped. It is drawn after the panels and
   before the dialogs, carries no response, queues no command and asks for no redraw - the hover does
-  (`select_tool` requests one when the hovered id changes). The same pass paints the beam preview
-  (`BeamTool::pending` → `cursor`), the ring around the node the beam tool is **snapped to**
-  (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the tool, not of
-  `Selection`, because the pointer owns it and it is not a pick.
+  (`select_tool` requests one when the hovered id changes). The same pass rings the node the beam tool
+  is **snapped to** (`BeamTool::snap`, the hover ring's colour and diameter) - a transient of the
+  tool, not of `Selection`, because the pointer owns it and it is not a pick; the member being drawn
+  is previewed by the creation crosshair instead (`src/ui/tool_cursor.rs`).
 - **A selected beam carries its local gizmo** (`Beam::local_axes`, `local_gizmo` in the overlay):
   three arrows whose origin is the projected **start** node - `x` = the member's axis, `y` =
   `reference_axis` (the line the orientation angle turns) and `z = x × y`, so the gizmo stands
@@ -793,6 +845,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - Linux: X11 uses the runtime `_NET_WM_ICON`; Wayland resolves it through
   `res/packaging/linux/rfea.desktop` and the app id `rfea` (`WINDOW_APP_ID`). macOS: `.app` bundle only.
 - `res/i18n/<code>.toml`: translations, **compile-time only**; `en.toml` is the canonical key set.
+- `res/shortcuts/default.toml`: the **default keyboard shortcuts** of the build. Read-only (the
+  application never writes it) and compiled in with `include_str!` by the test that compares it with
+  `ShortcutAction` - the user's own file is `shortcuts.toml` in the settings folder.
 - Install/regeneration details live in `res/README.md`, `res/i18n/README.md` and `res/packaging/README.md`.
 
 ## Conventions

@@ -34,6 +34,7 @@ use crate::app::settings::{
 use crate::i18n::Language;
 use crate::model::units::format_length;
 use crate::model::{BeamId, Model, ModelEdit, NodeId};
+use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::beam_table::BeamTablePanel;
 use crate::ui::console::ConsolePanel;
@@ -41,6 +42,7 @@ use crate::ui::help::HelpDialog;
 use crate::ui::move_nodes_dialog::MoveNodesDialog;
 use crate::ui::node_table::NodeTablePanel;
 use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
+use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
@@ -226,6 +228,8 @@ pub(crate) enum Effect {
     Beams(BeamDisplay),
     /// Replace how the crosshair of an armed creation tool is drawn.
     Cursor(CursorDisplay),
+    /// Replace the chord every keyboard shortcut is bound to.
+    Shortcuts(ShortcutBindings),
     /// Change the model; the change is recorded on the undo history under `label`.
     Model {
         /// The reversible change to apply.
@@ -253,6 +257,8 @@ pub(crate) enum Effect {
     OpenUiSettingsDialog,
     /// Open the `Units` dialog.
     OpenUnitsDialog,
+    /// Open the `Keyboard Shortcuts` dialog.
+    OpenShortcutsDialog,
     /// Open the dialog that moves the selected nodes by a typed offset.
     OpenMoveNodesDialog,
     /// Open the dialog that turns the selected beams to a typed orientation.
@@ -290,6 +296,14 @@ pub(crate) enum CommandError {
     InvalidValue {
         value: String,
         expected: &'static str,
+    },
+    /// The argument had the right shape but was already taken.
+    #[error("\"{chord}\" is already the shortcut of {action}")]
+    Conflict {
+        /// The chord that is already bound.
+        chord: String,
+        /// The id of the action that holds it.
+        action: &'static str,
     },
     /// The line itself could not be read, e.g. an unterminated quote.
     #[error("{0}")]
@@ -845,6 +859,18 @@ pub(crate) fn unit_commands(units: UnitSettings) -> [String; 3] {
     ]
 }
 
+/// The commands that would restore the keyboard shortcuts, one line per action.
+///
+/// Like [`snap_commands`], these are the lines the console prints and the lines the
+/// `Keyboard Shortcuts` dialog queues on `OK`, so the log always contains the exact
+/// commands that reproduce the mapping.
+pub(crate) fn shortcut_commands(bindings: ShortcutBindings) -> Vec<String> {
+    bindings
+        .entries()
+        .map(|(action, chord)| format!("shortcut set {} {}", action.id(), chord.to_text()))
+        .collect()
+}
+
 /// Every resource a command effect can replace.
 ///
 /// Bundled into one [`SystemParam`] because a system only has so many parameters
@@ -876,6 +902,10 @@ pub(crate) struct CommandTargets<'w> {
     beams: ResMut<'w, BeamDisplay>,
     /// How the crosshair of an armed creation tool is drawn.
     cursor: ResMut<'w, CursorDisplay>,
+    /// Which key runs which action.
+    shortcuts: ResMut<'w, ShortcutBindings>,
+    /// The file that records the shortcuts, written with the change.
+    shortcut_store: ResMut<'w, ShortcutStore>,
     /// Whether the beam table is shown and how wide it is.
     beam_table: ResMut<'w, BeamTableLayout>,
     /// Display units of the project (length, angle, force).
@@ -925,6 +955,8 @@ pub(crate) struct CommandPanels<'w> {
     files: ResMut<'w, SettingsFileDialog>,
     /// The `Units` dialog.
     units: ResMut<'w, UnitsDialog>,
+    /// The `Keyboard Shortcuts` dialog.
+    shortcuts: ResMut<'w, ShortcutsDialog>,
     /// The `Move nodes` dialog.
     move_nodes: ResMut<'w, MoveNodesDialog>,
     /// The `Beam orientation` dialog.
@@ -976,6 +1008,7 @@ pub(crate) fn dispatch_commands(
             beam_tool: *targets.beam_tool,
             beams: *targets.beams,
             cursor: *targets.cursor,
+            shortcuts: *targets.shortcuts,
             beam_table: *targets.beam_table,
             units: *targets.units,
             projection: *targets.projection,
@@ -1018,6 +1051,17 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::Beams(next) => *targets.beams = next.clamped(),
                 Effect::Cursor(next) => *targets.cursor = next.clamped(),
+                Effect::Shortcuts(next) => {
+                    *targets.shortcuts = next;
+                    // The user file is the record of the mapping, so it is written with
+                    // the change - and a failure to write it is the one line this says.
+                    if let Err(error) = targets.shortcut_store.save(next) {
+                        lines.push(LogLine::new(
+                            LogKind::Error,
+                            format!("keyboard shortcuts not saved: {error:#}"),
+                        ));
+                    }
+                }
                 Effect::Units(next) => *targets.units = next,
                 Effect::Selection(next) => {
                     // The open sheet follows the last thing picked - a beam brings the beam
@@ -1110,6 +1154,7 @@ pub(crate) fn dispatch_commands(
                 ),
                 Effect::OpenHelpDialog => panels.help.open(),
                 Effect::OpenUnitsDialog => panels.units.open(*targets.units),
+                Effect::OpenShortcutsDialog => panels.shortcuts.open(*targets.shortcuts),
                 Effect::OpenMoveNodesDialog => panels.move_nodes.open(&targets.selection),
                 Effect::OpenBeamOrientationDialog => {
                     panels
@@ -1476,6 +1521,7 @@ mod tests {
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
+            shortcuts: ShortcutBindings::defaults(),
             beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),

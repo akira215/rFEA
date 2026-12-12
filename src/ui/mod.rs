@@ -9,6 +9,7 @@
 //! [`crate::command::CommandRequest`] and the command bus applies it, so every
 //! GUI action also exists as a command the user can type.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
@@ -32,6 +33,7 @@ pub(crate) mod node_table;
 pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
 pub(crate) mod settings_file_dialog;
+pub(crate) mod shortcuts_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
 pub(crate) mod tool_cursor;
@@ -50,6 +52,7 @@ use node_table::{NodeTablePanel, node_table_panel};
 use selection_menu::{SelectionMenu, selection_menu};
 use selection_overlay::selection_overlay;
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
+use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{SnapPopup, status_bar};
 use tool_cursor::{ToolCursor, tool_cursor};
@@ -68,6 +71,7 @@ impl Plugin for UiPlugin {
             .init_resource::<UnitsDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
+            .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<ToolCursor>()
@@ -120,6 +124,7 @@ impl Plugin for UiPlugin {
                     (
                         ui_settings_dialog,
                         units_dialog,
+                        shortcuts_dialog,
                         move_nodes_dialog,
                         beam_orientation_dialog,
                         help_dialog,
@@ -162,17 +167,10 @@ const SELECTION_CLEAR: &str = "select clear";
 /// UI owns the keyboard - a dialog, a popup or a focused text field - where `Esc`
 /// already means "close" or "release"; that is what stops it from disarming a tool on
 /// the way out of a dialog.
-#[allow(clippy::too_many_arguments)]
 fn escape_tool(
     keys: Res<ButtonInput<KeyCode>>,
     egui_wants: Res<EguiWantsInput>,
-    settings: Res<UiSettingsDialog>,
-    units: Res<UnitsDialog>,
-    picker: Res<SettingsFileDialog>,
-    help: Res<HelpDialog>,
-    move_nodes: Res<MoveNodesDialog>,
-    orientation: Res<BeamOrientationDialog>,
-    menu: Res<SelectionMenu>,
+    modals: Modals,
     tool: Res<NodeTool>,
     beam_tool: Res<BeamTool>,
     selection: Res<Selection>,
@@ -181,20 +179,66 @@ fn escape_tool(
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
-    let dialog_open = settings.is_open()
-        || units.is_open()
-        || picker.is_open()
-        || help.is_open()
-        || move_nodes.is_open()
-        || orientation.is_open();
-    // An open context menu answers `Esc` itself (it puts the menu away), so the selection
-    // is left alone - the same reason a dialog owns the key.
-    if ui_owns_keyboard(&egui_wants, dialog_open || menu.is_open()) {
+    if modals.ui_owns_keyboard(&egui_wants) {
         return;
     }
 
     for line in escape_commands(*tool, *beam_tool, &selection) {
         requests.write(CommandRequest::new(line));
+    }
+}
+
+/// The dialog, the context menu and the snap popup, which answer keys themselves.
+///
+/// One owner for the question every keyboard shortcut asks - "does the UI own the
+/// keyboard right now?" - so `Esc` and the shortcuts of `crate::shortcut` cannot
+/// disagree about what is open, and a new dialog is added here instead of in each of
+/// them. The dialogs also publish the pointer capture while they are up (see
+/// [`capture_modal_pointer`]).
+#[derive(SystemParam)]
+pub(crate) struct Modals<'w> {
+    /// The `UI Settings…` dialog.
+    settings: Res<'w, UiSettingsDialog>,
+    /// The `Units` dialog.
+    units: Res<'w, UnitsDialog>,
+    /// The settings file picker.
+    picker: Res<'w, SettingsFileDialog>,
+    /// The command reference.
+    help: Res<'w, HelpDialog>,
+    /// The `Move nodes` dialog.
+    move_nodes: Res<'w, MoveNodesDialog>,
+    /// The `Beam orientation` dialog.
+    orientation: Res<'w, BeamOrientationDialog>,
+    /// The keyboard shortcuts dialog.
+    shortcuts: Res<'w, ShortcutsDialog>,
+    /// The selection context menu.
+    menu: Res<'w, SelectionMenu>,
+    /// The node-snap radius popup.
+    popup: Res<'w, SnapPopup>,
+}
+
+impl Modals<'_> {
+    /// Whether a modal dialog is on screen.
+    pub(crate) fn any_open(&self) -> bool {
+        self.settings.is_open()
+            || self.units.is_open()
+            || self.picker.is_open()
+            || self.help.is_open()
+            || self.move_nodes.is_open()
+            || self.orientation.is_open()
+            || self.shortcuts.is_open()
+    }
+
+    /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
+    /// keyboard shortcut means nothing.
+    ///
+    /// The context menu and the snap popup answer `Esc` themselves, so they own the
+    /// key for the same reason a dialog does.
+    pub(crate) fn ui_owns_keyboard(&self, egui_wants: &EguiWantsInput) -> bool {
+        ui_owns_keyboard(
+            egui_wants,
+            self.any_open() || self.menu.is_open() || self.popup.is_open(),
+        )
     }
 }
 
@@ -229,23 +273,8 @@ fn escape_commands(
 /// they have to publish the panels' hit test themselves - like the bar, the console
 /// and the gizmo do - for the viewport to ignore the pointer on the very frame a
 /// dialog opens instead of one frame later.
-fn capture_modal_pointer(
-    settings: Res<UiSettingsDialog>,
-    units: Res<UnitsDialog>,
-    picker: Res<SettingsFileDialog>,
-    help: Res<HelpDialog>,
-    move_nodes: Res<MoveNodesDialog>,
-    orientation: Res<BeamOrientationDialog>,
-    mut capture: ResMut<UiPointerCapture>,
-) {
-    capture.capture(
-        settings.is_open()
-            || units.is_open()
-            || picker.is_open()
-            || help.is_open()
-            || move_nodes.is_open()
-            || orientation.is_open(),
-    );
+fn capture_modal_pointer(modals: Modals, mut capture: ResMut<UiPointerCapture>) {
+    capture.capture(modals.any_open());
 }
 
 #[cfg(test)]
@@ -263,6 +292,9 @@ mod tests {
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
+            .init_resource::<ShortcutsDialog>()
+            .init_resource::<SelectionMenu>()
+            .init_resource::<SnapPopup>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -287,7 +319,9 @@ mod tests {
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
+            .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
+            .init_resource::<SnapPopup>()
             .init_resource::<Selection>()
             .insert_resource(tool)
             .insert_resource(beam_tool)

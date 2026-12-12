@@ -13,6 +13,7 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::model::Model;
+use crate::shortcut::ShortcutBindings;
 use crate::viewport::{Selection, ViewProjection};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
@@ -123,6 +124,8 @@ pub(crate) struct CommandContext<'a> {
     /// How the crosshair of an armed creation tool is drawn: its span and colour, and
     /// the size and colour of the tool name and its coordinate fields.
     pub(crate) cursor: CursorDisplay,
+    /// Which key each keyboard shortcut is bound to.
+    pub(crate) shortcuts: ShortcutBindings,
     /// Whether the beam table is shown and how wide it is.
     pub(crate) beam_table: BeamTableLayout,
     /// Display units of the project (length, angle, force).
@@ -245,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_model_verb_is_declared_as_changing_the_model() {
+    fn only_the_verbs_that_change_the_model_are_declared_as_such() {
         let registry = CommandRegistry::default();
         let model_scoped: Vec<&str> = registry
             .specs()
@@ -253,7 +256,9 @@ mod tests {
             .filter(|spec| spec.scope == Scope::Model)
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(model_scoped, ["model"]);
+        // `model` edits the structure, `delete` removes what the selection names: both can
+        // change the model, so both are recorded on the undo history.
+        assert_eq!(model_scoped, ["delete", "model"]);
 
         // The history verbs act on the history, never on the model: reverting a
         // change must not record itself as a change.
@@ -261,6 +266,11 @@ mod tests {
             let spec = registry.find(verb).expect("the verb is registered");
             assert_eq!(spec.scope, Scope::View, "{verb}");
         }
+        // `select` is view state too: it names objects, it never edits them.
+        assert_eq!(
+            registry.find("select").expect("registered").scope,
+            Scope::View
+        );
     }
 
     #[test]

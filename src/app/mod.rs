@@ -20,6 +20,7 @@ use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
 use crate::model::ModelPlugin;
+use crate::shortcut::{ShortcutPlugin, ShortcutStore};
 use crate::ui::UiPlugin;
 use crate::viewport::ViewportPlugin;
 
@@ -80,6 +81,11 @@ impl Plugin for AppShellPlugin {
         // to be created with the saved size, position and maximized state, or it
         // would visibly jump on the first frame.
         let store = ConfigStore::load();
+        // The keyboard shortcuts live in a file of their own, next to the settings: the
+        // mapping is read here, before anything else exists, and only the command bus
+        // writes it back.
+        let shortcut_store = ShortcutStore::load(store.folder());
+        let shortcuts = shortcut_store.bindings();
         let window = store.settings().window();
         let colors = store.settings().colors();
         let console = store.settings().console();
@@ -164,6 +170,9 @@ impl Plugin for AppShellPlugin {
             .insert_resource(NodeTool::default())
             // ... and the beam tool, the only other one: one tool is ever in hand.
             .insert_resource(BeamTool::default())
+            // Which key runs which action, and the file that records it.
+            .insert_resource(shortcuts)
+            .insert_resource(shortcut_store)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
@@ -208,6 +217,9 @@ impl Plugin for AppShellPlugin {
                 ViewportPlugin,
                 UiPlugin,
                 CommandPlugin,
+                // After the command bus and the UI: it orders itself against the
+                // dispatcher and reads the dialogs that suspend it.
+                ShortcutPlugin,
                 AppIconPlugin,
                 PersistPlugin,
             ))

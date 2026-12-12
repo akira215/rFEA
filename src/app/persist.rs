@@ -1076,7 +1076,7 @@ fn read_settings(path: &Path) -> (SettingsFile, LoadStatus) {
 }
 
 /// Copies `path` to `path.bak`, reporting whether it worked.
-fn keep_backup(path: &Path) -> bool {
+pub(crate) fn keep_backup(path: &Path) -> bool {
     match std::fs::copy(path, sibling(path, ".bak")) {
         Ok(_) => true,
         Err(error) => {
@@ -1102,7 +1102,10 @@ fn write_settings(path: &Path, file: &SettingsFile) -> Result<()> {
 }
 
 /// Writes `text` to `path` atomically, creating the folder it lives in.
-fn write_text(path: &Path, text: &str) -> Result<()> {
+///
+/// Shared with the shortcut file (`crate::shortcut::file`): one implementation of
+/// the atomic replace, so a second settings-like file cannot write less safely.
+pub(crate) fn write_text(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| anyhow!("creating {}: {error}", parent.display()))?;
@@ -1218,7 +1221,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 
 /// Collapses a multi-line error report (the TOML parser explains positions) into
 /// one line the console can show.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

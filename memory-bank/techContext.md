@@ -312,6 +312,14 @@ cargo add <crate>                                  # add deps; never hand-edit v
   drag feels; the shell switches `focused_mode` to `Continuous` while a pointer button is held
   (`ButtonInput::any_pressed([Left, Right, Middle])` - it takes an explicit list in 0.20) or
   `EguiWantsInput::is_using_pointer()` is true, and restores the low-power mode on release.
+- **`ButtonInput::clear()` only drops the *just* states** (`just_pressed` / `just_released`); it keeps
+  `pressed`. A headless test that presses the same key twice therefore has to call `reset_all()` (or
+  release it first) - otherwise the second `press` inserts nothing, the key never reaches
+  `just_pressed`, and `ShortcutChord::pressed` sees no key at all. `src/shortcut/mod.rs`'s `press_with`
+  does it; the bug looks like "the rebound chord does not fire".
+- A bevy system parameter struct needs `use bevy::ecs::system::SystemParam;` for the **derive**: the
+  prelude does not re-export it, and the error ("cannot find derive macro") points at a similarly named
+  attribute instead.
 - `EguiWantsInput`: `wants_pointer_input()` is `is_using_pointer() || (pointer over egui && !any_down)`,
   so it is **false** while a button is down away from an egui area - use `is_using_pointer()` (a widget
   is being dragged) for gesture detection, `wants_pointer_input()` for "the camera must ignore the

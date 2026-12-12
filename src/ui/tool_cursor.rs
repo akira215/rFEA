@@ -14,8 +14,10 @@
 //! `Enter` - or a left click in the view - places the point: the node tool queues one `model node
 //! add` and starts another node, the beam tool takes the end and asks for its pair, then queues one
 //! `model beam add` and starts the next member **at that end** - members chain, so a run of members
-//! is a run of placements, and `Esc` ends it. `Backspace` erases, and a value that is not a length
-//! keeps its field open instead of placing something else.
+//! is a run of placements, and `Esc` ends it. The member just placed stays previewed until the
+//! pointer leaves its far end, so the member the user just drew never blinks out while the model
+//! applies the queued line. `Backspace` erases, and a value that is not a length keeps its field
+//! open instead of placing something else.
 //!
 //! **A locked field constrains the pointer, it does not freeze it**: the locks are published as an
 //! `AimConstraint`, and the tools aim inside what is left free - a locked `X` keeps the crosshair (and
@@ -101,8 +103,14 @@ const BLOCK_WIDTH: f32 = 100.0;
 /// Padding of a plate, in points.
 const PLATE_PADDING: i8 = 4;
 
-/// Width of the line previewing the end a typed beam started from, in points.
+/// Width of the line previewing the member being drawn, in points.
 const PREVIEW_WIDTH: f32 = 1.6;
+
+/// Shortest chain preview that stands for itself, in points.
+///
+/// Anything shorter is the point the last placement used, and a line of no length draws nothing:
+/// the member just placed is drawn instead (see [`preview_line`]).
+const PREVIEW_MIN: f32 = 1.0;
 
 /// How many rows the block has: the tool's name and the three coordinates.
 const ROWS: f32 = 4.0;
@@ -374,6 +382,7 @@ fn place(state: &mut ToolCursor, tool: Tool, point: DVec3, unit: LengthUnit) -> 
             // The end is taken; the crosshair now asks for its pair.
             state.origin = Some(point);
             state.phase = Phase::Second;
+            state.placed = None;
             state.restart();
             None
         }
@@ -383,8 +392,10 @@ fn place(state: &mut ToolCursor, tool: Tool, point: DVec3, unit: LengthUnit) -> 
                 return None;
             }
             // The far end becomes the next member's first end: the chain continues without another
-            // click, and the echo of the placed end is the member the user just drew.
+            // click, and the echo of the placed end is the member the user just drew - which is
+            // previewed (`placed`) until the scene derives it.
             state.origin = Some(point);
+            state.placed = Some(Placed { from, to: point });
             state.restart();
             Some(beam_add_command(from, point, unit))
         }
@@ -431,6 +442,25 @@ fn screen_point(
         window.min.x + projected.position.x,
         window.min.y + projected.position.y,
     ))
+}
+
+/// The line the crosshair previews this frame, in points.
+///
+/// `chain` is the member being drawn - its first end, and the point the next click would use - and
+/// `placed` is the member the last placement queued. A chain preview shorter than [`PREVIEW_MIN`]
+/// draws nothing, and it is exactly what the frame that placed the far end would show: the model
+/// applies the queued line on the next frame and the entry has already chained to that end, so the
+/// member just placed stands in for the preview - the member the user just drew never blinks out
+/// while the scene catches up. A missing chain (an end behind the camera) leaves the placed member to
+/// speak for itself the same way.
+fn preview_line(
+    chain: Option<[egui::Pos2; 2]>,
+    placed: Option<[egui::Pos2; 2]>,
+) -> Option<[egui::Pos2; 2]> {
+    match chain {
+        Some([from, to]) if from.distance(to) >= PREVIEW_MIN => Some([from, to]),
+        _ => placed,
+    }
 }
 
 /// The plate a coordinate field is drawn on: the surface it represents, translucent.
@@ -674,17 +704,23 @@ pub(crate) fn tool_cursor(
         ))
         .with_clip_rect(area);
 
-    // The end already taken, drawn the way the tool previews it: it is the only feedback that end has
-    // until the member exists.
-    if tool == Tool::Beam
-        && state.phase == Phase::Second
-        && let Some(from) = state.origin
-        && let Some(from) = screen_point(camera, window, *scene.projection, from)
-    {
-        painter.line_segment(
-            [from, centre],
-            egui::Stroke::new(PREVIEW_WIDTH, scene.beams.color()),
-        );
+    // The member being drawn, drawn the way the tool previews it: it is the only feedback that
+    // member has until it exists. Once its far end is placed the chain restarts at that end, and the
+    // model only applies the queued line on the next frame - so a preview that collapsed onto the
+    // end would leave the member the user just drew off screen until the scene derives it. The
+    // member just placed stands in for it while the chain preview is that short (`preview_line`).
+    if tool == Tool::Beam && state.phase == Phase::Second {
+        let project = |point: DVec3| screen_point(camera, window, *scene.projection, point);
+        let chain = state.origin.and_then(project).map(|from| [from, centre]);
+        let placed = state
+            .placed
+            .and_then(|placed| Some([project(placed.from)?, project(placed.to)?]));
+        if let Some([from, to]) = preview_line(chain, placed) {
+            painter.line_segment(
+                [from, to],
+                egui::Stroke::new(PREVIEW_WIDTH, scene.beams.color()),
+            );
+        }
     }
     paint_crosshair(&painter, centre, display);
 
@@ -868,6 +904,20 @@ fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2, display: CursorD
     }
 }
 
+/// The member the last placement queued: its two ends, in metres.
+///
+/// The model applies the queued `model beam add` on the frame **after** the placement, so the frame
+/// that places the far end has nothing to show at the end of its chain - the preview line would be a
+/// point. Drawing this member instead is what keeps the member the user just drew on screen until
+/// the scene derives it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Placed {
+    /// The first end of the member, in metres.
+    from: DVec3,
+    /// Its far end - the next member's first end.
+    to: DVec3,
+}
+
 /// The entry of the creation crosshair: the three fields, the point they stand on, the member's first
 /// end and the axis the ortho lock is on.
 ///
@@ -889,6 +939,13 @@ pub(crate) struct ToolCursor {
     phase: Phase,
     /// The first end of the member being drawn, in metres.
     origin: Option<DVec3>,
+    /// The member the last placement queued, from its first end to its far end, in metres.
+    ///
+    /// The model applies the queued line on the frame after the placement, and the chain restarts at
+    /// that far end, so the frame that placed it would preview a line of no length - the member the
+    /// user just drew would blink out until the scene derived it. The member is drawn instead while
+    /// the chain preview is that short (`preview_line`), and the next placement replaces it.
+    placed: Option<Placed>,
     /// The last point the crosshair stood on while the pointer was on the 3D view.
     ///
     /// Kept so the frames whose pointer is away (over a panel, over another window, outside the window)
@@ -907,6 +964,7 @@ impl Default for ToolCursor {
             direction: AxisDirection::default(),
             phase: Phase::First,
             origin: None,
+            placed: None,
             held: None,
         }
     }
@@ -1035,6 +1093,7 @@ impl ToolCursor {
         self.restart();
         self.phase = Phase::First;
         self.origin = None;
+        self.placed = None;
         self.direction = AxisDirection::default();
         self.held = None;
     }
@@ -1327,6 +1386,7 @@ mod tests {
         assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(from));
+        assert_eq!(state.placed, None);
         assert_eq!(state.fields, fresh());
         // ... and the far end queues the member, ready for the next one.
         assert_eq!(
@@ -1337,6 +1397,8 @@ mod tests {
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(to));
         assert_eq!(state.fields, fresh());
+        // What was just queued is kept, so the overlay can go on drawing it until the scene has it.
+        assert_eq!(state.placed, Some(Placed { from, to }));
         // The next placement draws a member from that end, so a run of members chains.
         let third = DVec3::new(4.0, 5.0, 0.0);
         assert_eq!(
@@ -1345,6 +1407,39 @@ mod tests {
         );
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(third));
+        // Each placement replaces the one before it, and putting the tool down drops it.
+        assert_eq!(
+            state.placed,
+            Some(Placed {
+                from: to,
+                to: third
+            })
+        );
+        state.hand(None, false);
+        assert_eq!(state.placed, None);
+    }
+
+    #[test]
+    fn the_member_just_placed_stands_in_for_a_collapsed_chain_preview() {
+        let at = egui::pos2(100.0, 100.0);
+        // A chain preview with a length is the member being drawn, and it wins over the one the
+        // scene already holds.
+        let chain = [at, at + egui::vec2(40.0, 0.0)];
+        let placed = [at - egui::vec2(60.0, 0.0), at];
+        assert_eq!(preview_line(Some(chain), Some(placed)), Some(chain));
+        // The frame that places the far end collapses the chain onto it: a line of no length draws
+        // nothing, so the member just placed is drawn instead - the member the user drew does not
+        // blink out while the model applies the queued line.
+        assert_eq!(preview_line(Some([at, at]), Some(placed)), Some(placed));
+        assert_eq!(
+            preview_line(Some([at, at + egui::vec2(0.5, 0.0)]), Some(placed)),
+            Some(placed)
+        );
+        // Nothing was placed yet: a collapsed chain has nothing to show.
+        assert_eq!(preview_line(Some([at, at]), None), None);
+        // No chain at all (an end behind the camera) leaves the placed member to speak for itself.
+        assert_eq!(preview_line(None, Some(placed)), Some(placed));
+        assert_eq!(preview_line(None, None), None);
     }
 
     #[test]

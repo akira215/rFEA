@@ -26,6 +26,7 @@ use crate::app::settings::{
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
 use crate::model::{Beam, BeamId, Model, ModelEdit, Node, NodeId};
+use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
@@ -69,6 +70,12 @@ const CURSOR_USAGE: &str = "cursor [size <points> | color <#rrggbb> | \
 const SELECT_USAGE: &str =
     "select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear";
 
+/// Usage line of the `delete` command.
+const DELETE_USAGE: &str = "delete";
+
+/// What `delete` says while nothing is selected.
+const NO_SELECTION_TO_DELETE: &str = "nothing is selected - click an object in the 3D view first";
+
 /// The modifiers a `select …` line may end with.
 const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 
@@ -102,6 +109,15 @@ const SNAP_USAGE: &str = "snap [grid|node|ortho [on|off|toggle] | node radius <p
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
+
+/// Usage line of the `shortcut` command.
+const SHORTCUT_USAGE: &str = "shortcut [set <action> <chord> | reset [<action>] | dialog]";
+
+/// What an unreadable `shortcut set` action argument should have been.
+const SHORTCUT_ACTION_EXPECTED: &str = "a shortcut action id (type \"shortcut\" to list them)";
+
+/// What an unreadable key chord should have been.
+const SHORTCUT_CHORD_EXPECTED: &str = "a key chord like \"F8\" or \"Ctrl+S\"";
 
 /// Usage line of the `model` command.
 const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] | \
@@ -223,6 +239,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             run: select,
         },
         CommandSpec {
+            name: "delete",
+            usage: DELETE_USAGE,
+            summary: "Delete every object selected in the 3D view.",
+            scope: Scope::Model,
+            run: delete_selection,
+        },
+        CommandSpec {
             name: "colors",
             usage: COLORS_USAGE,
             summary: "Print or change the GUI and console colors.",
@@ -292,6 +315,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Print or change the display units of the project, or open the Units dialog.",
             scope: Scope::View,
             run: units,
+        },
+        CommandSpec {
+            name: "shortcut",
+            usage: SHORTCUT_USAGE,
+            summary: "Print, change or reset the key every keyboard shortcut is bound to.",
+            scope: Scope::View,
+            run: shortcut,
         },
         CommandSpec {
             name: "model",
@@ -1301,6 +1331,69 @@ fn parse_highlight_diameter(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// `delete`: deletes every object selected in the 3D view.
+///
+/// One object per change - `undo` then steps through the selection object by object, like
+/// the context menu's `Delete` - and the **beams go first**: deleting a node takes the beams
+/// attached to it, so a beam deleted after its node would name a beam the model no longer
+/// holds. The beams this command deletes itself are left out of a node's batch for the same
+/// reason, and the rest of a node's cascade travels with it, so `undo` puts the node back
+/// with the members it carried.
+///
+/// The objects are named by the **selection**, which is view state: this verb changes the
+/// model through the selection but records nothing about it.
+fn delete_selection(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, DELETE_USAGE)?;
+    let selection = &context.selection;
+    if selection.is_empty() {
+        // Pressing the key with nothing in hand is not an error - it just says so.
+        return Ok(CommandOutcome::text(NO_SELECTION_TO_DELETE));
+    }
+
+    let mut outcome = CommandOutcome::default();
+
+    for id in selection.iter_beams() {
+        let Some(beam) = context.model.beam(id) else {
+            continue;
+        };
+        let label = format!("beam {} deleted", beam.id);
+        outcome = outcome.line(label.clone()).effect(Effect::Model {
+            edit: ModelEdit::RemoveBeam(beam.clone()),
+            label,
+        });
+    }
+
+    for id in selection.iter_nodes() {
+        let Some(node) = context.model.node(id) else {
+            continue;
+        };
+        // A beam this command already deletes is not part of the node's batch: the model
+        // would refuse to remove a beam that is no longer there.
+        let cascade: Vec<Beam> = context
+            .model
+            .beams_of(node.id)
+            .filter(|beam| !selection.beams().contains(&beam.id))
+            .cloned()
+            .collect();
+        let label = match cascade.len() {
+            0 => format!("node {} deleted", node.id),
+            1 => format!("node {} deleted with 1 beam", node.id),
+            count => format!("node {} deleted with {count} beams", node.id),
+        };
+        let mut edits: Vec<ModelEdit> = cascade.into_iter().map(ModelEdit::RemoveBeam).collect();
+        edits.push(ModelEdit::Remove(node.clone()));
+        outcome = outcome.line(label.clone()).effect(Effect::Model {
+            edit: ModelEdit::Batch(edits),
+            label,
+        });
+    }
+
+    Ok(outcome)
+}
+
 /// `colors [set …|reset]`: prints or changes the GUI and console colors.
 fn colors(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1971,6 +2064,79 @@ fn describe_snap(settings: SnapSettings) -> CommandOutcome {
     outcome
 }
 
+/// `shortcut [set <action> <chord> | reset [<action>] | dialog]`: prints or changes
+/// the key every keyboard shortcut is bound to, or opens the dialog.
+///
+/// The actions themselves are code (`crate::shortcut::ShortcutAction`): each one
+/// owns the command line(s) it queues, so a binding can never carry a command of its
+/// own. `set` refuses a chord another action already holds, and `reset` puts one
+/// action - or all of them - back on the default of this build. The GUI control is
+/// `Help ▸ Keyboard Shortcuts…`, whose `OK` sends the same `set`/`reset` lines.
+fn shortcut(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(form) = args.first().map(String::as_str) else {
+        return Ok(describe_shortcuts(context.shortcuts));
+    };
+    let rest = &args[1..];
+
+    match form {
+        "set" => {
+            let [action, chord] = rest else {
+                return Err(usage(SHORTCUT_USAGE));
+            };
+            let action =
+                ShortcutAction::from_id(action).ok_or_else(|| CommandError::InvalidValue {
+                    value: action.clone(),
+                    expected: SHORTCUT_ACTION_EXPECTED,
+                })?;
+            let chord = ShortcutChord::parse(chord).ok_or_else(|| CommandError::InvalidValue {
+                value: chord.clone(),
+                expected: SHORTCUT_CHORD_EXPECTED,
+            })?;
+            let bindings =
+                context
+                    .shortcuts
+                    .with(action, chord)
+                    .map_err(|owner| CommandError::Conflict {
+                        chord: chord.to_text(),
+                        action: owner.id(),
+                    })?;
+            Ok(describe_shortcuts(bindings).effect(Effect::Shortcuts(bindings)))
+        }
+        "reset" => {
+            let bindings = match rest {
+                // The whole table goes back to the defaults of this build.
+                [] => ShortcutBindings::defaults(),
+                [action] => {
+                    let action = ShortcutAction::from_id(action).ok_or_else(|| {
+                        CommandError::InvalidValue {
+                            value: action.clone(),
+                            expected: SHORTCUT_ACTION_EXPECTED,
+                        }
+                    })?;
+                    context.shortcuts.reset(action)
+                }
+                _ => return Err(usage(SHORTCUT_USAGE)),
+            };
+            Ok(describe_shortcuts(bindings).effect(Effect::Shortcuts(bindings)))
+        }
+        "dialog" => {
+            no_more_args(rest, SHORTCUT_USAGE)?;
+            Ok(CommandOutcome::text("opened the Keyboard Shortcuts dialog")
+                .effect(Effect::OpenShortcutsDialog))
+        }
+        _ => Err(usage(SHORTCUT_USAGE)),
+    }
+}
+
+/// Prints the canonical line of every shortcut action.
+fn describe_shortcuts(bindings: ShortcutBindings) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::shortcut_commands(bindings) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
 /// `units [length <unit> | angle <unit> | force <unit> | dialog]`: prints or
 /// changes the display units of the project, or opens the Units dialog.
 ///
@@ -2626,6 +2792,7 @@ mod tests {
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
+            shortcuts: ShortcutBindings::defaults(),
             beam_table: BeamTableLayout::default(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
@@ -2643,6 +2810,23 @@ mod tests {
         settings: SettingsPaths<'_>,
     ) -> Result<CommandOutcome, CommandError> {
         run_with(name, args, settings, &Model::default())
+    }
+
+    /// Runs `name` against a snapshot whose keyboard shortcuts are `shortcuts`.
+    fn run_with_shortcuts(
+        name: &str,
+        args: &[&str],
+        shortcuts: ShortcutBindings,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let context = CommandContext {
+            shortcuts,
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find(name).expect("command is registered");
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (spec.run)(&context, &args)
     }
 
     /// Runs `name` against a snapshot of `settings` and `model`.
@@ -4269,6 +4453,182 @@ mod tests {
         // A bad unit names the accepted symbols.
         let error = run("units", &["length", "km"]).unwrap_err();
         assert!(error.to_string().contains("m, cm or mm"), "{error}");
+    }
+
+    /// The shortcuts an outcome applies.
+    fn shortcuts_of(outcome: CommandOutcome) -> ShortcutBindings {
+        match only_effect(outcome) {
+            Effect::Shortcuts(bindings) => bindings,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// The canonical lines of the default shortcut mapping, in table order.
+    fn default_mapping() -> Vec<String> {
+        ShortcutAction::ALL
+            .into_iter()
+            .map(|action| {
+                format!(
+                    "shortcut set {} {}",
+                    action.id(),
+                    action.default_chord().to_text()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shortcut_prints_the_mapping_as_canonical_lines() {
+        let outcome = run("shortcut", &[]).unwrap();
+
+        // The lines the console prints are the ones that reproduce the mapping.
+        assert_eq!(outcome.lines, default_mapping());
+        assert_eq!(outcome.lines.len(), ShortcutAction::COUNT);
+        assert!(outcome.effects.is_empty(), "printing changes nothing");
+    }
+
+    #[test]
+    fn shortcut_sets_a_key_and_prints_the_new_mapping() {
+        let outcome = run("shortcut", &["set", "toggle-ortho", "ctrl+f9"]).unwrap();
+
+        // The chord is printed in its one canonical spelling, in the whole mapping ...
+        let lines = outcome.lines.clone();
+        let bindings = shortcuts_of(outcome);
+        assert_eq!(
+            bindings.chord(ShortcutAction::ToggleOrtho),
+            ShortcutChord::parse("Ctrl+F9").unwrap()
+        );
+        // ... and the effect carries the new table.
+        assert_eq!(lines, crate::command::shortcut_commands(bindings));
+        assert!(
+            lines.contains(&"shortcut set toggle-ortho Ctrl+F9".to_owned()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn shortcut_reset_puts_one_action_or_all_of_them_back() {
+        let rebound = ShortcutBindings::defaults()
+            .with(
+                ShortcutAction::ToggleOrtho,
+                ShortcutChord::parse("Ctrl+F9").unwrap(),
+            )
+            .expect("the chord is free");
+
+        let one = run_with_shortcuts("shortcut", &["reset", "toggle-ortho"], rebound).unwrap();
+        assert_eq!(one.lines, default_mapping());
+        assert_eq!(shortcuts_of(one), ShortcutBindings::defaults());
+
+        let all = run_with_shortcuts("shortcut", &["reset"], rebound).unwrap();
+        assert_eq!(shortcuts_of(all), ShortcutBindings::defaults());
+    }
+
+    #[test]
+    fn shortcut_opens_the_dialog() {
+        let outcome = run("shortcut", &["dialog"]).unwrap();
+        assert_eq!(only_effect(outcome), Effect::OpenShortcutsDialog);
+    }
+
+    #[test]
+    fn shortcut_rejects_bad_arguments() {
+        for args in [
+            vec!["set"],
+            vec!["set", "toggle-ortho"],
+            vec!["set", "make-coffee", "F9"],
+            vec!["set", "toggle-ortho", "Hyper+F9"],
+            vec!["set", "toggle-ortho", "F9", "extra"],
+            vec!["reset", "a", "b"],
+            vec!["dialog", "now"],
+            vec!["nonsense"],
+        ] {
+            assert!(run("shortcut", &args).is_err(), "accepted {args:?}");
+        }
+        // A bad action names what to type ...
+        let error = run("shortcut", &["set", "make-coffee", "F9"]).unwrap_err();
+        assert!(error.to_string().contains("shortcut action id"), "{error}");
+        // ... and a bad chord says what one looks like.
+        let error = run("shortcut", &["set", "toggle-ortho", "Hyper+F9"]).unwrap_err();
+        assert!(error.to_string().contains("Ctrl+S"), "{error}");
+    }
+
+    /// A selection of the given node and beam ids.
+    fn selected_objects(nodes: &[u64], beams: &[u64]) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            nodes.iter().copied().map(NodeId::new).collect(),
+            beams.iter().copied().map(BeamId::new).collect(),
+        );
+        selection
+    }
+
+    /// Runs `delete` against `model`, with `nodes` and `beams` selected.
+    fn run_delete(
+        model: &Model,
+        nodes: &[u64],
+        beams: &[u64],
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            selection: selected_objects(nodes, beams),
+            ..context_of(&registry, model)
+        };
+        (registry.find("delete").expect("registered").run)(&context, &[])
+    }
+
+    /// The model change the `index`th effect of `outcome` carries.
+    fn model_edit(outcome: &CommandOutcome, index: usize) -> &ModelEdit {
+        match &outcome.effects[index] {
+            Effect::Model { edit, .. } => edit,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_removes_every_selected_object_one_change_at_a_time() {
+        let model = model_with_a_beam();
+        // Node 1 is an end of beam 1, and both are selected: the beam goes first, so the
+        // node's own change never names a beam that is already gone.
+        let outcome = run_delete(&model, &[1], &[1]).unwrap();
+
+        assert_eq!(outcome.lines, ["beam 1 deleted", "node 1 deleted"]);
+        assert_eq!(outcome.effects.len(), 2, "one change per object");
+        assert!(matches!(model_edit(&outcome, 0), ModelEdit::RemoveBeam(_)));
+
+        let ModelEdit::Batch(edits) = model_edit(&outcome, 1) else {
+            panic!("the node did not travel as a batch");
+        };
+        // The only beam that node carried was deleted by the first change.
+        assert_eq!(edits.len(), 1);
+        assert!(matches!(edits.first(), Some(ModelEdit::Remove(_))));
+    }
+
+    #[test]
+    fn delete_takes_the_members_of_a_node_that_are_not_selected_with_it() {
+        let model = model_with_a_beam();
+        let outcome = run_delete(&model, &[2], &[]).unwrap();
+
+        assert_eq!(outcome.lines, ["node 2 deleted with 1 beam"]);
+        let ModelEdit::Batch(edits) = model_edit(&outcome, 0) else {
+            panic!("the node did not travel as a batch");
+        };
+        // The beam comes with the node, so one `undo` puts both back.
+        assert!(matches!(edits.first(), Some(ModelEdit::RemoveBeam(_))));
+        assert!(matches!(edits.last(), Some(ModelEdit::Remove(_))));
+    }
+
+    #[test]
+    fn delete_says_so_while_nothing_is_selected() {
+        let outcome = run_delete(&Model::default(), &[], &[]).unwrap();
+
+        assert_eq!(outcome.lines, [NO_SELECTION_TO_DELETE]);
+        assert!(outcome.effects.is_empty(), "nothing is deleted");
+    }
+
+    #[test]
+    fn delete_rejects_arguments() {
+        assert!(run("delete", &["now"]).is_err());
+        // A bare line with nothing selected is not an error - it says so and changes nothing.
+        assert!(run("delete", &[]).unwrap().effects.is_empty());
     }
 
     /// The model change an outcome carries, with the line that names it.

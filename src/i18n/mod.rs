@@ -15,6 +15,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::app::settings::{GizmoCorner, GradientDirection, NavigationStyle, SidebarTab};
+use crate::shortcut::ShortcutAction;
 use crate::ui::sidebar::GeometryFrame;
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
@@ -97,6 +98,21 @@ impl Translations {
             NavigationStyle::AutoCad => self.navigation_autocad,
             NavigationStyle::Maya => self.navigation_maya,
             NavigationStyle::Viewer => self.navigation_viewer,
+        }
+    }
+
+    /// Display name of a keyboard-shortcut action, translated.
+    ///
+    /// The `Keyboard Shortcuts` dialog labels its rows with it; the action ids in
+    /// `shortcuts.toml` and on the command line (`toggle-ortho`) stay English.
+    pub(crate) fn shortcut_action(&self, action: ShortcutAction) -> &'static str {
+        match action {
+            ShortcutAction::ToggleOrtho => self.shortcut_toggle_ortho,
+            ShortcutAction::ToggleGridSnap => self.shortcut_toggle_grid_snap,
+            ShortcutAction::ToggleNodeSnap => self.shortcut_toggle_node_snap,
+            ShortcutAction::NodeTool => self.shortcut_node_tool,
+            ShortcutAction::BeamTool => self.shortcut_beam_tool,
+            ShortcutAction::DeleteSelection => self.shortcut_delete_selection,
         }
     }
 

@@ -7,6 +7,7 @@ mod app;
 mod command;
 mod i18n;
 mod model;
+mod shortcut;
 mod ui;
 mod viewport;
 

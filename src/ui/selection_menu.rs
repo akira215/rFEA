@@ -64,7 +64,7 @@ impl MenuKind {
 /// What one item of the menu does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuItem {
-    /// Deletes every selected object, one command each.
+    /// Deletes every selected object, through the `delete` verb.
     Delete,
     /// Opens the dialog that moves the selected nodes.
     Move,
@@ -82,23 +82,15 @@ impl MenuItem {
         }
     }
 
-    /// The lines this item queues for `selection`.
+    /// The lines this item queues.
     ///
-    /// A deletion is one line per object - `undo` then steps through the selection one
-    /// object at a time - and the **beams go first**: deleting a node takes its beams with
-    /// it, so a beam deleted after its node would name a beam the model no longer holds.
-    /// `Move…` and `Orientation…` are the one line each that opens their dialog.
-    fn commands(self, selection: &Selection) -> Vec<String> {
+    /// `Delete` is the one `delete` line: the verb itself expands the selection (beams
+    /// first, one change per object, so `undo` steps through it object by object), which is
+    /// also what the `Del` key queues - one owner of the expansion, not three. `Move…` and
+    /// `Orientation…` are the one line each that opens their dialog.
+    fn commands(self) -> Vec<String> {
         match self {
-            Self::Delete => selection
-                .iter_beams()
-                .map(|id| format!("model beam delete {id}"))
-                .chain(
-                    selection
-                        .iter_nodes()
-                        .map(|id| format!("model node delete {id}")),
-                )
-                .collect(),
+            Self::Delete => vec!["delete".to_owned()],
             Self::Move => vec!["model node move".to_owned()],
             Self::Orientation => vec!["model beam orientation".to_owned()],
         }
@@ -191,7 +183,7 @@ pub(crate) fn selection_menu(
         redraw.write(RequestRedraw);
     }
     if let Some(item) = chosen {
-        for line in item.commands(&selection) {
+        for line in item.commands() {
             requests.write(CommandRequest::new(line));
         }
         menu.close();
@@ -242,6 +234,15 @@ mod tests {
     use super::*;
     use crate::model::{BeamId, NodeId};
 
+    #[test]
+    fn the_menu_follows_what_the_selection_holds() {
+        assert_eq!(MenuKind::of(&Selection::default()), None);
+        assert_eq!(MenuKind::of(&selected(&[1, 2], &[])), Some(MenuKind::Nodes));
+        assert_eq!(MenuKind::of(&selected(&[], &[3])), Some(MenuKind::Beams));
+        // Both kinds at once is the multiple-selection menu.
+        assert_eq!(MenuKind::of(&selected(&[1], &[3])), Some(MenuKind::Mixed));
+    }
+
     /// A selection of the given objects.
     fn selected(nodes: &[u64], beams: &[u64]) -> Selection {
         let mut selection = Selection::default();
@@ -250,15 +251,6 @@ mod tests {
             beams.iter().copied().map(BeamId::new).collect(),
         );
         selection
-    }
-
-    #[test]
-    fn the_menu_follows_what_the_selection_holds() {
-        assert_eq!(MenuKind::of(&Selection::default()), None);
-        assert_eq!(MenuKind::of(&selected(&[1, 2], &[])), Some(MenuKind::Nodes));
-        assert_eq!(MenuKind::of(&selected(&[], &[3])), Some(MenuKind::Beams));
-        // Both kinds at once is the multiple-selection menu.
-        assert_eq!(MenuKind::of(&selected(&[1], &[3])), Some(MenuKind::Mixed));
     }
 
     #[test]
@@ -273,25 +265,13 @@ mod tests {
     }
 
     #[test]
-    fn delete_queues_one_line_per_object_and_the_beams_go_first() {
-        let selection = selected(&[3, 1], &[5, 2]);
-        assert_eq!(
-            MenuItem::Delete.commands(&selection),
-            [
-                "model beam delete 2",
-                "model beam delete 5",
-                "model node delete 1",
-                "model node delete 3",
-            ]
-        );
+    fn every_item_queues_the_line_the_user_could_type() {
+        // `Delete` is the `delete` verb: the verb expands the selection itself (beams
+        // first, one change per object), which is also what the `Del` key queues.
+        assert_eq!(MenuItem::Delete.commands(), ["delete"]);
         // The dialogs are the one line each that opens them.
-        assert_eq!(MenuItem::Move.commands(&selection), ["model node move"]);
-        assert_eq!(
-            MenuItem::Orientation.commands(&selection),
-            ["model beam orientation"]
-        );
-        // Nothing selected: nothing to queue.
-        assert!(MenuItem::Delete.commands(&Selection::default()).is_empty());
+        assert_eq!(MenuItem::Move.commands(), ["model node move"]);
+        assert_eq!(MenuItem::Orientation.commands(), ["model beam orientation"]);
     }
 
     #[test]

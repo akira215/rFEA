@@ -1,0 +1,28 @@
+# Default keyboard shortcuts of this build - read-only.
+#
+# `src/shortcut` owns these defaults in code, and a unit test compares this file with
+# them, so it documents the mapping without ever being written by the application:
+# editing this copy changes nothing. Change your own shortcuts in `shortcuts.toml`
+# (Help ▸ Keyboard Shortcuts…), which lives in the user settings folder next to
+# `current.toml`.
+#
+# One line per action: <action> = "<keys>". The keys are a key name with optional
+# modifiers: Ctrl, Shift, Alt, then the key (F1 … F24, A … Z, 0 … 9, Esc, Space,
+# Enter, Tab, Backspace, Delete, Insert, Home, End, PageUp, PageDown, the four
+# arrows and the printable punctuation).
+
+version = 1
+
+[shortcuts]
+# snap ortho toggle
+toggle-ortho = "F8"
+# snap grid toggle
+toggle-grid-snap = "F9"
+# snap node toggle
+toggle-node-snap = "F3"
+# model node tool toggle
+node-tool = "N"
+# model beam tool toggle
+beam-tool = "B"
+# delete (every object selected in the 3D view, beams first)
+delete-selection = "Delete"

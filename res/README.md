@@ -22,6 +22,10 @@ res/
   i18n/                  UI translations (compile-time only: parsed by build.rs,
     en.toml              embedded as `static &str`, never read at runtime)
     fr.toml
+  shortcuts/
+    default.toml         default keyboard shortcuts, read-only (the app never writes
+                         it; a test compares it with `src/shortcut/action.rs`, and the
+                         user's own mapping is `shortcuts.toml` in the settings folder)
 ```
 
 ## App icon
