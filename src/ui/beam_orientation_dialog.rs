@@ -18,7 +18,7 @@ use bevy_egui::{EguiContexts, egui};
 use crate::app::settings::{GuiColors, UnitSettings};
 use crate::command::{CommandRequest, beam_orientation_command};
 use crate::i18n::Language;
-use crate::model::units::{from_radians, to_radians};
+use crate::model::units::{SAME_ANGLE, from_radians, to_radians};
 use crate::model::{BeamId, Model};
 use crate::viewport::Selection;
 
@@ -33,13 +33,6 @@ const MODAL_ID: &str = "rfea_beam_orientation_modal";
 
 /// Project units a drag of the angle field adds or removes per point.
 const ANGLE_STEP: f64 = 0.01;
-
-/// How far two angles may differ and still count as the same one, in radians.
-///
-/// The field is seeded with the beam's own angle, converted to the project unit and back;
-/// that round trip can move the last bit of the `f64`, so an untouched `OK` must compare
-/// with a tolerance instead of `==` to stay a no-op.
-const SAME_ANGLE: f64 = 1e-9;
 
 /// Open state plus the pending edit of the `Orientation…` dialog.
 #[derive(Resource, Debug, Default)]
@@ -270,7 +263,12 @@ mod tests {
     fn open_takes_the_selection_and_starts_on_its_own_angle() {
         let model = model_with_a_beam();
         let mut dialog = BeamOrientationDialog::default();
-        dialog.open(&selected(&[1]), &model, UnitSettings::default());
+        // The beam holds `0.5 rad`, so read its angle in a project measured in radians.
+        let radians = UnitSettings {
+            angle: AngleUnit::Radian,
+            ..UnitSettings::default()
+        };
+        dialog.open(&selected(&[1]), &model, radians);
 
         assert!(dialog.open);
         assert_eq!(dialog.beams, [BeamId::new(1)]);
@@ -282,7 +280,7 @@ mod tests {
         // A previous edit is forgotten: the dialog opens on the beam again.
         dialog.angle = 2.0;
         dialog.offset = egui::vec2(-40.0, 12.0);
-        dialog.open(&selected(&[1]), &model, UnitSettings::default());
+        dialog.open(&selected(&[1]), &model, radians);
         assert!((dialog.angle - 0.5).abs() < 1e-12);
         assert_eq!(dialog.offset, egui::Vec2::ZERO);
     }

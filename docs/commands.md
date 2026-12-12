@@ -55,7 +55,7 @@ Everything listed here can be typed into the command-line console panel
 | Node markers | `10` cm across (range `0 … 10`), painted `#F2A01E`; the hover circle `6` points wider than the marker in `#F6C16C`, the selection circle `10` points wider in `#FFFFFF` (both `0 … 40`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Beam display | `2` cm thick (range `0 … 50`), painted `#545496`; the hover line `1` point wider than the member in `#9090BB`, the selection line `2` points wider in `#FFFFFF` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
 | Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
-| Units | length `m`, angles `rad`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
+| Units | length `m`, angles `deg`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
 
@@ -69,7 +69,7 @@ Everything listed here can be typed into the command-line console panel
 | `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
 | `View ▸ Tool sidedock` (checkbox) | `sidebar toggle` |
-| status bar, right edge | the display units of the project, e.g. `Unit: m \| rad \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
+| status bar, right edge | the display units of the project, e.g. `Unit: m \| deg \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
 | status bar icon, counted from the right edge after the units section | the first one is the grid snapping mode (`snap grid toggle`), the second the node snapping mode (`snap node toggle`), the third the ortho lock (`snap ortho toggle`, the perpendicular-lines symbol); each is lit while its mode is on |
 | status bar, right click on the node-snap icon | opens its radius popup; the field queues `snap node radius <points>` once the drag or the typed edit ends |
 | status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`, `Creating Beam`) or `Select` while none is armed, followed by the selection (`3 nodes`, `2 beams`, or `5 multiple items` while both kinds are picked) |
@@ -95,7 +95,7 @@ Everything listed here can be typed into the command-line console panel
 | node table, `×` | `model node delete <id>` - which also deletes the beams attached to that node |
 | node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
 | beam table, id cell | `select beam <id>`, or `select beam <id> toggle` with `Shift` held - the same lines the 3D view queues |
-| beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture |
+| beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-beam selection**, one line per selected beam the angle really turns, so all of them take the typed angle at once |
 | beam table, `×` | `model beam delete <id>` (its nodes stay) |
 | beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row |
 | beam table edge drag | the same gesture as the node table's: it writes `BeamTableLayout.width` directly, the field `beamtable width` writes, and a drag that reaches the window edge queues `beamtable hide` |
@@ -429,7 +429,9 @@ beamtable [show|hide|toggle | width <points>]
   two ends (**read-only references**: a beam always has one node at each end), its orientation
   in the project angle unit (editable) and a `×` button that deletes it. An angle reaches the
   model when the gesture ends - one `model beam orientation` per drag - so a drag is one log
-  line and one entry on the undo history.
+  line and one entry on the undo history. When the edited row is part of a **multiple selection**
+  of beams, the typed angle fills the whole selection: one line per selected beam the angle
+  really turns (a member already at that angle gets none), so the fill is undoable per beam.
 - The sheet's **last row** (`+`) creates a beam: the start id and the end id typed beside its
   `Add` button, which sends `model beam add <start> <end>`.
 - Every beam the **3D view** has selected is the **chosen line** of the sheet, and a click on a
@@ -990,7 +992,7 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
 | `units dialog` | Opens the **Units** dialog (the `Settings ▸ Units…` item and the status bar's units section); its `OK` sends the three `units …` lines. |
 
 - Units are **project** state, not user settings: they are **not** written to the live
-  settings file and start at their defaults (`m`, `rad`, `kN`) on every launch until
+  settings file and start at their defaults (`m`, `deg`, `kN`) on every launch until
   `io/` saves them with the project file - the same split as the [grid](#grid)'s
   visibility, cell size and subdivision count.
 - The symbols are SI and identical in every language, so they are not translated; the
@@ -999,7 +1001,7 @@ units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]
   them is just another `units …` line.
 - Units are edited in their own `Settings ▸ Units…` dialog rather than in a tab of
   [`ui settings`](#ui), because they describe the model, not the user.
-- The **status bar's right edge** reads them back, e.g. `Unit: m | rad | kN`. The section is a
+- The **status bar's right edge** reads them back, e.g. `Unit: m | deg | kN`. The section is a
   control: a left click queues `units dialog`, so it opens the same dialog as `Settings ▸ Units…` and
   the console records the line like any other action. The symbols stay SI in every language; only the
   word in front of them is translated.
@@ -1017,7 +1019,7 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 
 | Form | Behaviour |
 |---|---|
-| `model` | Prints the whole model: every node as `node 1 at (1, 2, 0)`, then every beam as `beam 1 node 2 -> node 3, orientation 0 rad`. |
+| `model` | Prints the whole model: every node as `node 1 at (1, 2, 0)`, then every beam as `beam 1 node 2 -> node 3, orientation 0 deg`. |
 | `model node` \| `model node list` | Prints every node, in id order, or `no nodes in the model` while there is none. |
 | `model node add <x> <y> <z>` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it. |
 | `model node move <id> <x> <y> <z>` | Moves an existing node - and, with it, every beam attached to it. |

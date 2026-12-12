@@ -2186,14 +2186,14 @@ impl LengthUnit {
 
 /// Angle unit the model is displayed and edited in.
 ///
-/// Project state like [`LengthUnit`]: it starts at [`Self::Radian`] and is saved
+/// Project state like [`LengthUnit`]: it starts at [`Self::Degree`] and is saved
 /// with the project file, never in `current.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AngleUnit {
-    /// Degrees (`deg`).
-    Degree,
-    /// Radians, the default (`rad`).
+    /// Degrees, the default (`deg`).
     #[default]
+    Degree,
+    /// Radians (`rad`).
     Radian,
 }
 
@@ -3282,7 +3282,7 @@ mod tests {
             format!("{} or {last}", first.join(", "))
         );
 
-        assert_eq!(AngleUnit::default(), AngleUnit::Radian);
+        assert_eq!(AngleUnit::default(), AngleUnit::Degree);
     }
 
     #[test]
@@ -3306,10 +3306,10 @@ mod tests {
     }
 
     #[test]
-    fn unit_settings_default_to_m_rad_and_kn() {
+    fn unit_settings_default_to_m_deg_and_kn() {
         let units = UnitSettings::default();
         assert_eq!(units.length, LengthUnit::Meter);
-        assert_eq!(units.angle, AngleUnit::Radian);
+        assert_eq!(units.angle, AngleUnit::Degree);
         assert_eq!(units.force, ForceUnit::KiloNewton);
     }
 

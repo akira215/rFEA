@@ -2447,7 +2447,7 @@ fn describe_nodes(context: &CommandContext<'_>) -> CommandOutcome {
 }
 
 /// Prints every beam of the model, in id order, as
-/// `beam 1 node 2 -> node 3, orientation 0 rad`.
+/// `beam 1 node 2 -> node 3, orientation 0 deg`.
 fn describe_beams(context: &CommandContext<'_>) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     if context.model.beams().next().is_none() {
@@ -4220,7 +4220,7 @@ mod tests {
         let outcome = run("units", &[]).unwrap();
         assert_eq!(
             outcome.lines,
-            ["units length m", "units angle rad", "units force kN"]
+            ["units length m", "units angle deg", "units force kN"]
         );
         // The print form changes nothing.
         assert!(outcome.effects.is_empty());
@@ -4230,7 +4230,7 @@ mod tests {
     fn units_sets_each_family_and_prints_the_result() {
         let length = units_of(run("units", &["length", "MM"]).unwrap());
         assert_eq!(length.length, LengthUnit::Millimeter);
-        assert_eq!(length.angle, AngleUnit::Radian);
+        assert_eq!(length.angle, AngleUnit::Degree);
         assert_eq!(length.force, ForceUnit::KiloNewton);
 
         let angle = units_of(run("units", &["angle", "deg"]).unwrap());
@@ -4239,7 +4239,7 @@ mod tests {
 
         let force = units_of(run("units", &["force", "daN"]).unwrap());
         assert_eq!(force.force, ForceUnit::DecaNewton);
-        assert_eq!(force.angle, AngleUnit::Radian);
+        assert_eq!(force.angle, AngleUnit::Degree);
 
         // The accepted result prints all three canonical lines.
         let outcome = run("units", &["force", "N"]).unwrap();
@@ -4425,13 +4425,15 @@ mod tests {
         let model = model_with_a_beam();
         let outcome =
             run_with_model("model", &["beam", "orientation", "1", "0.5"], &model).unwrap();
-        assert_eq!(outcome.lines, ["beam 1 turned to 0.5 rad"]);
+        assert_eq!(outcome.lines, ["beam 1 turned to 0.5 deg"]);
         let (edit, _) = model_change(outcome);
         let ModelEdit::UpdateBeam { before, after } = edit else {
             panic!("`orientation` did not update a beam");
         };
+        // The angle is typed in the project angle unit (`deg` by default) and the model
+        // keeps radians, so `0.5` is stored as half a degree.
         assert_eq!(before.orientation, 0.0);
-        assert_eq!(after.orientation, 0.5);
+        assert!((after.orientation - 0.5_f64.to_radians()).abs() < 1e-12);
 
         // The bare form needs a beam selection; with one it opens the dialog.
         let error = run_with_model("model", &["beam", "orientation"], &model).unwrap_err();
@@ -4448,7 +4450,7 @@ mod tests {
             run_with_model("model", &["beam", "list"], &model)
                 .unwrap()
                 .lines,
-            ["beam 1 node 1 -> node 2, orientation 0 rad"]
+            ["beam 1 node 1 -> node 2, orientation 0 deg"]
         );
         let outcome = run_with_model("model", &["beam", "delete", "1"], &model).unwrap();
         assert_eq!(outcome.lines, ["beam 1 deleted"]);

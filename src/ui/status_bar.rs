@@ -290,7 +290,7 @@ fn selection_text(nodes: usize, beams: usize, t: &Translations) -> Option<String
     }
 }
 
-/// The read-out of the project's display units: `Unit: m | rad | kN`.
+/// The read-out of the project's display units: `Unit: m | deg | kN`.
 ///
 /// The word in front belongs to the chrome and is translated; the symbols are SI, so
 /// they are the same in every language - like the ones the `units` command takes.
@@ -394,7 +394,7 @@ fn draw_status_bar(
 }
 
 /// Draws the display-units section - the three symbols the project is measured in, e.g.
-/// `Unit: m | rad | kN` - and returns whether it was clicked.
+/// `Unit: m | deg | kN` - and returns whether it was clicked.
 ///
 /// A control, not a read-out: it shows the units the command bus applied and a click
 /// queues [`UNITS_DIALOG_COMMAND`], so the section and `Settings ▸ Units…` are the same
@@ -956,7 +956,7 @@ mod tests {
         let en = Language::English.translations();
         assert_eq!(
             units_text(UnitSettings::default(), en),
-            "Unit: m | rad | kN",
+            "Unit: m | deg | kN",
             "the read-out is not the units the project is measured in"
         );
 

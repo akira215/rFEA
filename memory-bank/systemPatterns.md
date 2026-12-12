@@ -49,7 +49,7 @@ src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, and it
 src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-or-nothing Batch)
                            and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
-                           zero-trimmed formatting
+                           zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within)
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            escape_tool (Esc puts the armed editing tool down through its own command,
@@ -62,7 +62,7 @@ src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/He
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
                            edge (`Select` / `Creating Node` / `Creating Beam`, active_tool_text), the
                            selection count beside it (`3 nodes`, `2 beams`, `5 multiple items`), the
-                           project's display units on its right edge (`Unit: m | rad | kN`) and the
+                           project's display units on its right edge (`Unit: m | deg | kN`) and the
                            icon-only controls after that one - StatusIcon::GridSnap queues
                            `snap grid toggle`, StatusIcon::NodeSnap `snap node toggle` and opens the
                            radius popup on a right click (SnapPopup: position, value in flight, rect),
@@ -97,7 +97,8 @@ src/ui/node_table.rs       docked node table (`nodetable`): the sheet is an egui
                            paints them all)
 src/ui/beam_table.rs       docked beam table (`beamtable`): the same sheet idiom over the model's beams -
                            id, the two (read-only) ends, an editable orientation, delete, and a `+` row
-                           that joins two typed node ids; it shares the node table's band
+                           that joins two typed node ids; a committed orientation fills every beam selected
+                           in the 3D view when the edited row is one of them; it shares the node table's band
 src/ui/sidebar.rs          docked tool bar: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
@@ -262,7 +263,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     new source. A row that holds an edit of its own - the drag being typed, or a command still on its
     way to the dispatcher - is left alone, which is what makes a typed value survive the next frame and
     how an undo or a second command still reaches the row. A committed gesture that changed nothing is
-    dropped: picking a cell or moving the focus is not a command.
+    dropped: picking a cell or moving the focus is not a command. The beam table carries a `BeamDraft`
+    per row the same way - its committed orientation is a `model beam orientation` line per member it
+    really turns, and when the edited row is part of a **multiple selection** every selected beam takes
+    the typed angle (a member already at it gets no line), so typing on any selected row turns them all.
   - the **node tool** (`src/viewport/node_tool.rs`) owns no behaviour: it turns the pointer into a
     point of the `z = 0` plane with `Camera::viewport_to_world` + a ray/plane intersection (a grazing
     view has no answer and places nothing), snaps it to `GridSettings::scale` when `SnapSettings::grid`
@@ -505,7 +509,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   the bands drawn before it. A new docked panel must subtract both strips and clear the same bands.
   The status bar's **left edge** is the read-out of the tool in hand (`active_tool_text`: `Select` while
   none is armed, `Creating Node` while the node tool is). Its **right edge** carries the display units
-  of the project (`units_text`: `Unit: m | rad | kN`, read from `UnitSettings`; the symbols are SI, only
+  of the project (`units_text`: `Unit: m | deg | kN`, read from `UnitSettings`; the symbols are SI, only
   the word in front is translated) drawn as a plate that lights up like a tab under the pointer, and a
   left click on it queues `units dialog` - so the section and `Settings ▸ Units…` are one action. The
   icon-only controls follow it (`Layout::right_to_left`) as buttons painted with primitives: a control
@@ -744,7 +748,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   no command or tab exposes them.
 - **Units are project state, not user settings** (`UnitSettings` in `src/app/settings.rs`): it owns the
   model's length (`m`/`cm`/`mm`), angle (`deg`/`rad`) and force (`N`/`daN`/`kN`) display units, defaulting
-  to `m`/`rad`/`kN`. Like the grid's project fields it is **session-only** and never written to
+  to `m`/`deg`/`kN`. Like the grid's project fields it is **session-only** and never written to
   `current.toml` - `io/` will persist it with the project file. The `units` command edits it (bare form
   prints the three canonical lines; `units length|angle|force <unit>` sets one family; `units dialog`
   opens the dialog) and the `Settings ▸ Units…` dialog (`src/ui/units_dialog.rs`, draggable via

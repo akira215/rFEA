@@ -2167,7 +2167,7 @@ mod tests {
     fn unit_commands_reproduce_the_current_units() {
         assert_eq!(
             unit_commands(UnitSettings::default()),
-            ["units length m", "units angle rad", "units force kN",]
+            ["units length m", "units angle deg", "units force kN",]
         );
 
         // ... and running every line again applies the same units.

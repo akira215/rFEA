@@ -32,7 +32,7 @@ use crate::app::settings::{
 };
 use crate::command::CommandRequest;
 use crate::i18n::{Language, Translations};
-use crate::model::units::{format_number, from_radians};
+use crate::model::units::{SAME_ANGLE, format_number, from_radians, to_radians};
 use crate::model::{Beam, BeamId, Model};
 use crate::viewport::Selection;
 
@@ -413,6 +413,8 @@ const COLUMNS: usize = 5;
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
+    /// The model the rows list.
+    model: &'a Model,
     /// Angle unit of the project.
     unit: AngleUnit,
     /// The rows an edit is in flight for.
@@ -478,6 +480,7 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     }
 
     let mut context = RowContext {
+        model,
         unit,
         drafts,
         selected: data.selected,
@@ -621,7 +624,15 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
             .get(&id)
             .is_some_and(|draft| draft.angle != from_radians(unit, draft.source.orientation));
         if changed {
-            context.commands.push(orientation_command(id, angle));
+            let lines = filled_orientation(
+                id,
+                angle,
+                unit,
+                context.model,
+                context.selected,
+                context.drafts,
+            );
+            context.commands.extend(lines);
         }
     }
 
@@ -688,6 +699,48 @@ fn add_command((start, end): (u64, u64)) -> String {
     format!("model beam add {start} {end}")
 }
 
+/// The lines a committed orientation writes, the same fill the node table does with a value.
+///
+/// The edited beam always takes the typed angle. When its row is part of a **multiple
+/// selection** of beams, the whole selection does: the selection is the subject of the edit,
+/// so typing an angle on any selected row turns all of them at once. Every member is written
+/// **once**, and one the model already holds that angle of gets no line - so a fill over a
+/// mixed selection only touches the members it really turns.
+///
+/// Nothing here changes the model: the lines go to the command bus, so each turned member is
+/// its own log line and its own undo entry. A target's row takes the value through its draft,
+/// so the sheet shows it while the line is still on its way to the dispatcher.
+fn filled_orientation(
+    edited: BeamId,
+    angle: f64,
+    unit: AngleUnit,
+    model: &Model,
+    selected: &Selection,
+    drafts: &mut HashMap<BeamId, BeamDraft>,
+) -> Vec<String> {
+    let radians = to_radians(unit, angle);
+    // One selected beam is not a fan-out: its own row carries the edit already.
+    let targets: Vec<BeamId> = if selected.beam_count() > 1 && selected.contains_beam(edited) {
+        selected.iter_beams().collect()
+    } else {
+        vec![edited]
+    };
+
+    let mut lines = Vec::new();
+    for id in targets {
+        if let Some(draft) = drafts.get_mut(&id) {
+            draft.angle = angle;
+        }
+        let turned = model
+            .beam(id)
+            .is_some_and(|beam| (beam.orientation - radians).abs() > SAME_ANGLE);
+        if turned {
+            lines.push(orientation_command(id, angle));
+        }
+    }
+    lines
+}
+
 /// The line that turns `id` to `angle`, typed in the project angle unit.
 fn orientation_command(id: BeamId, angle: f64) -> String {
     format!("model beam orientation {} {}", id, format_number(angle))
@@ -695,8 +748,143 @@ fn orientation_command(id: BeamId, angle: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use bevy::math::DVec3;
+
     use super::*;
     use crate::app::settings::{BEAM_TABLE_WIDTH_DEFAULT, BEAM_TABLE_WIDTH_MIN};
+    use crate::model::{ModelEdit, Node, NodeId};
+
+    /// A model of one horizontal chain of beams, each with its own orientation in radians:
+    /// beam `i` runs from node `i` to node `i + 1`.
+    fn model_with_orientations(angles: &[f64]) -> Model {
+        let mut model = Model::default();
+        let count = angles.len() as u64;
+        for id in 1..=count + 1 {
+            model
+                .apply(&ModelEdit::Add(Node::at(
+                    NodeId::new(id),
+                    DVec3::new(id as f64, 0.0, 0.0),
+                )))
+                .expect("the id is free");
+        }
+        for (index, radians) in angles.iter().enumerate() {
+            let id = index as u64 + 1;
+            model
+                .apply(&ModelEdit::AddBeam(Beam::new(
+                    BeamId::new(id),
+                    NodeId::new(id),
+                    NodeId::new(id + 1),
+                    *radians,
+                )))
+                .expect("both ends exist");
+        }
+        model
+    }
+
+    /// A selection of the given beam ids.
+    fn selected(ids: &[u64]) -> Selection {
+        let mut selection = Selection::default();
+        selection.replace(
+            Default::default(),
+            ids.iter().copied().map(BeamId::new).collect(),
+        );
+        selection
+    }
+
+    /// The draft every row of `model` starts from, in `unit`.
+    fn drafts_of(model: &Model, unit: AngleUnit) -> HashMap<BeamId, BeamDraft> {
+        model
+            .beams()
+            .map(|beam| (beam.id, BeamDraft::of(beam, unit)))
+            .collect()
+    }
+
+    #[test]
+    fn a_committed_orientation_turns_the_whole_selection() {
+        let model = model_with_orientations(&[0.0, 0.0, 0.0]);
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[1, 2]);
+
+        let lines = filled_orientation(
+            BeamId::new(1),
+            90.0,
+            AngleUnit::Degree,
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        // The edited row and the other selected member, in id order - never beam 3.
+        assert_eq!(
+            lines,
+            ["model beam orientation 1 90", "model beam orientation 2 90"]
+        );
+        // Both rows show the value the lines are about to write, and the model is untouched
+        // until the dispatcher runs.
+        assert_eq!(drafts[&BeamId::new(2)].angle, 90.0);
+        assert_eq!(
+            model
+                .beam(BeamId::new(2))
+                .expect("the beam exists")
+                .orientation,
+            0.0
+        );
+    }
+
+    #[test]
+    fn a_selected_beam_already_at_the_angle_gets_no_line() {
+        let model = model_with_orientations(&[std::f64::consts::FRAC_PI_2, 0.0]);
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[1, 2]);
+
+        let lines = filled_orientation(
+            BeamId::new(2),
+            90.0,
+            AngleUnit::Degree,
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        // Beam 1 is already at the typed angle, so the fill only turns beam 2.
+        assert_eq!(lines, ["model beam orientation 2 90"]);
+    }
+
+    #[test]
+    fn a_row_outside_the_selection_turns_only_itself() {
+        let model = model_with_orientations(&[0.0, 0.0, 0.0]);
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[2, 3]);
+
+        let lines = filled_orientation(
+            BeamId::new(1),
+            30.0,
+            AngleUnit::Degree,
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        assert_eq!(lines, ["model beam orientation 1 30"]);
+    }
+
+    #[test]
+    fn one_selected_beam_is_not_a_fan_out() {
+        let model = model_with_orientations(&[0.0, 0.0]);
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[1]);
+
+        let lines = filled_orientation(
+            BeamId::new(1),
+            45.0,
+            AngleUnit::Degree,
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        assert_eq!(lines, ["model beam orientation 1 45"]);
+    }
 
     #[test]
     fn a_new_beam_is_joined_by_the_two_ends_typed_in_the_last_row() {

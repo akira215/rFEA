@@ -49,6 +49,14 @@ pub(crate) fn format_length(unit: LengthUnit, metres: f64) -> String {
     format_number(from_metres(unit, metres))
 }
 
+/// How close two angles have to be to count as the same one, in radians.
+///
+/// A value converted to the project angle unit and back can move the last bit of the `f64`,
+/// so an operation that must be a no-op - accepting an untouched dialog, or filling a
+/// selection with an angle a member already has - compares with this tolerance instead of
+/// `==`.
+pub(crate) const SAME_ANGLE: f64 = 1e-9;
+
 /// How many radians one `unit` is.
 ///
 /// A degree is the only conversion, and it is not a power of ten: a value converted to
