@@ -112,6 +112,8 @@ impl Translations {
             ShortcutAction::ToggleOrtho => self.shortcut_toggle_ortho,
             ShortcutAction::ToggleGridSnap => self.shortcut_toggle_grid_snap,
             ShortcutAction::ToggleNodeSnap => self.shortcut_toggle_node_snap,
+            ShortcutAction::ToggleMiddleSnap => self.shortcut_toggle_middle_snap,
+            ShortcutAction::ToggleBeamSnap => self.shortcut_toggle_beam_snap,
             ShortcutAction::NodeTool => self.shortcut_node_tool,
             ShortcutAction::BeamTool => self.shortcut_beam_tool,
             ShortcutAction::DeleteSelection => self.shortcut_delete_selection,

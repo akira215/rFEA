@@ -70,6 +70,8 @@ use bevy::prelude::*;
 use bevy_egui::egui::Color32;
 use serde::{Deserialize, Serialize};
 
+use crate::model::{Beam, BeamId};
+
 /// Default start color of the gradient background: a sky blue, as an 8-bit sRGB
 /// color.
 const DEFAULT_GRADIENT_START: Color32 = Color32::from_rgb(91, 158, 232);
@@ -1504,6 +1506,36 @@ pub(crate) const BEAM_GIZMO_SIZE_MAX: f32 = 120.0;
 /// as a frame rather than as a crosshair, and it stays on the member at the default zoom.
 pub(crate) const BEAM_GIZMO_SIZE_DEFAULT: f32 = 34.0;
 
+/// Smallest **mid handle** the middle snapping may mark a member's middle with, in points.
+///
+/// `0` draws nothing, which is how a user turns the mark off without turning the capture off.
+pub(crate) const BEAM_MIDDLE_SIZE_MIN: f32 = 0.0;
+
+/// Largest mid handle the middle snapping may mark a member's middle with, in points.
+pub(crate) const BEAM_MIDDLE_SIZE_MAX: f32 = 40.0;
+
+/// Mid handle the middle snapping starts marking a captured middle with, in points.
+///
+/// It is deliberately small - a mark on the point the next click would use, not an object of
+/// the model, so it stays smaller than a node marker - and it is drawn in the node hover
+/// colour, so it reads like a hover.
+pub(crate) const BEAM_MIDDLE_SIZE_DEFAULT: f32 = 16.0;
+
+/// Smallest **snap handle** the beam snapping may mark a captured point of a member with, in
+/// points.
+///
+/// `0` draws nothing, which is how a user turns the mark off without turning the capture off.
+pub(crate) const BEAM_SNAP_SIZE_MIN: f32 = 0.0;
+
+/// Largest snap handle the beam snapping may mark a captured point of a member with, in points.
+pub(crate) const BEAM_SNAP_SIZE_MAX: f32 = 40.0;
+
+/// Snap handle the beam snapping starts marking a captured point with, in points.
+///
+/// The size the mid handle starts with, because the two marks say the same thing - where a node
+/// would be created on the member - and are drawn in the same colour.
+pub(crate) const BEAM_SNAP_SIZE_DEFAULT: f32 = 16.0;
+
 /// How the beams are drawn and highlighted.
 ///
 /// `size` is the **diameter** of the member a beam is drawn as, in centimetres, and
@@ -1520,6 +1552,14 @@ pub(crate) const BEAM_GIZMO_SIZE_DEFAULT: f32 = 34.0;
 /// `ghost_opacity` is the transparency of the **ghost member** the creation crosshair previews
 /// while a beam is being drawn: the ghost takes the member's colour and thickness, and only its
 /// opacity tells it apart from a member that exists.
+///
+/// `middle_size` is how large the **mid handle** the middle snapping draws on the middle of the
+/// member it captured is, in points of screen - the mark that shows where a node would be
+/// created, and therefore where the member will be cut in two.
+///
+/// `snap_size` is how large the **snap handle** the beam snapping draws on the point of the member
+/// it captured is, in points of screen: the hourglass that slides along the member, and therefore
+/// where a validated distance will cut it.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct BeamDisplay {
@@ -1544,6 +1584,12 @@ pub(crate) struct BeamDisplay {
     /// Length of one axis of the local gizmo of a selected beam, in points, kept inside
     /// [`BEAM_GIZMO_SIZE_MIN`]..=[`BEAM_GIZMO_SIZE_MAX`].
     pub(crate) gizmo_size: f32,
+    /// Size of the mid handle the middle snapping marks a captured middle with, in points,
+    /// kept inside [`BEAM_MIDDLE_SIZE_MIN`]..=[`BEAM_MIDDLE_SIZE_MAX`].
+    pub(crate) middle_size: f32,
+    /// Size of the snap handle the beam snapping marks a captured point of a member with, in
+    /// points, kept inside [`BEAM_SNAP_SIZE_MIN`]..=[`BEAM_SNAP_SIZE_MAX`].
+    pub(crate) snap_size: f32,
     /// Opacity of the ghost member the creation crosshair previews, kept inside
     /// [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
     pub(crate) ghost_opacity: f32,
@@ -1575,6 +1621,8 @@ impl BeamDisplay {
             selection_width: clamp_beam_width(self.selection_width),
             selection_color: self.selection_color,
             gizmo_size: clamp_beam_gizmo_size(self.gizmo_size),
+            middle_size: clamp_beam_middle_size(self.middle_size),
+            snap_size: clamp_beam_snap_size(self.snap_size),
             ghost_opacity: clamp_ghost_opacity(self.ghost_opacity, BEAM_GHOST_OPACITY_DEFAULT),
         }
     }
@@ -1615,6 +1663,18 @@ impl BeamDisplay {
         self.clamped().gizmo_size
     }
 
+    /// Size of the mid handle the middle snapping marks a captured middle with, in points,
+    /// inside the allowed range.
+    pub(crate) fn middle_size(self) -> f32 {
+        self.clamped().middle_size
+    }
+
+    /// Size of the snap handle the beam snapping marks a captured point of a member with, in
+    /// points, inside the allowed range.
+    pub(crate) fn snap_size(self) -> f32 {
+        self.clamped().snap_size
+    }
+
     /// Opacity of the ghost member the creation crosshair previews, inside the allowed range.
     pub(crate) fn ghost_opacity(self) -> f32 {
         self.clamped().ghost_opacity
@@ -1648,6 +1708,8 @@ impl Default for BeamDisplay {
             selection_width: BEAM_SELECTION_WIDTH_DEFAULT,
             selection_color: BEAM_SELECTION_COLOR_DEFAULT,
             gizmo_size: BEAM_GIZMO_SIZE_DEFAULT,
+            middle_size: BEAM_MIDDLE_SIZE_DEFAULT,
+            snap_size: BEAM_SNAP_SIZE_DEFAULT,
             ghost_opacity: BEAM_GHOST_OPACITY_DEFAULT,
         }
     }
@@ -1683,6 +1745,30 @@ pub(crate) fn clamp_beam_gizmo_size(size: f32) -> f32 {
         size.clamp(BEAM_GIZMO_SIZE_MIN, BEAM_GIZMO_SIZE_MAX)
     } else {
         BEAM_GIZMO_SIZE_DEFAULT
+    }
+}
+
+/// `size` floored and capped into [`BEAM_MIDDLE_SIZE_MIN`]..=[`BEAM_MIDDLE_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`BEAM_MIDDLE_SIZE_DEFAULT`] instead of poisoning the drawn mid handle.
+pub(crate) fn clamp_beam_middle_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(BEAM_MIDDLE_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX)
+    } else {
+        BEAM_MIDDLE_SIZE_DEFAULT
+    }
+}
+
+/// `size` floored and capped into [`BEAM_SNAP_SIZE_MIN`]..=[`BEAM_SNAP_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`BEAM_SNAP_SIZE_DEFAULT`] instead of poisoning the drawn snap handle.
+pub(crate) fn clamp_beam_snap_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(BEAM_SNAP_SIZE_MIN, BEAM_SNAP_SIZE_MAX)
+    } else {
+        BEAM_SNAP_SIZE_DEFAULT
     }
 }
 
@@ -2198,6 +2284,12 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
 /// `node` makes the **beam tool** capture a node instead of the ground under the pointer, so
 /// a member ends exactly on a node; `radius` is how close the pointer has to be to that node's
 /// marker, in screen points, and it is what the radius field of the status bar edits.
+/// `middle` makes **both** creation tools capture the middle of a member within that same
+/// radius, so a node can be placed exactly halfway along it - and a node placed there cuts the
+/// member in two (`model node add` / `model beam add`).
+/// `beam` makes both creation tools capture **any point along** a member within that radius: the
+/// crosshair slides on the member, the block asks for the distance from its start (`From start`)
+/// and a validated distance cuts the member where it said (`model beam split`).
 /// `ortho` locks the far end of a member being drawn on the `X`, `Y` or `Z` axis through its
 /// first end, so the member is drawn along one of the world axes.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -2206,6 +2298,10 @@ pub(crate) struct SnapSettings {
     pub(crate) grid: bool,
     /// Whether the beam tool snaps to the node under the pointer.
     pub(crate) node: bool,
+    /// Whether the tools snap to the middle of the member under the pointer.
+    pub(crate) middle: bool,
+    /// Whether the tools snap to a point **along** the member under the pointer.
+    pub(crate) beam: bool,
     /// Whether the beam tool locks the far end of a member on an axis of the world.
     pub(crate) ortho: bool,
     /// How close the pointer has to be to a node to snap to it, in points, kept inside
@@ -2238,6 +2334,8 @@ impl Default for SnapSettings {
         Self {
             grid: false,
             node: false,
+            middle: false,
+            beam: false,
             ortho: false,
             radius: SNAP_RADIUS_DEFAULT,
         }
@@ -2286,6 +2384,17 @@ pub(crate) struct NodeTool {
     /// crosshair (`crate::ui::tool_cursor`) reads it to draw itself where the node would
     /// land and to fill its three coordinate fields.
     pub(crate) cursor: Option<bevy::math::DVec3>,
+    /// The middle of the member the pointer captured, in metres, while `snap middle` is on.
+    ///
+    /// A transient like the point above: the overlay draws a small triangle there, and the
+    /// magnet carries the OS pointer onto it. It is live from the moment the tool is armed.
+    pub(crate) middle: Option<bevy::math::DVec3>,
+    /// The point of the member the pointer captured, while `snap beam` is on.
+    ///
+    /// A transient like the two above: the overlay draws the snap handle (an hourglass) there,
+    /// and it is also the point the next click would use - the crosshair slides along the member.
+    /// Live from the moment the tool is armed.
+    pub(crate) beam_snap: Option<BeamSnap>,
 }
 
 /// The second modelling tool: the one that draws beams between two points.
@@ -2312,6 +2421,18 @@ pub(crate) struct BeamTool {
     /// the user sees where an end will land - and it follows the pointer until the tool is put
     /// down. A transient like the point above, written by the tool every frame.
     pub(crate) snap: Option<bevy::math::DVec3>,
+    /// The middle of the member the pointer captured, in metres, while `snap middle` is on.
+    ///
+    /// The other capture of the tool, and the sibling of [`Self::snap`]: the overlay draws a
+    /// small triangle there and the magnet carries the OS pointer onto it, so the end lands
+    /// exactly halfway along the member. A transient, written by the tool every frame.
+    pub(crate) middle: Option<bevy::math::DVec3>,
+    /// The point of the member the pointer captured, while `snap beam` is on.
+    ///
+    /// The third capture: the overlay draws the snap handle (an hourglass) there, the crosshair
+    /// slides along the member, and the block asks for the distance from its start. A transient,
+    /// written by the tool every frame.
+    pub(crate) beam_snap: Option<BeamSnap>,
     /// The member the creation crosshair is drawing, in metres.
     ///
     /// Published by the crosshair (`crate::ui::tool_cursor`) while a member is half drawn, so the
@@ -2332,6 +2453,50 @@ pub(crate) struct GhostMember {
     pub(crate) from: bevy::math::DVec3,
     /// The end the next click would use, in metres.
     pub(crate) to: bevy::math::DVec3,
+}
+
+/// A point of a member the beam snapping captured, with the member it belongs to.
+///
+/// The point is the one the crosshair stands on - the point of the member nearest the pointer,
+/// clamped to its two ends - so the crosshair slides **along** the member while the capture
+/// holds. The two ends are carried too, because the crosshair needs the member's direction to
+/// turn a distance typed into the `From start` field back into a point, and the command needs the
+/// id to queue the cut. A transient: never persisted, never undoable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BeamSnap {
+    /// The member the point was captured on.
+    pub(crate) beam: BeamId,
+    /// The start of the member, in metres - the origin the distance is measured from.
+    pub(crate) start: bevy::math::DVec3,
+    /// The end of the member, in metres.
+    pub(crate) end: bevy::math::DVec3,
+    /// The point of the member the pointer captured, in metres.
+    pub(crate) point: bevy::math::DVec3,
+}
+
+impl BeamSnap {
+    /// The length of the member the point was captured on, in metres.
+    pub(crate) fn length(self) -> f64 {
+        (self.end - self.start).length()
+    }
+
+    /// The distance of the captured point from the start of the member, in metres.
+    pub(crate) fn distance(self) -> f64 {
+        (self.point - self.start).length()
+    }
+
+    /// The point of the member `distance` metres from its start; `None` while what was typed is
+    /// past either end of the member.
+    ///
+    /// One implementation for the two halves of the same answer: the block reads the distance it
+    /// places with, and the validation tests whether it is inside the member.
+    pub(crate) fn point_at(self, distance: f64) -> Option<bevy::math::DVec3> {
+        let length = self.length();
+        if !(0.0..=length).contains(&distance) || length <= f64::EPSILON {
+            return None;
+        }
+        Beam::point_at(self.start, self.end, distance)
+    }
 }
 
 /// Length unit the model is displayed and edited in.
@@ -3532,12 +3697,90 @@ mod tests {
             node: true,
             ortho: true,
             radius: -4.0,
+            ..SnapSettings::default()
         }
         .clamped();
         assert!(skewed.grid && skewed.node && skewed.ortho);
         assert_eq!(skewed.radius, SNAP_RADIUS_MIN);
         // Reading the radius never hands out an out-of-range number either.
         assert_eq!(skewed.node_radius(), SNAP_RADIUS_MIN);
+    }
+
+    #[test]
+    fn the_middle_marker_keeps_its_size_inside_the_band() {
+        // The mid handle the middle snapping draws starts at 16 points.
+        let beams = BeamDisplay::default();
+        assert_eq!(beams.middle_size(), BEAM_MIDDLE_SIZE_DEFAULT);
+        assert_eq!(BEAM_MIDDLE_SIZE_DEFAULT, 16.0);
+
+        // The band is closed at both ends, and a value inside it is left alone.
+        let sized = |size: f32| {
+            BeamDisplay {
+                middle_size: size,
+                ..beams
+            }
+            .middle_size()
+        };
+        assert_eq!(sized(-4.0), BEAM_MIDDLE_SIZE_MIN);
+        assert_eq!(sized(1_000.0), BEAM_MIDDLE_SIZE_MAX);
+        assert_eq!(sized(18.5), 18.5);
+        // `0` is a size: it draws nothing, which is how the mark is turned off.
+        assert_eq!(sized(0.0), 0.0);
+        // A value that is not a number falls back to the default instead of poisoning the
+        // drawn triangle.
+        assert_eq!(sized(f32::NAN), BEAM_MIDDLE_SIZE_DEFAULT);
+    }
+
+    #[test]
+    fn the_snap_handle_keeps_its_size_inside_the_band() {
+        // The hourglass of the beam snapping starts at the mid handle's 16 points.
+        let beams = BeamDisplay::default();
+        assert_eq!(beams.snap_size(), BEAM_SNAP_SIZE_DEFAULT);
+        assert_eq!(BEAM_SNAP_SIZE_DEFAULT, BEAM_MIDDLE_SIZE_DEFAULT);
+
+        // The band is closed at both ends, and a value inside it is left alone.
+        let sized = |size: f32| {
+            BeamDisplay {
+                snap_size: size,
+                ..beams
+            }
+            .snap_size()
+        };
+        assert_eq!(sized(-4.0), BEAM_SNAP_SIZE_MIN);
+        assert_eq!(sized(1_000.0), BEAM_SNAP_SIZE_MAX);
+        assert_eq!(sized(18.5), 18.5);
+        // `0` is a size: it draws nothing, which is how the mark is turned off.
+        assert_eq!(sized(0.0), 0.0);
+        // A value that is not a number falls back to the default instead of poisoning the
+        // drawn hourglass.
+        assert_eq!(sized(f32::NAN), BEAM_SNAP_SIZE_DEFAULT);
+    }
+
+    #[test]
+    fn a_captured_member_answers_its_length_and_the_point_at_a_distance() {
+        use bevy::math::DVec3;
+
+        let snap = BeamSnap {
+            beam: BeamId::new(1),
+            start: DVec3::new(0.0, 0.0, 0.0),
+            end: DVec3::new(4.0, 0.0, 0.0),
+            point: DVec3::new(1.0, 0.0, 0.0),
+        };
+        assert_eq!(snap.length(), 4.0);
+        assert_eq!(snap.distance(), 1.0);
+        // The two ends are on the member - the command names the node that is already there - and
+        // a distance past either of them is not.
+        assert_eq!(snap.point_at(0.0), Some(DVec3::ZERO));
+        assert_eq!(snap.point_at(4.0), Some(DVec3::new(4.0, 0.0, 0.0)));
+        assert_eq!(snap.point_at(2.5), Some(DVec3::new(2.5, 0.0, 0.0)));
+        assert_eq!(snap.point_at(-0.5), None);
+        assert_eq!(snap.point_at(4.5), None);
+        // A member collapsed to a point has no distance to walk.
+        let degenerate = BeamSnap {
+            end: DVec3::ZERO,
+            ..snap
+        };
+        assert_eq!(degenerate.point_at(0.0), None);
     }
 
     #[test]

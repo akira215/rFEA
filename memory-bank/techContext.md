@@ -121,7 +121,15 @@ cargo add <crate>                                  # add deps; never hand-edit v
   so a gizmo built from it leaves the member as soon as the view is turned and the member is
   off-centre (`the_x_axis_lies_on_the_member_it_describes` pins it). The world length is the one
   `project_radius` draws the setting long at the origin, so the gizmo keeps its screen size at any
-  zoom and collapses when an axis points at the viewer.
+  zoom and collapses when an axis points at the viewer. The **mid handle** of the middle snapping
+  is a `Shape::closed_line` outline (a small triangle, `TRANSPARENT` fill) in the node hover colour,
+  stroked with the thin `HANDLE_STROKE` (`1.5` pt) line - thinner than a highlight (`nodes hover
+  diameter`) -
+  `beams middle size` points across (`16` by default, `0` draws nothing) - an outline, not a ring,
+  because it marks a point on a member and not a marker. The **snap handle** of the beam snapping is
+  the same idea twice: two closed-line triangles meeting at the captured point, an hourglass `beams
+  snap size` tall (`16` by default, `0` draws nothing), so a paint test reads two closed paths of
+  three points each, both with an empty fill.
   Headless paint tests read `ctx.run_ui(..).shapes` (`Shape::Circle`,
   `Shape::Rect`, `Shape::Text`, `Shape::LineSegment`) exactly like the gizmo's - and `PathStroke` is not
   `Copy`, so a test that inspects a stroke must borrow it.

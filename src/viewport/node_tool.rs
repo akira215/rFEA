@@ -18,11 +18,12 @@ use bevy::prelude::*;
 use bevy::shape::Ray3d;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 
-use crate::app::input::UiPointerCapture;
-use crate::app::settings::{GridSettings, NodeDisplay, NodeTool, SnapSettings};
+use crate::app::input::{TilesView, UiPointerCapture};
+use crate::app::settings::{BeamSnap, GridSettings, NodeDisplay, NodeTool, SnapSettings};
+use crate::model::Model;
 
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
-use super::selection::world;
+use super::selection::{snap_beam, snap_beam_middle, world};
 
 /// How flat a ray may be and still reach the ground plane.
 ///
@@ -226,8 +227,11 @@ pub(crate) fn pick_axis(
 }
 
 /// The ghost marker that previews where the next node would land.
+///
+/// `pub(super)` because it appears in the query of [`preview_node`], whose ordering the beam
+/// tool's magnet depends on.
 #[derive(Component)]
-struct NodeGhost;
+pub(super) struct NodeGhost;
 
 /// The material the ghost is painted with, kept so a change of the global node colour
 /// can follow it.
@@ -262,13 +266,21 @@ impl Plugin for NodeToolPlugin {
 /// A pointer that is away from the view freezes the marker where it was (`pointer_away`)
 /// instead of hiding it, so the point the next click would use does not blink out while
 /// the user reaches for the console.
+///
+/// With `snap middle` on, the middle of the member the pointer captures is the point the next
+/// click would use - published in [`NodeTool::middle`] for the overlay's triangle and for the
+/// magnet - so a node can be placed exactly halfway along a member, which cuts it in two.
 #[allow(clippy::too_many_arguments)]
-fn preview_node(
+pub(super) fn preview_node(
     mut tool: ResMut<NodeTool>,
     capture: Res<UiPointerCapture>,
     aim: Res<AimConstraint>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    view: Res<TilesView>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    poses: Query<&OrbitCamera>,
+    projection: Res<ViewProjection>,
+    model: Res<Model>,
     grid: Res<GridSettings>,
     snap: Res<SnapSettings>,
     nodes: Res<NodeDisplay>,
@@ -281,7 +293,28 @@ fn preview_node(
     // the way the crosshair does (`crate::ui::tool_cursor`), so the point the next click would use
     // stays where the user left it instead of blinking out.
     let away = pointer_away(tool.armed, pointer, capture.over_ui());
-    let target = if tool.armed && !away {
+    let aiming = tool.armed && !away;
+    // The midpoint of a member captures the pointer, like the node snapping of the beam tool:
+    // nothing is captured while the crosshair has an axis locked, because the lock owns that
+    // coordinate and a capture must never promise a point the tool cannot land on.
+    let middle = if aiming && aim.is_free() {
+        middle_under_pointer(&pointer, &view, &poses, *projection, &model, &snap)
+    } else {
+        None
+    };
+    // The beam snapping captures a point **along** a member within the same radius. It answers
+    // only when no middle was captured: the midpoint is the special case of the same capture, and
+    // the mark the user sees must be the one the click uses.
+    let beam_snap = if aiming && aim.is_free() && middle.is_none() {
+        beam_under_pointer(&pointer, &view, &poses, *projection, &model, &snap)
+    } else {
+        None
+    };
+    let target = if let Some(middle) = middle {
+        Some(middle)
+    } else if let Some(snap) = beam_snap {
+        Some(snap.point)
+    } else if aiming {
         // The axes the crosshair has locked decide where the pointer can still reach: the ground
         // plane, a vertical plane, a vertical line - or nowhere at all.
         pointer
@@ -290,7 +323,16 @@ fn preview_node(
     } else {
         None
     };
-    // The creation crosshair reads this: it appears exactly where the node would land.
+    // The creation crosshair reads this: it appears exactly where the node would land - and the
+    // overlay draws the triangle of the captured middle from the field published beside it.
+    if tool.middle != middle {
+        tool.middle = middle;
+        redraw.write(RequestRedraw);
+    }
+    if tool.beam_snap != beam_snap {
+        tool.beam_snap = beam_snap;
+        redraw.write(RequestRedraw);
+    }
     if tool.cursor != target {
         tool.cursor = target;
         redraw.write(RequestRedraw);
@@ -344,6 +386,55 @@ fn pointer_ray(
 ) -> Option<Ray3d> {
     let (camera, transform) = cameras.single().ok()?;
     camera.viewport_to_world(transform, pointer).ok()
+}
+
+/// The middle of the member the pointer captures, while `snap middle` is on.
+///
+/// The capture zone is the same `SnapSettings::node_radius()` the node snapping uses, so the
+/// two magnets of the editing tools answer to one distance. The projection measures from the
+/// 3D pane's top-left, so the pointer is read in the pane's space, exactly like the picking.
+fn middle_under_pointer(
+    pointer: &Option<Vec2>,
+    view: &TilesView,
+    poses: &Query<&OrbitCamera>,
+    projection: ViewProjection,
+    model: &Model,
+    snap: &SnapSettings,
+) -> Option<DVec3> {
+    if !snap.middle {
+        return None;
+    }
+    let pointer = (*pointer)?;
+    let viewport = view.viewport()?;
+    let size = Vec2::new(viewport.width(), viewport.height());
+    let local = pointer - Vec2::new(viewport.min.x, viewport.min.y);
+    let pose = poses.single().ok()?;
+    snap_beam_middle(model, pose, size, projection, local, snap.node_radius())
+        .map(|(_, middle)| middle)
+}
+
+/// The point of the member the pointer captures, while `snap beam` is on.
+///
+/// The sibling of [`middle_under_pointer`], in the same capture zone: the point of the member
+/// under the pointer slides along it, so the node tool's ghost - and the crosshair - follow the
+/// member instead of the ground.
+fn beam_under_pointer(
+    pointer: &Option<Vec2>,
+    view: &TilesView,
+    poses: &Query<&OrbitCamera>,
+    projection: ViewProjection,
+    model: &Model,
+    snap: &SnapSettings,
+) -> Option<BeamSnap> {
+    if !snap.beam {
+        return None;
+    }
+    let pointer = (*pointer)?;
+    let viewport = view.viewport()?;
+    let size = Vec2::new(viewport.width(), viewport.height());
+    let local = pointer - Vec2::new(viewport.min.x, viewport.min.y);
+    let pose = poses.single().ok()?;
+    snap_beam(model, pose, size, projection, local, snap.node_radius())
 }
 
 /// Where the pointer aims, given what the creation crosshair has locked.

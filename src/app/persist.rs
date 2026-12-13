@@ -1655,7 +1655,8 @@ mod tests {
                 ghost_opacity: 0.35,
             },
             // ... and the same for the beams: thickness, colour, both highlight lines, the
-            // length of the axes of a selected beam's local gizmo and the ghost transparency.
+            // length of the axes of a selected beam's local gizmo, the size of the middle-snap
+            // triangle and the ghost transparency.
             beams: BeamDisplay {
                 size: 32.0,
                 color: Color32::from_rgb(0x11, 0x22, 0x33),
@@ -1664,6 +1665,8 @@ mod tests {
                 selection_width: 5.0,
                 selection_color: Color32::from_rgb(0x77, 0x88, 0x99),
                 gizmo_size: 48.0,
+                middle_size: 12.0,
+                snap_size: 18.0,
                 ghost_opacity: 0.2,
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
@@ -1863,6 +1866,7 @@ mod tests {
             "[beams]",
             "hover_width = 3.0",
             "selection_color = \"#778899\"",
+            "snap_size = 18.0",
             "ghost_opacity = 0.2",
             "[properties]",
             "width = 380.0",

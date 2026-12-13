@@ -18,14 +18,15 @@ use crate::app::settings::{
     GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
     MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
     SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile, UnitSettings,
-    clamp_beam_gizmo_size, clamp_beam_size, clamp_beam_width, clamp_cursor_opacity,
-    clamp_cursor_size, clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade,
-    clamp_grid_scale, clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity,
-    clamp_node_size, clamp_properties_width, clamp_sidebar_width, clamp_snap_radius,
+    clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size, clamp_beam_snap_size,
+    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
+    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_properties_width,
+    clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
-use crate::model::{Beam, BeamId, Model, ModelEdit, Node, NodeId};
+use crate::model::{Beam, BeamId, Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE};
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
 
@@ -58,6 +59,7 @@ const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
 
 /// Usage line of the `beams` command.
 const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | \
+                           middle size <points> | snap size <points> | \
                            hover [width <points> | color <#rrggbb>] | \
                            selection [width <points> | color <#rrggbb>] | \
                            ghost [opacity <0…1>]]";
@@ -107,7 +109,8 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
                           fade <units> | color <minor|major> <#rrggbb> | reset]";
 
 /// Usage line of the `snap` command.
-const SNAP_USAGE: &str = "snap [grid|node|ortho [on|off|toggle] | node radius <points>]";
+const SNAP_USAGE: &str =
+    "snap [grid|node|middle|beam|ortho [on|off|toggle] | node radius <points>]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
@@ -125,7 +128,7 @@ const SHORTCUT_CHORD_EXPECTED: &str = "a key chord like \"F8\" or \"Ctrl+S\"";
 const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] | \
                            delete <id> | tool [on|off|toggle]] | \
                            model beam [list | add <start> <end> | \
-                           add <x1> <y1> <z1> <x2> <y2> <z2> | \
+                           add <x1> <y1> <z1> <x2> <y2> <z2> | split <id> <distance> | \
                            orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]]";
 
 /// What `model node move` with no node says while nothing is selected.
@@ -742,6 +745,13 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
 /// drawn, in points of screen - a direction, not a measurement, so it is a screen size and
 /// the gizmo keeps it at any zoom.
 ///
+/// `beams middle size` is how large the **mid handle** of the middle snapping is drawn, in points
+/// of screen: the triangle on the middle of the member the tool captured, which is where a node
+/// placed there cuts the member in two.
+///
+/// `beams snap size` is the same mark for the beam snapping: the **snap handle** - an hourglass -
+/// drawn on the point of the member the crosshair is locked to, in points of screen.
+///
 /// The line drawn over a hovered and over a selected beam reads the same way: `beams
 /// hover|selection` prints the pair, and `… width <points>` / `… color <#rrggbb>` sets one
 /// of them.
@@ -785,6 +795,42 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
                 "size" => {
                     display.gizmo_size = parse_beam_gizmo_size(value)?;
                     super::beam_gizmo_size_command(display.gizmo_size())
+                }
+                _ => return Err(usage(BEAMS_USAGE)),
+            }
+        }
+        "middle" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the mark without an attribute only asks for its line.
+                return Ok(CommandOutcome::text(super::beam_middle_size_command(
+                    display.middle_size(),
+                )));
+            };
+            let [value] = value else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            match attribute.as_str() {
+                "size" => {
+                    display.middle_size = parse_beam_middle_size(value)?;
+                    super::beam_middle_size_command(display.middle_size())
+                }
+                _ => return Err(usage(BEAMS_USAGE)),
+            }
+        }
+        "snap" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming the mark without an attribute only asks for its line.
+                return Ok(CommandOutcome::text(super::beam_snap_size_command(
+                    display.snap_size(),
+                )));
+            };
+            let [value] = value else {
+                return Err(usage(BEAMS_USAGE));
+            };
+            match attribute.as_str() {
+                "size" => {
+                    display.snap_size = parse_beam_snap_size(value)?;
+                    super::beam_snap_size_command(display.snap_size())
                 }
                 _ => return Err(usage(BEAMS_USAGE)),
             }
@@ -906,6 +952,36 @@ fn parse_beam_gizmo_size(text: &str) -> Result<f32, CommandError> {
     match text.parse::<f32>() {
         Ok(size) if size.is_finite() => {
             let size = clamp_beam_gizmo_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the size of the middle-snap mid handle, in points, rounded to a tenth.
+fn parse_beam_middle_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_beam_middle_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the size of the beam-snap hourglass, in points, rounded to a tenth.
+fn parse_beam_snap_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in points",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_beam_snap_size(size);
             Ok((size * 10.0).round() / 10.0)
         }
         _ => Err(invalid()),
@@ -1993,6 +2069,10 @@ enum SnapTarget {
     Grid,
     /// Node snapping, and its capture radius.
     Node,
+    /// Middle snapping of the creation tools.
+    Middle,
+    /// Beam snapping: a point along the member under the pointer.
+    Beam,
     /// The ortho lock of the beam tool.
     Ortho,
 }
@@ -2003,22 +2083,28 @@ impl SnapTarget {
         match word.to_lowercase().as_str() {
             "grid" => Some(Self::Grid),
             "node" => Some(Self::Node),
+            "middle" => Some(Self::Middle),
+            "beam" => Some(Self::Beam),
             "ortho" => Some(Self::Ortho),
             _ => None,
         }
     }
 }
 
-/// `snap [grid|node|ortho [on|off|toggle]]` / `snap node radius <points>`: prints or changes
-/// the snapping modes and the ortho lock.
+/// `snap [grid|node|middle|beam|ortho [on|off|toggle]]` / `snap node radius <points>`: prints or
+/// changes the snapping modes and the ortho lock.
 ///
 /// `grid` makes the editing tools land on the nodes of the ground grid; `node` makes the
 /// **beam tool** capture the node under the pointer instead of the ground, so a member ends
 /// exactly on a node, and `radius` is how close the pointer has to be to that node's marker,
-/// in screen points. `ortho` locks the far end of the member being drawn on the `X`, `Y` or
-/// `Z` axis through its first end. Nothing here touches the model, so it is not on the undo
-/// history; the status bar's three icons and the radius popup are the GUI controls of this
-/// verb.
+/// in screen points. `middle` makes both creation tools capture the middle of a member within
+/// that same radius, so a node can be placed exactly halfway along it - and a node placed
+/// there cuts the member in two. `beam` makes both tools capture **any point along** a member
+/// within that radius: the crosshair slides on the member and the block asks for the distance
+/// from its start, which `model beam split` cuts the member at. `ortho` locks the far end of
+/// the member being drawn on the `X`, `Y` or `Z` axis through its first end. Nothing here
+/// touches the model, so it is not on the undo history; the status bar's five icons and the
+/// radius popup are the GUI controls of this verb.
 fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(target) = args.first() else {
         return Ok(describe_snap(context.snap));
@@ -2036,6 +2122,16 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
             no_more_args(&rest[1..], SNAP_USAGE)?;
             settings.grid =
                 flip(&action.to_lowercase(), settings.grid).ok_or_else(|| usage(SNAP_USAGE))?;
+        }
+        SnapTarget::Middle => {
+            no_more_args(&rest[1..], SNAP_USAGE)?;
+            settings.middle =
+                flip(&action.to_lowercase(), settings.middle).ok_or_else(|| usage(SNAP_USAGE))?;
+        }
+        SnapTarget::Beam => {
+            no_more_args(&rest[1..], SNAP_USAGE)?;
+            settings.beam =
+                flip(&action.to_lowercase(), settings.beam).ok_or_else(|| usage(SNAP_USAGE))?;
         }
         SnapTarget::Ortho => {
             no_more_args(&rest[1..], SNAP_USAGE)?;
@@ -2274,6 +2370,7 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
                 Ok(describe_beams(context))
             }
             "add" => add_beam(context, &rest[1..]),
+            "split" => split_beam(context, &rest[1..]),
             "orientation" => orient_beam(context, &rest[1..]),
             "delete" => delete_beam(context, &rest[1..]),
             "tool" => beam_tool(context, &rest[1..]),
@@ -2283,7 +2380,7 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Err(usage(MODEL_USAGE))
 }
 
-/// `model node add <x> <y> <z>`: creates a node and returns it.
+/// `model node add <x> <y> <z>`: creates a node, and cuts the member it lands inside.
 fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let [x, y, z] = args else {
         return Err(usage(MODEL_USAGE));
@@ -2298,10 +2395,80 @@ fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         node.id,
         format_position(context.units.length, node.position)
     );
-    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
-        edit: ModelEdit::Add(node),
-        label: line,
-    }))
+    // A node that lands inside a member - the middle snapping aims exactly at a midpoint - is
+    // inserted **into** it: the member is removed and its two halves take its place. All of it
+    // is one batch, so it is one undo entry.
+    let mut next_beam = context.model.next_beam_id().get();
+    let (splits, split_lines) = split_edits(context.model, &node, &mut next_beam);
+    let mut outcome = CommandOutcome::text(line.clone());
+    for split in split_lines {
+        outcome = outcome.line(split);
+    }
+    let edit = if splits.is_empty() {
+        ModelEdit::Add(node)
+    } else {
+        let mut edits = vec![ModelEdit::Add(node)];
+        edits.extend(splits);
+        ModelEdit::Batch(edits)
+    };
+    Ok(outcome.effect(Effect::Model { edit, label: line }))
+}
+
+/// The edits that insert the freshly created `node` into every member it lands **inside**, with
+/// the line that announces each cut.
+///
+/// A node created on a member - `snap middle` aims exactly at its midpoint, `snap beam` at the
+/// point the crosshair slides along - is inserted *into* the member instead of standing beside it:
+/// the member is removed and two members, its start to the new node and the new node to its end,
+/// take its place in the same orientation. The member stays one continuous line, and the two
+/// halves are what a solver can hang a support or a load on. The new ids come out of `next_beam`,
+/// which the caller moves on; the edits follow the node's own addition in the same batch, because
+/// a member may not name a node the model does not hold yet.
+fn split_edits(model: &Model, node: &Node, next_beam: &mut u64) -> (Vec<ModelEdit>, Vec<String>) {
+    let mut edits = Vec::new();
+    let mut lines = Vec::new();
+    for beam in model.beams() {
+        let Some((start, end)) = model.beam_ends(beam) else {
+            continue;
+        };
+        if !Beam::is_on_segment(start, end, node.position) {
+            continue;
+        }
+        let (split, line) = split_member(beam, node, next_beam);
+        edits.extend(split);
+        lines.push(line);
+    }
+    (edits, lines)
+}
+
+/// The edits that cut `beam` at `node`, with the line that announces the cut.
+///
+/// One implementation for both ways a member is cut: a node landing inside it (`model node add`,
+/// a free end of `model beam add`, the middle snapping) and a distance typed along it
+/// (`model beam split`). The middle snapping is the special case of the same cut: it is the
+/// distance that puts the node halfway along the member.
+fn split_member(beam: &Beam, node: &Node, next_beam: &mut u64) -> (Vec<ModelEdit>, String) {
+    let first = Beam::new(
+        BeamId::new(*next_beam),
+        beam.start,
+        node.id,
+        beam.orientation,
+    );
+    *next_beam += 1;
+    let second = Beam::new(BeamId::new(*next_beam), node.id, beam.end, beam.orientation);
+    *next_beam += 1;
+    let line = format!(
+        "beam {} split into beams {} and {}",
+        beam.id, first.id, second.id
+    );
+    (
+        vec![
+            ModelEdit::RemoveBeam(beam.clone()),
+            ModelEdit::AddBeam(first),
+            ModelEdit::AddBeam(second),
+        ],
+        line,
+    )
 }
 
 /// `model node move [<id> <x> <y> <z>]`: moves an existing node, or opens the dialog that
@@ -2381,6 +2548,8 @@ fn node_tool(
     // tool down starts from a clean one.
     let mut tool = NodeTool {
         cursor: None,
+        middle: None,
+        beam_snap: None,
         ..context.tool
     };
     match args {
@@ -2405,12 +2574,18 @@ fn node_tool(
 /// keep the model's invariant: **a beam always has one node at each end**. The id form
 /// connects two nodes that exist; the coordinate form takes a point for each end and
 /// resolves it to the node already there, or creates one, so a beam drawn in the 3D view
-/// whose end lands on nothing is still attached at both ends.
+/// whose end lands on nothing is still attached at both ends. An end that creates a node
+/// **inside** another member cuts that member in two at the node.
 ///
-/// The nodes a beam needs and the beam itself travel as one batch: one line, one undo
-/// entry, and `undo` takes the member and the nodes it created back together.
+/// The nodes a beam needs, the members it cuts and the beam itself travel as one batch: one
+/// line group, one undo entry, and `undo` takes the member and the nodes it created back
+/// together.
 fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut edits: Vec<ModelEdit> = Vec::new();
+    let mut split_lines: Vec<String> = Vec::new();
+    // The ids are handed out in the order the batch uses them, so a member cut by an end takes
+    // the next numbers before the member itself does.
+    let mut next_beam = context.model.next_beam_id().get();
     let (start, end) = match args.len() {
         2 => (
             existing_node(context, &args[0])?.id,
@@ -2419,10 +2594,24 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         6 => {
             let from = parse_position(context.units.length, [&args[0], &args[1], &args[2]])?;
             let to = parse_position(context.units.length, [&args[3], &args[4], &args[5]])?;
-            let mut next = context.model.next_id().get();
+            let mut next_node = context.model.next_id().get();
             (
-                resolve_end(context.model, from, &mut edits, &mut next),
-                resolve_end(context.model, to, &mut edits, &mut next),
+                resolve_end(
+                    context.model,
+                    from,
+                    &mut edits,
+                    &mut split_lines,
+                    &mut next_node,
+                    &mut next_beam,
+                ),
+                resolve_end(
+                    context.model,
+                    to,
+                    &mut edits,
+                    &mut split_lines,
+                    &mut next_node,
+                    &mut next_beam,
+                ),
             )
         }
         _ => return Err(usage(MODEL_USAGE)),
@@ -2434,7 +2623,7 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         });
     }
 
-    let beam = Beam::new(context.model.next_beam_id(), start, end, 0.0);
+    let beam = Beam::new(BeamId::new(next_beam), start, end, 0.0);
     // The nodes the beam needed are announced first, so the log says what was created.
     let mut outcome = CommandOutcome::default();
     for edit in &edits {
@@ -2445,6 +2634,9 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
                 format_position(context.units.length, node.position)
             ));
         }
+    }
+    for split in split_lines {
+        outcome = outcome.line(split);
     }
     let line = format!(
         "beam {} added between node {} and node {}",
@@ -2459,11 +2651,16 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
 
 /// The node at `position`: the one the model holds there, one this same batch created, or
 /// a new one - which is what keeps a beam's ends attached.
+///
+/// A node this creates **inside** another member cuts that member in two, in the same batch
+/// (see [`split_edits`]): the member a member was hung from stays one continuous line.
 fn resolve_end(
     model: &Model,
     position: DVec3,
     edits: &mut Vec<ModelEdit>,
-    next: &mut u64,
+    lines: &mut Vec<String>,
+    next_node: &mut u64,
+    next_beam: &mut u64,
 ) -> NodeId {
     if let Some(node) = model.node_at(position) {
         return node.id;
@@ -2476,9 +2673,13 @@ fn resolve_end(
     }) {
         return id;
     }
-    let id = NodeId::new(*next);
-    *next += 1;
-    edits.push(ModelEdit::Add(Node::new(id, position)));
+    let id = NodeId::new(*next_node);
+    *next_node += 1;
+    let node = Node::new(id, position);
+    let (splits, split_lines) = split_edits(model, &node, next_beam);
+    edits.push(ModelEdit::Add(node));
+    edits.extend(splits);
+    lines.extend(split_lines);
     id
 }
 
@@ -2541,6 +2742,87 @@ fn delete_beam(
     }))
 }
 
+/// `model beam split <id> <distance>`: creates a node `distance` from the beam's start, and cuts
+/// the beam there.
+///
+/// The line the beam snapping (`snap beam`) queues when the user validates the distance in the
+/// crosshair's `From start` field - and a command a user can type. The distance is typed in the
+/// project length unit and measured from the member's **start**.
+///
+/// A distance outside the member - negative, or past its far end - is refused and nothing is
+/// created: that is the warning the entry mode shows while it keeps the field open. A distance
+/// that lands exactly on an end (within the model's on-beam tolerance) creates nothing either:
+/// the node is already there, and the line names it, so the next operation can use it. Anything
+/// else is one batch with the node, so one `undo` puts the single member back.
+fn split_beam(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, distance] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let beam = existing_beam(context, id)?.clone();
+    let Some((start, end)) = context.model.beam_ends(&beam) else {
+        // The model keeps both ends attached, so this only guards a state it never creates.
+        return Err(CommandError::InvalidValue {
+            value: id.clone(),
+            expected: "the id of a beam whose two ends exist",
+        });
+    };
+    let Some(metres) = parse_length(context.units.length, distance) else {
+        return Err(CommandError::InvalidValue {
+            value: distance.clone(),
+            expected: "a distance in the project length unit",
+        });
+    };
+    let length = (end - start).length();
+    if !metres.is_finite() || metres < -ON_BEAM_TOLERANCE || metres > length + ON_BEAM_TOLERANCE {
+        return Err(CommandError::InvalidValue {
+            value: distance.clone(),
+            expected: "a distance between 0 and the length of the beam",
+        });
+    }
+    // A distance on an end is the node that is already there: nothing is created, and the line
+    // names it so the next operation can use it.
+    if metres <= ON_BEAM_TOLERANCE {
+        return Ok(CommandOutcome::text(format!(
+            "beam {} starts on node {}",
+            beam.id, beam.start
+        )));
+    }
+    if metres >= length - ON_BEAM_TOLERANCE {
+        return Ok(CommandOutcome::text(format!(
+            "beam {} ends on node {}",
+            beam.id, beam.end
+        )));
+    }
+    let Some(position) = Beam::point_at(start, end, metres) else {
+        return Err(CommandError::InvalidValue {
+            value: distance.clone(),
+            expected: "a distance between 0 and the length of the beam",
+        });
+    };
+
+    let node = Node::new(context.model.next_id(), position);
+    let line = format!(
+        "node {} added at {}",
+        node.id,
+        format_position(context.units.length, node.position)
+    );
+    let mut next_beam = context.model.next_beam_id().get();
+    let (splits, split_lines) = split_edits(context.model, &node, &mut next_beam);
+    let mut outcome = CommandOutcome::text(line.clone());
+    for split in split_lines {
+        outcome = outcome.line(split);
+    }
+    let mut edits = vec![ModelEdit::Add(node)];
+    edits.extend(splits);
+    Ok(outcome.effect(Effect::Model {
+        edit: ModelEdit::Batch(edits),
+        label: line,
+    }))
+}
+
 /// `model beam tool [on|off|toggle]`: prints or arms the beam tool.
 ///
 /// Arming it puts the node tool down (one tool is ever in hand) and brings the beam table
@@ -2565,6 +2847,8 @@ fn beam_tool(
             // starts a fresh member.
             tool.cursor = None;
             tool.snap = None;
+            tool.middle = None;
+            tool.beam_snap = None;
         }
         _ => return Err(usage(MODEL_USAGE)),
     }
@@ -4239,6 +4523,8 @@ mod tests {
                 "snap grid off",
                 "snap node off",
                 "snap node radius 12",
+                "snap middle off",
+                "snap beam off",
                 "snap ortho off"
             ]
         );
@@ -4246,9 +4532,9 @@ mod tests {
 
         // Naming a target without an action only asks for its state - the whole state, so
         // one line of the read-out is never taken for the whole of it.
-        for target in ["grid", "node", "ortho"] {
+        for target in ["grid", "node", "middle", "beam", "ortho"] {
             let asked = run("snap", &[target]).unwrap();
-            assert_eq!(asked.lines.len(), 4, "{target}");
+            assert_eq!(asked.lines.len(), 6, "{target}");
             assert!(asked.effects.is_empty(), "{target}");
         }
     }
@@ -4262,6 +4548,8 @@ mod tests {
                 "snap grid on",
                 "snap node off",
                 "snap node radius 12",
+                "snap middle off",
+                "snap beam off",
                 "snap ortho off"
             ]
         );
@@ -4290,20 +4578,62 @@ mod tests {
     }
 
     #[test]
+    fn snap_turns_the_middle_snapping_mode_on_and_off() {
+        // The second icon from the left queues `snap middle toggle`.
+        assert!(!SnapSettings::default().middle);
+        let toggled = snap_of(run("snap", &["middle", "toggle"]).unwrap());
+        assert!(toggled.middle);
+        // ... and it leaves the other modes alone.
+        assert!(!toggled.grid);
+        assert!(!toggled.node);
+        assert!(!toggled.beam);
+        assert!(!toggled.ortho);
+
+        let on = run("snap", &["middle", "on"]).unwrap();
+        assert_eq!(on.lines[3], "snap middle on");
+        assert!(snap_of(on).middle);
+        let off = run("snap", &["middle", "off"]).unwrap();
+        assert_eq!(off.lines[3], "snap middle off");
+        assert!(!snap_of(off).middle);
+    }
+
+    #[test]
+    fn snap_turns_the_beam_snapping_mode_on_and_off() {
+        // The third icon from the left queues `snap beam toggle`.
+        assert!(!SnapSettings::default().beam);
+        let toggled = snap_of(run("snap", &["beam", "toggle"]).unwrap());
+        assert!(toggled.beam);
+        // ... and it leaves the other modes alone.
+        assert!(!toggled.grid);
+        assert!(!toggled.node);
+        assert!(!toggled.middle);
+        assert!(!toggled.ortho);
+
+        let on = run("snap", &["beam", "on"]).unwrap();
+        assert_eq!(on.lines[4], "snap beam on");
+        assert!(snap_of(on).beam);
+        let off = run("snap", &["beam", "off"]).unwrap();
+        assert_eq!(off.lines[4], "snap beam off");
+        assert!(!snap_of(off).beam);
+    }
+
+    #[test]
     fn snap_turns_the_ortho_lock_on_and_off() {
-        // The third status bar icon queues `snap ortho toggle`.
+        // The outermost icon of the group queues `snap ortho toggle`.
         assert!(!SnapSettings::default().ortho);
         let toggled = snap_of(run("snap", &["ortho", "toggle"]).unwrap());
         assert!(toggled.ortho);
-        // ... and it leaves the two snapping modes alone.
+        // ... and it leaves the snapping modes alone.
         assert!(!toggled.grid);
         assert!(!toggled.node);
+        assert!(!toggled.middle);
+        assert!(!toggled.beam);
 
         let on = run("snap", &["ortho", "on"]).unwrap();
-        assert_eq!(on.lines[3], "snap ortho on");
+        assert_eq!(on.lines[5], "snap ortho on");
         assert!(snap_of(on).ortho);
         let off = run("snap", &["ortho", "off"]).unwrap();
-        assert_eq!(off.lines[3], "snap ortho off");
+        assert_eq!(off.lines[5], "snap ortho off");
         assert!(!snap_of(off).ortho);
     }
 
@@ -4340,6 +4670,10 @@ mod tests {
             vec!["node", "radius", "12", "extra"],
             vec!["node", "radius", "wide"],
             vec!["node", "sideways"],
+            // The middle snapping is a mode and nothing else: no radius, no extra argument.
+            vec!["middle", "radius", "12"],
+            vec!["middle", "on", "extra"],
+            vec!["middle", "sideways"],
             // The ortho lock is a mode and nothing else: no radius, no extra argument.
             vec!["ortho", "radius", "12"],
             vec!["ortho", "on", "extra"],
@@ -4809,6 +5143,223 @@ mod tests {
         assert_eq!(beam.start, NodeId::new(1));
         assert_eq!(beam.end, NodeId::new(2));
         assert_eq!(beam.orientation, 0.0);
+    }
+
+    #[test]
+    fn model_add_cuts_the_member_a_node_lands_inside() {
+        // A member between nodes 1 `(1, 2, 0)` and 2 `(-1, 0, 2)`, turned a little.
+        let mut model = model_with_a_beam();
+        let before = model
+            .beam(BeamId::new(1))
+            .expect("the fixture holds it")
+            .clone();
+        model
+            .apply(&ModelEdit::UpdateBeam {
+                before: before.clone(),
+                after: before.with_orientation(0.5),
+            })
+            .unwrap();
+
+        // Its middle is `(0, 1, 1)`: a node created there is inserted into the member.
+        let outcome = run_with_model("model", &["node", "add", "0", "1", "1"], &model)
+            .expect("three numbers");
+        assert_eq!(
+            outcome.lines,
+            [
+                "node 3 added at (0, 1, 1)",
+                "beam 1 split into beams 2 and 3"
+            ]
+        );
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "node 3 added at (0, 1, 1)");
+
+        let ModelEdit::Batch(edits) = &edit else {
+            panic!("the node and the two halves travel together: {edit:?}");
+        };
+        let [
+            ModelEdit::Add(node),
+            ModelEdit::RemoveBeam(old),
+            ModelEdit::AddBeam(first),
+            ModelEdit::AddBeam(second),
+        ] = edits.as_slice()
+        else {
+            panic!("unexpected batch {edits:?}");
+        };
+        assert_eq!(node.id, NodeId::new(3));
+        assert_eq!(old.id, BeamId::new(1));
+        // The two halves are the member: start -> the new node -> end, same orientation.
+        assert_eq!(first.id, BeamId::new(2));
+        assert_eq!((first.start, first.end), (NodeId::new(1), NodeId::new(3)));
+        assert_eq!(second.id, BeamId::new(3));
+        assert_eq!((second.start, second.end), (NodeId::new(3), NodeId::new(2)));
+        assert_eq!(first.orientation, 0.5);
+        assert_eq!(second.orientation, 0.5);
+
+        // The batch applies as one change, and its inverse puts the member back exactly.
+        model.apply(&edit).expect("the ids are free");
+        assert_eq!(model.beam(BeamId::new(1)), None);
+        assert_eq!(model.nodes().count(), 3);
+        assert_eq!(model.beams().count(), 2);
+        model.apply(&edit.inverted()).expect("the inverse applies");
+        let restored = model.beam(BeamId::new(1)).expect("the member is back");
+        assert_eq!(
+            (restored.start, restored.end),
+            (NodeId::new(1), NodeId::new(2))
+        );
+        assert_eq!(model.beams().count(), 1);
+        assert_eq!(model.node(NodeId::new(3)), None);
+    }
+
+    #[test]
+    fn model_add_leaves_a_member_alone_when_the_node_is_off_it() {
+        let model = model_with_a_beam();
+        // Off the line, and on line but past an end: neither is a cut.
+        for point in [["0", "2", "1"], ["3", "5", "0"], ["1", "2", "0"]] {
+            let outcome = run_with_model(
+                "model",
+                &["node", "add", point[0], point[1], point[2]],
+                &model,
+            )
+            .expect("three numbers");
+            assert_eq!(outcome.lines.len(), 1, "{point:?}: {:?}", outcome.lines);
+            let (edit, _) = model_change(outcome);
+            assert!(
+                matches!(edit, ModelEdit::Add(_)),
+                "{point:?} cut a member: {edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_beam_add_cuts_the_member_an_end_lands_inside() {
+        let model = model_with_a_beam();
+        // A member drawn from the middle of beam 1 to a free point: the end inside beam 1 gets
+        // the node it needs *and* cuts the member in two, in the same batch.
+        let outcome = run_with_model(
+            "model",
+            &["beam", "add", "0", "1", "1", "5", "5", "0"],
+            &model,
+        )
+        .expect("six numbers");
+        assert_eq!(
+            outcome.lines,
+            [
+                "node 3 added at (0, 1, 1)",
+                "node 4 added at (5, 5, 0)",
+                "beam 1 split into beams 2 and 3",
+                "beam 4 added between node 3 and node 4"
+            ]
+        );
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "beam 4 added between node 3 and node 4");
+
+        // The batch applies in order: the cut member and the new one are all there.
+        let mut model = model;
+        model.apply(&edit).expect("the batch applies");
+        assert_eq!(model.beams().count(), 3);
+        assert_eq!(model.beam(BeamId::new(1)), None);
+        let drawn = model.beam(BeamId::new(4)).expect("the new member");
+        assert_eq!((drawn.start, drawn.end), (NodeId::new(3), NodeId::new(4)));
+        let half = model.beam(BeamId::new(2)).expect("the first half");
+        assert_eq!((half.start, half.end), (NodeId::new(1), NodeId::new(3)));
+    }
+
+    #[test]
+    fn model_beam_split_cuts_the_member_a_distance_from_its_start() {
+        let model = model_with_a_beam();
+        let start = model.node(NodeId::new(1)).expect("the start").position;
+        let end = model.node(NodeId::new(2)).expect("the end").position;
+        let axis = (end - start) / (end - start).length();
+
+        let outcome = run_with_model("model", &["beam", "split", "1", "1"], &model).unwrap();
+        // The node the cut creates is announced first, then the cut itself.
+        assert_eq!(outcome.lines.len(), 2, "{:?}", outcome.lines);
+        assert_eq!(outcome.lines[1], "beam 1 split into beams 2 and 3");
+        let lines = outcome.lines.clone();
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, lines[0], "the label is the line of the node");
+        assert_eq!(
+            label,
+            format!(
+                "node 3 added at {}",
+                format_position(LengthUnit::Meter, start + axis)
+            )
+        );
+
+        // The node comes first, then the removed member and its two halves - one batch, one undo.
+        let ModelEdit::Batch(edits) = &edit else {
+            panic!("`split` did not send a batch: {edit:?}");
+        };
+        assert_eq!(edits.len(), 4, "{edits:?}");
+        let ModelEdit::Add(node) = &edits[0] else {
+            panic!("the node does not come first: {edits:?}");
+        };
+        assert_eq!(node.id, NodeId::new(3));
+        assert!(
+            (node.position - (start + axis)).length() < 1e-9,
+            "{:?}",
+            node.position
+        );
+
+        // The batch applies, and puts a member of each half where the single one was.
+        let mut model = model;
+        model.apply(&edit).expect("the ids are free");
+        assert_eq!(model.beam(BeamId::new(1)), None);
+        assert_eq!(model.beams().count(), 2);
+        let first = model.beam(BeamId::new(2)).expect("the first half");
+        assert_eq!((first.start, first.end), (NodeId::new(1), NodeId::new(3)));
+        let second = model.beam(BeamId::new(3)).expect("the second half");
+        assert_eq!((second.start, second.end), (NodeId::new(3), NodeId::new(2)));
+        // ... and its inverse puts the single member back.
+        model.apply(&edit.inverted()).expect("the inverse applies");
+        assert!(model.beam(BeamId::new(1)).is_some());
+        assert_eq!(model.beams().count(), 1);
+    }
+
+    #[test]
+    fn model_beam_split_refuses_a_distance_outside_the_member() {
+        let model = model_with_a_beam();
+        // The member is about 3.46 m long: behind its start or past its end is no place to cut.
+        for distance in ["-1", "4", "99"] {
+            let error =
+                run_with_model("model", &["beam", "split", "1", distance], &model).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("a distance between 0 and the length of the beam"),
+                "{distance}: {error}"
+            );
+        }
+        for distance in ["far", ""] {
+            let error =
+                run_with_model("model", &["beam", "split", "1", distance], &model).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("a distance in the project length unit"),
+                "{distance}: {error}"
+            );
+        }
+        // A beam the model does not hold, and a form that names no distance at all.
+        let error = run_with_model("model", &["beam", "split", "9", "1"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing beam"),
+            "{error}"
+        );
+        assert!(run_with_model("model", &["beam", "split", "1"], &model).is_err());
+    }
+
+    #[test]
+    fn model_beam_split_on_an_end_is_the_node_that_is_already_there() {
+        let model = model_with_a_beam();
+        // The start and the end of the member are nodes: nothing is created, and the line names
+        // the node the next operation can use.
+        let start = run_with_model("model", &["beam", "split", "1", "0"], &model).unwrap();
+        assert_eq!(start.lines, ["beam 1 starts on node 1"]);
+        assert!(start.effects.is_empty(), "an end creates nothing");
+        let end = run_with_model("model", &["beam", "split", "1", "3.4641016"], &model).unwrap();
+        assert_eq!(end.lines, ["beam 1 ends on node 2"]);
+        assert!(end.effects.is_empty(), "an end cuts nothing");
     }
 
     #[test]
@@ -5455,13 +6006,15 @@ mod tests {
 
     #[test]
     fn beams_prints_and_sets_the_display() {
-        // The bare form prints the eight canonical lines, size first.
+        // The bare form prints the ten canonical lines, size first.
         assert_eq!(
             run("beams", &[]).unwrap().lines,
             [
                 "beams size 0.8",
                 "beams color #3C3C46",
                 "beams gizmo size 34",
+                "beams middle size 16",
+                "beams snap size 16",
                 "beams hover width 2",
                 "beams hover color #FAC882",
                 "beams selection width 2",
@@ -5474,6 +6027,8 @@ mod tests {
             (vec!["size", "12.5"], "beams size 12.5"),
             (vec!["color", "#102030"], "beams color #102030"),
             (vec!["gizmo", "size", "60"], "beams gizmo size 60"),
+            (vec!["middle", "size", "14"], "beams middle size 14"),
+            (vec!["snap", "size", "18"], "beams snap size 18"),
             (vec!["hover", "width", "3"], "beams hover width 3"),
             (
                 vec!["hover", "color", "#204060"],
@@ -5490,10 +6045,19 @@ mod tests {
             assert_eq!(outcome.lines, [line], "{args:?}");
             assert!(matches!(only_effect(outcome), Effect::Beams(_)), "{args:?}");
         }
-        // The local gizmo alone prints its line, and so do one highlight line's pair and the ghost.
+        // The local gizmo alone prints its line, and so do the middle marker, one highlight
+        // line's pair and the ghost.
         assert_eq!(
             run("beams", &["gizmo"]).unwrap().lines,
             ["beams gizmo size 34"]
+        );
+        assert_eq!(
+            run("beams", &["middle"]).unwrap().lines,
+            ["beams middle size 16"]
+        );
+        assert_eq!(
+            run("beams", &["snap"]).unwrap().lines,
+            ["beams snap size 16"]
         );
         assert_eq!(
             run("beams", &["hover"]).unwrap().lines,
@@ -5520,6 +6084,22 @@ mod tests {
             ["beams gizmo size 120"]
         );
         assert_eq!(
+            run("beams", &["middle", "size", "999"]).unwrap().lines,
+            ["beams middle size 40"]
+        );
+        assert_eq!(
+            run("beams", &["middle", "size", "-4"]).unwrap().lines,
+            ["beams middle size 0"]
+        );
+        assert_eq!(
+            run("beams", &["snap", "size", "999"]).unwrap().lines,
+            ["beams snap size 40"]
+        );
+        assert_eq!(
+            run("beams", &["snap", "size", "-4"]).unwrap().lines,
+            ["beams snap size 0"]
+        );
+        assert_eq!(
             run("beams", &["ghost", "opacity", "9"]).unwrap().lines,
             ["beams ghost opacity 1.00"]
         );
@@ -5534,6 +6114,9 @@ mod tests {
             vec!["gizmo", "width", "3"],
             vec!["gizmo", "size"],
             vec!["gizmo", "size", "big"],
+            vec!["middle", "width", "3"],
+            vec!["middle", "size"],
+            vec!["middle", "size", "big"],
             vec!["hover", "diameter", "3"],
             vec!["width", "3"],
             vec!["hover", "width"],

@@ -117,6 +117,56 @@ impl Beam {
         (length > 0.0).then(|| axis / length)
     }
 
+    /// The point of a member running from `start` to `end` that lies `distance` metres from its
+    /// start, or `None` while the two ends coincide (a member with no direction has no point).
+    ///
+    /// A distance past either end is **not** refused here: the middle snapping asks for half the
+    /// length, and the beam snapping's `From start` field asks for whatever the user typed - which
+    /// [`BeamSnap::point_at`](crate::app::settings::BeamSnap::point_at) validates against the two
+    /// ends before it comes here.
+    pub(crate) fn point_at(start: DVec3, end: DVec3, distance: f64) -> Option<DVec3> {
+        Some(start + Self::axis(start, end)? * distance)
+    }
+
+    /// The point halfway between the two ends of a member running from `start` to `end`.
+    ///
+    /// The special case of [`Self::point_at`] that the middle snapping (`snap middle`) captures:
+    /// half the member's length from its start. One implementation for the two halves of the same
+    /// answer - the middle snapping captures it and the split test recognises it - so a node the
+    /// magnet placed on a member always cuts that member exactly where the magnet said it would.
+    pub(crate) fn middle(start: DVec3, end: DVec3) -> DVec3 {
+        let half = (end - start).length() * 0.5;
+        Self::point_at(start, end, half).unwrap_or(start)
+    }
+
+    /// Whether `point` lies **on** the member running from `start` to `end`, strictly between
+    /// its two ends - which is what a node created there cuts the member in two at.
+    ///
+    /// A point within [`ON_BEAM_TOLERANCE`] of either end is not interior: a member already
+    /// ends on a node there. A member whose two ends coincide has no inside at all.
+    pub(crate) fn is_on_segment(start: DVec3, end: DVec3, point: DVec3) -> bool {
+        let along = end - start;
+        let length_squared = along.length_squared();
+        if length_squared <= f64::EPSILON || !length_squared.is_finite() {
+            return false;
+        }
+        // Strictly between the ends: a point before the start or past the end belongs to that
+        // end's node (or to nothing), never to the member's inside.
+        let offset = point - start;
+        let fraction = offset.dot(along) / length_squared;
+        if !(fraction > 0.0 && fraction < 1.0) {
+            return false;
+        }
+        // The distance to the member's line is what is left across it once the projection on
+        // the axis is taken away.
+        let closest = start + along * fraction;
+        if (point - closest).length() > ON_BEAM_TOLERANCE {
+            return false;
+        }
+        // A point sitting on an end belongs to that node, not to the member either.
+        (point - start).length() > ON_BEAM_TOLERANCE && (point - end).length() > ON_BEAM_TOLERANCE
+    }
+
     /// The direction the section's local reference axis points at, for a beam running
     /// along `axis`.
     ///
@@ -153,6 +203,14 @@ fn horizontal_axis(axis: DVec3) -> DVec3 {
     // measured from `+X`.
     DVec3::X
 }
+
+/// How far a point may sit off a member's line and still count as lying **on** it, in metres.
+///
+/// Coordinates are SI metres, and a coordinate travels through the project's display unit
+/// with six decimals (the command line and the creation crosshair), so a point aimed at a
+/// member can land a fraction of a micrometre beside it. Anything further away is a node of
+/// its own - and a point this close to either end belongs to that end's node.
+pub(crate) const ON_BEAM_TOLERANCE: f64 = 1e-6;
 
 #[cfg(test)]
 mod tests {
@@ -269,6 +327,46 @@ mod tests {
         assert!(z.y.abs() < 1e-12, "{z:?}");
         assert!(z.z > 0.0, "{z:?}");
         assert!((axis.dot(z)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_middle_is_halfway_between_the_two_ends() {
+        assert_eq!(
+            Beam::middle(DVec3::ZERO, DVec3::new(0.0, 4.0, 2.0)),
+            DVec3::new(0.0, 2.0, 1.0)
+        );
+        // ... and it is the point the member really runs through.
+        let start = DVec3::new(1.0, -2.0, 0.5);
+        let end = DVec3::new(3.0, 2.0, 4.5);
+        assert!(Beam::is_on_segment(start, end, Beam::middle(start, end)));
+        // A member of no length has no middle to speak of, but the arithmetic still answers.
+        assert_eq!(Beam::middle(DVec3::ONE, DVec3::ONE), DVec3::ONE);
+    }
+
+    #[test]
+    fn a_point_inside_a_member_is_the_cut_a_node_there_makes() {
+        let start = DVec3::new(0.0, 0.0, 0.0);
+        let end = DVec3::new(6.0, 0.0, 0.0);
+
+        // Any point strictly between the two ends lies on the member.
+        for x in [0.5, 3.0, 5.5] {
+            assert!(
+                Beam::is_on_segment(start, end, DVec3::new(x, 0.0, 0.0)),
+                "x = {x}"
+            );
+        }
+        // A point off the line does not, and neither does one beyond an end.
+        assert!(!Beam::is_on_segment(start, end, DVec3::new(3.0, 0.01, 0.0)));
+        assert!(!Beam::is_on_segment(start, end, DVec3::new(-1.0, 0.0, 0.0)));
+        assert!(!Beam::is_on_segment(start, end, DVec3::new(7.0, 0.0, 0.0)));
+        // An end belongs to its node: a node created there does not cut the member.
+        assert!(!Beam::is_on_segment(start, end, start));
+        assert!(!Beam::is_on_segment(start, end, end));
+        // A member collapsed to a point has no inside at all.
+        assert!(!Beam::is_on_segment(start, start, start));
+        // The tolerance is what lets a rounded coordinate land on the member.
+        let rounded = DVec3::new(3.0, 0.0, 0.0) + DVec3::new(0.0, 0.5 * ON_BEAM_TOLERANCE, 0.0);
+        assert!(Beam::is_on_segment(start, end, rounded));
     }
 
     #[test]

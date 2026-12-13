@@ -15,6 +15,12 @@
 //! itself onto the node, so as soon as the pointer enters the capture radius the cursor is carried
 //! onto that node and the click the user is about to make already lands on it.
 //!
+//! Two more captures answer to the same radius, and neither moves the pointer: `snap middle` takes
+//! the **midpoint** of the member under it (marked with a triangle), and `snap beam` takes **any point
+//! along** it (marked with an hourglass) - so the crosshair slides on the member and the crosshair asks
+//! the distance from its start. The point is recovered from the projection itself, so a perspective
+//! view puts the crosshair exactly under the pointer.
+//!
 //! The member being drawn is **ghosted**: the tool keeps one translucent cylinder in the scene,
 //! between the first end the creation crosshair holds (`BeamTool::ghost`, published by
 //! `crate::ui::tool_cursor`) and the point the next click would use, painted in the beams' own
@@ -36,12 +42,14 @@ use bevy::winit::WINIT_WINDOWS;
 use winit::dpi::LogicalPosition;
 
 use crate::app::input::{TilesView, UiPointerCapture};
-use crate::app::settings::{BeamDisplay, BeamTool, GridSettings, NodeDisplay, SnapSettings};
+use crate::app::settings::{
+    BeamDisplay, BeamSnap, BeamTool, GridSettings, NodeDisplay, NodeTool, SnapSettings,
+};
 use crate::model::Model;
 
-use super::node_tool::{AimConstraint, aim_point, scale_of};
+use super::node_tool::{AimConstraint, aim_point, preview_node, scale_of};
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
-use super::selection::{snap_node, world};
+use super::selection::{snap_beam, snap_beam_middle, snap_node, world};
 
 /// How far from the node the pointer may still be for the magnet to move it, in points.
 ///
@@ -69,7 +77,10 @@ impl Plugin for BeamToolPlugin {
                 preview_ghost.run_if(ghost_inputs_changed),
             )
                 .chain()
-                .after(sync_camera),
+                .after(sync_camera)
+                // The node tool captures the middle of a member as well, and the magnet carries the
+                // pointer onto whichever capture this frame published.
+                .after(preview_node),
         );
     }
 }
@@ -112,23 +123,44 @@ fn preview_beam(
     } else {
         None
     };
-    let (cursor, snapped) = transients(aim);
-    if tool.cursor != cursor || tool.snap != snapped {
+    let (cursor, snapped, middle, beam_snap) = transients(aim);
+    if tool.cursor != cursor
+        || tool.snap != snapped
+        || tool.middle != middle
+        || tool.beam_snap != beam_snap
+    {
         tool.cursor = cursor;
         tool.snap = snapped;
+        tool.middle = middle;
+        tool.beam_snap = beam_snap;
         redraw.write(RequestRedraw);
     }
 }
 
-/// The two transients the tool publishes for one frame, from where the pointer aims.
+/// The four transients the tool publishes for one frame, from where the pointer aims.
 ///
 /// `cursor` is the point the **next click** would use, live from the moment the tool is
 /// armed: the creation crosshair draws itself there and reads its coordinates, and once a
 /// beam is being drawn it is the far end of the preview line as well. `snap` is what the
 /// magnet marks: the node the pointer captured, which is what shows the user where an end
-/// will land.
-fn transients(aim: Option<Aim>) -> (Option<DVec3>, Option<DVec3>) {
-    (aim.map(|aim| aim.point), aim.and_then(|aim| aim.node))
+/// will land. `middle` is the other capture - the middle of the member under the pointer -
+/// drawn as a small triangle and carried by the same magnet. `beam_snap` is the third: the
+/// point of the member under the pointer, drawn as an hourglass, which the crosshair slides
+/// along and asks the distance from the member's start for.
+fn transients(
+    aim: Option<Aim>,
+) -> (
+    Option<DVec3>,
+    Option<DVec3>,
+    Option<DVec3>,
+    Option<BeamSnap>,
+) {
+    (
+        aim.map(|aim| aim.point),
+        aim.and_then(|aim| aim.node),
+        aim.and_then(|aim| aim.middle),
+        aim.and_then(|aim| aim.beam),
+    )
 }
 
 /// The translucent cylinder that previews the member the creation crosshair is drawing.
@@ -263,20 +295,23 @@ fn preview_ghost(
     }
 }
 
-/// Moves the OS pointer onto the node the tool captured, so a click lands on that node.
+/// Moves the OS pointer onto the point the tool captured, so a click lands on it.
 ///
-/// `snap node` decides *which* node is captured (`snap_node`, within
-/// `SnapSettings::node_radius()` points); the magnet makes that capture physical: while a node
-/// is captured, the pointer is put on the node's own screen position, so the click the user is
-/// about to make already sits on the node instead of a few points off it - the classic
-/// "magnetically snapping" cursor. The tool keeps reading the point under the pointer as it
-/// always did, so nothing about the command changes.
+/// Two captures answer to the magnet, and both are aimed at exactly: a **node** (`snap node`,
+/// the beam tool's capture of a marker within `SnapSettings::node_radius()` points) and the
+/// **middle of a member** (`snap middle`, either creation tool). While one is captured the
+/// pointer is put on its own screen position, so the click the user is about to make already
+/// sits on it instead of a few points off it - the classic "magnetically snapping" cursor. The
+/// tool keeps reading the point under the pointer as it always did, so nothing about the
+/// command changes.
 ///
-/// It is one warp per capture, not a loop: once the pointer is on the node, `magnet_target`
+/// It is one warp per capture, not a loop: once the pointer is on the point, `magnet_target`
 /// reports nothing left to do (up to the fraction of a point the platform rounds away), and the
 /// app goes back to sleep.
+#[allow(clippy::too_many_arguments)]
 fn magnetize_cursor(
     tool: Res<BeamTool>,
+    node_tool: Res<NodeTool>,
     buttons: Res<ButtonInput<MouseButton>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     view: Res<TilesView>,
@@ -289,7 +324,9 @@ fn magnetize_cursor(
     let Ok((entity, window)) = windows.single() else {
         return;
     };
-    let (Some(pointer), Some(captured)) = (window.cursor_position(), tool.snap) else {
+    let (Some(pointer), Some(captured)) =
+        (window.cursor_position(), captured_point(*tool, *node_tool))
+    else {
         return;
     };
     let Ok(pose) = poses.single() else {
@@ -305,7 +342,8 @@ fn magnetize_cursor(
         .project(world(captured), size, *projection)
         .map(|centre| centre.position + Vec2::new(viewport.min.x, viewport.min.y));
     let held = buttons.any_pressed([MouseButton::Left, MouseButton::Right, MouseButton::Middle]);
-    let Some(target) = magnet_target(tool.armed, node, pointer, held) else {
+    let armed = tool.armed || node_tool.armed;
+    let Some(target) = magnet_target(armed, node, pointer, held) else {
         return;
     };
     // A platform that cannot move the pointer keeps it where the user put it: `Wayland` refuses
@@ -315,6 +353,15 @@ fn magnetize_cursor(
             let _ = window.set_cursor_position(LogicalPosition::new(target.x, target.y));
         }
     });
+}
+
+/// The point the magnet carries the pointer onto, while a tool is armed.
+///
+/// A captured node wins over a captured middle - a node is the handle the member hangs from,
+/// and the two never disagree: the tool that captured one did not capture the other - and the
+/// beam tool's capture has to be read before the node tool's only because one of them is armed.
+fn captured_point(tool: BeamTool, node_tool: NodeTool) -> Option<DVec3> {
+    tool.snap.or(tool.middle).or(node_tool.middle)
 }
 
 /// Where the magnet moves the pointer this frame, and `None` when it leaves it alone.
@@ -331,26 +378,32 @@ fn magnet_target(armed: bool, node: Option<Vec2>, pointer: Vec2, held: bool) -> 
     (pointer.distance(node) > MAGNET_REST).then_some(node)
 }
 
-/// Where the pointer aims, and the node it captured.
+/// Where the pointer aims, and what it captured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Aim {
     /// The point the end lands on, in metres.
     point: DVec3,
     /// The node the pointer snapped to, at its exact position, while `snap node` is on.
     node: Option<DVec3>,
+    /// The middle of the member the pointer captured, while `snap middle` is on.
+    middle: Option<DVec3>,
+    /// The point of the member the pointer captured, while `snap beam` is on.
+    beam: Option<BeamSnap>,
 }
 
-/// The point the pointer aims at, and the node it captured.
+/// The point the pointer aims at, and what it captured.
 ///
 /// With `snap node` on, a node within the snap radius captures the pointer and the end is taken
 /// at its **exact** position, so the command resolves it to the node that is already there
-/// instead of creating a second one a rounding error away. With the mode off the tool always
-/// uses the point the pointer aims at, so a click next to a node creates a node there - which is
-/// what the mode means.
+/// instead of creating a second one a rounding error away. With `snap middle` on, the middle of
+/// a member within that same radius captures it the same way, so a member starts or ends exactly
+/// halfway along another one - which cuts that member in two. With both modes off the tool
+/// always uses the point the pointer aims at, so a click next to a node creates a node there -
+/// which is what the modes mean.
 ///
-/// **While an axis is locked the magnet is off**: the locked axis owns its coordinate, so a captured
-/// node would promise an end the member cannot land on. The lock wins, and the aim comes from the
-/// pointer's ray constrained to what is still free.
+/// **While an axis is locked nothing is captured**: the locked axis owns its coordinate, so a
+/// captured point would promise an end the member cannot land on. The lock wins, and the aim
+/// comes from the pointer's ray constrained to what is still free.
 #[allow(clippy::too_many_arguments)]
 fn point_under_pointer(
     windows: &Query<&Window, With<PrimaryWindow>>,
@@ -387,6 +440,35 @@ fn point_under_pointer(
         return Some(Aim {
             point: node.position,
             node: Some(node.position),
+            middle: None,
+            beam: None,
+        });
+    }
+    if constraint.is_free()
+        && snap.middle
+        && let Ok(pose) = poses.single()
+        && let Some((_, middle)) =
+            snap_beam_middle(model, pose, size, projection, local, snap.node_radius())
+    {
+        return Some(Aim {
+            point: middle,
+            node: None,
+            middle: Some(middle),
+            beam: None,
+        });
+    }
+    // The beam snapping captures a point **along** a member within the same radius: the crosshair
+    // slides on the member instead of the ground, and the block asks the distance from its start.
+    if constraint.is_free()
+        && snap.beam
+        && let Ok(pose) = poses.single()
+        && let Some(beam) = snap_beam(model, pose, size, projection, local, snap.node_radius())
+    {
+        return Some(Aim {
+            point: beam.point,
+            node: None,
+            middle: None,
+            beam: Some(beam),
         });
     }
     let (camera, transform) = cameras.single().ok()?;
@@ -394,6 +476,8 @@ fn point_under_pointer(
     Some(Aim {
         point: aim_point(ray, constraint, scale_of(grid, snap))?,
         node: None,
+        middle: None,
+        beam: None,
     })
 }
 
@@ -450,28 +534,110 @@ mod tests {
     }
 
     #[test]
-    fn the_crosshair_point_is_live_and_the_magnet_only_marks_a_captured_node() {
+    fn the_crosshair_point_is_live_and_the_magnet_only_marks_a_capture() {
         let start = DVec3::new(1.0, 2.0, 0.0);
         let on_a_node = Aim {
             point: start,
             node: Some(start),
+            middle: None,
+            beam: None,
         };
 
         // Armed and hovering a node, with no click taken yet: the point the next click
         // would use is published - the creation crosshair draws itself there - and the node
         // is marked, which is what shows the first end before it is placed.
-        assert_eq!(transients(Some(on_a_node)), (Some(start), Some(start)));
+        assert_eq!(
+            transients(Some(on_a_node)),
+            (Some(start), Some(start), None, None)
+        );
 
         // Off a node the magnet marks nothing, but the ground point is still where the next
         // click would land, so the crosshair follows it.
         let on_the_ground = Aim {
             point: start,
             node: None,
+            middle: None,
+            beam: None,
         };
-        assert_eq!(transients(Some(on_the_ground)), (Some(start), None));
+        assert_eq!(
+            transients(Some(on_the_ground)),
+            (Some(start), None, None, None)
+        );
+
+        // The middle of a member is the other capture: the point, and the mark it draws.
+        let on_a_middle = Aim {
+            point: start,
+            node: None,
+            middle: Some(start),
+            beam: None,
+        };
+        assert_eq!(
+            transients(Some(on_a_middle)),
+            (Some(start), None, Some(start), None)
+        );
+
+        // The point of a member the beam snapping captured is the third: the crosshair stands on
+        // it and the overlay draws the snap handle there.
+        let snap = BeamSnap {
+            beam: crate::model::BeamId::new(1),
+            start: DVec3::ZERO,
+            end: DVec3::new(4.0, 0.0, 0.0),
+            point: start,
+        };
+        let on_a_member = Aim {
+            point: start,
+            node: None,
+            middle: None,
+            beam: Some(snap),
+        };
+        assert_eq!(
+            transients(Some(on_a_member)),
+            (Some(start), None, None, Some(snap))
+        );
 
         // No pointer at all, or a pointer the UI owns: nothing is published.
-        assert_eq!(transients(None), (None, None));
+        assert_eq!(transients(None), (None, None, None, None));
+    }
+
+    #[test]
+    fn the_magnet_follows_a_captured_node_or_a_captured_middle() {
+        let point = DVec3::new(1.0, 2.0, 0.0);
+        let nothing = (BeamTool::default(), NodeTool::default());
+        assert_eq!(captured_point(nothing.0, nothing.1), None);
+
+        // The node the beam tool captured ...
+        let beam = BeamTool {
+            armed: true,
+            snap: Some(point),
+            ..BeamTool::default()
+        };
+        assert_eq!(captured_point(beam, NodeTool::default()), Some(point));
+
+        // ... the middle either tool captured ...
+        let middle = BeamTool {
+            armed: true,
+            middle: Some(point),
+            ..BeamTool::default()
+        };
+        assert_eq!(captured_point(middle, NodeTool::default()), Some(point));
+        let node_middle = NodeTool {
+            armed: true,
+            middle: Some(point),
+            ..NodeTool::default()
+        };
+        assert_eq!(
+            captured_point(BeamTool::default(), node_middle),
+            Some(point)
+        );
+
+        // ... and a node wins over a middle, because a node is the handle that is there.
+        let both = BeamTool {
+            armed: true,
+            snap: Some(point),
+            middle: Some(DVec3::ONE),
+            ..BeamTool::default()
+        };
+        assert_eq!(captured_point(both, NodeTool::default()), Some(point));
     }
 
     #[test]

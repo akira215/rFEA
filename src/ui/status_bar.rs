@@ -60,6 +60,12 @@ const SNAP_GRID_COMMAND: &str = "snap grid toggle";
 /// The command the node-snap icon queues: the mode it shows, flipped.
 const SNAP_NODE_COMMAND: &str = "snap node toggle";
 
+/// The command the middle-snap icon queues: the mode it shows, flipped.
+const SNAP_MIDDLE_COMMAND: &str = "snap middle toggle";
+
+/// The command the beam-snap icon queues: the mode it shows, flipped.
+const SNAP_BEAM_COMMAND: &str = "snap beam toggle";
+
 /// The command the ortho icon queues: the lock it shows, flipped.
 const SNAP_ORTHO_COMMAND: &str = "snap ortho toggle";
 
@@ -81,29 +87,46 @@ pub(super) fn status_height(fonts: FontSettings) -> f32 {
 
 /// One icon-only control of the status bar.
 ///
-/// [`Self::ALL`] is the order the icons are placed in, running in from the right edge
-/// of the window after the display-units section, so a new control is added there and
-/// painted by [`paint_icon`]. The translated name is its tooltip and [`Self::command`]
-/// is the line a click queues - the control has no behaviour of its own.
+/// [`Self::ALL`] is the order the icons are placed in, running **in from the right edge** of the
+/// window after the display-units section - so it reads backwards on screen: the last entry is the
+/// leftmost icon. A new control is added there and painted by [`paint_icon`]. The translated name is
+/// its tooltip and [`Self::command`] is the line a click queues - the control has no behaviour of its
+/// own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusIcon {
     /// Toggles the grid snapping mode.
     GridSnap,
     /// Toggles the node snapping mode of the beam tool.
     NodeSnap,
+    /// Toggles the middle snapping mode of the creation tools.
+    MiddleSnap,
+    /// Toggles the beam snapping mode of the creation tools.
+    BeamSnap,
     /// Toggles the ortho lock of the beam tool.
     Ortho,
 }
 
 impl StatusIcon {
     /// Every icon, in the order they are placed from the right edge.
-    pub(crate) const ALL: [Self; 3] = [Self::GridSnap, Self::NodeSnap, Self::Ortho];
+    ///
+    /// Read left to right on screen it is `Node`, `Middle`, `Beam`, `Ortho`, `Grid`, then the units
+    /// plate: the two capture magnets of the creation tools sit together, the third capture follows
+    /// them, and the grid - the mode that is on most of the time - is the outermost one.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::GridSnap,
+        Self::Ortho,
+        Self::BeamSnap,
+        Self::MiddleSnap,
+        Self::NodeSnap,
+    ];
 
     /// The command a click queues.
     pub(crate) fn command(self) -> &'static str {
         match self {
             Self::GridSnap => SNAP_GRID_COMMAND,
             Self::NodeSnap => SNAP_NODE_COMMAND,
+            Self::MiddleSnap => SNAP_MIDDLE_COMMAND,
+            Self::BeamSnap => SNAP_BEAM_COMMAND,
             Self::Ortho => SNAP_ORTHO_COMMAND,
         }
     }
@@ -113,6 +136,8 @@ impl StatusIcon {
         match self {
             Self::GridSnap => t.status_snap_grid,
             Self::NodeSnap => t.status_snap_node,
+            Self::MiddleSnap => t.status_snap_middle,
+            Self::BeamSnap => t.status_snap_beam,
             Self::Ortho => t.status_ortho,
         }
     }
@@ -122,6 +147,8 @@ impl StatusIcon {
         match self {
             Self::GridSnap => snap.grid,
             Self::NodeSnap => snap.node,
+            Self::MiddleSnap => snap.middle,
+            Self::BeamSnap => snap.beam,
             Self::Ortho => snap.ortho,
         }
     }
@@ -584,6 +611,28 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
             painter.circle_stroke(point(0.68, 0.32), dot * 2.4, stroke);
             painter.circle_filled(point(0.68, 0.32), dot * 1.2, color);
         }
+        StatusIcon::MiddleSnap => {
+            // A member with the mark the mode captures: a small outlined triangle halfway along
+            // the line, which is what the 3D view draws on the middle it snapped to.
+            painter.line_segment([point(0.10, 0.90), point(0.90, 0.24)], stroke);
+            painter.add(egui::Shape::closed_line(
+                vec![point(0.50, 0.38), point(0.34, 0.70), point(0.66, 0.70)],
+                stroke,
+            ));
+        }
+        StatusIcon::BeamSnap => {
+            // A member with the mark the mode captures: an outlined hourglass - two triangles
+            // meeting at the point of the line the crosshair slides along, which is what the 3D view
+            // draws there.
+            painter.line_segment([point(0.10, 0.88), point(0.90, 0.16)], stroke);
+            for side in [-1.0_f32, 1.0] {
+                let y = 0.50 + side * 0.22;
+                painter.add(egui::Shape::closed_line(
+                    vec![point(0.32, y), point(0.68, y), point(0.50, 0.50)],
+                    stroke,
+                ));
+            }
+        }
         StatusIcon::Ortho => {
             // The perpendicular-lines symbol: a line standing on another one, which is what the
             // lock does to the member being drawn - one of its three coordinates stays put.
@@ -862,6 +911,88 @@ mod tests {
         assert_eq!(hit, ["snap ortho toggle".to_owned()]);
     }
 
+    #[test]
+    fn clicking_the_middle_snap_icon_queues_its_command() {
+        let ctx = egui::Context::default();
+        // The mode is on, so its button is the only dialog-coloured rect: that is the control a
+        // user aims at, and it sits immediately inward of the node-snap icon.
+        let on = SnapSettings {
+            middle: true,
+            ..SnapSettings::default()
+        };
+        let (_, _, shapes) = pass(&ctx, Vec::new(), on);
+        let target = lit_control(&shapes).expect("the bar drew no lit control");
+        let pos = target.center();
+
+        // It sits immediately right of the node-snap icon - inward, because the icons are placed
+        // from the right edge: the two capture magnets of the editing tools are neighbours.
+        let (_, _, node_shapes) = pass(
+            &ctx,
+            Vec::new(),
+            SnapSettings {
+                node: true,
+                ..SnapSettings::default()
+            },
+        );
+        let node = lit_control(&node_shapes).expect("the node icon is lit");
+        assert!(
+            target.min.x >= node.max.x,
+            "the middle icon is not right of the node icon: {target:?} vs {node:?}"
+        );
+
+        // egui hit-tests against the previous pass, so the pointer needs a warm-up first.
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
+        pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
+        pass(&ctx, vec![button(pos, true)], on);
+        let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        assert_eq!(
+            hit,
+            [StatusIcon::MiddleSnap.command().to_owned()],
+            "the click on the middle-snap icon was not reported"
+        );
+        assert_eq!(hit, ["snap middle toggle".to_owned()]);
+    }
+
+    #[test]
+    fn clicking_the_beam_snap_icon_queues_its_command() {
+        let ctx = egui::Context::default();
+        // The mode is on, so its button is the only dialog-coloured rect: that is the control a
+        // user aims at, and it sits immediately outward of the middle-snap icon.
+        let on = SnapSettings {
+            beam: true,
+            ..SnapSettings::default()
+        };
+        let (_, _, shapes) = pass(&ctx, Vec::new(), on);
+        let target = lit_control(&shapes).expect("the bar drew no lit control");
+        let pos = target.center();
+
+        let (_, _, middle_shapes) = pass(
+            &ctx,
+            Vec::new(),
+            SnapSettings {
+                middle: true,
+                ..SnapSettings::default()
+            },
+        );
+        let middle = lit_control(&middle_shapes).expect("the middle icon is lit");
+        assert!(
+            target.min.x >= middle.max.x,
+            "the beam icon is not right of the middle icon: {target:?} vs {middle:?}"
+        );
+
+        // egui hit-tests against the previous pass, so the pointer needs a warm-up first.
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
+        pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
+        pass(&ctx, vec![button(pos, true)], on);
+        let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        assert_eq!(
+            hit,
+            [StatusIcon::BeamSnap.command().to_owned()],
+            "the click on the beam-snap icon was not reported"
+        );
+        assert_eq!(hit, ["snap beam toggle".to_owned()]);
+    }
+
     /// A secondary-button event at `pos`.
     fn right_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
@@ -1079,29 +1210,76 @@ mod tests {
             StatusIcon::ALL,
             [
                 StatusIcon::GridSnap,
-                StatusIcon::NodeSnap,
-                StatusIcon::Ortho
+                StatusIcon::Ortho,
+                StatusIcon::BeamSnap,
+                StatusIcon::MiddleSnap,
+                StatusIcon::NodeSnap
             ]
         );
         // An icon is a control, not an implementation: it sends the line the user can
         // type, and that line is the one the command reference documents.
         assert_eq!(StatusIcon::GridSnap.command(), "snap grid toggle");
         assert_eq!(StatusIcon::NodeSnap.command(), "snap node toggle");
+        assert_eq!(StatusIcon::MiddleSnap.command(), "snap middle toggle");
+        assert_eq!(StatusIcon::BeamSnap.command(), "snap beam toggle");
         assert_eq!(StatusIcon::Ortho.command(), "snap ortho toggle");
         for icon in StatusIcon::ALL {
             assert!(icon.command().starts_with("snap"), "{icon:?}");
         }
         // The node-snap icon carries the radius, so it is the one a right click opens;
-        // the other two have nothing more to say.
+        // the others have nothing more to say.
         assert!(StatusIcon::NodeSnap.has_settings());
         assert!(!StatusIcon::GridSnap.has_settings());
+        assert!(!StatusIcon::MiddleSnap.has_settings());
+        assert!(!StatusIcon::BeamSnap.has_settings());
         assert!(!StatusIcon::Ortho.has_settings());
+    }
+
+    #[test]
+    fn the_snap_icons_read_node_middle_beam_ortho_grid_from_the_left() {
+        // The array is the placement order from the right edge, so it is the reverse of the row a
+        // user reads: the two capture magnets of the creation tools sit together on the inner side,
+        // the third capture follows them and the grid stays the outermost icon.
+        let ctx = egui::Context::default();
+        let lit = |snap: SnapSettings| {
+            let (_, _, shapes) = pass(&ctx, Vec::new(), snap);
+            lit_control(&shapes)
+                .expect("an icon of the mode is lit")
+                .center()
+                .x
+        };
+        let node = lit(SnapSettings {
+            node: true,
+            ..SnapSettings::default()
+        });
+        let middle = lit(SnapSettings {
+            middle: true,
+            ..SnapSettings::default()
+        });
+        let beam = lit(SnapSettings {
+            beam: true,
+            ..SnapSettings::default()
+        });
+        let ortho = lit(SnapSettings {
+            ortho: true,
+            ..SnapSettings::default()
+        });
+        let grid = lit(SnapSettings {
+            grid: true,
+            ..SnapSettings::default()
+        });
+        assert!(
+            node < middle && middle < beam && beam < ortho && ortho < grid,
+            "the icons do not read Node, Middle, Beam, Ortho, Grid: {node} {middle} {beam} {ortho} {grid}"
+        );
     }
 
     #[test]
     fn the_icon_shows_the_mode_the_command_toggles() {
         assert!(!StatusIcon::GridSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::NodeSnap.is_on(SnapSettings::default()));
+        assert!(!StatusIcon::MiddleSnap.is_on(SnapSettings::default()));
+        assert!(!StatusIcon::BeamSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::Ortho.is_on(SnapSettings::default()));
         let grid = SnapSettings {
             grid: true,
@@ -1109,6 +1287,7 @@ mod tests {
         };
         assert!(StatusIcon::GridSnap.is_on(grid));
         assert!(!StatusIcon::NodeSnap.is_on(grid));
+        assert!(!StatusIcon::MiddleSnap.is_on(grid));
         assert!(!StatusIcon::Ortho.is_on(grid));
         let node = SnapSettings {
             node: true,
@@ -1116,6 +1295,26 @@ mod tests {
         };
         assert!(StatusIcon::NodeSnap.is_on(node));
         assert!(!StatusIcon::GridSnap.is_on(node));
+        // The middle snapping is a mode of its own: it lights its icon and nobody else's.
+        let middle = SnapSettings {
+            middle: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::MiddleSnap.is_on(middle));
+        assert!(!StatusIcon::GridSnap.is_on(middle));
+        assert!(!StatusIcon::NodeSnap.is_on(middle));
+        assert!(!StatusIcon::BeamSnap.is_on(middle));
+        assert!(!StatusIcon::Ortho.is_on(middle));
+        // ... and so is the beam snapping.
+        let beam = SnapSettings {
+            beam: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::BeamSnap.is_on(beam));
+        assert!(!StatusIcon::GridSnap.is_on(beam));
+        assert!(!StatusIcon::NodeSnap.is_on(beam));
+        assert!(!StatusIcon::MiddleSnap.is_on(beam));
+        assert!(!StatusIcon::Ortho.is_on(beam));
         // The ortho lock is a mode of its own: it lights its icon and nobody else's.
         let ortho = SnapSettings {
             ortho: true,
@@ -1124,6 +1323,8 @@ mod tests {
         assert!(StatusIcon::Ortho.is_on(ortho));
         assert!(!StatusIcon::GridSnap.is_on(ortho));
         assert!(!StatusIcon::NodeSnap.is_on(ortho));
+        assert!(!StatusIcon::MiddleSnap.is_on(ortho));
+        assert!(!StatusIcon::BeamSnap.is_on(ortho));
     }
 
     #[test]

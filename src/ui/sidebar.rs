@@ -20,7 +20,8 @@ use super::status_bar::status_height;
 use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_WIDTH_MAX,
+    BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX, BEAM_MIDDLE_SIZE_MIN,
+    BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_SNAP_SIZE_MAX, BEAM_SNAP_SIZE_MIN, BEAM_WIDTH_MAX,
     BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
     GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN,
     NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SIDEBAR_MAX_FRACTION,
@@ -28,10 +29,11 @@ use crate::app::settings::{
 };
 use crate::command::{
     BeamHighlight, CommandRequest, beam_color_command, beam_ghost_opacity_command,
-    beam_gizmo_size_command, beam_highlight_color_command, beam_size_command, beam_width_command,
-    node_color_command, node_ghost_opacity_command, node_hover_color_command,
-    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
-    node_size_command, sidebar_tab_command,
+    beam_gizmo_size_command, beam_highlight_color_command, beam_middle_size_command,
+    beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
+    node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
+    node_selection_color_command, node_selection_diameter_command, node_size_command,
+    sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -129,6 +131,12 @@ const WIDEST_BEAM_WIDTH: &str = "20.0 pt";
 
 /// The widest local-gizmo axis a field ever shows, with its unit.
 const WIDEST_BEAM_GIZMO_SIZE: &str = "120.0 pt";
+
+/// The widest mid handle a field ever shows, with its unit.
+const WIDEST_BEAM_MIDDLE_SIZE: &str = "40.0 pt";
+
+/// The widest snap handle a field ever shows, with its unit.
+const WIDEST_BEAM_SNAP_SIZE: &str = "40.0 pt";
 
 /// The widest opacity a ghost field ever shows: the range is `0.1 … 1`, in hundredths.
 const WIDEST_OPACITY: &str = "1.00";
@@ -330,6 +338,10 @@ struct BeamDrafts {
     selection_color: Option<egui::Color32>,
     /// Length of one axis of a selected beam's local gizmo, in points.
     gizmo_size: Option<f32>,
+    /// Size of the mid handle the middle snapping marks a captured middle with, in points.
+    middle_size: Option<f32>,
+    /// Size of the snap handle the beam snapping marks a captured point with, in points.
+    snap_size: Option<f32>,
     /// Opacity of the ghost member the creation crosshair previews.
     ghost_opacity: Option<f32>,
 }
@@ -938,8 +950,10 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
 /// Draws the controls of the `Beams` frame and queues the command one stands for.
 ///
 /// Two icon buttons - the beam tool and the beam table, each a mode read-out - and one `Style`
-/// group of five rows: the member every beam is drawn as (its diameter and its colour), the
-/// local gizmo of a selected beam (how long its axes are drawn), the line drawn over the beam
+/// group of seven rows: the member every beam is drawn as (its diameter and its colour), the
+/// local gizmo of a selected beam (how long its axes are drawn), the mid handle the middle
+/// snapping marks a captured middle with and the snap handle the beam snapping marks a captured
+/// point with (their sizes), the line drawn over the beam
 /// under the pointer, the line drawn over a selected beam (each with its extra width and its
 /// colour), and the ghost member the creation crosshair previews (its transparency). A click, a
 /// committed field or a released pick only queues the command the user could have typed.
@@ -966,10 +980,10 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands.push(icon.command().to_owned());
     }
 
-    // One `Style` group, five rows - the member, the local gizmo, the hover line, the selection
-    // line and the ghost member. Every row is measured before it is drawn, so a bar too narrow
-    // to hold both controls of a row stacks them instead of clipping one away behind the frame
-    // edge.
+    // One `Style` group, six rows - the member, the local gizmo, the middle marker, the hover
+    // line, the selection line and the ghost member. Every row is measured before it is drawn, so
+    // a bar too narrow to hold both controls of a row stacks them instead of clipping one away
+    // behind the frame edge.
     ui.add_space(FRAME_FIELD_GAP);
     ui.label(t.beams_frame_style);
     ui.add_space(FRAME_FIELD_GAP);
@@ -1030,8 +1044,62 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands,
     );
 
+    // The mid handle the middle snapping draws on the middle of the member it captured: its size
+    // in points, so the mark keeps its size at any zoom. Its colour is the node hover colour, so
+    // it reads like a hover.
+    let middle_width = row_width(
+        ui,
+        [t.beams_frame_middle, t.beams_frame_size],
+        [0.0, field_width(ui, WIDEST_BEAM_MIDDLE_SIZE)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        middle_width,
+        |ui, _commands| {
+            ui.label(t.beams_frame_middle);
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.middle_size,
+                beams.middle_size(),
+                beam_middle_size_control(t.beams_frame_size),
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
+    // The snap handle the beam snapping draws on the point of the member it captured - the
+    // hourglass that slides along the member - in the same colour and with the same kind of size.
+    let snap_width = row_width(
+        ui,
+        [t.beams_frame_snap, t.beams_frame_size],
+        [0.0, field_width(ui, WIDEST_BEAM_SNAP_SIZE)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        snap_width,
+        |ui, _commands| {
+            ui.label(t.beams_frame_snap);
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.beam_style.snap_size,
+                beams.snap_size(),
+                beam_snap_size_control(t.beams_frame_size),
+                commands,
+            );
+        },
+        pane.commands,
+    );
+
     // The line over the beam under the pointer, then the one over a selected beam: both read
-    // `Over width:` and `Color:`, so the group reads down as member, gizmo, hover, selection.
+    // `Over width:` and `Color:`, so the group reads down as member, gizmo, middle, hover,
+    // selection.
     let line_width = row_width(
         ui,
         [t.beams_frame_over_width, t.beams_frame_color],
@@ -1156,6 +1224,32 @@ fn beam_gizmo_size_control(label: &'static str) -> NumberControl<'static> {
         max: BEAM_GIZMO_SIZE_MAX,
         decimals: 1,
         command: beam_gizmo_size_command,
+    }
+}
+
+/// The `Size:` field of the mid-handle row: points, `0 … 40`.
+fn beam_middle_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: BEAM_MIDDLE_SIZE_MIN,
+        max: BEAM_MIDDLE_SIZE_MAX,
+        decimals: 1,
+        command: beam_middle_size_command,
+    }
+}
+
+/// The `Size:` field of the snap-handle row: points, `0 … 40`.
+fn beam_snap_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: BEAM_SNAP_SIZE_MIN,
+        max: BEAM_SNAP_SIZE_MAX,
+        decimals: 1,
+        command: beam_snap_size_command,
     }
 }
 
@@ -2024,6 +2118,58 @@ mod tests {
                 .iter()
                 .any(|(text, pos)| text == "60.0" && (pos.y - gizmo.y).abs() < 1.0),
             "the field does not show 60: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn the_beams_frame_shows_the_mid_handle_size_of_the_display() {
+        let t = Language::default().translations();
+        let painted = beams_frame_captions(
+            272.0,
+            BeamDisplay {
+                middle_size: 24.0,
+                ..BeamDisplay::default()
+            },
+        );
+
+        // The row sits under the local gizmo and above the hover line, and its field is a
+        // read-out of the mid handle the middle snapping draws with.
+        let gizmo = caption_at(&painted, t.beams_frame_gizmo);
+        let middle = caption_at(&painted, t.beams_frame_middle);
+        let hover = caption_at(&painted, t.beams_frame_hover);
+        assert!(gizmo.y < middle.y, "{painted:?}");
+        assert!(middle.y < hover.y, "{painted:?}");
+        assert!(
+            painted
+                .iter()
+                .any(|(text, pos)| text == "24.0" && (pos.y - middle.y).abs() < 1.0),
+            "the field does not show 24: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn the_beams_frame_shows_the_snap_handle_size_of_the_display() {
+        let t = Language::default().translations();
+        let painted = beams_frame_captions(
+            272.0,
+            BeamDisplay {
+                snap_size: 22.0,
+                ..BeamDisplay::default()
+            },
+        );
+
+        // The row sits under the mid handle and above the hover line, and its field is a read-out
+        // of the hourglass the beam snapping draws with.
+        let middle = caption_at(&painted, t.beams_frame_middle);
+        let snap = caption_at(&painted, t.beams_frame_snap);
+        let hover = caption_at(&painted, t.beams_frame_hover);
+        assert!(middle.y < snap.y, "{painted:?}");
+        assert!(snap.y < hover.y, "{painted:?}");
+        assert!(
+            painted
+                .iter()
+                .any(|(text, pos)| text == "22.0" && (pos.y - snap.y).abs() < 1.0),
+            "the field does not show 22: {painted:?}"
         );
     }
 

@@ -21,6 +21,12 @@ pub(crate) enum ShortcutAction {
     /// Flip node snapping - the beam tool's capture of the node under the pointer
     /// (`snap node toggle`).
     ToggleNodeSnap,
+    /// Flip middle snapping - the creation tools' capture of a member's middle
+    /// (`snap middle toggle`).
+    ToggleMiddleSnap,
+    /// Flip beam snapping - the creation tools' capture of a point along a member
+    /// (`snap beam toggle`).
+    ToggleBeamSnap,
     /// Arm or put down the node creation tool (`model node tool toggle`).
     NodeTool,
     /// Arm or put down the beam creation tool (`model beam tool toggle`).
@@ -31,10 +37,12 @@ pub(crate) enum ShortcutAction {
 
 impl ShortcutAction {
     /// Every action, in the order the files and the dialog list them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::ToggleOrtho,
         Self::ToggleGridSnap,
         Self::ToggleNodeSnap,
+        Self::ToggleMiddleSnap,
+        Self::ToggleBeamSnap,
         Self::NodeTool,
         Self::BeamTool,
         Self::DeleteSelection,
@@ -49,9 +57,11 @@ impl ShortcutAction {
             Self::ToggleOrtho => 0,
             Self::ToggleGridSnap => 1,
             Self::ToggleNodeSnap => 2,
-            Self::NodeTool => 3,
-            Self::BeamTool => 4,
-            Self::DeleteSelection => 5,
+            Self::ToggleMiddleSnap => 3,
+            Self::ToggleBeamSnap => 4,
+            Self::NodeTool => 5,
+            Self::BeamTool => 6,
+            Self::DeleteSelection => 7,
         }
     }
 
@@ -64,6 +74,8 @@ impl ShortcutAction {
             Self::ToggleOrtho => "toggle-ortho",
             Self::ToggleGridSnap => "toggle-grid-snap",
             Self::ToggleNodeSnap => "toggle-node-snap",
+            Self::ToggleMiddleSnap => "toggle-middle-snap",
+            Self::ToggleBeamSnap => "toggle-beam-snap",
             Self::NodeTool => "node-tool",
             Self::BeamTool => "beam-tool",
             Self::DeleteSelection => "delete-selection",
@@ -87,6 +99,8 @@ impl ShortcutAction {
             Self::ToggleOrtho => &["snap ortho toggle"],
             Self::ToggleGridSnap => &["snap grid toggle"],
             Self::ToggleNodeSnap => &["snap node toggle"],
+            Self::ToggleMiddleSnap => &["snap middle toggle"],
+            Self::ToggleBeamSnap => &["snap beam toggle"],
             Self::NodeTool => &["model node tool toggle"],
             Self::BeamTool => &["model beam tool toggle"],
             Self::DeleteSelection => &["delete"],
@@ -99,6 +113,8 @@ impl ShortcutAction {
             Self::ToggleOrtho => ShortcutChord::key(KeyCode::F8),
             Self::ToggleGridSnap => ShortcutChord::key(KeyCode::F9),
             Self::ToggleNodeSnap => ShortcutChord::key(KeyCode::F3),
+            Self::ToggleMiddleSnap => ShortcutChord::key(KeyCode::F4),
+            Self::ToggleBeamSnap => ShortcutChord::key(KeyCode::F5),
             Self::NodeTool => ShortcutChord::key(KeyCode::KeyN),
             Self::BeamTool => ShortcutChord::key(KeyCode::KeyB),
             Self::DeleteSelection => ShortcutChord::key(KeyCode::Delete),
@@ -219,6 +235,8 @@ mod tests {
             ("toggle-ortho", "F8", "snap ortho toggle"),
             ("toggle-grid-snap", "F9", "snap grid toggle"),
             ("toggle-node-snap", "F3", "snap node toggle"),
+            ("toggle-middle-snap", "F4", "snap middle toggle"),
+            ("toggle-beam-snap", "F5", "snap beam toggle"),
             ("node-tool", "N", "model node tool toggle"),
             ("beam-tool", "B", "model beam tool toggle"),
             ("delete-selection", "Delete", "delete"),

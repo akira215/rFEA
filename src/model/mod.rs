@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 
-pub(crate) use beam::{Beam, BeamId};
+pub(crate) use beam::{Beam, BeamId, ON_BEAM_TOLERANCE};
 pub(crate) use edit::ModelEdit;
 pub(crate) use node::{Node, NodeId};
 

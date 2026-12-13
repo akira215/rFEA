@@ -38,6 +38,13 @@
 //! of three, labelled with that direction (`+X`, `-Y`, …). The number in it is a *distance from the first
 //! end* along the axis, so `Beam`, click, `+Y`, `2`, `Enter` draws a two-metre member upwards in `y`.
 //!
+//! **The beam snapping (`snap beam`) also writes one field, and it is the member's own language**: while
+//! the crosshair is captured on a member the pointer slides **along** it, and the block asks for `From
+//! start` - the distance from the start of that member to the point the crosshair stands on, live while
+//! it moves and replaced by whatever the user types. Validating it queues `model beam split` (the beam
+//! tool's far end instead adds the member it was drawing, which the model cuts where it lands); a value
+//! outside the member is refused, the entry stays open and the command prints the warning.
+//!
 //! Two settings govern the whole thing (`CursorDisplay`): the span and the colour of the crosshair
 //! with the size and the colour of its text, and the plates of the three fields - the one being
 //! entered, the ones already locked, and the transparency they share.
@@ -61,10 +68,10 @@ use bevy_egui::{EguiContexts, egui};
 use super::gizmo::PanelBands;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    BeamDisplay, BeamTool, CursorDisplay, FontSettings, GhostMember, GuiColors, LengthUnit,
-    NodeTool, SnapSettings, UnitSettings,
+    BeamDisplay, BeamSnap, BeamTool, CursorDisplay, FontSettings, GhostMember, GuiColors,
+    LengthUnit, NodeTool, SnapSettings, UnitSettings,
 };
-use crate::command::{CommandRequest, beam_add_command, node_add_command};
+use crate::command::{CommandRequest, beam_add_command, beam_split_command, node_add_command};
 use crate::i18n::Language;
 use crate::model::units::{format_length, parse_length};
 use crate::viewport::{
@@ -117,6 +124,9 @@ const ROWS: f32 = 4.0;
 
 /// How many rows the block has while the ortho lock is on: the tool's name and its one field.
 const ORTHO_ROWS: f32 = 2.0;
+
+/// How many rows the block has while a member is captured: the tool's name and its one field.
+const BEAM_ROWS: f32 = 2.0;
 
 /// The letters the three fields are labelled with.
 ///
@@ -341,8 +351,10 @@ fn apply(state: &mut ToolCursor, stroke: Stroke, live: DVec3, unit: LengthUnit) 
         }
         Stroke::Next => {
             // The ortho entry is one field, and which axis it is on belongs to the pointer: there is
-            // no next field to hand the keystrokes to, so `,` means nothing here.
-            if state.ortho_origin().is_some() {
+            // no next field to hand the keystrokes to, so `,` means nothing here. The beam-snap entry
+            // is one field too - the distance from the member's start - and it is placed with
+            // `Enter` or a click.
+            if state.ortho_origin().is_some() || state.beam_snap.is_some() {
                 return false;
             }
             let Some(value) = state.fields[axis].value(coordinate(live, axis), unit) else {
@@ -417,6 +429,48 @@ fn place(state: &mut ToolCursor, tool: Tool, point: DVec3, unit: LengthUnit) -> 
             // The far end becomes the next member's first end: the chain continues without another
             // click, and the echo of the placed end is the member the user just drew - which is
             // previewed (`placed`) until the scene derives it.
+            state.origin = Some(point);
+            state.placed = Some(Placed { from, to: point });
+            state.restart();
+            Some(beam_add_command(from, point, unit))
+        }
+    }
+}
+
+/// Places the point a validated **distance along a member** asks for, and reports the line it
+/// queues.
+///
+/// The node tool creates the node on the member and cuts it (`model beam split`), and so does the
+/// beam tool's **first** end: the cut node is where the member the user is drawing starts. A far
+/// end is an ordinary member end - `model beam add` creates the node and cuts the member that end
+/// lands on, in the model itself - so the two halves of the same gesture both cut, in one change.
+/// A far end landing on the point its member starts at is refused (the model refuses a member of
+/// no length), so the entry stays open for another try.
+fn beam_snap_place(
+    state: &mut ToolCursor,
+    tool: Tool,
+    snap: BeamSnap,
+    point: DVec3,
+    distance: f64,
+    unit: LengthUnit,
+) -> Option<String> {
+    match (tool, state.phase) {
+        (Tool::Node, _) => {
+            state.restart();
+            Some(beam_split_command(snap.beam, distance, unit))
+        }
+        (Tool::Beam, Phase::First) => {
+            state.origin = Some(point);
+            state.phase = Phase::Second;
+            state.placed = None;
+            state.restart();
+            Some(beam_split_command(snap.beam, distance, unit))
+        }
+        (Tool::Beam, Phase::Second) => {
+            let from = state.origin?;
+            if from == point {
+                return None;
+            }
             state.origin = Some(point);
             state.placed = Some(Placed { from, to: point });
             state.restart();
@@ -581,8 +635,14 @@ pub(crate) fn tool_cursor(
 ) {
     let hand = armed(*scene.tool, *scene.beam_tool);
     // A change of tool throws the entry away: a point typed for a node is not a member's end. A change
-    // of the ortho lock restarts its fields, which mean something else in the two modes.
-    state.hand(hand, scene.snap.ortho);
+    // of the ortho lock - or of a captured member - restarts its fields, which mean something else in
+    // the other modes.
+    let capture = match hand {
+        Some(Tool::Node) => scene.tool.beam_snap,
+        Some(Tool::Beam) => scene.beam_tool.beam_snap,
+        None => None,
+    };
+    state.hand(hand, scene.snap.ortho, capture);
     // The keys belong to the crosshair unless a dialog, a popup or the console prompt owns the
     // keyboard - and they are drained every frame either way, so a keystroke typed into the prompt is
     // never replayed into a field once the prompt is gone.
@@ -682,18 +742,41 @@ pub(crate) fn tool_cursor(
             validate = true;
         }
         if validate {
-            // The ortho entry holds a *distance*, so the point it places is the first end moved along
-            // the axis the pointer picked; the three fields place their own coordinates.
-            let placed = if state.ortho_origin().is_some() {
-                state.ortho_point(point, unit)
-            } else {
-                point_of(&state, point, unit)
-            };
-            if let Some(placed) = placed {
-                if let Some(line) = place(&mut state, tool, placed, unit) {
-                    requests.write(CommandRequest::new(line));
+            // Each entry holds what its one gesture places, never what the pointer is over: the
+            // member snapped to holds a *distance* from its start, the ortho entry a distance from
+            // the first end, and the three fields their own coordinates.
+            if let Some((snap, live_distance)) = state.beam_field() {
+                if let Some(distance) = state.fields[0].value(live_distance, unit) {
+                    match snap.point_at(distance) {
+                        Some(target) => {
+                            if let Some(line) =
+                                beam_snap_place(&mut state, tool, snap, target, distance, unit)
+                            {
+                                requests.write(CommandRequest::new(line));
+                            }
+                        }
+                        // Outside the member: nothing is placed and the field stays open, while the
+                        // line - which the command refuses - tells the user why.
+                        None => {
+                            requests.write(CommandRequest::new(beam_split_command(
+                                snap.beam, distance, unit,
+                            )));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
                 }
-                redraw.write(RequestRedraw);
+            } else {
+                let placed = if state.ortho_origin().is_some() {
+                    state.ortho_point(point, unit)
+                } else {
+                    point_of(&state, point, unit)
+                };
+                if let Some(placed) = placed {
+                    if let Some(line) = place(&mut state, tool, placed, unit) {
+                        requests.write(CommandRequest::new(line));
+                    }
+                    redraw.write(RequestRedraw);
+                }
             }
         }
         // A placement may have just taken the first end: the axis is picked again from the same pointer,
@@ -766,9 +849,9 @@ pub(crate) fn tool_cursor(
     }
     paint_crosshair(&painter, centre, display);
 
-    // The block of text: the tool's name, then the fields - three coordinates, or the one distance the
-    // ortho lock reads - in an area of its own. It takes no pointer and no keyboard: the crosshair
-    // itself does.
+    // The block of text: the tool's name, then the fields - three coordinates, the one distance the
+    // ortho lock reads, or the distance along the member the beam snapping captured - in an area of
+    // its own. It takes no pointer and no keyboard: the crosshair itself does.
     draw_block(
         &ctx,
         Block {
@@ -781,6 +864,8 @@ pub(crate) fn tool_cursor(
             unit,
             fields: &state.fields,
             ortho: state.ortho_field(standing),
+            beam: state.beam_field().map(|(_, distance)| distance),
+            beam_label: language.translations().cursor_from_start,
         },
     );
     // The OS pointer is hidden only while the crosshair stands in its place: over a panel or outside
@@ -809,10 +894,15 @@ struct Block<'a> {
     /// The one field of the ortho lock - the direction the member is taking and the distance the
     /// crosshair stands at - or `None` while the member has no first end yet.
     ortho: Option<(AxisDirection, f64)>,
+    /// The distance from the start of the member the beam snapping captured, in metres, while a
+    /// member is captured.
+    beam: Option<f64>,
+    /// The name of that field, already translated (`From start`).
+    beam_label: &'static str,
 }
 
-/// Draws the tool name and its fields beside the crosshair: the three coordinates, or the single
-/// distance the ortho lock reads.
+/// Draws the tool name and its fields beside the crosshair: the three coordinates, the single
+/// distance the ortho lock reads, or the single distance along the captured member.
 ///
 /// Split from the system so a headless pass can lay the block out and read its text back.
 fn draw_block(ctx: &egui::Context, block: Block<'_>) {
@@ -826,9 +916,17 @@ fn draw_block(ctx: &egui::Context, block: Block<'_>) {
         unit,
         fields,
         ortho,
+        beam,
+        beam_label,
     } = block;
     let gap = display.half_span().max(CROSSHAIR_GAP) + BLOCK_GAP;
-    let rows = if ortho.is_some() { ORTHO_ROWS } else { ROWS };
+    let rows = if beam.is_some() {
+        BEAM_ROWS
+    } else if ortho.is_some() {
+        ORTHO_ROWS
+    } else {
+        ROWS
+    };
     let position = anchor(centre, block_size(display, rows), area, gap);
     let font = egui::FontId::proportional(display.text_size());
 
@@ -852,10 +950,15 @@ fn draw_block(ctx: &egui::Context, block: Block<'_>) {
                 )
                 .selectable(false),
             );
-            match ortho {
+            match (beam, ortho) {
+                // One field, named `From start`: the distance from the start of the member the beam
+                // snapping captured, live while the crosshair slides along it.
+                (Some(distance), _) => {
+                    row(ui, beam_label, &fields[0], distance, unit, display, colors)
+                }
                 // One field, labelled with the axis and the direction the member is taking: the
                 // number is the distance from its first end, which is what the user types.
-                Some((direction, distance)) => row(
+                (None, Some((direction, distance))) => row(
                     ui,
                     direction.label(),
                     &fields[0],
@@ -864,7 +967,7 @@ fn draw_block(ctx: &egui::Context, block: Block<'_>) {
                     display,
                     colors,
                 ),
-                None => {
+                (None, None) => {
                     for (axis, letter) in AXES.into_iter().enumerate() {
                         row(
                             ui,
@@ -977,6 +1080,17 @@ pub(crate) struct ToolCursor {
     /// The axis the ortho lock is on, kept from the last point the pointer offered: a pointer that
     /// stands exactly on the first end proposes no axis, and the label must not blink out.
     direction: AxisDirection,
+    /// The point of the member the tool captured this frame, while `snap beam` is on.
+    ///
+    /// It carries the member's id and its two ends as well, so the block can read the distance from
+    /// the member's start and the placement can turn a typed distance back into a point.
+    beam_snap: Option<BeamSnap>,
+    /// Whether a member was captured when the entry started.
+    ///
+    /// The block means something else while it is (one distance instead of the three coordinates),
+    /// so a capture taken or released restarts the fields - and the flag is what tells the two
+    /// apart, because the captured point itself moves along the member every frame.
+    beam_captured: bool,
     /// What the crosshair is waiting for.
     phase: Phase,
     /// The first end of the member being drawn, in metres.
@@ -1004,6 +1118,8 @@ impl Default for ToolCursor {
             ortho: false,
             fields: fresh(),
             direction: AxisDirection::default(),
+            beam_snap: None,
+            beam_captured: false,
             phase: Phase::First,
             origin: None,
             placed: None,
@@ -1018,13 +1134,15 @@ fn fresh() -> [Axis; 3] {
 }
 
 impl ToolCursor {
-    /// Records the tool in hand and the ortho lock, throwing the entry away when either changes.
+    /// Records the tool in hand, the ortho lock and the captured member, throwing the entry away
+    /// when what the fields mean changes.
     ///
     /// A change of tool throws the whole entry away - a point typed for a node is not a member's end.
     /// A change of the ortho *mode* only restarts the fields: the first end in hand is still the end
     /// the user placed, but what is typed from now on means something else (a distance along an axis
-    /// instead of up to three coordinates).
-    fn hand(&mut self, tool: Option<Tool>, ortho: bool) {
+    /// instead of up to three coordinates). A member captured by `snap beam` changes them the same
+    /// way: the block asks for one distance along the member instead of three coordinates.
+    fn hand(&mut self, tool: Option<Tool>, ortho: bool, beam_snap: Option<BeamSnap>) {
         if self.tool != tool {
             self.tool = tool;
             self.abandon();
@@ -1033,6 +1151,12 @@ impl ToolCursor {
             self.ortho = ortho;
             self.restart();
         }
+        let captured = beam_snap.is_some();
+        if self.beam_captured != captured {
+            self.beam_captured = captured;
+            self.restart();
+        }
+        self.beam_snap = beam_snap;
     }
 
     /// The index of the field taking the keystrokes: the first one that is not locked.
@@ -1089,6 +1213,13 @@ impl ToolCursor {
         Some(direction.offset(self.origin?, distance))
     }
 
+    /// The one field the beam snapping shows: the captured member and the distance from its start
+    /// to the point the crosshair stands on, in metres.
+    fn beam_field(&self) -> Option<(BeamSnap, f64)> {
+        let snap = self.beam_snap?;
+        Some((snap, snap.distance()))
+    }
+
     /// What the locked fields pin the aim to - the crosshair's half of the aiming.
     ///
     /// The fields lock left to right, so the four cases are the only ones that can happen, and the
@@ -1138,6 +1269,8 @@ impl ToolCursor {
         self.placed = None;
         self.direction = AxisDirection::default();
         self.held = None;
+        self.beam_snap = None;
+        self.beam_captured = false;
     }
 }
 
@@ -1198,6 +1331,7 @@ mod tests {
         let node = NodeTool {
             armed: true,
             cursor: Some(point),
+            ..NodeTool::default()
         };
         let beam = BeamTool {
             armed: true,
@@ -1401,7 +1535,7 @@ mod tests {
     #[test]
     fn the_node_point_queues_one_add_and_starts_another_node() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false);
+        state.hand(Some(Tool::Node), false, None);
         type_text(&mut state, "1");
         assert_eq!(
             place(
@@ -1421,7 +1555,7 @@ mod tests {
     #[test]
     fn the_beam_takes_its_first_end_then_queues_the_member() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         let from = DVec3::new(0.0, 0.0, 0.0);
         let to = DVec3::new(1.5, -2.0, 0.0);
         // The first end queues nothing: the crosshair asks for its pair.
@@ -1457,7 +1591,7 @@ mod tests {
                 to: third
             })
         );
-        state.hand(None, false);
+        state.hand(None, false, None);
         assert_eq!(state.placed, None);
     }
 
@@ -1487,7 +1621,7 @@ mod tests {
     #[test]
     fn a_click_on_the_end_just_placed_keeps_the_chain_open() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         let from = DVec3::new(0.0, 0.0, 0.0);
         let to = DVec3::new(2.0, 0.0, 0.0);
         assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
@@ -1505,7 +1639,7 @@ mod tests {
     #[test]
     fn a_far_end_on_its_first_one_keeps_the_entry_open() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         let end = DVec3::new(1.0, 0.0, 0.0);
         assert_eq!(place(&mut state, Tool::Beam, end, LengthUnit::Meter), None);
         type_text(&mut state, "3");
@@ -1519,7 +1653,7 @@ mod tests {
     /// A beam entry with the ortho lock on, its first end already taken at `from`.
     fn ortho_beam(from: DVec3) -> ToolCursor {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), true);
+        state.hand(Some(Tool::Beam), true, None);
         state.origin = Some(from);
         state.phase = Phase::Second;
         state
@@ -1558,7 +1692,7 @@ mod tests {
 
         // The node tool never takes the lock, and neither does the first end of a member.
         let mut node = ToolCursor::default();
-        node.hand(Some(Tool::Node), true);
+        node.hand(Some(Tool::Node), true, None);
         assert_eq!(node.constraint(), AimConstraint::Ground);
     }
 
@@ -1628,16 +1762,16 @@ mod tests {
     #[test]
     fn a_change_of_tool_throws_the_entry_away() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false);
+        state.hand(Some(Tool::Node), false, None);
         type_text(&mut state, "1");
         stroke(&mut state, Stroke::Next);
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.entering(), Some(0));
         assert_eq!(state.constraint(), AimConstraint::Ground);
         // ... while the same tool kept in hand leaves the entry alone.
         type_text(&mut state, "2");
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         assert_eq!(state.fields[0], Axis::Entering(Some("2".to_owned())));
     }
 
@@ -1724,25 +1858,120 @@ mod tests {
     #[test]
     fn a_change_of_the_ortho_lock_restarts_the_fields_and_keeps_the_first_end() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         let from = DVec3::new(3.0, 0.0, 0.0);
         place(&mut state, Tool::Beam, from, LengthUnit::Meter);
         type_text(&mut state, "7");
         // Switching the lock on changes what the field means, so what was typed is thrown away ...
-        state.hand(Some(Tool::Beam), true);
+        state.hand(Some(Tool::Beam), true, None);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(from));
         // ... and switching it off gives the three coordinates back.
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.constraint(), AimConstraint::Ground);
+    }
+
+    /// A member the beam snapping captured: from the origin to `(4, 0, 0)`, its point one metre in.
+    fn beam_snap() -> BeamSnap {
+        BeamSnap {
+            beam: crate::model::BeamId::new(3),
+            start: DVec3::ZERO,
+            end: DVec3::new(4.0, 0.0, 0.0),
+            point: DVec3::new(1.0, 0.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn the_beam_snap_entry_is_one_distance_from_the_start_of_the_member() {
+        let snap = beam_snap();
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Node), false, Some(snap));
+        // The field reads the distance of the point the crosshair stands on, live while it slides
+        // along the member: one metre in, so that is the number the block shows.
+        assert_eq!(state.beam_field(), Some((snap, 1.0)));
+        assert_eq!(state.fields[0].text(1.0, LengthUnit::Meter), "1");
+        // `,` has nothing to lock: the entry is one field, placed with `Enter` or a click.
+        assert!(!apply(
+            &mut state,
+            Stroke::Next,
+            DVec3::ZERO,
+            LengthUnit::Meter
+        ));
+        type_text(&mut state, "2.5");
+        assert_eq!(state.fields[0], Axis::Entering(Some("2.5".to_owned())));
+
+        // A capture released restarts the fields - they mean the three coordinates again - and the
+        // member is no longer what the entry reads.
+        state.hand(Some(Tool::Node), false, None);
+        assert_eq!(state.fields, fresh());
+        assert_eq!(state.beam_field(), None);
+        // ... and the capture coming back starts the one distance over.
+        state.hand(Some(Tool::Node), false, Some(snap));
+        assert_eq!(state.fields, fresh());
+        assert_eq!(state.beam_field(), Some((snap, 1.0)));
+    }
+
+    #[test]
+    fn a_validated_distance_cuts_the_member_and_the_entry_moves_on() {
+        let snap = beam_snap();
+        let point = snap.point_at(2.5).expect("inside the member");
+
+        // The node tool creates the node on the member and cuts it, and starts the next node.
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Node), false, Some(snap));
+        type_text(&mut state, "2.5");
+        assert_eq!(
+            beam_snap_place(&mut state, Tool::Node, snap, point, 2.5, LengthUnit::Meter).as_deref(),
+            Some("model beam split 3 2.5")
+        );
+        assert_eq!(state.fields, fresh());
+
+        // The first end of a member is the same cut: the member the user draws starts at the node
+        // the command created there.
+        let mut state = ToolCursor::default();
+        state.hand(Some(Tool::Beam), false, Some(snap));
+        assert_eq!(
+            beam_snap_place(&mut state, Tool::Beam, snap, point, 2.5, LengthUnit::Meter).as_deref(),
+            Some("model beam split 3 2.5")
+        );
+        assert_eq!(state.phase, Phase::Second);
+        assert_eq!(state.origin, Some(point));
+
+        // A far end is an ordinary end: the model creates the node and cuts the member it lands on.
+        assert_eq!(
+            beam_snap_place(
+                &mut state,
+                Tool::Beam,
+                snap,
+                DVec3::new(4.0, 0.0, 0.0),
+                4.0,
+                LengthUnit::Meter
+            )
+            .as_deref(),
+            Some("model beam add 2.5 0 0 4 0 0")
+        );
+        assert_eq!(state.origin, Some(DVec3::new(4.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_distance_outside_the_member_places_nothing() {
+        let snap = beam_snap();
+        // Negative, and past the far end: no point to place, so the entry keeps its field and the
+        // command prints the warning.
+        assert_eq!(snap.point_at(-1.0), None);
+        assert_eq!(snap.point_at(4.5), None);
+        // The ends themselves are on the member: they are the nodes the command names instead of
+        // creating one.
+        assert_eq!(snap.point_at(0.0), Some(DVec3::ZERO));
+        assert_eq!(snap.point_at(4.0), Some(DVec3::new(4.0, 0.0, 0.0)));
     }
 
     #[test]
     fn the_ghost_stands_on_the_last_point_until_the_entry_goes_away() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         // Nothing is held before the pointer has stood on the view: there is no ghost to freeze.
         assert_eq!(state.held, None);
         let last = DVec3::new(1.0, 2.0, 0.0);
@@ -1752,7 +1981,7 @@ mod tests {
         place(&mut state, Tool::Beam, last, LengthUnit::Meter);
         assert_eq!(state.held, Some(last));
         // ... and only the entry going away drops it.
-        state.hand(None, false);
+        state.hand(None, false, None);
         assert_eq!(state.held, None);
     }
 
@@ -1766,7 +1995,7 @@ mod tests {
         // finishes the member instead of starting a new one.
         let from = DVec3::new(1.0, 2.0, 0.0);
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false);
+        state.hand(Some(Tool::Beam), false, None);
         assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
         type_text(&mut state, "2");
         stroke(&mut state, Stroke::Next);
@@ -1774,7 +2003,7 @@ mod tests {
 
         // A few frames with the pointer away from the view.
         for _ in 0..3 {
-            state.hand(Some(Tool::Beam), false);
+            state.hand(Some(Tool::Beam), false, None);
         }
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(from));
@@ -1797,11 +2026,11 @@ mod tests {
         // The ortho axis is held the same way: the field the pointer returns to keeps its direction.
         let mut ortho = ortho_beam(from);
         ortho.track(Some(AxisDirection::MinusY));
-        ortho.hand(Some(Tool::Beam), true);
+        ortho.hand(Some(Tool::Beam), true, None);
         assert_eq!(ortho.direction, AxisDirection::MinusY);
 
         // Putting the tool down is what cancels it - `Esc`, the single-stage cancel.
-        state.hand(None, false);
+        state.hand(None, false, None);
         assert_eq!(state.phase, Phase::First);
         assert_eq!(state.origin, None);
         assert_eq!(state.fields, fresh());
@@ -1916,6 +2145,8 @@ mod tests {
                     unit: LengthUnit::Meter,
                     fields,
                     ortho,
+                    beam: None,
+                    beam_label: "From start",
                 },
             );
         });
@@ -1926,6 +2157,76 @@ mod tests {
             .into_iter()
             .map(|clipped| clipped.shape)
             .collect()
+    }
+
+    /// One headless pass of the block while a member is captured, with `distance` in its field.
+    fn pass_beam(ctx: &egui::Context, fields: &[Axis; 3], distance: f64) -> Vec<egui::Shape> {
+        let view = area(800.0, 600.0);
+        let input = egui::RawInput {
+            screen_rect: Some(view),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            draw_block(
+                ui.ctx(),
+                Block {
+                    label: "Node",
+                    centre: egui::pos2(200.0, 200.0),
+                    point: target(),
+                    area: view,
+                    display: CursorDisplay::default(),
+                    colors: GuiColors::default(),
+                    unit: LengthUnit::Meter,
+                    fields,
+                    ortho: None,
+                    beam: Some(distance),
+                    beam_label: "From start",
+                },
+            );
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    #[test]
+    fn the_beam_snap_block_asks_for_the_distance_from_the_start() {
+        let ctx = egui::Context::default();
+        let fields = [Axis::Entering(None), Axis::Live, Axis::Live];
+        // An area is laid out and painted from its second pass on.
+        pass_beam(&ctx, &fields, 2.5);
+        let shapes = pass_beam(&ctx, &fields, 2.5);
+
+        let all: Vec<String> = written(&shapes).into_iter().map(|(text, _)| text).collect();
+        for expected in ["From start", "2.5"] {
+            assert!(
+                all.iter().any(|text| text == expected),
+                "{expected} missing from {all:?}"
+            );
+        }
+        // The three coordinate fields are gone: a captured member is one distance along it.
+        for gone in ["X", "Y", "Z"] {
+            assert!(
+                !all.iter().any(|text| text == gone),
+                "{gone} is still written in {all:?}"
+            );
+        }
+        // It is plated the way the field taking the keystrokes always is.
+        let display = CursorDisplay::default();
+        assert!(
+            fills(&shapes).contains(&plate(display.field_color(), display.plate_alpha())),
+            "the beam-snap field is not plated"
+        );
+        // What is typed replaces the live distance, exactly like the three coordinates.
+        let typed = [Axis::Entering(Some("3".to_owned())), Axis::Live, Axis::Live];
+        pass_beam(&ctx, &typed, 2.5);
+        let shapes = pass_beam(&ctx, &typed, 2.5);
+        let all: Vec<String> = written(&shapes).into_iter().map(|(text, _)| text).collect();
+        assert!(all.iter().any(|text| text == "3"), "{all:?}");
+        assert!(!all.iter().any(|text| text == "2.5"), "{all:?}");
     }
 
     #[test]

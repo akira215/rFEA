@@ -2,7 +2,7 @@
 
 A keyboard shortcut runs a command - or a short series of commands - through the same
 command bus as the console prompt and the GUI controls. `F8`, for instance, runs
-`snap ortho toggle`, which is exactly what the status bar's third icon queues and what the
+`snap ortho toggle`, which is exactly what the status bar's `Ortho` icon queues and what the
 user can type; the console records the line either way.
 
 ## The two files
@@ -53,6 +53,8 @@ dialog ignores it while it is waiting for a key).
 | `toggle-ortho` | `F8` | `snap ortho toggle` |
 | `toggle-grid-snap` | `F9` | `snap grid toggle` |
 | `toggle-node-snap` | `F3` | `snap node toggle` |
+| `toggle-middle-snap` | `F4` | `snap middle toggle` |
+| `toggle-beam-snap` | `F5` | `snap beam toggle` |
 | `node-tool` | `N` | `model node tool toggle` |
 | `beam-tool` | `B` | `model beam tool toggle` |
 | `delete-selection` | `Del` | `delete` |

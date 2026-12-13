@@ -605,6 +605,24 @@ pub(crate) fn beam_gizmo_size_command(size: f32) -> String {
     format!("beams gizmo size {}", tenths(size))
 }
 
+/// The command that sets how large the triangle of the middle snapping is drawn, in points.
+pub(crate) fn beam_middle_size_command(size: f32) -> String {
+    format!("beams middle size {}", tenths(size))
+}
+
+/// The command that sets how large the hourglass of the beam snapping is drawn, in points.
+pub(crate) fn beam_snap_size_command(size: f32) -> String {
+    format!("beams snap size {}", tenths(size))
+}
+
+/// The command that splits beam `id` `distance` metres from its start, in the project unit.
+///
+/// Built from the captured member and the distance the crosshair read, so the line the console
+/// records is the very command a user could type - and the one that reproduces the cut.
+pub(crate) fn beam_split_command(id: BeamId, distance: f64, unit: LengthUnit) -> String {
+    format!("model beam split {} {}", id, format_length(unit, distance))
+}
+
 /// Which of the two highlight lines a `beams` command is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BeamHighlight {
@@ -666,12 +684,14 @@ pub(crate) fn beam_ghost_opacity_command(opacity: f32) -> String {
 /// Like [`nodes_commands`], these are the lines the console prints and the lines the
 /// fields of the `Beams` frame stand for, so the log always contains the exact commands
 /// that reproduce the display.
-pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 8] {
+pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 10] {
     let display = display.clamped();
     [
         beam_size_command(display.size()),
         beam_color_command(display.color()),
         beam_gizmo_size_command(display.gizmo_size()),
+        beam_middle_size_command(display.middle_size()),
+        beam_snap_size_command(display.snap_size()),
         beam_width_command(BeamHighlight::Hover, display.hover_width()),
         beam_highlight_color_command(BeamHighlight::Hover, display.hover_color()),
         beam_width_command(BeamHighlight::Selection, display.selection_width()),
@@ -850,12 +870,14 @@ pub(crate) fn snap_node_radius_command(radius: f32) -> String {
 /// Like [`grid_commands`], these are the lines the console prints and the commands the
 /// status bar's icons and the radius popup queue, so the log always contains the exact
 /// lines that reproduce the modes.
-pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 4] {
+pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 6] {
     let snap = snap.clamped();
     [
         format!("snap grid {}", if snap.grid { "on" } else { "off" }),
         format!("snap node {}", if snap.node { "on" } else { "off" }),
         snap_node_radius_command(snap.node_radius()),
+        format!("snap middle {}", if snap.middle { "on" } else { "off" }),
+        format!("snap beam {}", if snap.beam { "on" } else { "off" }),
         format!("snap ortho {}", if snap.ortho { "on" } else { "off" }),
     ]
 }
@@ -1052,12 +1074,16 @@ pub(crate) fn dispatch_commands(
                         targets.beam_tool.armed = false;
                         targets.beam_tool.cursor = None;
                         targets.beam_tool.snap = None;
+                        targets.beam_tool.middle = None;
+                        targets.beam_tool.beam_snap = None;
                     }
                     *targets.tool = next;
                 }
                 Effect::BeamTool(next) => {
                     if next.armed {
                         targets.tool.armed = false;
+                        targets.tool.middle = None;
+                        targets.tool.beam_snap = None;
                     }
                     *targets.beam_tool = next;
                 }
@@ -2114,6 +2140,8 @@ mod tests {
                 "snap grid off",
                 "snap node off",
                 "snap node radius 12",
+                "snap middle off",
+                "snap beam off",
                 "snap ortho off"
             ],
             "the snapping modes and the ortho lock start switched off"
@@ -2121,6 +2149,8 @@ mod tests {
         let moved = SnapSettings {
             grid: true,
             node: true,
+            middle: true,
+            beam: true,
             ortho: true,
             radius: 24.0,
         };
@@ -2130,6 +2160,8 @@ mod tests {
                 "snap grid on",
                 "snap node on",
                 "snap node radius 24",
+                "snap middle on",
+                "snap beam on",
                 "snap ortho on"
             ]
         );

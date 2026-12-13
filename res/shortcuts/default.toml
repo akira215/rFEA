@@ -20,6 +20,10 @@ toggle-ortho = "F8"
 toggle-grid-snap = "F9"
 # snap node toggle
 toggle-node-snap = "F3"
+# snap middle toggle
+toggle-middle-snap = "F4"
+# snap beam toggle
+toggle-beam-snap = "F5"
 # model node tool toggle
 node-tool = "N"
 # model beam tool toggle

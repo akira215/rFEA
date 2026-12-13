@@ -22,7 +22,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use super::gizmo::{PanelBands, frame_color};
-use crate::app::settings::{BeamDisplay, BeamTool, FontSettings, NodeDisplay};
+use crate::app::settings::{BeamDisplay, BeamTool, FontSettings, NodeDisplay, NodeTool};
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 use crate::viewport::{OrbitCamera, Selection, ViewProjection, world, world_of};
 
@@ -65,6 +65,13 @@ const LOCAL_ORIGIN_DOT: f32 = 2.0;
 /// An axis pointing at the viewer projects onto its origin; there is nothing to draw then,
 /// and a stroke shorter than this would only smear the dot.
 const MIN_AXIS_LENGTH: f32 = 0.5;
+
+/// Stroke width of a snap handle - the mid handle's triangle and the snap handle's hourglass - in
+/// points.
+///
+/// Thinner than a node highlight: the mark is small, so a band as thick as the hover ring would fill
+/// most of the shape it only outlines.
+const HANDLE_STROKE: f32 = 1.5;
 
 /// How a node's highlight ring marks it.
 ///
@@ -263,9 +270,15 @@ pub(crate) fn selection_overlay(
     projection: Res<ViewProjection>,
     bands: PanelBands,
     tool: Res<BeamTool>,
+    node_tool: Res<NodeTool>,
     cameras: Query<&OrbitCamera>,
 ) {
-    let drawing = tool.snap.is_some();
+    // The three captures of the creation tools: the node the beam tool snapped to, the middle of
+    // the member either tool snapped to, and the point of the member either tool captured.
+    let snapped = tool.snap;
+    let middle = tool.middle.or(node_tool.middle);
+    let beam_snap = tool.beam_snap.or(node_tool.beam_snap);
+    let drawing = snapped.is_some() || middle.is_some() || beam_snap.is_some();
     if selection.is_empty()
         && selection.hovered_node().is_none()
         && selection.hovered_beam().is_none()
@@ -342,8 +355,18 @@ pub(crate) fn selection_overlay(
 
     // The node the beam tool is snapped to: the same ring a hover paints, so the user sees
     // which node the member is about to end on.
-    if let Some(point) = tool.snap {
+    if let Some(point) = snapped {
         draw_snap(&painter, point, camera, look);
+    }
+    // The middle of the member a creation tool snapped to: a small triangle in the node hover
+    // colour - the same mark the status bar's middle-snap icon carries.
+    if let Some(point) = middle {
+        draw_middle(&painter, point, camera, look);
+    }
+    // The point of the member a creation tool snapped to: the snap handle - an hourglass - in the
+    // same colour, sized by the user (`beams snap size`).
+    if let Some(snap) = beam_snap {
+        draw_snap_handle(&painter, snap.point, camera, look);
     }
 }
 
@@ -486,6 +509,72 @@ fn draw_snap(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: 
         emphasis,
         look,
     );
+}
+
+/// Draws the **mid handle** - a small outlined triangle - that marks the middle of the member a
+/// creation tool snapped to, at `point`.
+///
+/// It is painted in the user's **node hover** colour (`nodes hover color`), because it says the same
+/// thing a hover ring says: this is the point the next click will use. It is an **outline** - only its
+/// three edges, nothing filled, [`HANDLE_STROKE`] thick - because there is no marker under it to keep
+/// visible, only a point on a member, and its size is the user's (`beams middle size`, in points); a
+/// size of `0` draws nothing, which is how the mark is turned off without turning the capture off.
+fn draw_middle(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: Look) {
+    let size = look.beams.middle_size();
+    if size <= 0.0 {
+        return;
+    }
+    let Some(centre) = camera.project(world(point), look.screen.size(), look.mode) else {
+        return;
+    };
+    let centre = look.screen.at(centre.position);
+    if !look.screen.area.contains(centre) {
+        return;
+    }
+    let half = size * 0.5;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            centre + egui::vec2(0.0, -half),
+            centre + egui::vec2(-half, half),
+            centre + egui::vec2(half, half),
+        ],
+        egui::Stroke::new(HANDLE_STROKE, look.nodes.hover_color()),
+    ));
+}
+
+/// Draws the **snap handle** - an outlined hourglass - that marks the point of the member a creation
+/// tool snapped to, at `point`.
+///
+/// The sibling of [`draw_middle`], with the same colour and the same thin outline (`nodes hover color`,
+/// [`HANDLE_STROKE`]): both marks say the point the next click will use, one halfway along the member
+/// and one wherever the crosshair slides. It is two **outlined** triangles meeting at the captured
+/// point - an hourglass stood on end, nothing filled - and its size is the user's (`beams snap size`, in
+/// points); a size of `0` draws nothing.
+fn draw_snap_handle(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: Look) {
+    let size = look.beams.snap_size();
+    if size <= 0.0 {
+        return;
+    }
+    let Some(centre) = camera.project(world(point), look.screen.size(), look.mode) else {
+        return;
+    };
+    let centre = look.screen.at(centre.position);
+    if !look.screen.area.contains(centre) {
+        return;
+    }
+    let half = size * 0.5;
+    let wing = size * 0.32;
+    let stroke = egui::Stroke::new(HANDLE_STROKE, look.nodes.hover_color());
+    for side in [-1.0_f32, 1.0] {
+        painter.add(egui::Shape::closed_line(
+            vec![
+                centre + egui::vec2(-wing, half * side),
+                centre + egui::vec2(wing, half * side),
+                centre,
+            ],
+            stroke,
+        ));
+    }
 }
 
 /// `node` as the overlay draws it, or `None` when it has no screen position or its marker
@@ -881,6 +970,148 @@ mod tests {
         let behind =
             painted(|painter| draw_snap(painter, DVec3::new(0.0, 0.0, -10.0), &camera, look));
         assert!(rings(&behind).is_empty());
+    }
+
+    #[test]
+    fn the_mid_handle_a_tool_snapped_to_is_a_triangle_in_the_hover_colour() {
+        let camera = OrbitCamera::default_pose();
+        let look = look();
+        let point = DVec3::new(0.0, 0.0, 0.9);
+
+        let shapes = painted(|painter| draw_middle(painter, point, &camera, look));
+        // One outlined triangle, in the colour the user gave the node hover ring and with the
+        // thickness of that highlight: it says the same thing a hover says - this is the point the
+        // next click will use.
+        let Some(egui::Shape::Path(path)) = shapes.first() else {
+            panic!("the middle was not marked: {shapes:?}");
+        };
+        assert!(path.closed);
+        assert_eq!(path.points.len(), 3, "a triangle");
+        assert_eq!(path.fill, egui::Color32::TRANSPARENT, "the mark is filled");
+        assert_eq!(
+            path.stroke,
+            egui::Stroke::new(HANDLE_STROKE, look.nodes.hover_color()).into(),
+            "the outline is not the thin hover one"
+        );
+        // ... and it is thinner than the highlight it stands in for.
+        assert!(HANDLE_STROKE < Emphasis::Hovered.diameter(look.nodes));
+        // It is small, and it is centred on the projected middle.
+        let centre = camera
+            .project(world(point), look.screen.size(), look.mode)
+            .expect("the point is in front of the camera")
+            .position;
+        let centre = look.screen.at(centre);
+        let bounds = egui::Rect::from_points(&path.points);
+        let size = look.beams.middle_size();
+        assert!((bounds.width() - size).abs() < 1e-3, "{bounds:?}");
+        assert!((bounds.height() - size).abs() < 1e-3, "{bounds:?}");
+        assert!(bounds.center().distance(centre) < 1e-3, "{bounds:?}");
+        // Nothing is lettered: the triangle marks a point on a member, not an object.
+        assert!(texts(&shapes).is_empty());
+
+        // Its size is the user's (`beams middle size`): a larger setting draws a larger triangle.
+        let larger = Look {
+            beams: BeamDisplay {
+                middle_size: 24.0,
+                ..BeamDisplay::default()
+            },
+            ..look
+        };
+        let shapes = painted(|painter| draw_middle(painter, point, &camera, larger));
+        let Some(egui::Shape::Path(path)) = shapes.first() else {
+            panic!("the middle was not marked: {shapes:?}");
+        };
+        assert!((egui::Rect::from_points(&path.points).width() - 24.0).abs() < 1e-3);
+        // ... and `beams middle size 0` marks nothing at all.
+        let hidden = Look {
+            beams: BeamDisplay {
+                middle_size: 0.0,
+                ..BeamDisplay::default()
+            },
+            ..look
+        };
+        assert!(painted(|painter| draw_middle(painter, point, &camera, hidden)).is_empty());
+
+        // A middle behind the camera has no mark.
+        let behind =
+            painted(|painter| draw_middle(painter, DVec3::new(0.0, 0.0, -10.0), &camera, look));
+        assert!(behind.is_empty());
+    }
+
+    #[test]
+    fn the_snap_handle_a_tool_captured_is_an_hourglass_in_the_hover_colour() {
+        let camera = OrbitCamera::default_pose();
+        let look = look();
+        let point = DVec3::new(0.0, 0.0, 0.9);
+
+        let shapes = painted(|painter| draw_snap_handle(painter, point, &camera, look));
+        // Two outlined triangles meeting at the captured point - an hourglass stood on end - in the
+        // colour the user gave the node hover ring and with that highlight's thickness: this is the
+        // point the next click will use, and nothing is filled in.
+        assert_eq!(shapes.len(), 2, "{shapes:?}");
+        let mut bounds: Option<egui::Rect> = None;
+        for shape in &shapes {
+            let egui::Shape::Path(path) = shape else {
+                panic!("the snap handle is not drawn as a path: {shape:?}");
+            };
+            assert!(path.closed);
+            assert_eq!(path.points.len(), 3, "a triangle");
+            assert_eq!(path.fill, egui::Color32::TRANSPARENT, "the mark is filled");
+            assert_eq!(
+                path.stroke,
+                egui::Stroke::new(HANDLE_STROKE, look.nodes.hover_color()).into(),
+                "the outline is not the thin hover one"
+            );
+            assert!(HANDLE_STROKE < Emphasis::Hovered.diameter(look.nodes));
+            let rect = egui::Rect::from_points(&path.points);
+            bounds = Some(bounds.map_or(rect, |all| all.union(rect)));
+        }
+        let bounds = bounds.expect("two triangles were painted");
+        // It is as tall as the user asked (`beams snap size`) and centred on the captured point.
+        let size = look.beams.snap_size();
+        assert!((bounds.height() - size).abs() < 1e-3, "{bounds:?}");
+        let centre = camera
+            .project(world(point), look.screen.size(), look.mode)
+            .expect("the point is in front of the camera")
+            .position;
+        let centre = look.screen.at(centre);
+        assert!(bounds.center().distance(centre) < 1e-3, "{bounds:?}");
+        // Nothing is lettered: the hourglass marks a point on a member, not an object.
+        assert!(texts(&shapes).is_empty());
+
+        // The size follows the setting, and `beams snap size 0` marks nothing at all.
+        let larger = Look {
+            beams: BeamDisplay {
+                snap_size: 24.0,
+                ..BeamDisplay::default()
+            },
+            ..look
+        };
+        let shapes = painted(|painter| draw_snap_handle(painter, point, &camera, larger));
+        let mut taller: Option<egui::Rect> = None;
+        for shape in &shapes {
+            let egui::Shape::Path(path) = shape else {
+                panic!("the snap handle is not filled: {shape:?}");
+            };
+            let rect = egui::Rect::from_points(&path.points);
+            taller = Some(taller.map_or(rect, |all| all.union(rect)));
+        }
+        let taller = taller.expect("two triangles were painted");
+        assert!((taller.height() - 24.0).abs() < 1e-3, "{taller:?}");
+        let hidden = Look {
+            beams: BeamDisplay {
+                snap_size: 0.0,
+                ..BeamDisplay::default()
+            },
+            ..look
+        };
+        assert!(painted(|painter| draw_snap_handle(painter, point, &camera, hidden)).is_empty());
+
+        // A point behind the camera has no mark.
+        let behind = painted(|painter| {
+            draw_snap_handle(painter, DVec3::new(0.0, 0.0, -10.0), &camera, look)
+        });
+        assert!(behind.is_empty());
     }
 
     #[test]

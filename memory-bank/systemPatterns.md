@@ -21,16 +21,21 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            its width - one pane whose body is the node table or the beam table,
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
                            (size, colour, hover/selection emphasis, the length of a selected
-                           beam's local-gizmo axes, and the transparency each tool's ghost is
-                           previewed with - `nodes ghost opacity`, `beams ghost opacity`),
+                           beam's local-gizmo axes, the size of the mid handle that marks a
+                           captured member middle, and the
+                           transparency each tool's ghost is previewed with - `nodes ghost opacity`,
+                           `beams ghost opacity`),
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
                            UnitSettings = project display units, SnapSettings (grid snapping, node
-                           snapping with its capture radius, and the ortho lock of the beam tool) and the
-                           two armed tools NodeTool / BeamTool (the last three session-only, not persisted;
-                           both publish the point the next click would use, and BeamTool::ghost the
-                           member the crosshair is drawing),
+                           snapping with its capture radius, middle snapping and beam snapping of the two
+                           creation tools, and the ortho lock of the beam tool) and the two armed tools
+                           NodeTool / BeamTool (the last three session-only, not persisted; both publish
+                           the point the next click would use, the middle each captured (`middle`), the
+                           member's point `snap beam` captured (`beam_snap`, a `BeamSnap` with the
+                           member's id, its ends and the point) and BeamTool the node it snapped to
+                           (`snap`) and the member the crosshair is drawing),
                            TilesFile / PaneKind / TileNode = the saved arrangement of the tiled workspace
                            (flat nodes, children as indices, shares and visibility)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
@@ -42,9 +47,13 @@ src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
                            helpers, COMMAND_REFERENCE
-src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams,
-                           the properties panel, the two tools, the two dialogs, and `delete` - the
-                           selection expansion of the context menu and the `Del` key)
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams -
+                           `model node add` / `model beam add` cut the member a created node lands
+                           inside, `model beam split <id> <distance>` cuts one at a distance from its
+                           start - the middle snapping is that same cut at half the length -
+                           `split_edits` / `split_member` - the properties panel, the two tools, the two
+                           dialogs, and `delete` - the selection expansion of the context menu and the
+                           `Del` key)
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            docs/commands.md sync test
@@ -54,7 +63,9 @@ src/model/mod.rs           Model resource (nodes and beams by id + the two next-
                            apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin
 src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
 src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, and its orientation: a
-                           rotation about its own axis in radians, measured from the horizontal)
+                           rotation about its own axis in radians, measured from the horizontal), plus
+                           `middle` (the midpoint the middle snapping captures) and `is_on_segment` /
+                           ON_BEAM_TOLERANCE (the inside a node created there cuts apart)
 src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-or-nothing Batch)
                            and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
@@ -80,10 +91,15 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            edge (`Select` / `Creating Node` / `Creating Beam`, active_tool_text), the
                            selection count beside it (`3 nodes`, `2 beams`, `5 multiple items`), the
                            project's display units on its right edge (`Unit: m | deg | kN`) and the
-                           icon-only controls after that one - StatusIcon::GridSnap queues
-                           `snap grid toggle`, StatusIcon::NodeSnap `snap node toggle` and opens the
+                           icon-only controls after that one, laid out from the right edge (so `ALL` is
+                           the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`
+                           from the left) - StatusIcon::NodeSnap queues `snap node toggle` and opens the
                            radius popup on a right click (SnapPopup: position, value in flight, rect),
-                           StatusIcon::Ortho (the perpendicular-lines glyph) `snap ortho toggle`
+                           StatusIcon::MiddleSnap (a member with a triangle at its middle)
+                           `snap middle toggle`, StatusIcon::BeamSnap (a member with an hourglass on it)
+                           `snap beam toggle`, StatusIcon::Ortho (the perpendicular-lines glyph)
+                           `snap ortho toggle`, StatusIcon::GridSnap (the lattice with its node ringed)
+                           `snap grid toggle`
 src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
                            keeps its old docked strip for the panel tests
 src/ui/selection_overlay.rs the selection overlay: a filled ring around every selected node's marker
@@ -92,14 +108,19 @@ src/ui/selection_overlay.rs the selection overlay: a filled ring around every se
                            (`Span::normal`) so it never sits on the line - plus its **local gizmo**
                            (`x` along the member, `y`/`z` turned by the orientation angle, each axis
                            `beams gizmo size` points long and drawn from a projected world tip), and
-                           the ring of the node `snap node` captured (egui painter on the background
-                           layer, projected with `OrbitCamera::project`, clipped to the band the
-                           panels leave)
+                           the ring of the node `snap node` captured, the **mid handle** - the
+                           small triangle - of the middle `snap middle` captured and the **snap
+                           handle** - the hourglass - of the point `snap beam` captured, in the node
+                           hover colour, sized `beams middle size` / `beams snap size` (egui painter on
+                           the background layer, projected with `OrbitCamera::project`, clipped to the
+                           band the panels leave)
 src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
                            the tool published, with its name (`Node`/`Beam`) and three fields
                            `X`/`Y`/`Z` beside it (`+X`/`-Y`/… and one field while the ortho lock draws a
-                           member). `X` takes the keystrokes (digits, `.`, `-`, numpad or
+                           member, `From start` and one field while `snap beam` captured a member -
+                           the distance along it, live; a validated one queues `model beam split`). `X`
+                           takes the keystrokes (digits, `.`, `-`, numpad or
                            top row), `,` locks a field, hands over to the next and pins the aim to the
                            plane/line the locks leave - published as `AimConstraint` - and on the last
                            field (`Z`) it places the point like `Enter` (`apply`, `Stroke::Next`); `Enter`
@@ -184,8 +205,10 @@ src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (
                            node in the one `NodeDisplay` colour, rebuilt on change)
 src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
                            beam, between the positions of its two nodes, rebuilt on change)
-src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, ghost
-                           preview, `AimConstraint` (what the creation crosshair has locked: the ground
+src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, the
+                           `snap middle` capture of a member's midpoint (`middle_under_pointer` ->
+                           `NodeTool::middle`, the point the next click would use while it is captured),
+                           ghost preview, `AimConstraint` (what the creation crosshair has locked: the ground
                            plane, a vertical plane, a vertical line, the point, or one world axis through
                            a member's first end - the ortho lock) and `aim_point`, which cuts the
                            pointer's ray with it; `AxisDirection` (the six axis directions the ortho lock
@@ -196,18 +219,23 @@ src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking,
                            beam tool). It creates nothing: the creation crosshair queues the
                            `model node add` line
 src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the pointer (a node captured by
-                           `snap node`, at its exact position, or the point `aim_point` gives), kept in
-                           `BeamTool` as `cursor` (the live aim the creation crosshair reads) and `snap`
-                           (the captured node the overlay marks with its disc), the magnet that moves the OS cursor
-                           onto that node - off while the crosshair has an axis locked - and the
+                           `snap node`, at its exact position, the middle of a member captured by
+                           `snap middle`, or the point `aim_point` gives), kept in `BeamTool` as `cursor`
+                           (the live aim the creation crosshair reads), `snap` (the captured node the
+                           overlay rings) and `middle` (the captured midpoint the overlay marks with its
+                           triangle), the magnet that moves the OS cursor onto whichever capture - off
+                           while the crosshair has an axis locked - and the
                            translucent `BeamGhost` cylinder that previews the member being drawn
                            (BeamTool::ghost -> ghost_transform, in the beam colour and thickness). It
                            creates nothing: the crosshair queues `model beam add`
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
                            screen-space node and beam picking, the latched hover, the
                            `select node|beam`/`select clear` lines a click queues, the `snap_node`
-                           picker of the beam tool; Selection (the two selected sets, the two hovered
-                           ids, and the Focus the open sheet follows)
+                           picker of the beam tool, `snap_beam_middle` (the midpoint capture of
+                           `snap middle`) and `snap_beam` (the point-along-a-member capture of
+                           `snap beam`, recovered projectively so it sits under the pointer); Selection
+                           (the two selected sets, the two hovered ids, and the Focus the open sheet
+                           follows)
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
@@ -361,7 +389,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     the drawing back to the chain. The same rule covers the first member of a session, whose
     `StandardMaterial` pipeline may take another frame to be prepared.
   - **the ortho lock is a constraint, like a locked field** (`snap ortho`, `SnapSettings::ortho`, the
-    status bar's third icon): while a member is half drawn the crosshair publishes
+    status bar's `Ortho` icon): while a member is half drawn the crosshair publishes
     `AimConstraint::Ortho { origin, axis }`, where `axis` is **picked on the screen** (`pick_axis`):
     the three world axes are projected at the first end and the one the pointer runs along is taken,
     sign from the side the pointer is on - so "toward the top of the first end" reaches `+Z`, which a
@@ -373,16 +401,49 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     so nothing captures a node the member could not land on, an axis aiming at the camera is drawn as
     a dot and is therefore unpickable (a plan view offers no `Z`), and a pick of nothing keeps the axis
     it had instead of blinking the label out.
-  - **the magnet is the pointer, not only the disc**: `magnetize_cursor` (same file, last in the
-    `place_beam`/`preview_beam` chain) projects `BeamTool::snap` back on screen and warps the **OS
-    cursor** onto it through `WINIT_WINDOWS` + `window.set_cursor_position(..)` (hence `NonSendMarker`),
-    so the click lands on the node instead of a few points off it. Three guards keep it honest: an
+  - **the magnet is the pointer, not only the mark**: `magnetize_cursor` (same file, last in the
+    `preview_beam` chain and after `preview_node`) projects the capture back on screen - the node
+    `BeamTool::snap` holds, or the middle either tool holds (`captured_point`: node first, then
+    `BeamTool::middle`, then `NodeTool::middle`) - and warps the **OS cursor** onto it through
+    `WINIT_WINDOWS` + `window.set_cursor_position(..)` (hence `NonSendMarker`), so the click lands on
+    the point instead of a few points off it. Three guards keep it honest: an
     unarmed tool captures nothing, a **held button** suppresses the warp (press and release must land on
     one spot, or `CLICK_TOLERANCE` turns the click into a drag), and a pointer already within
-    `MAGNET_REST` (1 pt) of the node is left alone - that margin is what stops the platform's
+    `MAGNET_REST` (1 pt) of the capture is left alone - that margin is what stops the platform's
     pixel rounding from re-triggering the warp every frame and keeping the reactive shell awake. The
     pure `magnet_target` is unit-tested; a Wayland session simply keeps the pointer (the error is
-    dropped), and no redraw is written because the disc was already on that node.
+    dropped), and no redraw is written because the mark was already on that point.
+  - **a member's middle is a snap target, and a node created there cuts the member in two**
+    (`SnapSettings::middle`, `snap middle`, the status bar's `Middle` icon, `F4`): both creation tools
+    capture the midpoint of a member (`selection::snap_beam_middle` -> `BeamTool::middle` /
+    `NodeTool::middle`, and the node tool's published `cursor` **is** that midpoint) within the same
+    `SnapSettings::node_radius()` the node snapping uses, the overlay draws the **mid handle** (a
+    small outlined triangle) there in `NodeDisplay::hover_color()`, drawn with the thin
+    `HANDLE_STROKE` (1.5 pt) line - thinner than a highlight - as large as `beams middle size` says,
+    `16` pt by default - and the magnet carries
+    the pointer onto it. A node captured by the
+    node wins over a middle, and nothing captures while an axis is locked (`is_free`). The cut itself
+    is the command's, not the tool's: `model node add` and a free end of `model beam add`
+    (`split_edits` in `src/command/builtin.rs`) replace every member the new node lands **inside**
+    (`Beam::is_on_segment`, strictly between the ends, within `ON_BEAM_TOLERANCE` = 1 µm) by its two
+    halves, in the same orientation - one batch with the node, so one undo entry puts the member back.
+  - **beam snapping is the same idea along the whole member** (`SnapSettings::beam`, `snap beam`, the
+    status bar's `Beam` icon, `F5`): both creation tools capture the point of the member under the
+    pointer (`selection::snap_beam` -> `BeamTool::beam_snap` / `NodeTool::beam_snap`, a `BeamSnap` with
+    the member's id, its ends and the point) within that same radius, recovered from the projection
+    itself (the screen fraction is turned back into the member's fraction with the two ends' depths,
+    so the crosshair sits under the pointer at any angle), clamped to the ends. The crosshair slides
+    **along** the member and writes one field, `From start` - the distance from the member's start,
+    live - and a validated distance queues `model beam split <id> <distance>`: the node is created
+    there and the member cut, by `split_member` - the middle snapping is the same cut at half the
+    length, and `Beam::point_at` the one place a distance becomes a point. A distance outside the
+    member places nothing, keeps the field open and the command prints the refusal; a distance on an
+    end creates nothing and the line names the node (`beam 3 starts on node 1`), which is what the
+    entry then chains from. The beam tool's far end instead queues its ordinary `model beam add`,
+    whose landing on a member cuts it in the same change. The overlay marks the captured point with
+    the **snap handle** (an outlined hourglass - two closed-line triangles - `beams snap size`, `16` pt
+    by default, node hover colour, drawn with the same thin `HANDLE_STROKE` line); no
+    magnet follows it, because the crosshair already slides, and the middle capture wins over it.
   - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
     tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
     armed tool), never by writing the armed flag - so the log records the escape like any other action.
@@ -500,10 +561,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   projection (not persisted). `SidebarLayout` owns the docked tool bar's side, tab, width and
   visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
   described above (colours persisted, geometry project-level). `SnapSettings` (`grid`, `node`,
-  `radius`) owns the snapping modes of the editing tools: project state like `UnitSettings`, switched
-  by `snap grid|node on|off|toggle`, with the beam tool's capture radius in points (`snap node
-  radius <points>`, clamped `1 … 60` and rounded to a tenth, no `Eq`), read by the node tool (grid)
-  and the beam tool (node) and shown by the two icons of the status bar. `NodeTool` (`armed`)
+  `middle`, `beam`, `ortho`, `radius`) owns the snapping modes of the editing tools: project state like
+  `UnitSettings`, switched
+  by `snap grid|node|middle|beam|ortho on|off|toggle`, with the beam tool's capture radius in points
+  (`snap node radius <points>`, clamped `1 … 60` and rounded to a tenth, no `Eq`), read by the node tool
+  (grid) and both creation tools (middle and beam) and the beam tool (node, ortho) and shown by the
+  icons of the status bar. `NodeTool` (`armed`)
   is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
   `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `PropertiesLayout`
   (`visible`, `tab`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
@@ -645,8 +708,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   left click on it queues `units dialog` - so the section and `Settings ▸ Units…` are one action. The
   icon-only controls follow it (`Layout::right_to_left`) as buttons painted with primitives: a control
   whose mode is on is filled with the dialog colour (the open tab look), a hovered one takes it too, and
-  its translated name is the hover text. `draw_status_bar` returns the *lines* a gesture queued - a
-  `StatusIcon`'s command (`snap grid toggle`, `snap node toggle`), `units dialog`, or a
+  its translated name is the hover text. `StatusIcon::ALL` is the placement order **from the right
+  edge**, so it is the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`, then
+  the units plate. `draw_status_bar` returns the *lines* a gesture queued - a
+  `StatusIcon`'s command (`snap node toggle`, `snap middle toggle`, `snap beam toggle`,
+  `snap ortho toggle`, `snap grid toggle`), `units dialog`, or a
   `snap node radius <points>` released by the popup - never a behaviour, and the bar publishes
   `UiPointerCapture` like every other panel (the popup's own rect included), so the camera ignores the
   pointer over it. `status_icon` reports an `IconAction` (`None`/`Command`/`Settings(at)`): a **right
@@ -758,7 +824,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `ModelEdit::Batch` - the beams first, the node last - which is one log line and one undo entry;
   a beam created from two points travels the same way (the nodes it needs, then the beam), and the
   command resolves each end to the node already at that position. `Batch` is applied in order and
-  rolled back as a whole, and `inverted()` reverses it, so the history stays exact.
+  rolled back as a whole, and `inverted()` reverses it, so the history stays exact. **A node created
+  inside a member cuts it in two**: `split_edits` (`src/command/builtin.rs`) removes the member the
+  new node lands on (`Beam::is_on_segment`, strictly between its ends, within `ON_BEAM_TOLERANCE`)
+  and adds the two halves in the same orientation - one batch with the node, one undo entry.
 - **Two modelling tools, one hand** (`NodeTool`, `BeamTool`): `model node tool` and `model beam
   tool` each switch their own flag, the dispatcher clears the other one in the same write, and
   arming the beam tool also opens the beam table (`Effect::BeamTable`). The select tool is the

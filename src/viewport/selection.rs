@@ -30,9 +30,9 @@ use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy_egui::input::EguiWantsInput;
 
 use crate::app::input::{TilesView, UiPointerCapture};
-use crate::app::settings::{BeamDisplay, BeamTool, NodeDisplay, NodeTool};
+use crate::app::settings::{BeamDisplay, BeamSnap, BeamTool, NodeDisplay, NodeTool};
 use crate::command::CommandRequest;
-use crate::model::{BeamId, Model, Node, NodeId};
+use crate::model::{Beam, BeamId, Model, Node, NodeId};
 
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 
@@ -475,6 +475,114 @@ pub(crate) fn snap_node(
     best.map(|(id, _)| id)
 }
 
+/// The beam the pointer snaps to the **middle** of, with the point of that middle.
+///
+/// The sibling of [`snap_node`], for `snap middle`: the midpoint of every member is projected
+/// and the one within `radius` points of the pointer wins - the nearest to the camera of
+/// several, like the markers. It is the same radius the node snapping uses
+/// (`SnapSettings::node_radius()`), so the two magnets of the editing tools answer to one
+/// distance. A member with an end behind the camera has no midpoint the pointer can be on.
+pub(crate) fn snap_beam_middle(
+    model: &Model,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    radius: f32,
+) -> Option<(BeamId, DVec3)> {
+    let mut best: Option<(BeamId, DVec3, f32)> = None;
+    for beam in model.beams() {
+        let Some((start, end)) = model.beam_ends(beam) else {
+            continue;
+        };
+        let middle = Beam::middle(start, end);
+        let Some(centre) = camera.project(world(middle), size, mode) else {
+            continue;
+        };
+        if centre.position.distance(pointer) > radius {
+            continue;
+        }
+        if best.is_none_or(|(_, _, depth)| centre.depth < depth) {
+            best = Some((beam.id, middle, centre.depth));
+        }
+    }
+    best.map(|(id, middle, _)| (id, middle))
+}
+
+/// The member the pointer snaps to a **point along it**, with that point.
+///
+/// The sibling of [`snap_beam_middle`], for `snap beam`: the two ends of every member are
+/// projected, the point of that segment nearest the pointer is taken - clamped to the ends, so a
+/// pointer near an end gives that end and a distance of `0` or the member's length - and the
+/// member whose point is within `radius` points of the pointer wins, the nearest to the camera of
+/// several. It is the same radius the other two captures answer to
+/// (`SnapSettings::node_radius()`).
+///
+/// The point is returned with the member's own ends and id: the crosshair turns a typed distance
+/// into a point with them, and the queued `model beam split` cuts the member it names.
+pub(crate) fn snap_beam(
+    model: &Model,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    radius: f32,
+) -> Option<BeamSnap> {
+    let mut best: Option<(BeamSnap, f32)> = None;
+    for beam in model.beams() {
+        let Some((start, end)) = model.beam_ends(beam) else {
+            continue;
+        };
+        let (Some(from), Some(to)) = (
+            camera.project(world(start), size, mode),
+            camera.project(world(end), size, mode),
+        ) else {
+            continue;
+        };
+        let along = to.position - from.position;
+        let length_squared = along.length_squared();
+        if length_squared <= f32::EPSILON {
+            continue;
+        }
+        let screen = ((pointer - from.position).dot(along) / length_squared).clamp(0.0, 1.0);
+        let nearest = from.position + along * screen;
+        if nearest.distance(pointer) > radius {
+            continue;
+        }
+        // The screen fraction is not the fraction along the member under a perspective view: the
+        // projection compresses the far half, so the point is recovered with the same projective
+        // weights the projection used - which puts the crosshair exactly under the pointer. A
+        // parallel projection divides by one constant, so its screen fraction is already the
+        // member's own.
+        let fraction = if mode == ViewProjection::Perspective {
+            let near = from.depth.max(f32::EPSILON);
+            let far = to.depth.max(f32::EPSILON);
+            let depth = far + screen * (near - far);
+            if depth.abs() > f32::EPSILON {
+                f64::from(screen * near / depth)
+            } else {
+                f64::from(screen)
+            }
+        } else {
+            f64::from(screen)
+        }
+        .clamp(0.0, 1.0);
+        let depth = from.depth.min(to.depth);
+        if best.is_none_or(|(_, closest)| depth < closest) {
+            best = Some((
+                BeamSnap {
+                    beam: beam.id,
+                    start,
+                    end,
+                    point: start + (end - start) * fraction,
+                },
+                depth,
+            ));
+        }
+    }
+    best.map(|(snap, _)| snap)
+}
+
 /// The marker `pointer` hits: the one nearest the camera of those it is inside.
 fn nearest_marker(markers: impl Iterator<Item = ProjectedMarker>, pointer: Vec2) -> Option<NodeId> {
     markers
@@ -812,6 +920,119 @@ mod tests {
         assert_eq!(
             snap(centre_of(&model, &camera, 2), 1.0),
             Some(NodeId::new(2))
+        );
+    }
+
+    #[test]
+    fn the_middle_of_a_member_is_snapped_within_the_capture_radius() {
+        let model = model_with_a_beam();
+        let camera = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let middle = Beam::middle(
+            model.node(NodeId::new(1)).expect("the start").position,
+            model.node(NodeId::new(2)).expect("the end").position,
+        );
+        let centre = camera
+            .project(world(middle), size, ViewProjection::Perspective)
+            .expect("the middle is in front of the camera")
+            .position;
+        let snap = |pointer, radius| {
+            snap_beam_middle(
+                &model,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                pointer,
+                radius,
+            )
+        };
+
+        // On the middle, the member is captured and the point handed back is that middle -
+        // the very point a node created there is checked against when the member is cut.
+        assert_eq!(snap(centre, 1.0), Some((BeamId::new(1), middle)));
+        // At an end there is no middle to capture: that end is a node, and the node snapping
+        // of the beam tool is what reaches it.
+        let end = centre_of(&model, &camera, 1);
+        assert_eq!(snap(end, 1.0), None);
+        // The user's radius is what widens the zone around the middle, exactly like the one
+        // around a marker.
+        let away = centre + Vec2::new(0.0, 20.0);
+        assert_eq!(snap(away, 25.0), Some((BeamId::new(1), middle)));
+        assert_eq!(snap(away, 10.0), None);
+    }
+
+    #[test]
+    fn a_point_along_a_member_is_snapped_within_the_capture_radius() {
+        let model = model_with_a_beam();
+        let camera = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let start = model.node(NodeId::new(1)).expect("the start").position;
+        let end = model.node(NodeId::new(2)).expect("the end").position;
+        let length = (end - start).length();
+        // A quarter of the way along the member, and its projection on screen.
+        let quarter = start + (end - start) * 0.25;
+        let centre = camera
+            .project(world(quarter), size, ViewProjection::Perspective)
+            .expect("the point is in front of the camera")
+            .position;
+        let snap = |pointer, radius| {
+            snap_beam(
+                &model,
+                &camera,
+                size,
+                ViewProjection::Perspective,
+                pointer,
+                radius,
+            )
+        };
+
+        // On the member the point is captured with the member's id and its two ends - the crosshair
+        // slides along it from there, and the command cuts it by the id. The point is the one of the
+        // member the pointer covers: its projection is where the pointer stands, and it sits between
+        // the two ends.
+        let captured = snap(centre, 1.0).expect("the member is under the pointer");
+        assert_eq!(captured.beam, BeamId::new(1));
+        assert_eq!((captured.start, captured.end), (start, end));
+        let drawn = camera
+            .project(world(captured.point), size, ViewProjection::Perspective)
+            .expect("the captured point is in front of the camera");
+        assert!(
+            drawn.position.distance(centre) < 1e-3,
+            "the captured point is not under the pointer: {:?} vs {centre:?}",
+            drawn.position
+        );
+        assert!(captured.distance() > 0.0 && captured.distance() < length);
+
+        // The user's radius widens the zone around the member, like the one around a marker.
+        let away = centre + Vec2::new(0.0, 20.0);
+        assert!(snap(away, 25.0).is_some());
+        assert_eq!(snap(away, 10.0), None);
+        // A pointer near an end is clamped to that end: its distance is the length itself, which is
+        // the node the command names instead of creating one.
+        let end_centre = centre_of(&model, &camera, 2);
+        let captured = snap(end_centre, 1.0).expect("an end is on the member");
+        assert_eq!(captured.point, end);
+        assert!((captured.distance() - length).abs() < 1e-9);
+
+        // A parallel view puts no perspective on the member, so its screen fraction is the member's
+        // own: the quarter point comes back as the quarter of the length.
+        let quarter_screen = camera
+            .project(world(quarter), size, ViewProjection::Parallel)
+            .expect("the point is in front of the camera")
+            .position;
+        let captured = snap_beam(
+            &model,
+            &camera,
+            size,
+            ViewProjection::Parallel,
+            quarter_screen,
+            1.0,
+        )
+        .expect("the member is under the pointer");
+        assert!(
+            (captured.point - quarter).length() < 1e-4,
+            "{:?}",
+            captured.point
         );
     }
 

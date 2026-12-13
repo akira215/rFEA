@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_key_bound_to_nothing_queues_nothing() {
         let mut app = shortcut_app(ShortcutBindings::defaults());
-        press(&mut app, KeyCode::F7);
+        press(&mut app, KeyCode::F12);
         assert!(queued(&mut app).is_empty());
     }
 }
