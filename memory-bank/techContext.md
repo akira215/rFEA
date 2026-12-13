@@ -12,13 +12,18 @@
 | Tiles | egui_tiles 0.17.1 (no default features - the 0.17 line is the one on egui 0.36) |
 | Renderer | wgpu 30.0.2 |
 | Math | glam 0.33.12 |
+| CAD exchange | acadrust 0.6.9 (`parallel`), **MPL-2.0** - GPL-3.0 compatible; DXF ASCII/binary and native binary DWG, R12-R2018+ |
+| File dialogs | rfd 0.18, **MIT**, `default-features = false, features = ["xdg-portal"]` - native IFileDialog / NSOpenPanel / XDG Desktop Portal |
 | License | GPL-3.0 |
 
 Direct dependencies: `bevy`, `bevy_egui`, `egui_tiles` 0.17 (the tiled workspace), `winit` 0.30
 (`default-features = false`, used for the
 `Icon` type and `Window::is_maximized()`), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app
 boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/app/persist.rs`, and
-build-time parsing of `res/i18n/*.toml`). Build dependencies: `toml` 1.2 (i18n codegen, all targets)
+build-time parsing of `res/i18n/*.toml`), `acadrust` 0.6.9 (the DWG/DXF engine of
+`file import` / `file export`; `render`, `import` and the other optional features stay off),
+`rfd` 0.18 (the OS file dialogs of the same two commands; `gtk3` and `common-controls-v6` stay off).
+Build dependencies: `toml` 1.2 (i18n codegen, all targets)
 and `winresource` 0.1 (Windows only, embeds the exe icon + version metadata). Everything else in the
 lock file is transitive.
 
@@ -477,4 +482,33 @@ cargo add <crate>                                  # add deps; never hand-edit v
 - `ClearColor` does not implement `PartialEq`; compare its `.0` (`Color`) in tests.
 - Running the built exe directly does **not** find `res/` (the asset root is the exe directory);
   set `BEVY_ASSET_ROOT` (or start it through `cargo run`, which sets `CARGO_MANIFEST_DIR`).
+- **`acadrust` 0.6.9** (crates.io, docs.rs, MPL-2.0): `DxfReader::from_file(path)?.read()` /
+  `DwgReader::from_file(path)?.read()` answer a `CadDocument`; `doc.entities()` iterates
+  `&EntityType` (block/`BlockEnd` filtered out) and `doc.add_entity(EntityType) -> Result<Handle>`;
+  layers are `doc.layers: Table<Layer>` (`get`, `contains`, `names`, `add`, `add_or_replace`,
+  `add_or_replace` is what the exporter wants so a group named like the built-in `0` layer works);
+  the drawing unit is `doc.header.insertion_units` (the `$INSUNITS` code); writing is
+  `DxfWriter::new(&doc).with_version(DxfVersion).write_to_file(path)` or
+  `DwgWriter::write_to_file(path, &doc)` (the DWG release is `document.version`; the
+  DXF writer takes the same value through `with_version`). `io::DrawingVersion` maps the
+  seven export releases (`2018`…`R14`) to `DxfVersion::AC1032`…`AC1014`, and every one of
+  the 14 format/release combinations round-trips through the crate. Entity fields read directly:
+  `Line::{start,end}.common.layer`, `LwVertex.location` + `LwPolyline::elevation`,
+  `Vertex3D.location`, `Vertex3DPolyline.position`, `Point.location`. MPL-2.0 is file-level
+  copyleft: linking it needs nothing of us, but **a patched acadrust source file must be published**
+  - so the crate is consumed from crates.io, never copied into the tree.
+- **`rfd` 0.18** (MIT, `default-features = false, features = ["xdg-portal"]`): the OS file dialogs of
+  `File ▸ Import…`/`Export…` and of `settings load`/`settings save as`. Windows needs no new crates
+  (`windows-sys` 0.61, `raw-window-handle`
+  0.6 and `log` are already in the tree); Linux talks to the XDG Desktop Portal and falls back to
+  zenity - **no GTK headers / build dependency**, but the desktop needs a portal backend or zenity at
+  runtime; macOS uses `objc2`/`objc2-app-kit` (`objc2` already in the tree). MSRV 1.92 <= 1.100.1.
+  `FileDialog::new()` is a builder (`.set_title`, `.add_filter`, `.set_file_name`, `.set_directory`,
+  `.pick_file()`, `.save_file() -> Option<PathBuf>`); the sync call must run on **the main thread**
+  and blocks the frame while the modal is up (macOS requires the main thread; a nested message loop
+  is why the parent window is *not* passed - `WINIT_WINDOWS`' borrow must not be held across it).
+  `add_filter` names show in the Windows/Linux dropdown and, with 2+ filters, in the macOS save
+  accessory view; rfd does **not** report the selected filter, so the file extension is the format
+  and the export defaults to `.dxf` when no extension is typed (`ui::native_file_dialog`).
+  `common-controls-v6` is only needed for custom `MessageDialog` buttons - leave it off.
 

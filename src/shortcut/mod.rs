@@ -92,7 +92,6 @@ mod tests {
     use crate::ui::help::HelpDialog;
     use crate::ui::move_nodes_dialog::MoveNodesDialog;
     use crate::ui::selection_menu::SelectionMenu;
-    use crate::ui::settings_file_dialog::SettingsFileDialog;
     use crate::ui::shortcuts_dialog::ShortcutsDialog;
     use crate::ui::status_bar::{GroupPicker, SnapPopup};
     use crate::ui::ui_settings::UiSettingsDialog;
@@ -105,7 +104,6 @@ mod tests {
             .init_resource::<EguiWantsInput>()
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
-            .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()

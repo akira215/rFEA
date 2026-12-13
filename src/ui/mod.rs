@@ -31,11 +31,11 @@ pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod move_block;
 pub(crate) mod move_nodes_dialog;
+pub(crate) mod native_file_dialog;
 pub(crate) mod node_table;
 pub(crate) mod properties;
 pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
-pub(crate) mod settings_file_dialog;
 pub(crate) mod shortcuts_dialog;
 pub(crate) mod sidebar;
 pub(crate) mod status_bar;
@@ -54,11 +54,11 @@ use group_table::{GroupTablePanel, group_table_panel};
 use help::{HelpDialog, help_dialog};
 use move_block::{MoveBlock, move_block};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
+use native_file_dialog::{open_drawing_dialog, open_settings_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
 use properties::{PropertiesPanel, properties_panel};
 use selection_menu::{SelectionMenu, selection_menu};
 use selection_overlay::selection_overlay;
-use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{GroupPicker, SnapPopup, status_bar};
@@ -82,7 +82,6 @@ impl Plugin for UiPlugin {
             .auto_create_primary_context = false;
         app.init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
-            .init_resource::<SettingsFileDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
@@ -108,6 +107,15 @@ impl Plugin for UiPlugin {
             // navigation; the filter runs in `Update`, after `bevy_egui` has translated the keys and
             // before its pass reads them back.
             .add_systems(Update, keep_tab_for_the_blocks)
+            // The OS file dialog runs in `Update`, after the command that asked for it, so
+            // a menu click opens it in the frame the request was dispatched.
+            .add_systems(
+                Update,
+                (
+                    open_drawing_dialog.after(crate::command::dispatch_commands),
+                    open_settings_dialog.after(crate::command::dispatch_commands),
+                ),
+            )
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
             // from `FontSettings` directly). The bar runs next, so a click on its
@@ -170,7 +178,6 @@ impl Plugin for UiPlugin {
                         move_nodes_dialog,
                         beam_orientation_dialog,
                         help_dialog,
-                        settings_file_dialog,
                         orientation_gizmo,
                         // The selection context menu is drawn last: it must see the pointer
                         // the panels and the gizmo already claimed, so a right-click on any
@@ -263,8 +270,6 @@ pub(crate) struct Modals<'w> {
     settings: Res<'w, UiSettingsDialog>,
     /// The `Units` dialog.
     units: Res<'w, UnitsDialog>,
-    /// The settings file picker.
-    picker: Res<'w, SettingsFileDialog>,
     /// The command reference.
     help: Res<'w, HelpDialog>,
     /// The `Move nodes` dialog.
@@ -286,7 +291,6 @@ impl Modals<'_> {
     pub(crate) fn any_open(&self) -> bool {
         self.settings.is_open()
             || self.units.is_open()
-            || self.picker.is_open()
             || self.help.is_open()
             || self.move_nodes.is_open()
             || self.orientation.is_open()
@@ -403,7 +407,6 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
-            .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
@@ -431,7 +434,6 @@ mod tests {
             .init_resource::<EguiWantsInput>()
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
-            .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
@@ -678,7 +680,6 @@ mod tests {
             .init_resource::<EguiWantsInput>()
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
-            .init_resource::<SettingsFileDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()

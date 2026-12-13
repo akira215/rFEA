@@ -13,7 +13,7 @@ use bevy_egui::egui::Color32;
 use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
-use super::{BeamHighlight, CommandError, Effect};
+use super::{BeamHighlight, CommandError, Effect, ExportRequest};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
     FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
@@ -27,6 +27,7 @@ use crate::app::settings::{
     clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
+use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
     Beam, BeamId, DEFAULT_GROUP_COLOR, Group, GroupId, Model, ModelEdit, Node, NodeId,
@@ -141,6 +142,36 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            model group [list | add <name> [<#rrggbb>] | rename <id> <name> | \
                            color <id> <#rrggbb> | current [<id>] | delete <id>] | \
                            model clean";
+
+/// Usage line of the `file` command.
+const FILE_USAGE: &str =
+    "file [import [<file>] | export [<file> [<version>] | <format> [<version>]]]";
+
+/// The path argument of `file import` / `file export`, or the `invalid value` error
+/// that names the two formats.
+///
+/// The command never touches the disk: the extension is validated here so a typed
+/// line fails before anything is queued, and the dispatcher reports what the reader
+/// or the writer made of the file.
+fn drawing_path(text: &str) -> Result<PathBuf, CommandError> {
+    let path = PathBuf::from(text);
+    if CadFormat::from_path(&path).is_none() {
+        return Err(CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "a .dxf or .dwg file",
+        });
+    }
+    Ok(path)
+}
+
+/// A drawing release typed on the command line, or the `invalid value` error that
+/// lists them.
+fn drawing_version(text: &str) -> Result<DrawingVersion, CommandError> {
+    DrawingVersion::parse(text).ok_or_else(|| CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a drawing release (2018, 2013, 2010, 2007, 2004, 2000 or R14)",
+    })
+}
 
 /// What `model clean` prints while the geometry already is canonical.
 const GEOMETRY_CLEAN: &str = "geometry is clean";
@@ -266,6 +297,14 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Delete every object selected in the 3D view.",
             scope: Scope::Model,
             run: delete_selection,
+        },
+        CommandSpec {
+            name: "file",
+            usage: FILE_USAGE,
+            summary: "Import the lines, polylines and points of a DXF or DWG drawing, \
+                      or export the beams as one.",
+            scope: Scope::Model,
+            run: file,
         },
         CommandSpec {
             name: "colors",
@@ -3177,7 +3216,7 @@ fn add_group(
         _ => return Err(usage(MODEL_USAGE)),
     };
     let wanted = group_name(name)?;
-    let name = unique_group_name(context.model, &wanted, None);
+    let name = context.model.unique_group_name(&wanted, None);
     let group = Group::new(context.model.next_group_id(), name, color);
     let line = format!(
         "group {} added: {} {}",
@@ -3205,7 +3244,7 @@ fn rename_group(
     };
     let before = existing_group(context, id)?.clone();
     let wanted = group_name(name)?;
-    let name = unique_group_name(context.model, &wanted, Some(before.id));
+    let name = context.model.unique_group_name(&wanted, Some(before.id));
     if before.name == name {
         return Ok(CommandOutcome::text(format!(
             "group {} is already named {}",
@@ -3333,30 +3372,6 @@ fn group_name(text: &str) -> Result<String, CommandError> {
         return Err(invalid());
     }
     Ok(name.to_owned())
-}
-
-/// `wanted`, made unique among the groups of `model` by appending a number.
-///
-/// `Walls` becomes `Walls 2` while `Walls` is taken, then `Walls 3`, and so on; `except` is the
-/// group a rename is about, which does not clash with its own name. The loop ends because a
-/// model holds a finite number of groups.
-fn unique_group_name(model: &Model, wanted: &str, except: Option<GroupId>) -> String {
-    let taken = |name: &str| {
-        model
-            .groups()
-            .any(|group| Some(group.id) != except && group.is_named(name))
-    };
-    if !taken(wanted) {
-        return wanted.to_owned();
-    }
-    let mut suffix = 2;
-    loop {
-        let candidate = format!("{wanted} {suffix}");
-        if !taken(&candidate) {
-            return candidate;
-        }
-        suffix += 1;
-    }
 }
 
 /// The three bytes of a parsed colour, the way the model stores a group's colour.
@@ -3502,6 +3517,93 @@ fn describe_model(context: &CommandContext<'_>) -> CommandOutcome {
 }
 
 /// `quit`: closes the application.
+/// `file [import [<file>] | export [<file>]]`: reads a drawing into the model, or
+/// writes the members as one.
+///
+/// The bare form of either sub-command opens its picker; picking a file there queues the
+/// same line a typed path sends, so the two doors are one action. What the reader made of
+/// the file - the members, nodes and groups it added, or why it could not be read - is
+/// reported by the dispatcher, next to the read itself.
+fn file(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Err(usage(FILE_USAGE));
+    };
+    match subcommand {
+        "import" => import_drawing(&args[1..]),
+        "export" => export_drawing(&args[1..]),
+        _ => Err(usage(FILE_USAGE)),
+    }
+}
+
+/// `file import [<file>]`: imports every line, polyline and point of a drawing.
+fn import_drawing(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    match args {
+        [] => Ok(
+            CommandOutcome::text("opened the Import dialog").effect(Effect::ImportDrawing(None))
+        ),
+        [path] => {
+            Ok(CommandOutcome::default().effect(Effect::ImportDrawing(Some(drawing_path(path)?))))
+        }
+        _ => Err(usage(FILE_USAGE)),
+    }
+}
+
+/// `file export [<file> [<version>] | <format> [<version>]]`: writes the beams of the
+/// model as a drawing, or opens the OS save dialog for one.
+///
+/// Without a path the dispatcher opens the save dialog - both filters when no format
+/// was named, one filter (with the release in its name) when the menu chose one - and
+/// the path it returns is queued as the line a typed path sends. The release defaults
+/// to 2018; `R14` writes a Release 14 file.
+fn export_drawing(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let request = match args {
+        [] => ExportRequest {
+            path: None,
+            format: None,
+            version: DrawingVersion::default(),
+        },
+        [first] => {
+            if let Some(format) = CadFormat::parse(first) {
+                ExportRequest {
+                    path: None,
+                    format: Some(format),
+                    version: DrawingVersion::default(),
+                }
+            } else if let Some(version) = DrawingVersion::parse(first) {
+                ExportRequest {
+                    path: None,
+                    format: None,
+                    version,
+                }
+            } else {
+                ExportRequest {
+                    path: Some(drawing_path(first)?),
+                    format: None,
+                    version: DrawingVersion::default(),
+                }
+            }
+        }
+        [first, second] => {
+            let version = drawing_version(second)?;
+            if let Some(format) = CadFormat::parse(first) {
+                ExportRequest {
+                    path: None,
+                    format: Some(format),
+                    version,
+                }
+            } else {
+                ExportRequest {
+                    path: Some(drawing_path(first)?),
+                    format: None,
+                    version,
+                }
+            }
+        }
+        _ => return Err(usage(FILE_USAGE)),
+    };
+    Ok(CommandOutcome::default().effect(Effect::ExportDrawing(request)))
+}
+
 fn quit(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, "quit")?;
     Ok(CommandOutcome::text("closing").effect(Effect::Exit))
@@ -3705,6 +3807,102 @@ mod tests {
         let mut effects = outcome.effects;
         assert_eq!(effects.len(), 1, "expected one effect, got {effects:?}");
         effects.remove(0)
+    }
+
+    #[test]
+    fn file_opens_the_drawing_dialogs_and_reads_paths_and_releases() {
+        // The bare forms open their dialogs; `file export` offers both formats at the
+        // newest release.
+        assert_eq!(
+            only_effect(run("file", &["import"]).unwrap()),
+            Effect::ImportDrawing(None)
+        );
+        assert_eq!(
+            only_effect(run("file", &["export"]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: None,
+                format: None,
+                version: DrawingVersion::R2018,
+            })
+        );
+
+        // A format and release open the save dialog on that one filter ...
+        assert_eq!(
+            only_effect(run("file", &["export", "dxf", "2013"]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: None,
+                format: Some(CadFormat::Dxf),
+                version: DrawingVersion::R2013,
+            })
+        );
+        assert_eq!(
+            only_effect(run("file", &["export", "DWG"]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: None,
+                format: Some(CadFormat::Dwg),
+                version: DrawingVersion::R2018,
+            })
+        );
+        // ... while a release on its own keeps both filters.
+        assert_eq!(
+            only_effect(run("file", &["export", "r14"]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: None,
+                format: None,
+                version: DrawingVersion::R14,
+            })
+        );
+
+        // A path is carried as typed, whatever the case of its extension, and the
+        // release follows it.
+        let path = r"C:\jobs\Frame.DWG";
+        assert_eq!(
+            only_effect(run("file", &["export", path, "2007"]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: Some(PathBuf::from(path)),
+                format: None,
+                version: DrawingVersion::R2007,
+            })
+        );
+        assert_eq!(
+            only_effect(run("file", &["export", path]).unwrap()),
+            Effect::ExportDrawing(ExportRequest {
+                path: Some(PathBuf::from(path)),
+                format: None,
+                version: DrawingVersion::R2018,
+            })
+        );
+        match only_effect(run("file", &["import", path]).unwrap()) {
+            Effect::ImportDrawing(Some(target)) => assert_eq!(target, PathBuf::from(path)),
+            other => panic!("unexpected effect {other:?}"),
+        }
+
+        // An extension the engine cannot read is refused before anything is queued ...
+        for name in ["frame.txt", "frame"] {
+            let error = run("file", &["import", name]).unwrap_err();
+            assert!(
+                error.to_string().contains(".dxf or .dwg"),
+                "{name}: {error}"
+            );
+        }
+        // ... and so is a release that does not exist.
+        let error = run("file", &["export", "frame.dwg", "2015"]).unwrap_err();
+        assert!(error.to_string().contains("drawing release"), "{error}");
+
+        // The verb needs a sub-command, and the sub-command its arguments.
+        assert!(matches!(run("file", &[]), Err(CommandError::Usage { .. })));
+        assert!(matches!(
+            run("file", &["print"]),
+            Err(CommandError::Usage { .. })
+        ));
+        assert!(matches!(
+            run("file", &["import", "a.dxf", "b.dxf"]),
+            Err(CommandError::Usage { .. })
+        ));
+        assert!(matches!(
+            run("file", &["export", "a.dxf", "2018", "extra"]),
+            Err(CommandError::Usage { .. })
+        ));
     }
 
     /// The layout an outcome changes the console to.

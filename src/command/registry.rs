@@ -254,9 +254,10 @@ mod tests {
             .filter(|spec| spec.scope == Scope::Model)
             .map(|spec| spec.name)
             .collect();
-        // `model` edits the structure, `delete` removes what the selection names: both can
-        // change the model, so both are recorded on the undo history.
-        assert_eq!(model_scoped, ["delete", "model"]);
+        // `model` edits the structure, `delete` removes what the selection names and
+        // `file` imports geometry: all three can change the model, so all three are
+        // recorded on the undo history.
+        assert_eq!(model_scoped, ["delete", "file", "model"]);
 
         // The history verbs act on the history, never on the model: reverting a
         // change must not record itself as a change.

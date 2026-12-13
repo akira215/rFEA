@@ -32,6 +32,7 @@ use crate::app::settings::{
     SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
+use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::format_length;
 use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
@@ -40,7 +41,6 @@ use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::move_nodes_dialog::MoveNodesDialog;
 use crate::ui::properties::PropertiesPanel;
-use crate::ui::settings_file_dialog::{SettingsFileDialog, SettingsFileDialogMode};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
@@ -96,6 +96,77 @@ pub(crate) struct ResetCamera;
 /// already running.
 #[derive(Message, Debug, Clone, Copy)]
 pub(crate) struct AlignCamera(pub(crate) ViewAxis);
+
+/// Which door an `OpenDrawingDialog` opens.
+///
+/// The bare `file import` / `file export` forms are one command line each; the OS
+/// dialog the user sees is this mode's, and the line it queues (with the chosen
+/// path) is the same one a typed path sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrawingDialogMode {
+    /// Pick a drawing to read into the model.
+    Import,
+    /// Pick a file name to write the beams to.
+    Export,
+}
+
+/// What an `Effect::ExportDrawing` asks for.
+///
+/// `path` is the file to write; while it is `None` the dispatcher opens the OS save
+/// dialog instead. `format` is the one the menu chose (`None` offers both filters) and
+/// `version` is the drawing release the file is written as.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ExportRequest {
+    /// The file to write, or `None` for the OS dialog.
+    pub(crate) path: Option<PathBuf>,
+    /// The format the dialog offers, or `None` for both (the extension then decides).
+    pub(crate) format: Option<CadFormat>,
+    /// The drawing release to write.
+    pub(crate) version: DrawingVersion,
+}
+
+/// Ask the UI to open the OS file dialog of `mode`.
+///
+/// Published by the dispatcher for the bare `file import` / `file export` forms and
+/// consumed by `ui::native_file_dialog`, which runs the native dialog and queues the
+/// line the user could have typed. A command request keeps the bus the only writer:
+/// the dialog picks a path, it never reads or writes the drawing.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct OpenDrawingDialog {
+    /// Which door to open.
+    pub(crate) mode: DrawingDialogMode,
+    /// The format the export dialog offers, or `None` for both (the extension decides).
+    pub(crate) format: Option<CadFormat>,
+    /// The release the export dialog's name and filter name.
+    pub(crate) version: DrawingVersion,
+}
+
+/// Which settings file door an `OpenSettingsDialog` opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsDialogMode {
+    /// Pick a settings file to read and make active.
+    Load,
+    /// Pick a file name to write a snapshot of the settings to.
+    Save,
+}
+
+impl SettingsDialogMode {
+    /// The sub-command of the line the dialog queues, e.g. `load` / `save as`.
+    pub(crate) fn verb(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::Save => "save as",
+        }
+    }
+}
+
+/// Ask the UI to open the OS settings-file dialog of `mode`.
+///
+/// Published by the dispatcher for the bare `settings load` / `settings save as`
+/// forms and consumed by `ui::native_file_dialog`, which starts in the settings
+/// folder and queues the line a typed path sends.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct OpenSettingsDialog(pub(crate) SettingsDialogMode);
 
 /// How a line of the console log is drawn and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +355,16 @@ pub(crate) enum Effect {
     SaveSettingsAs(Option<PathBuf>),
     /// Read `path` and make it the active file; `None` opens the load dialog.
     LoadSettings(Option<PathBuf>),
+    /// Read `path` as a DXF/DWG drawing and add its lines, polylines and points to
+    /// the model; `None` opens the import picker.
+    ///
+    /// The read and the planning happen in the dispatcher, next to the history entry
+    /// the plan becomes, like a settings load - the command itself never touches the
+    /// disk.
+    ImportDrawing(Option<PathBuf>),
+    /// Write the beams of the model to a DXF/DWG drawing, or open the OS save dialog
+    /// for one when the request carries no path.
+    ExportDrawing(ExportRequest),
     /// Quit the application.
     Exit,
 }
@@ -330,6 +411,8 @@ impl Plugin for CommandPlugin {
         app.add_message::<CommandRequest>()
             .add_message::<ResetCamera>()
             .add_message::<AlignCamera>()
+            .add_message::<OpenDrawingDialog>()
+            .add_message::<OpenSettingsDialog>()
             .insert_resource(log)
             .init_resource::<CommandRegistry>()
             // The model history: the stacks every model change is recorded on. Only
@@ -1033,8 +1116,6 @@ pub(crate) struct CommandPanels<'w> {
     ui_settings: ResMut<'w, UiSettingsDialog>,
     /// The command reference dialog.
     help: ResMut<'w, HelpDialog>,
-    /// The settings file picker.
-    files: ResMut<'w, SettingsFileDialog>,
     /// The `Units` dialog.
     units: ResMut<'w, UnitsDialog>,
     /// The `Keyboard Shortcuts` dialog.
@@ -1059,6 +1140,8 @@ pub(crate) fn dispatch_commands(
     mut redraw: MessageWriter<RequestRedraw>,
     mut resets: MessageWriter<ResetCamera>,
     mut aligns: MessageWriter<AlignCamera>,
+    mut openers: MessageWriter<OpenDrawingDialog>,
+    mut settings_openers: MessageWriter<OpenSettingsDialog>,
     mut windows: MessageWriter<ApplyWindow>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1316,12 +1399,9 @@ pub(crate) fn dispatch_commands(
                             format!("settings not saved: {error:#}"),
                         )),
                     },
-                    None => open_settings_dialog(
-                        &targets.store,
-                        &mut panels.files,
-                        SettingsFileDialogMode::Save,
-                        &mut lines,
-                    ),
+                    None => {
+                        settings_openers.write(OpenSettingsDialog(SettingsDialogMode::Save));
+                    }
                 },
                 Effect::LoadSettings(path) => match path {
                     Some(path) => match targets.store.load_from(path, Instant::now()) {
@@ -1334,12 +1414,85 @@ pub(crate) fn dispatch_commands(
                             format!("settings not loaded: {error:#}"),
                         )),
                     },
-                    None => open_settings_dialog(
-                        &targets.store,
-                        &mut panels.files,
-                        SettingsFileDialogMode::Load,
-                        &mut lines,
-                    ),
+                    None => {
+                        settings_openers.write(OpenSettingsDialog(SettingsDialogMode::Load));
+                    }
+                },
+                Effect::ImportDrawing(path) => match path {
+                    Some(path) => {
+                        match crate::io::plan_file(&targets.model, &path, targets.units.length) {
+                            Ok(plan) => {
+                                lines.extend(
+                                    plan.lines
+                                        .into_iter()
+                                        .map(|text| LogLine::new(LogKind::Output, text)),
+                                );
+                                // The whole import is one batch: `apply_model_edit` folds
+                                // the cleaner over it and records it as one history entry,
+                                // so one `undo` takes the members and the groups back.
+                                apply_model_edit(
+                                    &mut targets.model,
+                                    &mut targets.history,
+                                    plan.edit,
+                                    plan.label,
+                                    &mut lines,
+                                    targets.units.length,
+                                );
+                                prune_selection(&targets.model, &mut targets.selection);
+                            }
+                            Err(error) => lines.push(LogLine::new(
+                                LogKind::Error,
+                                format!("nothing imported: {error}"),
+                            )),
+                        }
+                    }
+                    None => {
+                        openers.write(OpenDrawingDialog {
+                            mode: DrawingDialogMode::Import,
+                            format: None,
+                            version: DrawingVersion::default(),
+                        });
+                    }
+                },
+                Effect::ExportDrawing(request) => match request.path {
+                    Some(path) => {
+                        match crate::io::write(
+                            &targets.model,
+                            &path,
+                            targets.units.length,
+                            request.version,
+                        ) {
+                            Ok(summary) => {
+                                // The release in the log is the one the file says, so a
+                                // down-saved drawing is named as such.
+                                let drawing = CadFormat::from_path(&path)
+                                    .map(|format| {
+                                        format!("{} {}", format.name(), request.version.name())
+                                    })
+                                    .unwrap_or_else(|| request.version.name().to_owned());
+                                lines.push(LogLine::new(
+                                    LogKind::Output,
+                                    format!(
+                                        "exported {} and {} to {} ({drawing})",
+                                        plural(summary.beams, "beam"),
+                                        plural(summary.layers, "layer"),
+                                        path.display()
+                                    ),
+                                ));
+                            }
+                            Err(error) => lines.push(LogLine::new(
+                                LogKind::Error,
+                                format!("nothing exported: {error}"),
+                            )),
+                        }
+                    }
+                    None => {
+                        openers.write(OpenDrawingDialog {
+                            mode: DrawingDialogMode::Export,
+                            format: request.format,
+                            version: request.version,
+                        });
+                    }
                 },
                 Effect::Exit => {
                     exit.write(AppExit::Success);
@@ -1387,6 +1540,15 @@ fn apply_model_edit(
             LogKind::Error,
             format!("the model did not change: {error}"),
         )),
+    }
+}
+
+/// `n` and its noun, singular or plural, as the export line prints it.
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
@@ -1461,28 +1623,6 @@ fn sheet_for(current: Focus, next: &Selection, properties: bool) -> Option<Prope
         Focus::Node => PropertiesTab::Nodes,
         Focus::Beam => PropertiesTab::Beams,
     })
-}
-
-/// Opens the settings file dialog, or says why there is no layout to browse.
-fn open_settings_dialog(
-    store: &ConfigStore,
-    files: &mut SettingsFileDialog,
-    mode: SettingsFileDialogMode,
-    lines: &mut Vec<LogLine>,
-) {
-    match (store.folder(), store.defaults_path()) {
-        (Some(folder), Some(defaults)) => files.open(
-            mode,
-            folder.to_path_buf(),
-            defaults,
-            store.current_path().map(Path::to_path_buf),
-        ),
-        // The command already refuses this, so the line is a safeguard.
-        _ => lines.push(LogLine::new(
-            LogKind::Error,
-            "settings are not available: this platform has no configuration folder",
-        )),
-    }
 }
 
 /// Writes every loaded setting into the resource that owns it.

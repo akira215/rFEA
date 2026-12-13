@@ -24,6 +24,12 @@ default = ["dev-dynamic-linking"]
 dev-dynamic-linking = ["bevy/dynamic_linking"]
 
 [dependencies]
+# The DWG/DXF engine behind ``File > Import...`` / ``File > Export...``: pure Rust,
+# DXF (ASCII/binary, R12-R2018+) and native binary DWG (R12-R2018+), MPL-2.0 -
+# GPL-3.0 compatible, and the engine the GPL-3.0 Open CAD Studio uses. `parallel`
+# is rayon parallelism for native DWG reads/writes; the renderer and importers of
+# the crate stay off.
+acadrust = { version = "0.6.9", default-features = false, features = ["parallel"] }
 anyhow = "1.0.105"
 bevy = { version = "0.20", default-features = false, features = [
     "bevy_winit",
@@ -61,15 +67,20 @@ bevy_egui = { version = "0.43.1", default-features = false, features = [
     "default_fonts",
 ] }
 egui_extras = { version = "0.36", default-features = false }
+# ^ the widget crate of egui itself (the node table is a `TableBuilder`): pinned to the
+#   egui minor bevy_egui brings in, and kept `no-default-features` so no image loader
+#   comes with it.
 # The tiled workspace: panes that can be dragged anywhere and resized. Pinned to
 # the 0.17 line, the one that depends on egui 0.36 - 0.18 (egui 0.37) and later
 # would pull a second egui in and take bevy_egui with them. `serde` stays off: the
 # arrangement is persisted through the app's own `[tiles]` schema, not the crate's
 # format.
 egui_tiles = { version = "0.17.0", default-features = false }
-# ^ the widget crate of egui itself (the node table is a `TableBuilder`): pinned to the
-#   egui minor bevy_egui brings in, and kept `no-default-features` so no image loader
-#   comes with it.
+# The OS file dialogs of `File ▸ Import…` / `File ▸ Export…` (MIT): Windows uses the
+# `windows-sys`/`raw-window-handle`/`log` already in the tree, Linux talks to the
+# XDG Desktop Portal (no GTK headers, no build dependency; zenity is the fallback),
+# macOS uses NSOpenPanel/NSSavePanel through the `objc2` already in the tree.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"

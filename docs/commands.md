@@ -64,8 +64,10 @@ Everything listed here can be typed into the command-line console panel
 
 | GUI control | Command |
 |---|---|
-| `File ▸ Load user settings…` | `settings load` (opens the load picker; the picker then sends `settings load "<file>"`) |
-| `File ▸ Save user settings…` | `settings save as` (opens the save picker; the picker then sends `settings save as "<file>"`) |
+| `File ▸ Import…` | `file import` (opens the OS open dialog; it then sends `file import "<file>"`) |
+| `File ▸ Export… ▸ DXF 2018` … `DWG R14` | the submenu's 14 lines each queue `file export <format> <version>` (`format` is `dxf` or `dwg`; the OS save dialog opens on that filter and the file is written as that release) |
+| `File ▸ Load user settings…` | `settings load` (opens the OS open dialog; it then sends `settings load "<file>"`) |
+| `File ▸ Save user settings…` | `settings save as` (opens the OS save dialog; it then sends `settings save as "<file>"`) |
 | `Edit ▸ Undo` | `undo` |
 | `Edit ▸ Redo` | `redo` |
 | `View ▸ Command Line` (checkbox) | `console toggle` |
@@ -179,15 +181,14 @@ Everything listed here can be typed into the command-line console panel
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
 | console prompt `Enter` | the typed line, verbatim |
 | console pane, tile separator | writes `ConsoleLayout.size` directly (gesture), the same field `console size` writes; the separator is drawn in the **drag edge color** while it is dragged (hovering it only shows the resize cursor) |
-| settings file picker, `Open`/`Save` | `settings load "<file>"` / `settings save as "<file>"` - the picker only queues the command |
-| settings file picker, drag its title bar | moves the dialog (gesture, the same title-bar move as `ui settings`) and never changes a setting |
+| settings file dialogs, `Open`/`Save` | `settings load "<file>"` / `settings save as "<file>"` - the dialog only queues the command |
 | window move / resize / maximize | written to `current.toml` directly (gesture), restored on the next start |
 
 ## Persistence
 
 The settings live in one folder. `current.toml` is the **live** file the application owns and always
 writes; `defaults.toml` is the read-only reference; every other `*.toml` there (or anywhere else the
-user points the picker at) is a **snapshot** taken with `settings save as`.
+save dialog is pointed at) is a **snapshot** taken with `settings save as`.
 
 | File | Role |
 |---|---|
@@ -235,10 +236,10 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
   every default on the next start.
 - A file that cannot be parsed is copied next to itself as `.bak` and the defaults are used; a file
   written by a newer rFEA is neither loaded nor overwritten.
-- `defaults.toml` is read-only for snapshots: `settings save as defaults` (or picking it in the save
-  picker) is refused with `… holds the defaults of this build and is read-only - save under another
-  name`. Loading it is the "back to the defaults" path: the values are applied and written into
-  `current.toml`, which stays the live file.
+- `defaults.toml` is read-only for snapshots: `settings save as defaults` (or saving to it from the
+  save dialog) is refused with `… holds the defaults of this build and is read-only - save under
+  another name`. Loading it is the "back to the defaults" path: the values are applied and written
+  into `current.toml`, which stays the live file.
 - **Keyboard shortcuts have a file of their own**, because they are a mapping rather than a set of
   values: `shortcuts.toml` in the same folder is the one the application writes, and
   `res/shortcuts/default.toml` - shipped with the application, never written - holds the defaults of
@@ -792,6 +793,38 @@ delete
 
 Effects: `Model { edit, label }` (one per deleted object).
 
+### `file`
+
+```
+file [import [<file>] | export [<file> [<version>] | <format> [<version>]]]
+```
+
+| Form | Behaviour |
+|---|---|
+| `file import` | Opens the **operating system's open dialog** with the `DXF` and `DWG` filters; the file it returns is sent as the same command with that path. |
+| `file import <file>` | Reads a `.dxf` or `.dwg` drawing and adds its lines, polylines and points to the model. |
+| `file export` | Opens the **operating system's save dialog** with both filters at release `2018`; the name it returns is sent as the same command (a name with no extension takes `.dxf`). |
+| `file export <format> [<version>]` | Opens the save dialog on that format's filter, named with the release (`DWG 2013 (*.dwg)`); `<format>` is `dxf` or `dwg`. |
+| `file export <file> [<version>]` | Writes the beams of the model to that `.dxf` or `.dwg` drawing, as `<version>` (default `2018`). |
+
+- `<version>` is a drawing release: `2018`, `2013`, `2010`, `2007`, `2004`, `2000` or `R14` (case-insensitive). Both formats support every one of them; the writer down-saves the drawing to the release, converting or omitting what that release cannot hold. An unknown release fails with `invalid value "…" - expected a drawing release (2018, 2013, 2010, 2007, 2004, 2000 or R14)`.
+- `<file>` is used as typed when it is an absolute path, and its **extension selects the format** (`.dxf` or `.dwg`, case-insensitive); any other extension fails with `invalid value "…" - expected a .dxf or .dwg file` before anything is read. A path with spaces is quoted, like any other argument.
+- The bare forms open the **operating system's file dialog** (`rfd`): `IFileDialog` on Windows, `NSOpenPanel` / `NSSavePanel` on macOS, the XDG Desktop Portal on Linux & BSDs (zenity is its fallback). The dialog owns no behaviour: the path it returns is queued as the very line a typed path sends - the export line keeps the release, e.g. `file export "frame.dwg" 2013`. The OS remembers the folder it was left on. On Linux the desktop must provide a portal backend or zenity at runtime - there is no GTK build dependency.
+- `File ▸ Export…` is a **submenu** listing the two formats and their seven releases (`DXF 2018` … `DWG R14`); each line queues the command above (`file export dwg 2013`), so the save dialog opens on the matching filter and the file is written as that release. The typed `file export` keeps the both-filters, `2018` behaviour.
+- **Import mapping** (`docs/cad-exchange.md` has the long version):
+  - a `LINE` is one beam;
+  - a `LWPOLYLINE`, `POLYLINE`, `POLYLINE2D` or `POLYLINE3D` is split into its **elementary segments**, the closing one included when it is closed - each segment is one beam (an arc segment is its chord: rFEA has no arc members);
+  - a `POINT` is a node;
+  - every other entity (`CIRCLE`, `ARC`, `TEXT`, a block reference, …) is ignored and counted in one `ignored 5 entities the model does not represent (Text, Circle)` line. Block references are **not** exploded.
+- **No node is created twice**: two ends on one point share a node, an endpoint the model already holds is reused, and two points closer than a micrometre are one node. A segment between a pair of nodes that already carries a beam is skipped.
+- **A layer is a group**: the members of a layer join a group of the same name (compared case-insensitively), which **keeps its colour** when it already exists; otherwise the import creates a group named after the layer, painted with the **layer's colour** (`model group add`'s numbering rule applies when the name is taken). AutoCAD colour 7 - the default pen - and a layer without a usable colour take rFEA's default group colour RGB `250/250/250`.
+- **Units**: the drawing's `$INSUNITS` says what one drawing unit is (1 inch, 4 millimetres, 6 metres, …). A drawing that carries none - or an unknown code - is read in the **project length unit**, so a `mm` project reads a unitless drawing as millimetres. Either way the console names the unit it used.
+- The whole import is **one change**: the groups, the nodes and the beams travel as one batch (and the geometry cleaner's fixes with them), so one [`undo`](#undo) takes the import back - including the groups it created.
+- **Export writes the beams and nothing else**: one **layer per group** (named after it, with its colour) and one `LINE` per member on the layer of its group; nodes are not written as `POINT` entities. Coordinates are written in the **project length unit**, and `$INSUNITS` names it (`4` mm, `5` cm, `6` m).
+- The import changes the model and is on the undo history; the export changes nothing and is not. A file that cannot be read, one that holds nothing the model represents, and a drawing already in the model all answer with their reason and change nothing (`nothing imported: …`, `nothing exported: …`).
+
+Effects: `ImportDrawing(Option<PathBuf>)` (`import`; `None` opens the OS dialog), `ExportDrawing(ExportRequest { path, format, version })` (`export`; a `None` path opens the OS dialog on the request's format and release).
+
 ### `colors`
 
 ```
@@ -1328,35 +1361,33 @@ settings [path | save | save as [<file>] | load [<file>]]
 | `settings path` | Prints the three paths in effect: the settings folder, the live file (`current.toml`, `RFEA_CONFIG` included) and the read-only defaults file. |
 | `settings save` | Writes the **live** file now; the log reports the path it was written to. |
 | `settings save as <file>` | Writes a **snapshot** of the live settings to `<file>`. The live file stays `current.toml`, so later changes never touch the snapshot. |
-| `settings save as` | Opens the **save picker**; its `Save` sends the same command with the chosen path. |
+| `settings save as` | Opens the **OS save dialog** (starting in `user_settings/`, filtered on `*.toml`, from `settings.toml`); the name it returns is sent as the same command. |
 | `settings load <file>` | Applies every setting of `<file>` and rewrites `current.toml` with them, so the next start restores them and later changes keep going to `current.toml`. Loading `defaults.toml` is the reset path. |
-| `settings load` | Opens the **load picker**; its `Open` sends the same command with the chosen path. |
+| `settings load` | Opens the **OS open dialog** (starting in `user_settings/`, `*.toml`); the file it returns is sent as the same command. |
 
 - `<file>` is used as typed when it is an absolute path; a bare name (or a relative path) is resolved
   inside the `user_settings/` folder, and `.toml` is appended when the name has no extension:
   `settings save as ada` writes `user_settings/ada.toml`.
 - A path with spaces is quoted, like any other argument: `settings save as "C:\my profiles\ada.toml"`.
 - `<file>` may not be the read-only defaults file: `settings save as defaults` fails with
-  `invalid value "defaults" - expected a name other than the read-only defaults file`, and picking
-  `defaults.toml` in the save picker is refused with its own message. The picker lists it marked as
-  `(read-only defaults)` so it can be loaded, and marks the live file `(current)`.
+  `invalid value "defaults" - expected a name other than the read-only defaults file`; saving to
+  `defaults.toml` from the save dialog sends that same path, so the same refusal is printed. Loading
+  it is allowed and is the "back to the defaults" path.
 - Everything the application remembers lives in `current.toml` (see [Persistence](#persistence)); it is
   written on exit anyway, so `save` is for writing it while rFEA is still running - before taking a
   snapshot or editing it by hand, for example.
-- The two pickers are the GUI controls (`File ▸ Load user settings…` / `File ▸ Save user settings…`);
-  `settings save` has none and is typed into the console. (It used to be the
-  `Settings ▸ Save Settings Now` menu item, which was removed.)
-- Both pickers can be carried out of the way by dragging their title bar, exactly like `ui settings`:
-  the dialog follows the pointer in the same frame, egui keeps it inside the window, and it opens
-  centred again the next time (where a dialog was left is not a setting).
+- The two dialogs are the GUI controls (`File ▸ Load user settings…` / `File ▸ Save user settings…`):
+  the operating system's open/save dialog (`rfd`), starting in the settings folder and filtered on
+  `*.toml`; the save dialog starts from `settings.toml`. `settings save` has no dialog and is typed
+  into the console. (It used to be the `Settings ▸ Save Settings Now` menu item, which was removed.)
 - Without a configuration folder (no `%APPDATA%`/`$HOME`, and no `RFEA_CONFIG`) every form fails with
   `settings are not available: this platform has no configuration folder`; the `File` menu items are
   disabled in that case.
 - A file written by a newer rFEA is never overwritten, and `save` / `save as` say so instead of
   pretending; `load` refuses it too.
 
-Effects: `SaveSettings` (`save`), `SaveSettingsAs(Option<PathBuf>)` (`save as`; `None` opens the
-picker), `LoadSettings(Option<PathBuf>)` (`load`; `None` opens the picker).
+Effects: `SaveSettings` (`save`), `SaveSettingsAs(Option<PathBuf>)` (`save as`; `None` opens the OS
+dialog), `LoadSettings(Option<PathBuf>)` (`load`; `None` opens the OS dialog).
 
 ### `quit`
 
@@ -1372,7 +1403,7 @@ Effect: `Exit`.
 
 Reserved names, added to the list above only when the owning subsystem lands:
 
-- `file new|open|save|save-as` (needs `io/`)
+- `file new|open|save|save-as` (the project document; [`file import` / `file export`](#file) exchange drawings already)
 - `model member|material|section|support|load …` (the rest of `model/`; the nodes and beams land above)
 - `solver run|results …` (needs `solver/`)
 - `history` (reads the undo stack; the stacks themselves are in `src/command/history.rs`)

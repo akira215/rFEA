@@ -145,6 +145,32 @@ impl Model {
         GroupId::new(self.next_group_id)
     }
 
+    /// `wanted`, made unique among the groups of the model by appending a number.
+    ///
+    /// `Walls` becomes `Walls 2` while `Walls` is taken, then `Walls 3`, and so on;
+    /// `except` is the group a rename is about, which does not clash with its own name.
+    /// The loop ends because a model holds a finite number of groups.
+    ///
+    /// One implementation for both the `model group add|rename` commands and the
+    /// drawing import, which names the group it creates after the layer it came from.
+    pub(crate) fn unique_group_name(&self, wanted: &str, except: Option<GroupId>) -> String {
+        let taken = |name: &str| {
+            self.groups()
+                .any(|group| Some(group.id) != except && group.is_named(name))
+        };
+        if !taken(wanted) {
+            return wanted.to_owned();
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{wanted} {suffix}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
     /// Every node, in id order.
     pub(crate) fn nodes(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()

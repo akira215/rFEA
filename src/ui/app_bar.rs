@@ -22,6 +22,7 @@ use crate::app::settings::{
 };
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::{Language, Translations};
+use crate::io::{CadFormat, DrawingVersion};
 use crate::viewport::ViewProjection;
 
 use super::chrome;
@@ -54,6 +55,21 @@ const UNDO_COMMAND: &str = "undo";
 
 /// The command `Edit ▸ Redo` queues.
 const REDO_COMMAND: &str = "redo";
+
+/// The command `File ▸ Import…` queues.
+///
+/// The bare form opens the import picker; picking a file in it queues the same
+/// command with the path the user chose.
+const IMPORT_COMMAND: &str = "file import";
+
+/// The command `File ▸ Export… ▸ <format> <release>` queues, e.g. `file export dwg 2013`.
+///
+/// Naming the format and the release opens the OS save dialog on that one filter (with
+/// the release in its name) and writes the file as that release; the same line can be
+/// typed, and `file export` without them offers both formats at the newest release.
+fn export_command(format: CadFormat, version: DrawingVersion) -> String {
+    format!("file export {} {}", format.extension(), version.name())
+}
 
 /// The command `File ▸ Load user settings…` queues.
 ///
@@ -163,6 +179,34 @@ pub(crate) fn app_bar(
                             ui.separator();
                         }
                     }
+
+                    // The drawings come first: they are what a session usually opens
+                    // and closes with, while the settings files are housekeeping.
+                    if ui.button(t.file_import).clicked() {
+                        requests.write(CommandRequest::new(IMPORT_COMMAND));
+                        ui.close();
+                    }
+                    // The release is part of the command the item queues, so the save
+                    // dialog opens on the matching filter and the file is written as
+                    // that release - one list of the two formats and their seven
+                    // releases, newest first.
+                    ui.menu_button(t.file_export, |ui| {
+                        for (index, format) in CadFormat::ALL.into_iter().enumerate() {
+                            if index > 0 {
+                                ui.separator();
+                            }
+                            for version in DrawingVersion::ALL {
+                                let label = format!("{} {}", format.name(), version.name());
+                                if ui.button(label).clicked() {
+                                    requests.write(CommandRequest::new(export_command(
+                                        format, version,
+                                    )));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
 
                     // Without a configuration folder there is nothing to browse, so
                     // the items are shown but disabled; the command would say the
@@ -285,6 +329,36 @@ mod tests {
         assert_ne!(t.tool_sidedock, t.command_line);
         // ... and queues the command, not a direct write.
         assert_eq!(SIDEBAR_TOGGLE_COMMAND, "sidebar toggle");
+    }
+
+    #[test]
+    fn the_file_menu_offers_every_export_release() {
+        let t = Language::English.translations();
+
+        // The submenu is named like every other item ...
+        assert_eq!(t.file_export, "Export…");
+        // ... and each of its 14 lines queues the format and release it names, so the
+        // same file dialog and the same writer are told the release up front.
+        assert_eq!(
+            export_command(CadFormat::Dxf, DrawingVersion::R2018),
+            "file export dxf 2018"
+        );
+        assert_eq!(
+            export_command(CadFormat::Dwg, DrawingVersion::R2013),
+            "file export dwg 2013"
+        );
+        assert_eq!(
+            export_command(CadFormat::Dwg, DrawingVersion::R14),
+            "file export dwg R14"
+        );
+        // Two formats, seven releases each - the list the menu shows.
+        assert_eq!(CadFormat::ALL.len(), 2);
+        assert_eq!(DrawingVersion::ALL.len(), 7);
+        let names: Vec<&str> = DrawingVersion::ALL.iter().map(|v| v.name()).collect();
+        assert_eq!(
+            names,
+            ["2018", "2013", "2010", "2007", "2004", "2000", "R14"]
+        );
     }
 
     #[test]

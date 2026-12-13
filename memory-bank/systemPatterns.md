@@ -48,7 +48,12 @@ src/app/input.rs           UiPointerCapture: the panels' hit test the camera hon
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
-                           helpers, COMMAND_REFERENCE
+                           helpers, COMMAND_REFERENCE; `ImportDrawing`/`ExportDrawing` read or
+                           write a drawing in the dispatcher, next to the history entry the plan
+                           becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
+                           `DrawingDialogMode` and the `OpenDrawingDialog` message (mode, format,
+                           version) open the OS dialog for the bare forms; `SettingsDialogMode` /
+                           `OpenSettingsDialog` do the same for `settings load|save as`
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams and
                            groups - `model node add` / `model beam add` cut the member a created node
                            lands inside, `model beam split <id> <distance>` cuts one at a distance from
@@ -57,11 +62,12 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            `translate_edits` plan behind every move: the selection by one vector, the
                            cuts it makes and the merges a node landing on another one causes, all in
                            one batch - `model beam group <id> <group>`, and `model group add|rename|
-                           color|current|delete`: `unique_group_name` appends a number to a taken name,
-                           `current_group` picks the group a new member joins (its effect is
+                           color|current|delete`: the model's `unique_group_name` appends a number to a
+                           taken name, `current_group` picks the group a new member joins (its effect is
                            `Effect::CurrentGroup`, not a model edit), `rgb`
                            and `group_color_text` bridge a group's colour to `#RRGGBB` - `model clean` -
-                           the properties panel, the two tools, the two dialogs, and `delete` - the
+                           the properties panel, the two tools, the two dialogs, `file import|export`
+                           (the versioned `file export` and the typed path form) and `delete` - the
                            selection expansion of the context menu and the `Del` key)
 src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicates, cut_at_nodes and
                            join_crossings over a scratch copy, repeated until a pass changes nothing
@@ -95,6 +101,23 @@ src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update, group Add
                            all-or-nothing Batch) and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
                            zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within)
+src/io/mod.rs              CAD exchange: CadFormat (DXF/DWG, by extension or command token),
+                           DrawingVersion (2018…R14, the DXF/DWG file version each maps to),
+                           CadError, the $INSUNITS metres table and the reverse code a project
+                           unit exports with; `write` and `plan_file` are the two doors the
+                           dispatcher calls
+src/io/import.rs           `file import`: reads a DXF/DWG through acadrust and plans the model change -
+                           LINE is a beam, every polyline segment is a beam (the closing one too), POINT
+                           is a node; endpoints are deduplicated on a micrometre key (the model's nodes
+                           seed it), a segment an existing beam already joins is skipped, a layer is a
+                           group (an existing one keeps its colour, a new one takes the layer colour,
+                           ACI 7/ByLayer/ByBlock/None -> DEFAULT_GROUP_COLOR), and the whole import is
+                           one Batch (groups, nodes, members) so one undo takes it back
+src/io/export.rs           `file export`: the model as a drawing - one layer per group (name sanitised
+                           to DXF's symbol rules, group colour), one LINE per beam on its group's layer,
+                           no POINT entities, coordinates in the project unit and $INSUNITS set; the
+                           document version is the requested DrawingVersion (DxfWriter::with_version,
+                           dwg reads `document.version`), so `file export … R14` down-saves
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
@@ -107,6 +130,8 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
+                           - the File menu holds Import… and an Export… submenu of the two formats
+                           and their seven releases above the two settings-file items
 src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tiles` Tree + the saved
                            TilesFile + the queued LayoutRequests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
                            TilesBehavior (titles, tab/separator colours, the tab cursor - an arrow over a
@@ -210,11 +235,22 @@ src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes b
                            `model node move` per node on OK, queued from the positions of that moment
 src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
                            angle - one `model beam orientation` per beam the angle really turns
+src/ui/native_file_dialog.rs `File ▸ Import…` / `File ▸ Export…` and the settings dialogs of
+                           `settings load|save as`: the **operating system's** file dialog (`rfd` -
+                           IFileDialog / NSOpenPanel / XDG Desktop Portal) - DXF and DWG filters (or
+                           `*.toml` in the settings folder), the extension decides the format (no
+                           extension on export -> `.dxf`, or the chosen format's), the OS keeps the
+                           folder; it queues `file import "<file>"` /
+                           `file export "<file>" <release>` / `settings load|save as "<file>"` and
+                           never touches the disk. An export the menu chose gets one filter named
+                           with the release (`DWG 2013 (*.dwg)`) and a `drawing.dwg` default.
+                           Synchronous on the main thread, like every native modal;
+                           `import_command` / `export_command` / `settings_file_command` and the
+                           extension defaults are pure and tested
 src/ui/selection_menu.rs   the selection context menu: right-clicking the 3D view while something is
                            selected - three shapes (nodes, beams, mixed) whose items only queue
                            commands (`Delete`, `Move…`, `Orientation…`); SelectionMenu (where it is
                            open), drawn with the contextual-menu look
-src/ui/settings_file_dialog.rs  File ▸ Load/Save user settings picker (SettingsFileDialog, filter *.toml)
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset); the navigation table row and the
                            gizmo preview are the selectors (no listbox, no corner picker)
@@ -319,9 +355,9 @@ build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windo
 ```
 
 Planned, no files yet: materials, sections, supports and loads (the rest of `model/`),
-`solver/` assembly + solve + post-processing, `plugin/` script/module host, and `io/` project
-(de)serialization and import/export - the nodes, the beams, and the model itself, are session-only
-until `io/` lands.
+`solver/` assembly + solve + post-processing, the `plugin/` script/module host, and the `io/`
+project document behind `file new|open|save` - drawing import/export lives in `io/` today, but the
+nodes, the beams and the groups are still session-only.
 
 `docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
 embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
@@ -793,18 +829,15 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   a repaint is requested only when the dialog moved or the gesture started/ended (never while the title
   bar is merely held), and a drag-only widget is marked dragged at the press. Egui hit-tests against
   the *previous* pass, so headless pointer tests need a warm-up frame.
-- **Settings picker = a picker, not a file manager** (`src/ui/settings_file_dialog.rs`): an
-  `egui::Modal` with a folder row (`Up`), a listing of the sub-folders and the `*.toml` files, a name
-  field (empty on open: a snapshot needs its own name) and `Open`/`Save`/`Cancel`. `settings load` /
-  `settings save as` with no path open it (`Effect::LoadSettings(None)` / `SaveSettingsAs(None)`);
-  accepting only queues `settings load "<file>"` / `settings save as "<file>"`, so the bus does the
-  write. The folder is read once on open/navigation (`std::fs::read_dir` into widget state - never per
-  frame), the read-only defaults file is listed as `defaults.toml (read-only defaults)` and the live
-  file as `current.toml (current)`; `Save` refuses the defaults file, a name without an extension gets
-  `.toml`, and a name containing `"` is refused because it would break the queued line. Its fields are
-  destructured (`&mut *dialog`) so the name field can be edited while the listing is read in the same
-  pass, and its title row is the **move handle** through the shared `modal_drag` helpers - the picker
-  can be carried around exactly like `ui settings` and reopens centred.
+- **Settings dialogs are the OS's file dialogs too** (`src/ui/native_file_dialog.rs`, `rfd`):
+  `settings load` / `settings save as` with no path publish `OpenSettingsDialog(mode)`
+  (`Effect::LoadSettings(None)` / `SaveSettingsAs(None)`), and the system opens `rfd` in the store's
+  folder with a `*.toml` filter (the save dialog starting from `settings.toml`), then queues
+  `settings load "<file>"` / `settings save as "<file>"` - so the command stays the only writer and
+  the console records the load/save exactly as if the path had been typed. The command refuses the
+  read-only `defaults.toml` on save and appends `.toml` to an extensionless name; a path holding `"`
+  is not queued (it could not be replayed). Synchronous on the main thread, like the drawing
+  dialogs; the OS remembers the folder, and no egui picker state is left.
 - **Console panel look**: a 1 px outline (`Frame::NONE.fill(bg).stroke(1 px edge)`) plus a 10 px
   invisible grab band (`root.style_mut().interaction.resize_grab_radius_side`), never a thick bezel; the
   edge is `ConsolePalette::edge()` and panel ids are salted per dock side (egui persists the rect per id).
