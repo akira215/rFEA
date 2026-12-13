@@ -174,6 +174,7 @@ impl Translations {
         match tab {
             PropertiesTab::Nodes => self.sidebar_frame_nodes,
             PropertiesTab::Beams => self.sidebar_frame_beams,
+            PropertiesTab::Groups => self.properties_tab_groups,
         }
     }
 

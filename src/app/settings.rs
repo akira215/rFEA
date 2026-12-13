@@ -614,7 +614,7 @@ pub(crate) fn clamp_sidebar_width(width: f32) -> f32 {
 
 /// Smallest width the properties panel can be dragged to, in egui points.
 ///
-/// Wide enough for the id, the coordinates (or the two ends and the angle), and the
+/// Wide enough for the id, the two ends, the group and the angle (or the coordinates), and the
 /// delete button of one row.
 pub(crate) const PROPERTIES_WIDTH_MIN: f32 = 200.0;
 
@@ -629,8 +629,8 @@ pub(crate) const PROPERTIES_MAX_FRACTION: f32 = 0.7;
 
 /// Which sheet the properties panel shows.
 ///
-/// The node table and the beam table are the two tabs of one pane, so *which* list is
-/// open is one piece of view state - the twin of the tool sidedock's tab.
+/// The node table, the beam table and the group table are the three tabs of one pane, so
+/// *which* list is open is one piece of view state - the twin of the tool sidedock's tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum PropertiesTab {
@@ -639,17 +639,20 @@ pub(crate) enum PropertiesTab {
     Nodes,
     /// The beam table.
     Beams,
+    /// The group table: the named, coloured buckets the members are painted with.
+    Groups,
 }
 
 impl PropertiesTab {
     /// Every tab, in the order the panel's tab strip shows them.
-    pub(crate) const ALL: [Self; 2] = [Self::Nodes, Self::Beams];
+    pub(crate) const ALL: [Self; 3] = [Self::Nodes, Self::Beams, Self::Groups];
 
     /// The name this tab has on the command line, e.g. `nodes`.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Nodes => "nodes",
             Self::Beams => "beams",
+            Self::Groups => "groups",
         }
     }
 
@@ -659,14 +662,14 @@ impl PropertiesTab {
     }
 
     /// The names the `tab` sub-command accepts, for the `invalid value` error.
-    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes` or `beams`";
+    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes`, `beams` or `groups`";
 }
 
 /// Whether the properties panel is shown, which sheet it lists and how wide it is.
 ///
 /// **View state**, like [`ConsoleLayout`], [`SidebarLayout`] and the tool sidedock's tab,
 /// so it *is* a user setting (persisted as the `[properties]` table): where a panel sits
-/// is how the user works, not part of the model. The two sheets have **no switch of
+/// is how the user works, not part of the model. The three sheets have **no switch of
 /// their own** - the panel is the only thing that is shown or hidden, and the tab strip
 /// picks which list it holds.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -736,7 +739,7 @@ pub(crate) enum PaneKind {
     Console,
     /// The docked tool sidedock (icon strip and content pane).
     ToolSidedock,
-    /// The properties panel: the node table and the beam table, as two tabs.
+    /// The properties panel: the node table, the beam table and the group table, as its tabs.
     Properties,
 }
 
@@ -1463,13 +1466,6 @@ pub(crate) const BEAM_SIZE_MAX: f32 = 50.0;
 /// finds first; `0` collapses the beams to nothing, which is how the user hides them.
 pub(crate) const BEAM_SIZE_DEFAULT: f32 = 0.8;
 
-/// Colour every beam is drawn with.
-///
-/// A dark slate grey (RGB 60/60/70): it reads as a steel member against the grey ground grid and
-/// the default background gradient, and it stands apart from the red nodes and the red and green
-/// axes without competing with them.
-pub(crate) const BEAM_COLOR_DEFAULT: Color32 = Color32::from_rgb(60, 60, 70);
-
 /// Smallest extra width a beam highlight line may be drawn with, in points.
 pub(crate) const BEAM_WIDTH_MIN: f32 = 0.0;
 
@@ -1538,10 +1534,10 @@ pub(crate) const BEAM_SNAP_SIZE_DEFAULT: f32 = 16.0;
 
 /// How the beams are drawn and highlighted.
 ///
-/// `size` is the **diameter** of the member a beam is drawn as, in centimetres, and
-/// `color` is the one colour **every** beam is painted with - the same pair the nodes
-/// have, so `beams size 30` / `beams color #00FF00` and the fields of the `Beams` frame
-/// mean the same thing, and they are stored per user in the `[beams]` table.
+/// `size` is the **diameter** of the member a beam is drawn as, in centimetres; the colour is
+/// not here - a member is painted in the colour of **its group** (`model group color`), so a
+/// run of members takes one colour at once and the 3D view never disagrees with the group
+/// table. The thickness is a preference and is stored per user in the `[beams]` table.
 ///
 /// The two highlight lines are preferences for the same reason: `hover_width` and
 /// `selection_width` are how much **wider than the beam** the line drawn over it is, in
@@ -1550,8 +1546,8 @@ pub(crate) const BEAM_SNAP_SIZE_DEFAULT: f32 = 16.0;
 /// is drawn, in points of screen, so the gizmo keeps its size at any zoom.
 ///
 /// `ghost_opacity` is the transparency of the **ghost member** the creation crosshair previews
-/// while a beam is being drawn: the ghost takes the member's colour and thickness, and only its
-/// opacity tells it apart from a member that exists.
+/// while a beam is being drawn: the ghost takes the colour and thickness of the member it
+/// previews, and only its opacity tells it apart from a member that exists.
 ///
 /// `middle_size` is how large the **mid handle** the middle snapping draws on the middle of the
 /// member it captured is, in points of screen - the mark that shows where a node would be
@@ -1566,9 +1562,6 @@ pub(crate) struct BeamDisplay {
     /// Diameter of a beam, in centimetres, kept inside
     /// [`BEAM_SIZE_MIN`]..=[`BEAM_SIZE_MAX`].
     pub(crate) size: f32,
-    /// Colour every beam is painted with.
-    #[serde(with = "hex_color", default = "beam_color_default")]
-    pub(crate) color: Color32,
     /// Extra width of the hover line, in points, kept inside
     /// [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
     pub(crate) hover_width: f32,
@@ -1595,11 +1588,6 @@ pub(crate) struct BeamDisplay {
     pub(crate) ghost_opacity: f32,
 }
 
-/// The beam colour a settings file without a `color` key is drawn with.
-fn beam_color_default() -> Color32 {
-    BEAM_COLOR_DEFAULT
-}
-
 /// The hover colour a settings file without a `hover_color` key is drawn with.
 fn beam_hover_color_default() -> Color32 {
     BEAM_HOVER_COLOR_DEFAULT
@@ -1615,7 +1603,6 @@ impl BeamDisplay {
     pub(crate) fn clamped(self) -> Self {
         Self {
             size: clamp_beam_size(self.size),
-            color: self.color,
             hover_width: clamp_beam_width(self.hover_width),
             hover_color: self.hover_color,
             selection_width: clamp_beam_width(self.selection_width),
@@ -1630,11 +1617,6 @@ impl BeamDisplay {
     /// Diameter of a beam, in centimetres, inside the allowed range.
     pub(crate) fn size(self) -> f32 {
         self.clamped().size
-    }
-
-    /// Colour every beam is painted with.
-    pub(crate) fn color(self) -> Color32 {
-        self.color
     }
 
     /// Extra width of the hover line, in points, inside the allowed range.
@@ -1682,9 +1664,9 @@ impl BeamDisplay {
 
     /// Alpha (`0 … 255`) the ghost member is painted with.
     ///
-    /// The ghost is the member about to be created, so it takes the member's colour - at the
-    /// transparency `beams ghost opacity` sets, which is what tells it apart from a member that
-    /// exists.
+    /// The ghost is the member about to be created, so it takes that member's colour - its
+    /// group's - at the transparency `beams ghost opacity` sets, which is what tells it apart
+    /// from a member that exists.
     pub(crate) fn ghost_alpha(self) -> u8 {
         alpha_of(self.ghost_opacity())
     }
@@ -1696,13 +1678,13 @@ impl BeamDisplay {
 }
 
 impl Default for BeamDisplay {
-    /// A thin slate-grey member, with highlight lines that read at a glance - the hover one
-    /// sand-gold, the selection one the same width, near-white and carrying the id. The ghost
-    /// member of the creation crosshair is the same member at a quarter opacity.
+    /// A thin member, with highlight lines that read at a glance - the hover one sand-gold, the
+    /// selection one the same width, near-white and carrying the id. The ghost member of the
+    /// creation crosshair is the same member at a quarter opacity. The member's colour is its
+    /// group's, so the display has none.
     fn default() -> Self {
         Self {
             size: BEAM_SIZE_DEFAULT,
-            color: BEAM_COLOR_DEFAULT,
             hover_width: BEAM_HOVER_WIDTH_DEFAULT,
             hover_color: BEAM_HOVER_COLOR_DEFAULT,
             selection_width: BEAM_SELECTION_WIDTH_DEFAULT,

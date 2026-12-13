@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use bevy::math::DVec3;
+use bevy_egui::egui::Color32;
 
 use super::clean;
-use super::parser::parse_color;
+use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{BeamHighlight, CommandError, Effect};
 use crate::app::settings::{
@@ -27,7 +28,10 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
-use crate::model::{Beam, BeamId, Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE};
+use crate::model::{
+    Beam, BeamId, DEFAULT_GROUP_COLOR, Group, GroupId, Model, ModelEdit, Node, NodeId,
+    ON_BEAM_TOLERANCE,
+};
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
 
@@ -47,7 +51,8 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
                              width <points>]";
 
 /// Usage line of the `properties` command.
-const PROPERTIES_USAGE: &str = "properties [show|hide|toggle | tab <nodes|beams> | width <points>]";
+const PROPERTIES_USAGE: &str =
+    "properties [show|hide|toggle | tab <nodes|beams|groups> | width <points>]";
 
 /// Usage line of the `layout` command.
 const LAYOUT_USAGE: &str = "layout [reset]";
@@ -59,7 +64,7 @@ const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
                            ghost [opacity <0…1>]]";
 
 /// Usage line of the `beams` command.
-const BEAMS_USAGE: &str = "beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | \
+const BEAMS_USAGE: &str = "beams [size <centimetres> | gizmo size <points> | \
                            middle size <points> | snap size <points> | \
                            hover [width <points> | color <#rrggbb>] | \
                            selection [width <points> | color <#rrggbb>] | \
@@ -131,7 +136,10 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            delete <id> | tool [on|off|toggle]] | \
                            model beam [list | add <start> <end> | \
                            add <x1> <y1> <z1> <x2> <y2> <z2> | split <id> <distance> | \
-                           orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]] | \
+                           orientation [<id> <angle>] | group <id> <group> | \
+                           delete <id> | tool [on|off|toggle]] | \
+                           model group [list | add <name> [<#rrggbb>] | rename <id> <name> | \
+                           color <id> <#rrggbb> | current [<id>] | delete <id>] | \
                            model clean";
 
 /// What `model clean` prints while the geometry already is canonical.
@@ -742,13 +750,13 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Ok(CommandOutcome::text(line).effect(Effect::Nodes(display)))
 }
 
-/// `beams [size <centimetres> | color <#rrggbb> | gizmo size <points> | hover … |
-/// selection …]`: prints or changes how the beams and their highlight lines are drawn.
+/// `beams [size <centimetres> | gizmo size <points> | hover … | selection …]`: prints or
+/// changes how the beams and their highlight lines are drawn.
 ///
-/// A beam is drawn as a cylinder in the **one** colour of the display, so - like a node -
-/// neither its thickness nor its colour belongs to the model: both are view settings
-/// stored per user in `[beams]`, and the fields of the `Beams` frame queue the very lines
-/// the user could have typed.
+/// A beam is drawn as a cylinder in the colour of **its group** (`model group color`), so -
+/// like a node's - neither its thickness nor its colour belongs to the model: the thickness is
+/// a view setting stored per user in `[beams]`, and the fields of the `Beams` frame queue the
+/// very lines the user could have typed.
 ///
 /// `beams gizmo size` is how long one axis of the **local gizmo** of a selected beam is
 /// drawn, in points of screen - a direction, not a measurement, so it is a screen size and
@@ -782,13 +790,6 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             };
             display.size = parse_beam_size(size)?;
             super::beam_size_command(display.size())
-        }
-        "color" => {
-            let [color] = rest else {
-                return Err(usage(BEAMS_USAGE));
-            };
-            display.color = parse_color(color)?;
-            super::beam_color_command(display.color())
         }
         "gizmo" => {
             let Some((attribute, value)) = rest.split_first() else {
@@ -2381,8 +2382,26 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             "add" => add_beam(context, &rest[1..]),
             "split" => split_beam(context, &rest[1..]),
             "orientation" => orient_beam(context, &rest[1..]),
+            "group" => regroup_beam(context, &rest[1..]),
             "delete" => delete_beam(context, &rest[1..]),
             "tool" => beam_tool(context, &rest[1..]),
+            _ => Err(usage(MODEL_USAGE)),
+        };
+    }
+    if target.eq_ignore_ascii_case("group") {
+        let Some(subcommand) = rest.first().map(String::as_str) else {
+            return Ok(describe_groups(context));
+        };
+        return match subcommand {
+            "list" => {
+                no_more_args(&rest[1..], MODEL_USAGE)?;
+                Ok(describe_groups(context))
+            }
+            "add" => add_group(context, &rest[1..]),
+            "rename" => rename_group(context, &rest[1..]),
+            "color" => recolor_group(context, &rest[1..]),
+            "current" => current_group(context, &rest[1..]),
+            "delete" => delete_group(context, &rest[1..]),
             _ => Err(usage(MODEL_USAGE)),
         };
     }
@@ -2503,9 +2522,18 @@ pub(super) fn split_member(
         beam.start,
         node.id,
         beam.orientation,
+        beam.group,
     );
     *next_beam += 1;
-    let second = Beam::new(BeamId::new(*next_beam), node.id, beam.end, beam.orientation);
+    // Both halves belong to the group of the member they were cut out of: a cut never
+    // recolours a member.
+    let second = Beam::new(
+        BeamId::new(*next_beam),
+        node.id,
+        beam.end,
+        beam.orientation,
+        beam.group,
+    );
     *next_beam += 1;
     let line = format!(
         "beam {} split into beams {} and {}",
@@ -2860,7 +2888,8 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         });
     }
 
-    let beam = Beam::new(BeamId::new(next_beam), start, end, 0.0);
+    let group = context.model.current_group();
+    let beam = Beam::new(BeamId::new(next_beam), start, end, 0.0, group);
     // The nodes the beam needed are announced first, so the log says what was created.
     let mut outcome = CommandOutcome::default();
     for edit in &edits {
@@ -2876,8 +2905,8 @@ fn add_beam(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         outcome = outcome.line(split);
     }
     let line = format!(
-        "beam {} added between node {} and node {}",
-        beam.id, start, end
+        "beam {} added between node {} and node {} in group {}",
+        beam.id, start, end, beam.group
     );
     edits.push(ModelEdit::AddBeam(beam));
     Ok(outcome.line(line.clone()).effect(Effect::Model {
@@ -2975,6 +3004,36 @@ fn delete_beam(
     let line = format!("beam {} deleted", beam.id);
     Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
         edit: ModelEdit::RemoveBeam(beam),
+        label: line,
+    }))
+}
+
+/// `model beam group <id> <group>`: moves a member into another group.
+///
+/// The group is what paints the member, so this is how the 3D view is recoloured one member
+/// at a time; the group table's `+` row and `model group color` paint a whole group at once.
+fn regroup_beam(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, group] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_beam(context, id)?.clone();
+    let group = existing_group(context, group)?;
+    if before.group == group.id {
+        return Ok(CommandOutcome::text(format!(
+            "beam {} is already in group {} ({})",
+            before.id, group.id, group.name
+        )));
+    }
+    let after = before.with_group(group.id);
+    let line = format!(
+        "beam {} moved to group {} ({})",
+        after.id, group.id, group.name
+    );
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateBeam { before, after },
         label: line,
     }))
 }
@@ -3102,6 +3161,238 @@ fn beam_tool(
     Ok(outcome)
 }
 
+/// `model group add <name> [<#rrggbb>]`: creates a group.
+///
+/// The name is user-defined and **unique**: a name another group already holds gets a number
+/// appended (`Walls`, then `Walls 2`, `Walls 3`, …) instead of being refused, and the line
+/// prints the name that was actually used. The colour is optional and defaults to
+/// [`DEFAULT_GROUP_COLOR`], the near-white every group starts with.
+fn add_group(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let (name, color) = match args {
+        [name] => (name, DEFAULT_GROUP_COLOR),
+        [name, color] => (name, rgb(parse_color(color)?)),
+        _ => return Err(usage(MODEL_USAGE)),
+    };
+    let wanted = group_name(name)?;
+    let name = unique_group_name(context.model, &wanted, None);
+    let group = Group::new(context.model.next_group_id(), name, color);
+    let line = format!(
+        "group {} added: {} {}",
+        group.id,
+        group.name,
+        group_color_text(group.color)
+    );
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::AddGroup(group),
+        label: line,
+    }))
+}
+
+/// `model group rename <id> <name>`: gives a group another name.
+///
+/// The same uniqueness rule as [`add_group`]: a name another group holds gets a number
+/// appended, so a rename can never collide. Renaming a group to the name it already has
+/// changes nothing and queues no command.
+fn rename_group(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, name] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_group(context, id)?.clone();
+    let wanted = group_name(name)?;
+    let name = unique_group_name(context.model, &wanted, Some(before.id));
+    if before.name == name {
+        return Ok(CommandOutcome::text(format!(
+            "group {} is already named {}",
+            before.id, before.name
+        )));
+    }
+    let after = before.with_name(name);
+    let line = format!("group {} renamed to {}", after.id, after.name);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateGroup { before, after },
+        label: line,
+    }))
+}
+
+/// `model group color <id> <#rrggbb>`: paints every member of a group in that colour.
+///
+/// The colour belongs to the group, so this is the one edit that recolours a run of members:
+/// every beam of the group is drawn in it, and the change is one undo entry.
+fn recolor_group(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, color] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_group(context, id)?.clone();
+    let color = rgb(parse_color(color)?);
+    if before.color == color {
+        return Ok(CommandOutcome::text(format!(
+            "group {} is already painted {}",
+            before.id,
+            group_color_text(color)
+        )));
+    }
+    let after = before.with_color(color);
+    let line = format!("group {} recoloured {}", after.id, group_color_text(color));
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateGroup { before, after },
+        label: line,
+    }))
+}
+
+/// `model group current [<id>]`: makes a group the one new members join, or prints it.
+///
+/// The group a member created now joins is what the status bar names (`Current Group`), the row
+/// the group table marks as chosen, and the colour the ghost of the member being drawn promises.
+/// It is **project** state - `io/` saves it with the document - but not a change to the geometry,
+/// so the history does not record it and `undo` never moves it.
+fn current_group(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    // The bare form prints the line that reproduces the setting, like every other mode.
+    if args.is_empty() {
+        return Ok(CommandOutcome::text(super::group_current_command(
+            context.model.current_group(),
+        )));
+    }
+    let [id] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let group = existing_group(context, id)?;
+    let line = super::group_current_command(group.id);
+    if context.model.current_group() == group.id {
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line).effect(Effect::CurrentGroup(group.id)))
+}
+
+/// `model group delete <id>`: deletes a group that holds no member.
+///
+/// A member always takes its colour from a group, so the model refuses to remove the last
+/// group and one that still holds members - move or delete those members first (`delete`, or
+/// `model beam group <id> <group>`).
+fn delete_group(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let group = existing_group(context, id)?.clone();
+    if context.model.groups().count() <= 1 {
+        return Err(CommandError::Unavailable(
+            "the last group cannot be deleted - a beam needs a group",
+        ));
+    }
+    if context.model.beams_in(group.id) > 0 {
+        return Err(CommandError::InvalidValue {
+            value: id.clone(),
+            expected: "the id of an empty group (move or delete its beams first)",
+        });
+    }
+    let line = format!("group {} deleted", group.id);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::RemoveGroup(group),
+        label: line,
+    }))
+}
+
+/// The group a command names, or the `invalid value` error that lists the ids.
+fn existing_group<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a Group, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "the id of an existing group",
+    };
+    let id = GroupId::parse(text).ok_or_else(invalid)?;
+    context.model.group(id).ok_or_else(invalid)
+}
+
+/// A group name as typed, trimmed - or the `invalid value` error when it is unusable.
+///
+/// A name may hold spaces (`model group add "Level 2"`), which is why the group table quotes
+/// it on the line it queues; the double quote itself therefore cannot be part of a name.
+fn group_name(text: &str) -> Result<String, CommandError> {
+    let name = text.trim();
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a group name (no double quote)",
+    };
+    if name.is_empty() || name.contains('"') {
+        return Err(invalid());
+    }
+    Ok(name.to_owned())
+}
+
+/// `wanted`, made unique among the groups of `model` by appending a number.
+///
+/// `Walls` becomes `Walls 2` while `Walls` is taken, then `Walls 3`, and so on; `except` is the
+/// group a rename is about, which does not clash with its own name. The loop ends because a
+/// model holds a finite number of groups.
+fn unique_group_name(model: &Model, wanted: &str, except: Option<GroupId>) -> String {
+    let taken = |name: &str| {
+        model
+            .groups()
+            .any(|group| Some(group.id) != except && group.is_named(name))
+    };
+    if !taken(wanted) {
+        return wanted.to_owned();
+    }
+    let mut suffix = 2;
+    loop {
+        let candidate = format!("{wanted} {suffix}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// The three bytes of a parsed colour, the way the model stores a group's colour.
+fn rgb(color: Color32) -> [u8; 3] {
+    let [red, green, blue, _] = color.to_array();
+    [red, green, blue]
+}
+
+/// A group colour as the `#RRGGBB` the console prints and the `model group` lines accept.
+fn group_color_text(color: [u8; 3]) -> String {
+    format_color(Color32::from_rgb(color[0], color[1], color[2]))
+}
+
+/// Prints every group of the model, in id order, as `group 1 Default #FAFAFA, 3 beams`.
+fn describe_groups(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for group in context.model.groups() {
+        outcome = outcome.line(group_line(context, group));
+    }
+    outcome
+}
+
+/// One group as the console prints it.
+fn group_line(context: &CommandContext<'_>, group: &Group) -> String {
+    let members = context.model.beams_in(group.id);
+    let noun = if members == 1 { "beam" } else { "beams" };
+    format!(
+        "group {} {} {}, {} {}",
+        group.id,
+        group.name,
+        group_color_text(group.color),
+        members,
+        noun
+    )
+}
+
 /// The node a command names, or the `invalid value` error that lists the ids.
 fn existing_node<'a>(
     context: &'a CommandContext<'_>,
@@ -3181,18 +3472,26 @@ fn describe_beams(context: &CommandContext<'_>) -> CommandOutcome {
 /// One beam as the console prints it.
 fn beam_line(context: &CommandContext<'_>, beam: &Beam) -> String {
     format!(
-        "beam {} node {} -> node {}, orientation {} {}",
+        "beam {} node {} -> node {}, orientation {} {}, group {} ({})",
         beam.id,
         beam.start,
         beam.end,
         format_angle(context.units.angle, beam.orientation),
-        context.units.angle.name()
+        context.units.angle.name(),
+        beam.group,
+        context
+            .model
+            .group(beam.group)
+            .map_or("?", |group| group.name.as_str())
     )
 }
 
-/// Prints the whole model: the nodes and then the beams.
+/// Prints the whole model: the groups, the nodes and then the beams.
 fn describe_model(context: &CommandContext<'_>) -> CommandOutcome {
-    let mut outcome = describe_nodes(context);
+    let mut outcome = describe_groups(context);
+    for line in describe_nodes(context).lines {
+        outcome = outcome.line(line);
+    }
     if context.model.beams().next().is_none() {
         return outcome.line(NO_BEAMS);
     }
@@ -5368,9 +5667,12 @@ mod tests {
     fn model_beam_add_connects_two_existing_nodes() {
         let model = model_with_two_nodes();
         let outcome = run_with_model("model", &["beam", "add", "1", "2"], &model).unwrap();
-        assert_eq!(outcome.lines, ["beam 1 added between node 1 and node 2"]);
+        assert_eq!(
+            outcome.lines,
+            ["beam 1 added between node 1 and node 2 in group 1"]
+        );
         let (edit, label) = model_change(outcome);
-        assert_eq!(label, "beam 1 added between node 1 and node 2");
+        assert_eq!(label, "beam 1 added between node 1 and node 2 in group 1");
         let ModelEdit::Batch(edits) = edit else {
             panic!("`add` did not send a batch");
         };
@@ -5484,11 +5786,11 @@ mod tests {
                 "node 3 added at (0, 1, 1)",
                 "node 4 added at (5, 5, 0)",
                 "beam 1 split into beams 2 and 3",
-                "beam 4 added between node 3 and node 4"
+                "beam 4 added between node 3 and node 4 in group 1"
             ]
         );
         let (edit, label) = model_change(outcome);
-        assert_eq!(label, "beam 4 added between node 3 and node 4");
+        assert_eq!(label, "beam 4 added between node 3 and node 4 in group 1");
 
         // The batch applies in order: the cut member and the new one are all there.
         let mut model = model;
@@ -5614,7 +5916,7 @@ mod tests {
             outcome.lines,
             [
                 "node 2 added at (4, 2, 0)",
-                "beam 1 added between node 1 and node 2"
+                "beam 1 added between node 1 and node 2 in group 1"
             ]
         );
         let (edit, _) = model_change(outcome);
@@ -5668,12 +5970,340 @@ mod tests {
             run_with_model("model", &["beam", "list"], &model)
                 .unwrap()
                 .lines,
-            ["beam 1 node 1 -> node 2, orientation 0 deg"]
+            ["beam 1 node 1 -> node 2, orientation 0 deg, group 1 (Default)"]
         );
         let outcome = run_with_model("model", &["beam", "delete", "1"], &model).unwrap();
         assert_eq!(outcome.lines, ["beam 1 deleted"]);
         let (edit, _) = model_change(outcome);
         assert!(matches!(edit, ModelEdit::RemoveBeam(_)));
+    }
+
+    #[test]
+    fn model_group_list_prints_the_groups_and_their_members() {
+        // A fresh model holds the one default group and no member.
+        assert_eq!(
+            run("model", &["group"]).unwrap().lines,
+            ["group 1 Default #FAFAFA, 0 beams"]
+        );
+        assert_eq!(
+            run("model", &["group", "list"]).unwrap().lines,
+            ["group 1 Default #FAFAFA, 0 beams"]
+        );
+        // A model with a member counts it, and a second group lists beside the first.
+        let mut model = model_with_a_beam();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        assert_eq!(
+            run_with_model("model", &["group", "list"], &model)
+                .unwrap()
+                .lines,
+            [
+                "group 1 Default #FAFAFA, 1 beam",
+                "group 2 Walls #102030, 0 beams"
+            ]
+        );
+        // Reading the groups changes nothing.
+        assert!(
+            run_with_model("model", &["group", "list"], &model)
+                .unwrap()
+                .effects
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn model_group_add_makes_the_name_unique_and_takes_a_colour() {
+        let model = Model::default();
+        let outcome = run_with_model("model", &["group", "add", "Walls"], &model).unwrap();
+        assert_eq!(outcome.lines, ["group 2 added: Walls #FAFAFA"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "group 2 added: Walls #FAFAFA");
+        let ModelEdit::AddGroup(group) = edit else {
+            panic!("`add` did not add a group: {edit:?}");
+        };
+        assert_eq!(group.id, GroupId::new(2));
+        assert_eq!(group.name, "Walls");
+        assert_eq!(group.color, DEFAULT_GROUP_COLOR);
+        assert_eq!(group.color, [250, 250, 250]);
+
+        // A name another group already holds gets a number appended instead of being refused - the
+        // check the `+` row of the group table relies on.
+        let mut taken = model.clone();
+        taken
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )))
+            .expect("the id is free");
+        assert_eq!(
+            run_with_model("model", &["group", "add", "Walls"], &taken)
+                .unwrap()
+                .lines,
+            ["group 3 added: Walls 2 #FAFAFA"]
+        );
+        assert_eq!(
+            run_with_model("model", &["group", "add", "Default"], &taken)
+                .unwrap()
+                .lines,
+            ["group 3 added: Default 2 #FAFAFA"]
+        );
+
+        // The colour is optional and parsed like every other colour.
+        let outcome =
+            run_with_model("model", &["group", "add", "Roof", "#102030"], &model).unwrap();
+        assert_eq!(outcome.lines, ["group 2 added: Roof #102030"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::AddGroup(group) = edit else {
+            panic!("`add` did not add a group: {edit:?}");
+        };
+        assert_eq!(group.color, [0x10, 0x20, 0x30]);
+    }
+
+    #[test]
+    fn model_group_rename_recolours_and_deletes() {
+        // A rename is one change.
+        let outcome = run("model", &["group", "rename", "1", "Ground"]).unwrap();
+        assert_eq!(outcome.lines, ["group 1 renamed to Ground"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "group 1 renamed to Ground");
+        let ModelEdit::UpdateGroup { before, after } = edit else {
+            panic!("`rename` did not update a group: {edit:?}");
+        };
+        assert_eq!(before.name, "Default");
+        assert_eq!(after.name, "Ground");
+        assert_eq!(after.color, before.color, "a rename never recolours");
+
+        // Renaming to the name the group already holds is not a command.
+        let outcome = run("model", &["group", "rename", "1", "Default"]).unwrap();
+        assert_eq!(outcome.lines, ["group 1 is already named Default"]);
+        assert!(outcome.effects.is_empty());
+
+        // A recolour paints every member of the group at once.
+        let outcome = run("model", &["group", "color", "1", "#102030"]).unwrap();
+        assert_eq!(outcome.lines, ["group 1 recoloured #102030"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateGroup { before, after } = edit else {
+            panic!("`color` did not update a group: {edit:?}");
+        };
+        assert_eq!(after.color, [0x10, 0x20, 0x30]);
+        assert_eq!(before.name, after.name, "a recolour never renames");
+
+        // The colour a group already holds is not a command either.
+        let mut painted = Model::default();
+        painted
+            .apply(&ModelEdit::UpdateGroup {
+                before: Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR),
+                after: Group::new(GroupId::new(1), "Default".to_owned(), [0x10, 0x20, 0x30]),
+            })
+            .expect("the group exists");
+        let outcome =
+            run_with_model("model", &["group", "color", "1", "#102030"], &painted).unwrap();
+        assert_eq!(outcome.lines, ["group 1 is already painted #102030"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn model_group_delete_keeps_the_last_group_and_one_in_use() {
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        // An empty group goes.
+        let outcome = run_with_model("model", &["group", "delete", "2"], &model).unwrap();
+        assert_eq!(outcome.lines, ["group 2 deleted"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "group 2 deleted");
+        assert!(matches!(edit, ModelEdit::RemoveGroup(_)));
+        // The last one stays: a member needs a group to take its colour from.
+        let error = run("model", &["group", "delete", "1"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the last group cannot be deleted"),
+            "{error}"
+        );
+        // ... and one that holds a member keeps it (the model needs another group first, or the
+        // last-group rule answers instead).
+        let mut in_use = model_with_a_beam();
+        in_use
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )))
+            .expect("the id is free");
+        let error = run_with_model("model", &["group", "delete", "1"], &in_use).unwrap_err();
+        assert!(error.to_string().contains("an empty group"), "{error}");
+    }
+
+    #[test]
+    fn model_beam_group_moves_one_member() {
+        let mut model = model_with_a_beam();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        let outcome = run_with_model("model", &["beam", "group", "1", "2"], &model).unwrap();
+        assert_eq!(outcome.lines, ["beam 1 moved to group 2 (Walls)"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "beam 1 moved to group 2 (Walls)");
+        let ModelEdit::UpdateBeam { before, after } = edit else {
+            panic!("`group` did not update a beam: {edit:?}");
+        };
+        assert_eq!(before.group, GroupId::new(1));
+        assert_eq!(after.group, GroupId::new(2));
+        assert_eq!(after.start, before.start, "moving a member keeps its ends");
+
+        // A member already in the group is not a command.
+        let outcome = run_with_model("model", &["beam", "group", "1", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["beam 1 is already in group 1 (Default)"]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn model_group_refuses_an_empty_name_an_unknown_id_and_a_bad_sub_command() {
+        let model = model_with_a_beam();
+        // An empty name, a name with a quote and an unreadable colour are refused.
+        assert!(run_with_model("model", &["group", "add"], &model).is_err());
+        assert!(run_with_model("model", &["group", "add", "  "], &model).is_err());
+        assert!(run_with_model("model", &["group", "add", "a\"b"], &model).is_err());
+        assert!(run_with_model("model", &["group", "add", "Roof", "green"], &model).is_err());
+        assert!(
+            run_with_model("model", &["group", "add", "Roof", "#102030", "now"], &model).is_err()
+        );
+        // Unknown ids and sub-commands.
+        for args in [
+            vec!["group", "list", "now"],
+            vec!["group", "bogus"],
+            vec!["group", "rename", "9", "Ground"],
+            vec!["group", "color", "9", "#102030"],
+            vec!["group", "delete", "9"],
+            vec!["beam", "group", "9", "1"],
+            vec!["beam", "group", "1", "9"],
+            vec!["beam", "group", "1"],
+        ] {
+            assert!(
+                run_with_model("model", &args, &model).is_err(),
+                "accepted {args:?}"
+            );
+        }
+        // An unknown group is reported as a value error, not a panic.
+        let error =
+            run_with_model("model", &["group", "color", "9", "#102030"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing group"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn model_group_current_prints_and_sets_the_group_new_members_join() {
+        // The bare form prints the line that reproduces the setting.
+        assert_eq!(
+            run("model", &["group", "current"]).unwrap().lines,
+            ["model group current 1"]
+        );
+        assert!(
+            run("model", &["group", "current"])
+                .unwrap()
+                .effects
+                .is_empty(),
+            "reading the current group changes nothing"
+        );
+
+        // Setting it is one effect and no model change - the history never sees it.
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        let outcome = run_with_model("model", &["group", "current", "2"], &model).unwrap();
+        assert_eq!(outcome.lines, ["model group current 2"]);
+        let Effect::CurrentGroup(group) = only_effect(outcome) else {
+            panic!("setting the current group did not produce its effect");
+        };
+        assert_eq!(group, GroupId::new(2));
+
+        // Picking the group that already is current queues nothing.
+        let mut painted = Model::default();
+        assert!(painted.set_current_group(GroupId::new(1)));
+        let outcome = run_with_model("model", &["group", "current", "1"], &painted).unwrap();
+        assert_eq!(outcome.lines, ["model group current 1"]);
+        assert!(outcome.effects.is_empty());
+
+        // An id the model does not hold is a value error, and so is a trailing argument.
+        assert!(run_with_model("model", &["group", "current", "9"], &model).is_err());
+        assert!(run_with_model("model", &["group", "current", "1", "now"], &model).is_err());
+    }
+
+    #[test]
+    fn model_beam_add_joins_the_current_group() {
+        let mut model = model_with_two_nodes();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        assert!(model.set_current_group(GroupId::new(2)));
+        let outcome = run_with_model("model", &["beam", "add", "1", "2"], &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["beam 1 added between node 1 and node 2 in group 2"]
+        );
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("`add` did not send a batch");
+        };
+        let Some(ModelEdit::AddBeam(beam)) = edits.last() else {
+            panic!("`add` did not add a beam: {edits:?}");
+        };
+        assert_eq!(beam.group, GroupId::new(2), "the member left the pick");
+    }
+
+    #[test]
+    fn the_effect_of_the_pick_is_what_makes_an_added_member_join_it() {
+        // End to end over the two lines the GUI queues: the status bar's pick, applied the way the
+        // dispatcher applies it, and then the member the crosshair creates.
+        let mut model = model_with_two_nodes();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        let pick = run_with_model("model", &["group", "current", "2"], &model).unwrap();
+        let Effect::CurrentGroup(group) = only_effect(pick) else {
+            panic!("the pick does not carry its effect");
+        };
+        assert!(model.set_current_group(group), "the picked group exists");
+
+        let outcome = run_with_model("model", &["beam", "add", "1", "2"], &model).unwrap();
+        let (edit, _) = model_change(outcome);
+        model.apply(&edit).expect("the batch applies");
+        assert_eq!(
+            model.beam(BeamId::new(1)).expect("the member exists").group,
+            GroupId::new(2),
+            "the member did not land in the group the pick made current"
+        );
     }
 
     #[test]
@@ -5729,8 +6359,11 @@ mod tests {
 
     #[test]
     fn model_lists_the_nodes_in_id_order_and_says_when_there_are_none() {
-        // The whole model lists its nodes and then its beams.
-        assert_eq!(run("model", &[]).unwrap().lines, [NO_NODES, NO_BEAMS]);
+        // The whole model lists its groups, then its nodes, then its beams.
+        assert_eq!(
+            run("model", &[]).unwrap().lines,
+            ["group 1 Default #FAFAFA, 0 beams", NO_NODES, NO_BEAMS]
+        );
         assert_eq!(run("model", &["node"]).unwrap().lines, [NO_NODES]);
         assert_eq!(run("model", &["node", "list"]).unwrap().lines, [NO_NODES]);
         assert_eq!(run("model", &["beam"]).unwrap().lines, [NO_BEAMS]);
@@ -5872,13 +6505,16 @@ mod tests {
         assert_eq!(outcome.lines, ["properties visible"]);
         assert!(properties_of(outcome).visible);
 
-        // A tab picks the sheet that is listed - the node table or the beam table - and a
-        // panel the user can see comes with it.
+        // A tab picks the sheet that is listed - the node table, the beam table or the group
+        // table - and a panel the user can see comes with it.
         let outcome = run("properties", &["tab", "beams"]).unwrap();
         assert_eq!(outcome.lines, ["properties tab beams"]);
         let layout = properties_of(outcome);
         assert_eq!(layout.tab, PropertiesTab::Beams);
         assert!(layout.visible, "a tab shows the panel");
+        let outcome = run("properties", &["tab", "groups"]).unwrap();
+        assert_eq!(outcome.lines, ["properties tab groups"]);
+        assert_eq!(properties_of(outcome).tab, PropertiesTab::Groups);
         let outcome = run("properties", &["tab", "nodes"]).unwrap();
         assert_eq!(properties_of(outcome).tab, PropertiesTab::Nodes);
 
@@ -6247,12 +6883,12 @@ mod tests {
 
     #[test]
     fn beams_prints_and_sets_the_display() {
-        // The bare form prints the ten canonical lines, size first.
+        // The bare form prints the nine canonical lines, size first. The member's colour is its
+        // group's (`model group color`), so there is no `beams color` among them.
         assert_eq!(
             run("beams", &[]).unwrap().lines,
             [
                 "beams size 0.8",
-                "beams color #3C3C46",
                 "beams gizmo size 34",
                 "beams middle size 16",
                 "beams snap size 16",
@@ -6266,7 +6902,6 @@ mod tests {
         // Every form prints the line it stored, and returns one effect.
         for (args, line) in [
             (vec!["size", "12.5"], "beams size 12.5"),
-            (vec!["color", "#102030"], "beams color #102030"),
             (vec!["gizmo", "size", "60"], "beams gizmo size 60"),
             (vec!["middle", "size", "14"], "beams middle size 14"),
             (vec!["snap", "size", "18"], "beams snap size 18"),

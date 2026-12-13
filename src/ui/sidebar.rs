@@ -28,12 +28,11 @@ use crate::app::settings::{
     SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CommandRequest, beam_color_command, beam_ghost_opacity_command,
-    beam_gizmo_size_command, beam_highlight_color_command, beam_middle_size_command,
-    beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
-    node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
-    node_selection_color_command, node_selection_diameter_command, node_size_command,
-    sidebar_tab_command,
+    BeamHighlight, CommandRequest, beam_ghost_opacity_command, beam_gizmo_size_command,
+    beam_highlight_color_command, beam_middle_size_command, beam_size_command,
+    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_opacity_command,
+    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
+    node_selection_diameter_command, node_size_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 
@@ -122,9 +121,6 @@ const NODE_DIAMETER_UNIT: &str = " pt";
 
 /// The widest ring diameter a field ever shows, with its unit.
 const WIDEST_DIAMETER: &str = "40.0 pt";
-
-/// The widest beam diameter the size field ever shows, with its unit.
-const WIDEST_BEAM_SIZE: &str = "50.0 cm";
 
 /// The widest extra width a beam line field ever shows, with its unit.
 const WIDEST_BEAM_WIDTH: &str = "20.0 pt";
@@ -326,8 +322,6 @@ struct NodeDrafts {
 struct BeamDrafts {
     /// Diameter of a beam, in centimetres.
     size: Option<f32>,
-    /// Colour every beam is painted with.
-    color: Option<egui::Color32>,
     /// Extra width of the hover line, in points.
     hover_width: Option<f32>,
     /// Colour of the hover line.
@@ -950,13 +944,13 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
 /// Draws the controls of the `Beams` frame and queues the command one stands for.
 ///
 /// Two icon buttons - the beam tool and the beam table, each a mode read-out - and one `Style`
-/// group of seven rows: the member every beam is drawn as (its diameter and its colour), the
-/// local gizmo of a selected beam (how long its axes are drawn), the mid handle the middle
-/// snapping marks a captured middle with and the snap handle the beam snapping marks a captured
-/// point with (their sizes), the line drawn over the beam
-/// under the pointer, the line drawn over a selected beam (each with its extra width and its
-/// colour), and the ghost member the creation crosshair previews (its transparency). A click, a
-/// committed field or a released pick only queues the command the user could have typed.
+/// group of six rows: the member every beam is drawn as (its diameter; the colour belongs to the
+/// member's **group**, so it is the group table's, not this frame's), the local gizmo of a selected
+/// beam (how long its axes are drawn), the mid handle the middle snapping marks a captured middle
+/// with and the snap handle the beam snapping marks a captured point with (their sizes), the line
+/// drawn over the beam under the pointer, the line drawn over a selected beam (each with its extra
+/// width and its colour), and the ghost member the creation crosshair previews (its transparency).
+/// A click, a committed field or a released pick only queues the command the user could have typed.
 fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let modes = FrameModes {
         beam_tool: pane.beam_tool.armed,
@@ -981,42 +975,24 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     }
 
     // One `Style` group, six rows - the member, the local gizmo, the middle marker, the hover
-    // line, the selection line and the ghost member. Every row is measured before it is drawn, so
-    // a bar too narrow to hold both controls of a row stacks them instead of clipping one away
-    // behind the frame edge.
+    // line, the selection line and the ghost member.
     ui.add_space(FRAME_FIELD_GAP);
     ui.label(t.beams_frame_style);
     ui.add_space(FRAME_FIELD_GAP);
 
-    let member_width = row_width(
-        ui,
-        [t.beams_frame_size, t.beams_frame_color],
-        [field_width(ui, WIDEST_BEAM_SIZE), swatch_width(ui)],
-    );
-    style_row(
-        ui,
-        member_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.beam_style.size,
-                beams.size(),
-                beam_size_control(t.beams_frame_size),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.beam_style.color,
-                beams.color(),
-                t.beams_frame_color,
-                beam_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
+    // The member every beam is drawn as: its diameter, in centimetres. The colour is the one of
+    // the group the member belongs to, so it is edited in the group table (`properties tab
+    // groups`, `model group color`), never here.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        number_control(
+            ui,
+            &mut pane.beam_style.size,
+            beams.size(),
+            beam_size_control(t.beams_frame_size),
+            pane.commands,
+        );
+    });
 
     // The local gizmo every selected beam carries: how long each of its three axes is drawn,
     // in points. Its colours are the fixed x/y/z palette, so the row holds the one field.

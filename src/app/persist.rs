@@ -1654,12 +1654,11 @@ mod tests {
                 selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
                 ghost_opacity: 0.35,
             },
-            // ... and the same for the beams: thickness, colour, both highlight lines, the
-            // length of the axes of a selected beam's local gizmo, the size of the middle-snap
-            // triangle and the ghost transparency.
+            // ... and the same for the beams: thickness, both highlight lines, the length of the
+            // axes of a selected beam's local gizmo, the size of the middle-snap triangle and the
+            // ghost transparency. The member's colour is its group's, so the display has none.
             beams: BeamDisplay {
                 size: 32.0,
-                color: Color32::from_rgb(0x11, 0x22, 0x33),
                 hover_width: 3.0,
                 hover_color: Color32::from_rgb(0x44, 0x55, 0x66),
                 selection_width: 5.0,

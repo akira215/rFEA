@@ -48,11 +48,12 @@ Everything listed here can be typed into the command-line console panel
 | Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Select` until a tool is armed, `Creating Node` while it is (see [`model`](#model)) |
 | Beam tool | disarmed; **project** state like the node tool, and the two are mutually exclusive - arming one puts the other down (see [`model`](#model)) |
 | Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
-| Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends and an orientation about its own axis, measured from the horizontal - one colour (`beams color`) paints every member; **project** state - session-only until `io/` saves them (see [`model`](#model)) |
-| Properties | shown, on the `Nodes` sheet, `320` points wide; **view** state, stored in `current.toml`; the panel holds the node table and the beam table as its two **tabs** (see [`properties`](#properties)) |
+| Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends, its **group** and an orientation about its own axis, measured from the horizontal - the **group's colour** paints the member; **project** state - session-only until `io/` saves them (see [`model`](#model)) |
+| Groups | one, `Default` (id `1`), painted RGB `250/250/250`; a group carries a **unique name** and a colour, every member belongs to one, and the group is what paints it (`model group …`). One group is the **current** one - the group every member created from now on joins (`model group current`), named by the status bar and marked as the chosen line of the group table; like the model, it is **project** state - session-only until `io/` saves it with the document (see [`model`](#model)) |
+| Properties | shown, on the `Nodes` sheet, `320` points wide; **view** state, stored in `current.toml`; the panel holds the node table, the beam table and the group table as its three **tabs** (see [`properties`](#properties)) |
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
 | Node markers | `2.5` cm across (range `0 … 10`), painted `#E15555`; the hover ring `4` points wider than the marker in `#FAC882`, the selection ring `6` points wider in `#FAFAFA` (both `0 … 40`); the ghost marker the node tool previews at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
-| Beam display | `0.8` cm thick (range `0 … 50`), painted `#3C3C46`; the hover line `2` points wider than the member in `#FAC882`, the selection line `2` points wider in `#FAFAFA` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); the mid handle of the middle snapping and the snap handle of the beam snapping are `16` points across (both range `0 … 40`, `0` hides one); the ghost member at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`beams`](#beams)) |
+| Beam display | `0.8` cm thick (range `0 … 50`); the hover line `2` points wider than the member in `#FAC882`, the selection line `2` points wider in `#FAFAFA` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); the mid handle of the middle snapping and the snap handle of the beam snapping are `16` points across (both range `0 … 40`, `0` hides one); the ghost member at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`beams`](#beams)). The members' **colour** is not a display setting: it is the one of their group (see [`model`](#model)) |
 | Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
 | Units | length `m`, angles `deg`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
 | Keyboard shortcuts | `F8` ortho lock, `F9` grid snapping, `F3` node snapping, `F4` middle snapping, `F5` beam snapping, `N` node tool, `B` beam tool, `Del` delete the selection; **view** state, stored in `shortcuts.toml` next to `current.toml` (see [`shortcut`](#shortcut)) |
@@ -76,7 +77,7 @@ Everything listed here can be typed into the command-line console panel
 | status bar, right edge | the display units of the project, e.g. `Unit: m \| deg \| kN`, read from the [`units`](#units) state: a left click queues `units dialog` |
 | status bar icon, read from the left of the icon group | `Node` snapping (`snap node toggle`, a vector ending on a ringed marker), `Middle` snapping (`snap middle toggle`, a member with a triangle at its middle), `Beam` snapping (`snap beam toggle`, a member with an hourglass on it), the `Ortho` lock (`snap ortho toggle`, the perpendicular-lines symbol) and `Grid` snapping (`snap grid toggle`, a lattice with its node ringed) - the grid is the icon nearest the display units; each is lit while its mode is on |
 | status bar, right click on the node-snap icon | opens its radius popup; the field queues `snap node radius <points>` once the drag or the typed edit ends |
-| status bar, left edge | a read-out, not a control: the editing tool in hand (`Creating Node`, `Creating Beam`), `Moving` while a move is in flight, or `Select` while none of them is, followed by the selection (`3 nodes`, `2 beams`, or `5 multiple items` while both kinds are picked) |
+| status bar, left edge | a read-out followed by two controls: the editing tool in hand (`Creating Node`, `Creating Beam`), `Moving` while a move is in flight, or `Select` while none of them is; the selection (`3 nodes`, `2 beams`, or `5 multiple items` while both kinds are picked); then `Current Group: Walls` - the group every member created from now on joins - which opens the list of the model's groups on a click, and a pick queues `model group current <id>` |
 | tool sidedock icon, one per tab | `sidebar tab <geometry\|transform\|materials\|sections\|joints\|supports\|loads>` |
 | tool sidedock frame header (`geometry` tab) | opens or closes that frame - a panel view state, deliberately **not** a command and not persisted |
 | tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
@@ -88,8 +89,7 @@ Everything listed here can be typed into the command-line console panel
 | tool sidedock `Nodes` frame, `Style` group, `Ghost` row | `nodes ghost opacity <0…1>` from the `Opacity:` field, sent once when the drag or the typed edit ends |
 | tool sidedock `Beams` frame, beam tool icon | `model beam tool toggle` (lit while the tool is armed; arming it opens the `Beams` sheet and puts the node tool down) |
 | tool sidedock `Beams` frame, table icon | `properties tab beams` (lit while the `Beams` sheet is the open one) |
-| tool sidedock `Beams` frame, `Style` group, size field | `beams size <cm>`, sent once when the drag or the typed edit ends |
-| tool sidedock `Beams` frame, `Style` group, colour swatch | `beams color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** beam at once, and it shares the size field's row |
+| tool sidedock `Beams` frame, `Style` group, size field | `beams size <cm>`, sent once when the drag or the typed edit ends (the member's **colour** is its group's - see the group table below) |
 | tool sidedock `Beams` frame, `Style` group, `Local gizmo:` row | `beams gizmo size <points>` from the `Size:` field, sent once when the drag or the typed edit ends |
 | tool sidedock `Beams` frame, `Style` group, `Mid handle:` row | `beams middle size <points>` from the `Size:` field, sent once when the drag or the typed edit ends - the size of the mid handle the middle snapping draws |
 | tool sidedock `Beams` frame, `Style` group, `Snap handle:` row | `beams snap size <points>` from the `Size:` field, sent once when the drag or the typed edit ends - the size of the hourglass the beam snapping draws |
@@ -104,8 +104,15 @@ Everything listed here can be typed into the command-line console panel
 | node table, `+` row and `Add` | `model node add <x> <y> <z>`, with the coordinates typed in the row |
 | beam table, id cell | `select beam <id>`, or `select beam <id> toggle` with `Shift` held - the same lines the 3D view queues |
 | beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-beam selection**, one line per selected beam the angle really turns, so all of them take the typed angle at once |
+| beam table, group cell | a combo box listing the groups of the model (each with its colour): picking one queues `model beam group <id> <group>` - one command per pick, and when the edited row is part of a **multi-beam selection** one line per selected beam the pick really moves |
 | beam table, `×` | `model beam delete <id>` (its nodes stay) |
-| beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row |
+| beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row - the new member joins the **current group**, named in the row's group cell |
+| group table, id cell | `model group current <id>` - the group becomes the one every member created from now on joins; its whole row is the **chosen line** of the sheet, and the status bar names it too. This is the second door to the pick the status bar opens |
+| group table, name cell | the name is read-out and editable: a typed name reaches the model when the field loses the focus, as `model group rename <id> "<name>"`; a name another group holds gets a number appended |
+| group table, colour swatch | `model group color <id> <#rrggbb>`, sent once the picker's gesture ends - it repaints **every member of that group** at once |
+| group table, members cell | a read-out, not a control: how many beams belong to the group |
+| group table, `×` | `model group delete <id>` - refused while the group holds members or is the last one |
+| group table, `+` row and `Add` | `model group add "<name>" <#rrggbb>`, with the name typed and the colour picked in the row; a name that is already taken gets a number appended by the command (`Walls`, `Walls 2`, …), so the log prints the name actually used |
 | properties pane, tile separator | resizes the pane (gesture) and writes `PropertiesLayout.width`, the field `properties width` writes; a drag that reaches the window edge queues `properties hide` instead of leaving a sliver; the separator is drawn in the **drag edge color** while it is dragged (hovering it only shows the resize cursor) |
 | 3D view, creation tool armed, pointer over the view | the pointer becomes the creation crosshair, with the tool's name (`Node`, `Beam`) and the three coordinate fields `X`, `Y`, `Z` beside it - the point the crosshair stands on, in the project unit (see [`cursor`](#cursor)); `X` takes the keystrokes as soon as the tool is armed |
 | 3D view, creation tool armed, pointer moved off the view (a panel, another window, outside the window) | the crosshair, the tool's name and the preview line **stay where they were** - frozen on the last point - and that frame's keystrokes are dropped; the entry is paused, not cancelled, so the fields, the locks and, for the beam tool, the member's first end and its ortho axis are kept, and coming back to the view resumes the member being drawn instead of starting it over; `Esc` (or arming the other tool) is what throws it away |
@@ -205,7 +212,7 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
   interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
   visibility, dock, tab and width, the properties panel's visibility, sheet and width, the size and colour
-  the node markers are drawn with, the beams' thickness and colour with both highlight widths, the creation
+  the node markers are drawn with, the beams' thickness with both highlight widths, the creation
   crosshair's span and colour with the size and colour of its text and the two plates with their
   transparency, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
   text colour and text size, the ground grid's fading distance and two grey levels, the arrangement of
@@ -217,9 +224,7 @@ user points the picker at) is a **snapshot** taken with `settings save as`.
 - Also **not** stored: the project's display units (length, angle, force). They describe the model, so
   they belong to the project rather than to the user - they are session state until `io/` saves them
   with the project file (see [`units`](#units)).
-- Also **not** stored: the **nodes** of the model, the two snapping modes with their capture radius and the
-  armed tool. They are the project itself, so they are session state until `io/` saves them with the
-  project document (see [`model`](#model) and [`snap`](#snap)).
+- Also **not** stored: the **nodes** of the model, the **groups** the members are painted with and the **current group** a new member joins, the two snapping modes with their capture radius and the armed tool. They are the project itself, so they are session state until `io/` saves them with the project document (see [`model`](#model) and [`snap`](#snap)).
 - `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
@@ -395,30 +400,30 @@ Effect: `Sidebar(SidebarLayout)`.
 ### `properties`
 
 ```
-properties [show|hide|toggle | tab <nodes|beams> | width <points>]
+properties [show|hide|toggle | tab <nodes|beams|groups> | width <points>]
 ```
 
 | Sub-command | Arguments | Behaviour |
 |---|---|---|
 | `properties` | - | Prints the three canonical commands that reproduce the panel: `properties show`/`hide`, `properties tab …` and `properties width …`. |
-| `properties show` \| `hide` \| `toggle` | - | Shows, hides or flips the **whole panel** - the two sheets have no switch of their own. |
-| `properties tab <nodes\|beams>` | `nodes` or `beams` | Lists that sheet **and shows the panel**: the node table or the beam table. |
+| `properties show` \| `hide` \| `toggle` | - | Shows, hides or flips the **whole panel** - the sheets have no switch of their own. |
+| `properties tab <nodes\|beams\|groups>` | `nodes`, `beams` or `groups` | Lists that sheet **and shows the panel**: the node table, the beam table or the group table. |
 | `properties width <points>` | positive number of egui points, clamped to `200 … 720` | Width of the panel **and shows it**. |
 
 - The panel is **one pane** of the tiled workspace - stacked **under the tool sidedock** by default -
-  drawn on the `background dialog` surface. Its **tab strip** (`Nodes`, `Beams`) is the workspace's own
-  tab-bar idiom: the frame colour across the panel, the open sheet filling its tab with the dialog
-  colour (which runs into the body below) and each closed one staying flat on the frame. The sheet
-  itself sits in a recessed well on the **background intermediate** surface, so the two lists are one
-  click apart and never side by side. Dragging the pane's tab moves it anywhere in the workspace, and
-  the two sheets stay together.
-- The panel is the **only switch**: `properties show|hide` is what puts it down or brings it back, so the
-  two sheets are never shown or hidden one at a time. Its tab strip, the table icons of the tool
+  drawn on the `background dialog` surface. Its **tab strip** (`Nodes`, `Beams`, `Groups`) is the
+  workspace's own tab-bar idiom: the frame colour across the panel, the open sheet filling its tab
+  with the dialog colour (which runs into the body below) and each closed one staying flat on the
+  frame. The sheet itself sits in a recessed well on the **background intermediate** surface, so the
+  three lists are one click apart and never side by side. Dragging the pane's tab moves it anywhere
+  in the workspace, and the sheets stay together.
+- The panel is the **only switch**: `properties show|hide` is what puts it down or brings it back, so
+  the sheets are never shown or hidden one at a time. Its tab strip, the table icons of the tool
   sidedock's `Nodes`/`Beams` frames, arming the beam tool and the [`select`](#select) follow below all
   open it on the sheet they name.
 - The panel is **view state**, stored in the `[properties]` table of the active user settings file:
-  whether it is shown, which of the two sheets is listed and its width. The objects it lists are
-  **project** state (see [`model`](#model)).
+  whether it is shown, which sheet is listed and its width. The objects it lists are **project**
+  state (see [`model`](#model)).
 
 - One row per node: its id (the model's own number, **read-only**), its `x`/`y`/`z` coordinates in the
   project unit and a `×` button that deletes it. The sheet's **last row** (`+`) creates a node at the
@@ -426,12 +431,26 @@ properties [show|hide|toggle | tab <nodes|beams> | width <points>]
   `model node move` per drag - so a drag is one log line and one entry on the undo history. The colour is
   not a row: every node is drawn with the one colour of the `Nodes` frame (see [`nodes`](#nodes)).
 - One row per beam: its id (**read-only**), the ids of the nodes at its two ends (**read-only
-  references**: a beam always has one node at each end), its orientation in the project angle unit
-  (editable) and a `×` button that deletes it. An angle reaches the model when the gesture ends - one
-  `model beam orientation` per drag - and when the edited row is part of a **multiple selection** of
-  beams the typed angle fills the whole selection: one line per selected beam the angle really turns (a
-  member already at that angle gets none). The sheet's **last row** (`+`) creates a beam: the start id
-  and the end id typed beside its `Add` button, which sends `model beam add <start> <end>`.
+  references**: a beam always has one node at each end), the **group** it belongs to (a combo box of
+  the model's groups, each with its colour - the group is what paints the member, see
+  [`model`](#model)), its orientation in the project angle unit (editable) and a `×` button that
+  deletes it. An angle reaches the model when the gesture ends - one `model beam orientation` per
+  drag - and when the edited row is part of a **multiple selection** of beams the typed angle fills
+  the whole selection: one line per selected beam the angle really turns (a member already at that
+  angle gets none). Picking another group is one `model beam group <id> <group>` per member the pick
+  really moves, filled over the same selection. The sheet's **last row** (`+`) creates a beam: the
+  start id and the end id typed beside its `Add` button, which sends `model beam add <start> <end>` -
+  the new member joins the **current group**, whose name the row shows.
+- One row per group: its id (**read-only**), its **name** (editable - a typed name reaches the model
+  when the field loses its focus, as `model group rename`), its **colour** (a swatch that paints every
+  member of the group when its gesture ends, `model group color`), the number of **members** it holds
+  (a read-out) and a `×` button that deletes it (`model group delete`, refused while the group holds
+  members or is the last one). The sheet's **last row** (`+`) creates a group: the name typed and the
+  colour picked beside its `Add` button, which sends `model group add "<name>" <#rrggbb>`. A name that
+  is already taken is **not refused**: the command appends a number (`Walls`, `Walls 2`, `Walls 3`, …)
+  and the log prints the name that was actually used. The **id cell picks** the group: a click makes
+  it the **current** one (`model group current <id>`), so its whole row becomes the chosen line and
+  every member created from now on joins it - the same pick the status bar's `Current Group` opens.
 - Every node the **3D view** has selected is the **chosen line** of the sheet: its whole row takes the
   highlighted surface (`colors set highlighted`, lettered with the foreground derived from it), so a click
   in the viewport is visible in the table as well, and the table is the precise read-out of that selection.
@@ -546,7 +565,7 @@ Effect: `Nodes(NodeDisplay)`.
 ### `beams`
 
 ```
-beams [size <centimetres> | color <#rrggbb> | gizmo size <points>
+beams [size <centimetres> | gizmo size <points>
       | middle size <points> | snap size <points>
       | hover [width <points> | color <#rrggbb>]
       | selection [width <points> | color <#rrggbb>] | ghost [opacity <0…1>]]
@@ -554,9 +573,8 @@ beams [size <centimetres> | color <#rrggbb> | gizmo size <points>
 
 | Form | Behaviour |
 |---|---|
-| `beams` | Prints the ten canonical commands that reproduce how the members, their local gizmo, the mid handle and the snap handle of the snapping modes, and their two highlight lines and the ghost member are drawn: `beams size …`, `beams color …`, `beams gizmo size …`, `beams middle size …`, `beams snap size …`, the hover pair, the selection pair, then `beams ghost opacity …`. |
+| `beams` | Prints the nine canonical commands that reproduce how the members, their local gizmo, the mid handle and the snap handle of the snapping modes, and their two highlight lines and the ghost member are drawn: `beams size …`, `beams gizmo size …`, `beams middle size …`, `beams snap size …`, the hover pair, the selection pair, then `beams ghost opacity …`. |
 | `beams size <cm>` | Diameter of the cylinder a beam is drawn as, in centimetres; clamped to `0 … 50` and rounded to a tenth. `0` collapses the members, which is how they are hidden. |
-| `beams color <#rrggbb>` | Colour **every** beam is painted with. `#` is optional on input and the line prints it uppercase. |
 | `beams gizmo` | Prints the canonical command of the local gizmo: `beams gizmo size <points>`. |
 | `beams gizmo size <points>` | How long each of the three axes of a selected beam's local gizmo is drawn, in points; clamped to `8 … 120` and rounded to a tenth. Each tip is the projection of a world point on that axis, so the gizmo is foreshortened by the view and `x` stays exactly on the drawn member. |
 | `beams middle` | Prints the canonical command of the mid handle: `beams middle size <points>`. |
@@ -573,16 +591,19 @@ beams [size <centimetres> | color <#rrggbb> | gizmo size <points>
 | `beams ghost opacity <0…1>` | Transparency of that ghost - the member drawn while a beam is being created; clamped to `0.1 … 1` and rounded to a hundredth. |
 
 - A beam is drawn as an unlit cylinder between the positions of the two nodes it names, and
-  `size` is how thick that member is while `color` is the one colour of every beam: both apply
-  to the whole model at once, because a beam carries its ends and its orientation and nothing
-  else. The glyph is a unit cylinder scaled per member, so a change costs a rebuild of the
-  scene, not a new mesh.
+  `size` is how thick that member is. Its **colour is not a display setting**: a member belongs to a
+  **group** (`model beam group`), and the group's colour paints it (`model group color`), so a run of
+  members takes one colour at once and the 3D view can never disagree with the group table. The
+  glyph is a unit cylinder scaled per member, so a change costs a rebuild of the scene, not a new
+  mesh.
 - The member being drawn is previewed as a **translucent ghost**: while the creation crosshair
   holds a member's first end, the scene draws the member about to be created as a cylinder in the
-  beams' own colour and thickness (`beams color`, `beams size`) at the transparency
-  `beams ghost opacity` sets, and the preview line beside the crosshair carries that same colour and
-  transparency. Once the far end is placed the real, opaque member stands in its place - the ghost
-  only ever shows a member that does not exist yet.
+  colour of the **current group** - the one the status bar names - and the thickness `beams size`
+  gives it, at the transparency `beams ghost opacity` sets, and the preview line beside the
+  crosshair carries that same colour and transparency. Once the far end is placed the real, opaque
+  member stands in its place - the ghost only ever shows a member that does not exist yet. The ghost
+  of the **graphical move** carries the colour of each moved member's own group, at the same
+  transparency.
 - The two highlight lines are the selection overlay (see [`select`](#select)): a line over the
   member under the pointer and over every selected one, plus the id of each selected beam - and,
   for a selected beam, its **local gizmo** (three arrows from its start node). Their **width is how
@@ -592,15 +613,16 @@ beams [size <centimetres> | color <#rrggbb> | gizmo size <points>
   when the member stands straight up on the screen - so it never sits on the line it names.
 - Every value is a **display** preference: the model carries none of them, so nothing here is a
   `Scope::Model` change and nothing here can be undone. They are stored in the `[beams]` table of
-  the active user settings file as `size`, `color`, `gizmo_size`, `middle_size`, `snap_size`,
+  the active user settings file as `size`, `gizmo_size`, `middle_size`, `snap_size`,
   `hover_width`,
   `hover_color`, `selection_width`, `selection_color` and `ghost_opacity`; the `Beams` frame of the
-  tool sidedock holds the same values in one titled `Style` group of seven rows - the member
-  (`Size:`, `Color:`), the local gizmo (`Size:`), the mid handle of the middle snapping
+  tool sidedock holds the same values in one titled `Style` group of six rows - the member
+  (`Size:`), the local gizmo (`Size:`), the mid handle of the middle snapping
   (`Mid handle:`, `Size:`), the snap handle of the beam snapping (`Snap handle:`, `Size:`), the
   hover line, the selection line (each `Over width:`, `Color:`) and the ghost
   (`Ghost:`, `Opacity:`) - and every row stacks its second control under the first when the bar is too
-  narrow to hold both.
+  narrow to hold both. The member's **colour is not among them**: it is the group's (see
+  [`model`](#model)).
 - Hovering or selecting a beam changes what the viewport **highlights**, never what the `Style`
   group edits: the values are global.
 
@@ -733,14 +755,15 @@ select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear
 - The **properties panel** follows the selection, and drives it: the row of every selected object is the
   chosen line of its sheet, and a click on a row's **id** queues `select node <id>` / `select beam <id>`
   (`Shift`+click for the `toggle` form).
-- The panel holds the two sheets as **two tabs**, and the open tab follows the kind picked last: the
-  selection remembers whether the last group of the line named a `node` or a `beam`, and when that kind
-  changes while the panel is **shown**, its sheet switches to that kind (the line it queues is
-  [`properties tab …`](#properties); in the old selection order that is `select node 1 beam 2` → beams,
-  `select beam 1 node 2` → nodes). A panel the user put down is never popped open by a click, so with it
-  closed a pick just selects: the panel stays where the user put it.
+- The panel holds the node sheet and the beam sheet as **two of its tabs**, and the open tab follows the
+  kind picked last: the selection remembers whether the last group of the line named a `node` or a
+  `beam`, and when that kind changes while the panel is **shown**, its sheet switches to that kind (the
+  line it queues is [`properties tab …`](#properties); in the old selection order that is
+  `select node 1 beam 2` → beams, `select beam 1 node 2` → nodes). A panel the user put down is never
+  popped open by a click, so with it closed a pick just selects: the panel stays where the user put it.
+  The group table is never opened by a pick - a group is not selectable.
 - What the selection is *for*: [`delete`](#delete) removes it, and the context menu offers that and its one dialog item.
-- Graphical controls: the 3D view itself, the two sheets (see the bindings table above).
+- Graphical controls: the 3D view itself and the node and beam sheets of the properties panel (see the bindings table above); a group is not selectable, so its table never follows the selection.
 
 Effect: `Selection(<nodes and beams>)`.
 
@@ -1227,16 +1250,19 @@ Effect: `Shortcuts(ShortcutBindings)` (`set`, `reset`), `OpenShortcutsDialog` (`
 ### `model`
 
 ```
-model [node|beam] [list | … ]
+model [node|beam|group] [list | … ]
 model node  [add <x> <y> <z> | move [<id> <x> <y> <z> | by <dx> <dy> <dz>] | delete <id> | tool [on|off|toggle]]
 model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
              | split <id> <distance>
-             | orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]]
+             | orientation [<id> <angle>] | group <id> <group>
+             | delete <id> | tool [on|off|toggle]]
+model group [list | add <name> [<#rrggbb>] | rename <id> <name>
+             | color <id> <#rrggbb> | current [<id>] | delete <id>]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `model` | Prints the whole model: every node as `node 1 at (1, 2, 0)`, then every beam as `beam 1 node 2 -> node 3, orientation 0 deg`. |
+| `model` | Prints the whole model: every group as `group 1 Default #FAFAFA, 3 beams`, then every node as `node 1 at (1, 2, 0)`, then every beam as `beam 1 node 2 -> node 3, orientation 0 deg, group 1 (Default)`. |
 | `model node` \| `model node list` | Prints every node, in id order, or `no nodes in the model` while there is none. |
 | `model node add <x> <y> <z>` | Creates a node at those coordinates. The model attributes the id (`1`, `2`, `3`, …) and **never reuses** it. A node created **on a beam**, strictly between its two ends, cuts that beam in two - see below. A node created **where a node already stands** is merged into it: nothing is added, and the line answers `node 3 is already at (1, 2, 0)`. |
 | `model node move <id> <x> <y> <z>` | Moves an existing node - and, with it, every beam attached to it. A node moved **onto** another node is merged with it (see below), and one moved **onto** a member is inserted into it. |
@@ -1245,16 +1271,23 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 | `model node delete <id>` | Deletes an existing node **and the beams attached to it**, in one change: `node 4 deleted with 2 beams`. |
 | `model node tool [on\|off\|toggle]` | Prints or arms the node tool; the bare form prints `model node tool off` or `… on`. |
 | `model beam` \| `model beam list` | Prints every beam, in id order, or `no beams in the model` while there is none. |
-| `model beam add <start> <end>` | Connects two existing nodes. Both ids must name nodes the model holds, and they must differ. |
+| `model beam add <start> <end>` | Connects two existing nodes. Both ids must name nodes the model holds, and they must differ. The new member joins the **current group** - the one the status bar names - so `beam 1 added between node 1 and node 2 in group 2` names the pick it took; `model group current` changes it. |
 | `model beam add <x1> <y1> <z1> <x2> <y2> <z2>` | Creates a beam between two points: an end that has **no node** gets one, and an end that lands on an existing node reuses it - so a beam always has one node at each end. An end whose node is created **on another beam** cuts that beam in two, in the same change. |
 | `model beam orientation <id> <angle>` | Turns a beam: the angle is typed in the project's angle unit and stored in radians. |
-| `model beam split <id> <distance>` | Cuts a beam `distance` from its **start**, in the project length unit: the node is created there and the member is replaced by its two halves in one change - `node 5 added at (…)` then `beam 2 split into beams 6 and 7`, and one `undo` puts the member back. The distance must fall inside the member: a negative one, or one past its far end, fails with `invalid value "…" - expected a distance between 0 and the length of the beam` and changes nothing. A distance that lands on an end (within the model's on-beam tolerance) creates nothing either and answers `beam 2 starts on node 1` / `beam 2 ends on node 4`, naming the node the next operation can use. The [crosshair's](#cursor) `From start` field queues this line, and the middle snapping is the special case of it (half the length). |
+| `model beam split <id> <distance>` | Cuts a beam `distance` from its **start**, in the project length unit: the node is created there and the member is replaced by its two halves - in the member's **group** - in one change: `node 5 added at (…)` then `beam 2 split into beams 6 and 7`, and one `undo` puts the member back. The distance must fall inside the member: a negative one, or one past its far end, fails with `invalid value "…" - expected a distance between 0 and the length of the beam` and changes nothing. A distance that lands on an end (within the model's on-beam tolerance) creates nothing either and answers `beam 2 starts on node 1` / `beam 2 ends on node 4`, naming the node the next operation can use. The [crosshair's](#cursor) `From start` field queues this line, and the middle snapping is the special case of it (half the length). |
 | `model beam orientation` | Opens the **Beam orientation** dialog for the selection: `OK` sends one `model beam orientation <id> <angle>` per selected beam. It fails with `no beams are selected - select the beams to orient first` while the selection holds no beam. |
+| `model beam group <id> <group>` | Moves a member into group `<group>` - the group is what paints it, so this recolours one member: `beam 3 moved to group 2 (Walls)`. A member already in that group changes nothing and answers `beam 3 is already in group 2 (Walls)`. |
 | `model beam delete <id>` | Deletes an existing beam. Its nodes stay: a member never owns them. |
 | `model beam tool [on\|off\|toggle]` | Prints or arms the beam tool; arming it puts the node tool down and opens the `Beams` sheet. |
+| `model group` \| `model group list` | Prints every group, in id order, as `group 1 Default #FAFAFA, 3 beams` - the id, the name, the colour and the number of members. |
+| `model group add <name> [<#rrggbb>]` | Creates a group. The name is **user-defined and unique**: a name another group already holds is not refused, a number is appended instead (`Walls`, `Walls 2`, `Walls 3`, …) and the line prints the name that was used - `group 2 added: Walls 2 #FAFAFA`. The colour is optional and defaults to RGB `250/250/250`. An empty name, a name holding a double quote and an unreadable colour are refused. |
+| `model group rename <id> <name>` | Renames a group, under the same uniqueness rule (`group 1 renamed to Walls 2`). Renaming a group to the name it already holds changes nothing: `group 1 is already named Default`. |
+| `model group color <id> <#rrggbb>` | Paints **every member of the group** with that colour - one change, one undo entry: `group 1 recoloured #102030`. The colour a group already holds answers `group 1 is already painted #102030` and queues nothing. |
+| `model group current [<id>]` | Prints the group a newly created member joins as the line that reproduces it (`model group current 1`), or makes `<id>` that group: `model group current 2`. The pick is **project** state - it is saved with the document - but it is **not** a change to the geometry, so the history never records it and `undo` never moves it. A group the model does not hold is refused, and picking the group that already is current queues nothing. The status bar's `Current Group` section and the id cell of the group table queue this same line. |
+| `model group delete <id>` | Deletes a group that holds no member. The **last** group cannot go - a beam needs one to take its colour from - and neither can one that still holds members: move them first (`model beam group <id> <group>`). |
 | `model clean` | Runs the **geometry cleaner** over the model and applies what it finds, as one change. It answers `geometry is clean` while there is nothing to fix. |
 
-- Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`beam 3 added between node 1 and node 4`) and [`undo`](#undo) reverts exactly that change, printing `undid …`. A change that touches several records - the nodes a beam needed, the beams a deleted node carried - is **one batch**, so it is still one line and one undo entry, and `undo` takes all of it back at once.
+- Every form that changes the model is **one entry on the undo history**: the command prints the change it made (`beam 3 added between node 1 and node 4 in group 1`) and [`undo`](#undo) reverts exactly that change, printing `undid …`. A change that touches several records - the nodes a beam needed, the beams a deleted node carried - is **one batch**, so it is still one line and one undo entry, and `undo` takes all of it back at once.
 - **The geometry is kept clean after every change.** Every command that changes the model is followed by the *cleaner* (`src/command/clean.rs`), which applies four rules and repeats them until none of them has anything left to do - a pass can feed the next one, because a merge re-hangs members and can turn them into a duplicate or into a crossing:
   1. **two nodes on one point are one node** - the lower id keeps the point;
   2. **two members on the same pair of nodes are one member** - the ends are compared as a set, so `a -> b` and `b -> a` are the same member, and the lower beam id stays (`beam 3 deleted: it duplicates beam 1`);
@@ -1262,13 +1295,14 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
   4. **two members that cross get a node where they meet**, and both are cut there: `beams 1 and 2 cross: node 5 added at (2, 0, 0)`, then the two `beam … split into beams …` lines. A crossing is matched within the on-beam tolerance, never at an end (an end is a node that is already there), and never between parallel or collinear members - a collinear overlap is cut at the nodes it touches (3) and the shared piece then duplicates one of them (2).
   The fixes travel **in the same change** as the one that made them necessary, so one `undo` takes the action and its repairs back together. `model clean` runs the same cleaner by hand - after loading a project, say - and answers `geometry is clean` when there is nothing to do. A node no member uses, and a member's orientation, are never touched: they are not garbage.
 - Coordinates are typed and printed in the **project length unit** (see [`units`](#units)); angles in the **project angle unit**. The model stores SI metres and radians, so in a project measured in `mm` the line `model node add 1000 0 0` creates the node one metre from the origin.
-- `<id>` is the number `model node list` / `model beam list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`).
+- `<id>` is the number `model node list` / `model beam list` / `model group list` prints. An id the model does not hold fails with `invalid value "9" - expected the id of an existing node` (or `… of an existing beam`, `… of an existing group`).
 - **A beam always has one node at each end**, and the model enforces it: a beam never names a node that is not there, its two ends must differ, and deleting a node takes its beams with it. That is why a beam created from two points creates the nodes it needs.
+- **A beam also always belongs to a group**, and the model enforces that too: every member names a group the model holds, and the group is what paints it. A fresh model holds one group, `Default`, painted RGB `250/250/250`, and one of the groups is the **current** one - the group `model beam add` puts a new member in. Removing the group that is current falls back to the default one, the last group can never be removed, and deleting a group that still holds members is refused, so no member is ever left without a colour.
 - **A node created on a beam cuts it in two**: when a node lands strictly **inside** a member - on the line between its two ends, within a micrometre of it - the member is removed and two members take its place, its start to the new node and the new node to its end, in the same orientation. The change is one batch with the node itself, so it is one log line group and one undo entry: `node 5 added at (1, 0, 0)` followed by `beam 2 split into beams 6 and 7`, and `undo` puts the single member back. The middle snapping ([`snap middle`](#snap)) aims exactly at a member's middle for this reason: aiming at the middle and clicking gives two members of equal length, and it is the special case of [`model beam split`](#model) - half the member's length from its start. [`snap beam`](#snap) aims anywhere along the member and validates a distance instead. A node off the line, or at an end, leaves every member whole.
 - **A node that lands on another node is merged with it**: one point always holds one node, and the **lower id** is the one that stays - the other node is deleted, its members are re-hung on the node that stays (a member that would join that node to itself is deleted with it), and the point is unchanged. The whole change is one batch, so `undo` puts the node and its members back exactly as they were. `model node add` at an occupied point is the same rule from the other side: it adds nothing and names the node that is already there.
 - The **graphical move** of the 3D view (a click on a node of the selection, or on a selected beam - which grabs the member by its **middle**, marked on the ghost by the node snapping's ring while the gesture runs) translates everything the selection moves by one vector and ends with the very line a user could type - [`model node move by <dx> <dy> <dz>`](#model) - so aiming with the pointer and typing the vector are one action and one history entry. **A selected member is its two nodes**: its ends travel with the gesture exactly as if they had been picked, and a member grabbed by its middle moves as a whole. The move aims in one of three geometries, from the grabbed point: the free plane through it (`Dist`, `θ`), an existing node or a member's middle the object snapping captured (`ΔX`, `ΔY`, `ΔZ`), or one world axis under `snap ortho` (one field named `+ΔX`/`-ΔY`/…, the signed distance along that axis); a node or a member that travels with the gesture is never captured. Landing **on** another node merges the two, and landing **on** a member's middle inserts the node into that member, in the same change.
 - A beam also carries an **orientation**: the angle between the horizontal and its local reference axis - a rotation about the member's own axis, measured positive from its start towards its end. Nothing consumes it yet; the sections will.
-- A node carries its **position and nothing else**, a beam its ends and its orientation: no per-node or per-beam colour. One display paints every marker (see [`nodes`](#nodes)) and one every member (see [`beams`](#beams)).
+- A node carries its **position and nothing else**; a beam its ends, its orientation and its **group**. No per-node or per-beam colour: one display paints every marker (see [`nodes`](#nodes)), and a member takes the colour of its group (see [`model`](#model) and the group table of the [properties panel](#properties)).
 - The **node tool** and the **beam tool** arm the *aiming*: while one is armed, the creation crosshair ([`cursor`](#cursor)) stands on the point the next click would use - the ground point (`z = 0`) under the pointer, a node under it while `snap node` is on, the middle of a member while `snap middle` is on, or a point along a member while `snap beam` is on - and the point is placed by `Enter` or a left click. The node tool places one node; the beam tool takes an end and then its pair, so a member is two placements, and each finished member **hands its far end to the next one** - members chain, so a run of members is a run of placements until `Esc` puts the tool down. A view exactly edge-on to the ground has no point to aim at, and the overlay previews the member being drawn.
 - With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay marks that node with its ring from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a highlight must never promise an end the member cannot land on. With [`snap middle on`](#snap) **both tools** capture the **middle of the member** under the pointer within that same radius: the overlay marks it with a small triangle in the node hover colour, the pointer is carried onto it, and a node placed there cuts the member in two. With [`snap ortho on`](#snap) the member's far end is locked on the `X`, `Y` or `Z` axis through its first end, and the crosshair writes that direction in one field instead of the three coordinates.
 - What the crosshair has locked also decides where the pointer can still aim: nothing locked is the ground plane, a locked `X` is the vertical plane `x = value` (so `y` and `z` follow the pointer and a node may leave the ground), a locked `Y` as well is the vertical line `(c, d, ·)` where only `z` moves, and three locks leave the pointer nothing. The locked values themselves are never re-snapped.
@@ -1276,8 +1310,8 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
 - Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies. The
   `Nodes` and `Beams` frame icons queue the same two `… toggle` lines the default keys `N` and `B`
   queue (see [`shortcut`](#shortcut)), so a tool can be picked with either hand.
-- Nodes and beams are **project** state: they are not written to the live settings file and the model starts empty on every launch until `io/` saves them with the project document.
-- GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [properties panel](#properties) is where the objects are listed, created and deleted, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a table control: it is the swatch of the frame, which queues [`nodes color`](#nodes) or [`beams color`](#beams).
+- Nodes, beams and groups are **project** state: they are not written to the live settings file and the model starts with its one `Default` group and no geometry on every launch until `io/` saves them with the project document.
+- GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [properties panel](#properties) is where the nodes, the beams and the groups are listed, created, edited and deleted, the status bar names the **current group** and opens the list of the groups, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a `Beams` frame control any more: a member's colour is its group's, so it is the swatch of the group table (`model group color`), while the marker colour stays the `Nodes` frame's swatch (`nodes color`).
 - Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Delete` and `Move…`; beams → `Delete` and `Orientation…`; both → `Delete` and `Move…`. `Delete` queues the [`delete`](#delete) verb, which removes every selected object - **beams first**, one change each, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
 - While a tool is armed the **status bar** names it on its **left edge**: `Creating Node` or `Creating Beam` instead of `Select`. Beside it, the strip counts the selection (`3 nodes`, `2 beams`, or `5 multiple items` when both kinds are picked).
 

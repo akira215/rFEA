@@ -1,14 +1,15 @@
 //! The beam table: the `Beams` sheet of the properties panel.
 //!
-//! It lists one row per beam - id, the nodes at its two ends, its orientation - and lets
-//! the user create, turn and delete beams; the panel's tab strip (or `properties tab
-//! beams`, or arming the beam tool) opens it, and every control only queues the line the
-//! user could have typed, so the click and the command are the same action.
+//! It lists one row per beam - id, the nodes at its two ends, its group, its orientation - and lets
+//! the user create, regroup, turn and delete beams; the panel's tab strip (or `properties tab
+//! beams`, or arming the beam tool) opens it, and every control only queues the line the user could
+//! have typed, so the click and the command are the same action.
 //!
 //! The ends are **read-only references**: a beam always has one node at each end, and the
 //! way to change one is to draw the member again (or to move the node). What the sheet
-//! edits is the **orientation**, and a drag of that field is one command when it ends,
-//! never one per frame. The node table is the other sheet of the same panel.
+//! edits is the **orientation** - a drag of that field is one command when it ends, never one
+//! per frame - and the **group**, which is what paints the member in the 3D view. The node table
+//! and the group table are the other sheets of the same panel.
 
 use std::collections::HashMap;
 
@@ -19,6 +20,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::group_table::colour_of;
 use super::properties::PropertiesPanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
@@ -28,10 +30,10 @@ use crate::app::settings::{
     AngleUnit, FontSettings, GuiColors, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN,
     PropertiesLayout, PropertiesTab, SidebarLayout, UnitSettings, clamp_properties_width,
 };
-use crate::command::CommandRequest;
+use crate::command::{CommandRequest, beam_group_command};
 use crate::i18n::{Language, Translations};
 use crate::model::units::{SAME_ANGLE, format_number, from_radians, to_radians};
-use crate::model::{Beam, BeamId, Model};
+use crate::model::{Beam, BeamId, GroupId, Model};
 use crate::viewport::Selection;
 
 /// Id of the root ui the panel is built in.
@@ -73,12 +75,24 @@ const ANGLE_MIN: f32 = 56.0;
 /// Widest the orientation column can be dragged to, in egui points.
 const ANGLE_MAX: f32 = 200.0;
 
+/// Width the group column starts with, in egui points.
+const GROUP_WIDTH: f32 = 96.0;
+
+/// Narrowest the group column can be dragged to, in egui points.
+const GROUP_MIN: f32 = 64.0;
+
+/// Widest the group column can be dragged to, in egui points.
+const GROUP_MAX: f32 = 220.0;
+
 /// Width of the action column - the delete button of a row, the add button of the last
 /// one - in egui points.
 const ACTION_WIDTH: f32 = 44.0;
 
 /// Height of the header and of one row, in egui points.
 const ROW_HEIGHT: f32 = 21.0;
+
+/// Side of the colour swatch drawn before a group's name in the group combo, in egui points.
+const SWATCH_SIZE: f32 = 10.0;
 
 /// Alpha of the shade that stripes every other row, multiplied into a foreground grey.
 const STRIPE_ALPHA: f32 = 0.06;
@@ -98,16 +112,19 @@ const PROPERTIES_HIDE: &str = "properties hide";
 /// Project angle unit a drag of an orientation field adds or removes per point.
 const ANGLE_STEP: f64 = 0.01;
 
-/// The pending edition of one beam row: its orientation, in the project angle unit.
+/// The pending edition of one beam row: its orientation, in the project angle unit, and the group
+/// it is being put in.
 ///
-/// The field edits this copy, never the model: an angle reaches the model when the gesture
-/// ends, so dragging the value is one command and one undo entry.
+/// The fields edit this copy, never the model: an angle reaches the model when the gesture ends and
+/// a group when another one is picked, so each gesture is one command and one undo entry.
 #[derive(Debug, Clone, PartialEq)]
 struct BeamDraft {
     /// The beam as the model had it when the draft was taken.
     source: Beam,
     /// The angle being edited, in the project unit.
     angle: f64,
+    /// The group the row is being put in.
+    group: GroupId,
 }
 
 impl BeamDraft {
@@ -116,6 +133,7 @@ impl BeamDraft {
         Self {
             source: beam.clone(),
             angle: from_radians(unit, beam.orientation),
+            group: beam.group,
         }
     }
 }
@@ -382,10 +400,10 @@ fn draw_beam_table(
     response.response.rect
 }
 
-/// The columns of the sheet: the id, the two ends, the orientation and the action.
+/// The columns of the sheet: the id, the two ends, the group, the orientation and the action.
 ///
-/// Nothing is a `remainder`: a column that shares "what is left" cannot be sized against
-/// the infinitely wide content ui of the scroll area the sheet pans in, and a `clip`ped
+/// Nothing is a `remainder`: a column that shares "what is left" cannot be sized against the
+/// infinitely wide content ui of the scroll area the sheet pans in, and a `clip`ped
 /// fixed range lets the sheet shrink with the panel instead of pinning its edge.
 fn columns() -> [Column; COLUMNS] {
     let end = Column::initial(END_WIDTH)
@@ -396,6 +414,10 @@ fn columns() -> [Column; COLUMNS] {
         Column::exact(ID_WIDTH).resizable(false),
         end,
         end,
+        Column::initial(GROUP_WIDTH)
+            .resizable(true)
+            .range(GROUP_MIN..=GROUP_MAX)
+            .clip(true),
         Column::initial(ANGLE_WIDTH)
             .resizable(true)
             .range(ANGLE_MIN..=ANGLE_MAX)
@@ -404,8 +426,8 @@ fn columns() -> [Column; COLUMNS] {
     ]
 }
 
-/// Number of columns: the id, the two ends, the orientation and the action.
-const COLUMNS: usize = 5;
+/// Number of columns: the id, the two ends, the group, the orientation and the action.
+const COLUMNS: usize = 6;
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
@@ -495,7 +517,7 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
                 });
             }
             body.row(ROW_HEIGHT, |mut row| {
-                add_row(&mut row, add, context.commands, t);
+                add_row(&mut row, add, model, context.commands, t);
             });
         });
 
@@ -513,6 +535,7 @@ fn header_cells(row: &mut TableRow<'_, '_>, t: &Translations) {
         "#",
         t.beam_table_start,
         t.beam_table_end,
+        t.beam_table_group,
         t.beam_table_orientation,
         "",
     ] {
@@ -572,6 +595,60 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
         hovered |= cell.hovered();
     }
 
+    // The row follows the model unless it holds an edit the model has not taken yet - the rule
+    // the node table follows: `source` is the model state the row was taken from.
+    {
+        let draft = context
+            .drafts
+            .entry(id)
+            .or_insert_with(|| BeamDraft::of(beam, unit));
+        if draft.angle == from_radians(unit, beam.orientation) && draft.group == beam.group {
+            // The row shows what the model holds: nothing is in flight.
+            draft.source = beam.clone();
+        } else if draft.source != *beam {
+            // Something else changed the beam - an undo, or another command - and the row
+            // holds no edit of its own for it: follow the model.
+            *draft = BeamDraft::of(beam, unit);
+        }
+    }
+
+    // The group the member belongs to - what paints it in the 3D view. Picking another one is one
+    // command, and the whole beam selection takes it when the edited row is one of them.
+    let current = context
+        .drafts
+        .get(&id)
+        .map_or(beam.group, |draft| draft.group);
+    let mut regrouped = None;
+    let (_, cell) = row.col(|ui| {
+        let mut picked = None;
+        egui::ComboBox::from_id_salt(("rfea_beam_group", id.get()))
+            .selected_text(group_name(context.model, current))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for group in context.model.groups() {
+                    ui.horizontal(|ui| {
+                        let (swatch, _) = ui.allocate_exact_size(
+                            egui::vec2(SWATCH_SIZE, SWATCH_SIZE),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(swatch, 2, colour_of(group.color));
+                        if ui
+                            .selectable_label(group.id == current, &group.name)
+                            .clicked()
+                        {
+                            picked = Some(group.id);
+                        }
+                    });
+                }
+            });
+        regrouped = picked;
+    });
+    hovered |= cell.hovered();
+    if let Some(group) = regrouped {
+        let lines = filled_group(id, group, context.model, context.selected, context.drafts);
+        context.commands.extend(lines);
+    }
+
     // The orientation, in the project unit. One gesture is one command: a dragged or typed
     // angle reaches the model when the gesture ends.
     let mut committed = None;
@@ -580,15 +657,6 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
             .drafts
             .entry(id)
             .or_insert_with(|| BeamDraft::of(beam, unit));
-        if draft.angle == from_radians(unit, beam.orientation) {
-            // The row shows what the model holds: nothing is in flight.
-            draft.source = beam.clone();
-        } else if draft.source != *beam {
-            // Something else turned the beam - an undo, or another command - and the row
-            // holds no edit of its own for it: follow the model.
-            *draft = BeamDraft::of(beam, unit);
-        }
-
         let mut value_response = None;
         let (_, cell_response) = row.col(|ui| {
             let response = ui.add(
@@ -650,11 +718,13 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
 
 /// The last row of the sheet: the two ends of the next beam and the button that adds it.
 ///
-/// A beam created here starts at an orientation of zero, which is what `model beam add`
-/// gives it; the `Orientation` field of its row is where it is turned afterwards.
+/// A beam created here starts at an orientation of zero and joins the **current group** - the one
+/// the status bar names - which is what `model beam add` gives it; the `Orientation` field and the
+/// group combo of its row are where it is turned and recoloured afterwards.
 fn add_row(
     row: &mut TableRow<'_, '_>,
     add: &mut (u64, u64),
+    model: &Model,
     commands: &mut Vec<String>,
     t: &Translations,
 ) {
@@ -666,6 +736,12 @@ fn add_row(
     });
     row.col(|ui| {
         ui.add_sized(ui.available_size(), node_id(&mut add.1));
+    });
+    row.col(|ui| {
+        ui.centered_and_justified(|ui| {
+            // The group a new member joins - the current one - in the column its row will edit.
+            ui.label(group_name(model, model.current_group()));
+        });
     });
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
@@ -742,13 +818,57 @@ fn orientation_command(id: BeamId, angle: f64) -> String {
     format!("model beam orientation {} {}", id, format_number(angle))
 }
 
+/// The name of `group`, or `?` while the model does not hold it (a state it refuses to create).
+fn group_name(model: &Model, group: GroupId) -> String {
+    model
+        .group(group)
+        .map_or_else(|| "?".to_owned(), |group| group.name.clone())
+}
+
+/// The lines a picked group writes, the same fill a committed orientation does.
+///
+/// The edited beam always takes the picked group. When its row is part of a **multiple selection**
+/// of beams, the whole selection does: the selection is the subject of the edit, so picking a group
+/// on any selected row moves all of them at once. Every member is written **once**, and one the
+/// model already holds that group of gets no line.
+///
+/// Nothing here changes the model: the lines go to the command bus, so each moved member is its own
+/// log line and its own undo entry. A target's row takes the group through its draft, so the sheet
+/// shows it while the line is still on its way to the dispatcher.
+fn filled_group(
+    edited: BeamId,
+    group: GroupId,
+    model: &Model,
+    selected: &Selection,
+    drafts: &mut HashMap<BeamId, BeamDraft>,
+) -> Vec<String> {
+    // One selected beam is not a fan-out: its own row carries the edit already.
+    let targets: Vec<BeamId> = if selected.beam_count() > 1 && selected.contains_beam(edited) {
+        selected.iter_beams().collect()
+    } else {
+        vec![edited]
+    };
+
+    let mut lines = Vec::new();
+    for id in targets {
+        if let Some(draft) = drafts.get_mut(&id) {
+            draft.group = group;
+        }
+        let moved = model.beam(id).is_some_and(|beam| beam.group != group);
+        if moved {
+            lines.push(beam_group_command(id, group));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use bevy::math::DVec3;
 
     use super::*;
     use crate::app::settings::{PROPERTIES_WIDTH_DEFAULT, PROPERTIES_WIDTH_MIN};
-    use crate::model::{ModelEdit, Node, NodeId};
+    use crate::model::{Beam, Group, ModelEdit, Node, NodeId};
 
     /// A model of one horizontal chain of beams, each with its own orientation in radians:
     /// beam `i` runs from node `i` to node `i + 1`.
@@ -771,6 +891,7 @@ mod tests {
                     NodeId::new(id),
                     NodeId::new(id + 1),
                     *radians,
+                    GroupId::new(1),
                 )))
                 .expect("both ends exist");
         }
@@ -933,5 +1054,115 @@ mod tests {
             width_update(PROPERTIES_WIDTH_DEFAULT, true, PROPERTIES_WIDTH_DEFAULT),
             WidthUpdate::Keep
         );
+    }
+
+    /// A model of the chain, plus a second group every beam may be put in.
+    fn model_with_two_groups() -> Model {
+        let mut model = model_with_orientations(&[0.0, 0.0, 0.0]);
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        model
+    }
+
+    #[test]
+    fn a_picked_group_moves_the_whole_selection() {
+        let model = model_with_two_groups();
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[1, 2]);
+
+        let lines = filled_group(
+            BeamId::new(1),
+            GroupId::new(2),
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        // The edited row and the other selected member, in id order - never beam 3.
+        assert_eq!(lines, ["model beam group 1 2", "model beam group 2 2"]);
+        // Both rows show the group the lines are about to write; the model is untouched until the
+        // dispatcher runs.
+        assert_eq!(drafts[&BeamId::new(2)].group, GroupId::new(2));
+        assert_eq!(
+            model.beam(BeamId::new(2)).expect("the beam exists").group,
+            GroupId::new(1)
+        );
+    }
+
+    #[test]
+    fn a_selected_beam_already_in_the_group_gets_no_line() {
+        let mut model = model_with_two_groups();
+        model
+            .apply(&ModelEdit::UpdateBeam {
+                before: Beam::new(
+                    BeamId::new(1),
+                    NodeId::new(1),
+                    NodeId::new(2),
+                    0.0,
+                    GroupId::new(1),
+                ),
+                after: Beam::new(
+                    BeamId::new(1),
+                    NodeId::new(1),
+                    NodeId::new(2),
+                    0.0,
+                    GroupId::new(2),
+                ),
+            })
+            .expect("the group exists");
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[1, 2]);
+
+        let lines = filled_group(
+            BeamId::new(2),
+            GroupId::new(2),
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        // Beam 1 is already in the group, so the fill only moves beam 2.
+        assert_eq!(lines, ["model beam group 2 2"]);
+    }
+
+    #[test]
+    fn a_row_outside_the_selection_regroups_only_itself() {
+        let model = model_with_two_groups();
+        let mut drafts = drafts_of(&model, AngleUnit::Degree);
+        let selection = selected(&[2, 3]);
+
+        let lines = filled_group(
+            BeamId::new(1),
+            GroupId::new(2),
+            &model,
+            &selection,
+            &mut drafts,
+        );
+
+        assert_eq!(lines, ["model beam group 1 2"]);
+        assert_eq!(drafts[&BeamId::new(2)].group, GroupId::new(1));
+    }
+
+    #[test]
+    fn the_group_cell_names_the_groups_of_the_model() {
+        let model = model_with_two_groups();
+        assert_eq!(group_name(&model, GroupId::new(1)), "Default");
+        assert_eq!(group_name(&model, GroupId::new(2)), "Walls");
+        // A group the model does not hold is never drawn as its number.
+        assert_eq!(group_name(&model, GroupId::new(9)), "?");
+        // The `+` row shows the group a new member would join: the current one.
+        assert_eq!(
+            group_name(&model, model.current_group()),
+            "Default",
+            "a fresh model creates into its default group"
+        );
+        let mut picked = model.clone();
+        assert!(picked.set_current_group(GroupId::new(2)));
+        assert_eq!(group_name(&picked, picked.current_group()), "Walls");
     }
 }

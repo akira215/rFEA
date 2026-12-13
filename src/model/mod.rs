@@ -11,12 +11,13 @@
 //! model needs the precision, and the project's display unit is applied at the
 //! command line and in the tool bar only (see [`units`]).
 //!
-//! Only nodes and beams exist so far. Materials, sections, supports and loads arrive
-//! as new [`ModelEdit`] variants beside the node and beam ones and as new maps beside
-//! [`Model::nodes`] and [`Model::beams`].
+//! Only nodes, beams and the groups the members are painted with exist so far. Materials,
+//! sections, supports and loads arrive as new [`ModelEdit`] variants beside the node, beam and
+//! group ones and as new maps beside [`Model::nodes`], [`Model::beams`] and [`Model::groups`].
 
 mod beam;
 mod edit;
+mod group;
 mod node;
 pub(crate) mod units;
 
@@ -27,32 +28,54 @@ use bevy::prelude::*;
 
 pub(crate) use beam::{Beam, BeamId, ON_BEAM_TOLERANCE};
 pub(crate) use edit::ModelEdit;
+pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
 pub(crate) use node::{Node, NodeId};
 
 /// The structure being edited.
 ///
 /// The model is **project** state: it is never written to the user settings file and
-/// `io/` will save it with the project document. It starts empty on every launch
-/// until that file exists.
+/// `io/` will save it with the project document. It starts with the one `Default` group
+/// (and no geometry) on every launch until that file exists.
 #[derive(Resource, Debug, Clone)]
 pub(crate) struct Model {
+    /// Every group, ordered by id - the command list, the group table and the derived
+    /// scene therefore iterate in the same, stable order.
+    groups: BTreeMap<GroupId, Group>,
     /// Every node, ordered by id - the command list, the tool pane and the derived
     /// scene therefore iterate in the same, stable order.
     nodes: BTreeMap<NodeId, Node>,
     /// Every beam, ordered by id.
     beams: BTreeMap<BeamId, Beam>,
-    /// Id the next node created by the user gets. Ids are never reused, so this only
+    /// The group a member created now joins - the one the status bar names and the group table
+    /// marks as chosen.
+    ///
+    /// **Project** state, written by a command (`model group current`) but never recorded on the
+    /// undo history: picking a group is not a change to the geometry. The model keeps it pointing
+    /// at a group it holds - removing the current one falls back to [`Self::default_group`].
+    current_group: GroupId,
+    /// Id the next group created by the user gets. Ids are never reused, so this only
     /// ever grows.
+    next_group_id: u64,
+    /// Id the next node created by the user gets, under the same rule.
     next_id: u64,
     /// Id the next beam created by the user gets, under the same rule.
     next_beam_id: u64,
 }
 
 impl Default for Model {
+    /// A model with the one group every member takes its colour from and no geometry.
     fn default() -> Self {
+        let default_group = Group::new(
+            GroupId::new(1),
+            DEFAULT_GROUP_NAME.to_owned(),
+            DEFAULT_GROUP_COLOR,
+        );
         Self {
+            groups: BTreeMap::from([(default_group.id, default_group)]),
             nodes: BTreeMap::new(),
             beams: BTreeMap::new(),
+            current_group: GroupId::new(1),
+            next_group_id: 2,
             next_id: 1,
             next_beam_id: 1,
         }
@@ -60,6 +83,68 @@ impl Default for Model {
 }
 
 impl Model {
+    /// The group a member created now joins.
+    pub(crate) fn current_group(&self) -> GroupId {
+        self.current_group
+    }
+
+    /// Makes `group` the group new members join, or answers `false` while the model holds no such
+    /// group.
+    ///
+    /// Not a [`ModelEdit`]: the history records changes to the geometry, and picking the group a
+    /// command creates into is a project setting, like the display units.
+    pub(crate) fn set_current_group(&mut self, group: GroupId) -> bool {
+        if !self.groups.contains_key(&group) {
+            return false;
+        }
+        self.current_group = group;
+        true
+    }
+    /// Every group, in id order.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.groups.values()
+    }
+
+    /// The group `id`, or `None` when the model has no such group.
+    pub(crate) fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.get(&id)
+    }
+
+    /// The group named `name`, if the model holds one.
+    ///
+    /// Names are unique (the model enforces it), so this answers at most one group. The commands
+    /// look a group up by id - this is the read-out the model tests use.
+    #[cfg(test)]
+    pub(crate) fn group_named(&self, name: &str) -> Option<&Group> {
+        self.groups.values().find(|group| group.is_named(name))
+    }
+
+    /// The model's oldest group: the lowest id, which is the `Default` group of a fresh model.
+    ///
+    /// It is where a new member joins while the user has not picked another group
+    /// ([`Self::current_group`]), and the one the current group falls back to when the group it
+    /// named is removed.
+    ///
+    /// The model always holds at least one group (`RemoveGroup` refuses the last one), so the
+    /// fallback below is only the shape of the answer, never a state the user can reach.
+    pub(crate) fn default_group(&self) -> GroupId {
+        self.groups
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or_else(|| GroupId::new(1))
+    }
+
+    /// How many members belong to group `id`.
+    pub(crate) fn beams_in(&self, id: GroupId) -> usize {
+        self.beams.values().filter(|beam| beam.group == id).count()
+    }
+
+    /// The id the next group created by the user takes.
+    pub(crate) fn next_group_id(&self) -> GroupId {
+        GroupId::new(self.next_group_id)
+    }
+
     /// Every node, in id order.
     pub(crate) fn nodes(&self) -> impl Iterator<Item = &Node> {
         self.nodes.values()
@@ -139,6 +224,47 @@ impl Model {
     /// as a panic.
     pub(crate) fn apply(&mut self, edit: &ModelEdit) -> Result<(), ModelError> {
         match edit {
+            ModelEdit::AddGroup(group) => {
+                if self.groups.contains_key(&group.id) {
+                    return Err(ModelError::GroupAlreadyExists(group.id));
+                }
+                self.check_group_name(&group.name)?;
+                // A replayed addition keeps the id it was created with, and the counter only
+                // moves forward: an undone addition leaves its number unused for good.
+                self.next_group_id = self.next_group_id.max(group.id.get() + 1);
+                self.groups.insert(group.id, group.clone());
+            }
+            ModelEdit::RemoveGroup(group) => {
+                if !self.groups.contains_key(&group.id) {
+                    return Err(ModelError::GroupNotFound(group.id));
+                }
+                // A member always has a group to take its colour from, so the last one stays
+                // and a group in use keeps its members where they are.
+                if self.groups.len() <= 1 {
+                    return Err(ModelError::LastGroup);
+                }
+                if self.beams_in(group.id) > 0 {
+                    return Err(ModelError::GroupInUse(group.id));
+                }
+                self.groups.remove(&group.id);
+                // The current group always names one the model holds: the group that just went
+                // falls back to the default one.
+                if self.current_group == group.id {
+                    self.current_group = self.default_group();
+                }
+            }
+            ModelEdit::UpdateGroup { before, after } => {
+                if before.id != after.id {
+                    return Err(ModelError::GroupRenamed(before.id));
+                }
+                if !self.groups.contains_key(&before.id) {
+                    return Err(ModelError::GroupNotFound(before.id));
+                }
+                if !after.is_named(&before.name) {
+                    self.check_group_name(&after.name)?;
+                }
+                self.groups.insert(after.id, after.clone());
+            }
             ModelEdit::Add(node) => {
                 if self.nodes.contains_key(&node.id) {
                     return Err(ModelError::AlreadyExists(node.id));
@@ -173,7 +299,7 @@ impl Model {
                 if self.beams.contains_key(&beam.id) {
                     return Err(ModelError::BeamAlreadyExists(beam.id));
                 }
-                self.check_ends(beam)?;
+                self.check_beam(beam)?;
                 self.next_beam_id = self.next_beam_id.max(beam.id.get() + 1);
                 self.beams.insert(beam.id, beam.clone());
             }
@@ -189,7 +315,7 @@ impl Model {
                 if !self.beams.contains_key(&before.id) {
                     return Err(ModelError::BeamNotFound(before.id));
                 }
-                self.check_ends(after)?;
+                self.check_beam(after)?;
                 self.beams.insert(after.id, after.clone());
             }
             ModelEdit::Batch(edits) => {
@@ -210,9 +336,9 @@ impl Model {
         Ok(())
     }
 
-    /// Refuses a beam that names a node the model does not hold, or one that ends where
-    /// it starts.
-    fn check_ends(&self, beam: &Beam) -> Result<(), ModelError> {
+    /// Refuses a beam that names a node or a group the model does not hold, or one that ends
+    /// where it starts.
+    fn check_beam(&self, beam: &Beam) -> Result<(), ModelError> {
         if beam.is_degenerate() {
             return Err(ModelError::DegenerateBeam(beam.id));
         }
@@ -220,6 +346,21 @@ impl Model {
             if !self.nodes.contains_key(&end) {
                 return Err(ModelError::NodeMissing(end));
             }
+        }
+        // A member takes its colour from its group, so it always names one the model holds.
+        if !self.groups.contains_key(&beam.group) {
+            return Err(ModelError::GroupMissing(beam.group));
+        }
+        Ok(())
+    }
+
+    /// Refuses a group name another group already holds, and an empty one.
+    fn check_group_name(&self, name: &str) -> Result<(), ModelError> {
+        if name.trim().is_empty() {
+            return Err(ModelError::EmptyGroupName);
+        }
+        if self.groups.values().any(|other| other.is_named(name)) {
+            return Err(ModelError::GroupNameTaken(name.to_owned()));
         }
         Ok(())
     }
@@ -255,6 +396,30 @@ pub(crate) enum ModelError {
     /// A node is still the end of a beam, so removing it would leave a loose end.
     #[error("node {0} is still the end of a beam - delete the beam with it")]
     NodeInUse(NodeId),
+    /// The edit names a group the model does not hold.
+    #[error("group {0} does not exist")]
+    GroupNotFound(GroupId),
+    /// The edit adds a group under an id that is already taken.
+    #[error("group {0} already exists")]
+    GroupAlreadyExists(GroupId),
+    /// The edit would move a group to a different id.
+    #[error("the edit renames group {0}")]
+    GroupRenamed(GroupId),
+    /// A beam names a group the model does not hold.
+    #[error("group {0} does not exist, so the beam would have no group")]
+    GroupMissing(GroupId),
+    /// Another group already holds that name.
+    #[error("\"{0}\" is already the name of a group")]
+    GroupNameTaken(String),
+    /// A group was given no name.
+    #[error("a group needs a name")]
+    EmptyGroupName,
+    /// A group still holds beams, so removing it would leave them without a colour.
+    #[error("group {0} still holds beams - move or delete them first")]
+    GroupInUse(GroupId),
+    /// The model always keeps one group for its members to join.
+    #[error("the last group cannot be deleted - a beam needs a group")]
+    LastGroup,
 }
 
 /// Registers the domain model.
@@ -533,5 +698,250 @@ mod tests {
         assert_eq!(ids(1), [1]);
         assert_eq!(ids(2), [1]);
         assert!(ids(7).is_empty());
+    }
+
+    /// A group with id `id`, named `name`, painted `color`.
+    fn group(id: u64, name: &str, color: [u8; 3]) -> Group {
+        Group::new(GroupId::new(id), name.to_owned(), color)
+    }
+
+    #[test]
+    fn a_fresh_model_holds_the_one_default_group_and_no_geometry() {
+        let model = Model::default();
+        assert!(model.is_empty(), "the default group is not geometry");
+        assert_eq!(model.groups().count(), 1);
+        let default = model.group(GroupId::new(1)).expect("the default group");
+        assert_eq!(default.name, "Default");
+        assert_eq!(default.color, [250, 250, 250]);
+        assert_eq!(model.default_group(), GroupId::new(1));
+        assert_eq!(model.next_group_id(), GroupId::new(2));
+        assert_eq!(model.beams_in(GroupId::new(1)), 0);
+        assert_eq!(model.group_named("Default"), Some(default));
+        assert_eq!(model.group_named("Walls"), None);
+    }
+
+    #[test]
+    fn adding_a_group_keeps_its_name_and_moves_the_counter_on() {
+        let mut model = Model::default();
+        let walls = group(2, "Walls", [10, 20, 30]);
+        model
+            .apply(&ModelEdit::AddGroup(walls.clone()))
+            .expect("the id is free");
+        assert_eq!(model.group(GroupId::new(2)), Some(&walls));
+        assert_eq!(model.next_group_id(), GroupId::new(3));
+        // Groups come out in id order.
+        let ids: Vec<u64> = model.groups().map(|group| group.id.get()).collect();
+        assert_eq!(ids, [1, 2]);
+        // The same id again is refused, and so is the same name.
+        assert_eq!(
+            model.apply(&ModelEdit::AddGroup(walls.clone())),
+            Err(ModelError::GroupAlreadyExists(GroupId::new(2)))
+        );
+        assert_eq!(
+            model.apply(&ModelEdit::AddGroup(group(3, "Walls", [0, 0, 0]))),
+            Err(ModelError::GroupNameTaken("Walls".to_owned()))
+        );
+        assert_eq!(
+            model.apply(&ModelEdit::AddGroup(group(3, "  ", [0, 0, 0]))),
+            Err(ModelError::EmptyGroupName)
+        );
+        // A refused addition leaves no id behind.
+        assert_eq!(model.next_group_id(), GroupId::new(3));
+        // A replayed addition keeps its number, like a node's.
+        model.apply(&ModelEdit::RemoveGroup(walls.clone())).unwrap();
+        model
+            .apply(&ModelEdit::AddGroup(group(5, "Roof", [1, 1, 1])))
+            .unwrap();
+        assert_eq!(model.next_group_id(), GroupId::new(6));
+        model.apply(&ModelEdit::AddGroup(walls.clone())).unwrap();
+        assert_eq!(model.group(GroupId::new(2)), Some(&walls));
+        assert_eq!(model.next_group_id(), GroupId::new(6));
+    }
+
+    #[test]
+    fn a_beam_always_names_a_group_the_model_holds() {
+        let mut model = model_with_two_nodes();
+        let orphan = beam(1, 1, 2).with_group(GroupId::new(9));
+        assert_eq!(
+            model.apply(&ModelEdit::AddBeam(orphan)),
+            Err(ModelError::GroupMissing(GroupId::new(9)))
+        );
+        // ... and an update may not move a member to a group that is not there either.
+        model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
+        assert_eq!(
+            model.apply(&ModelEdit::UpdateBeam {
+                before: beam(1, 1, 2),
+                after: beam(1, 1, 2).with_group(GroupId::new(9)),
+            }),
+            Err(ModelError::GroupMissing(GroupId::new(9)))
+        );
+    }
+
+    #[test]
+    fn a_group_in_use_or_the_last_one_is_not_removed() {
+        let mut model = model_with_two_nodes();
+        // The last group stays: a member needs one to take its colour from.
+        assert_eq!(
+            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0]))),
+            Err(ModelError::LastGroup)
+        );
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
+
+        // A group that holds a member keeps it: the member would have no colour.
+        assert_eq!(
+            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0]))),
+            Err(ModelError::GroupInUse(GroupId::new(1)))
+        );
+        assert_eq!(model.groups().count(), 2);
+        // An empty one goes.
+        model
+            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert_eq!(model.group(GroupId::new(2)), None);
+        assert_eq!(
+            model.apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30]))),
+            Err(ModelError::GroupNotFound(GroupId::new(2)))
+        );
+    }
+
+    #[test]
+    fn a_recolour_and_a_rename_round_trip_and_leave_the_members_alone() {
+        let mut model = model_with_two_nodes();
+        model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
+        let before = model.group(GroupId::new(1)).unwrap().clone();
+        let after = before.with_color([0, 0, 255]);
+        let edit = ModelEdit::UpdateGroup {
+            before: before.clone(),
+            after: after.clone(),
+        };
+        model.apply(&edit).unwrap();
+        assert_eq!(model.group(GroupId::new(1)), Some(&after));
+        // The member is untouched: the colour lives on the group.
+        assert_eq!(model.beam(BeamId::new(1)), Some(&beam(1, 1, 2)));
+        model.apply(&edit.inverted()).unwrap();
+        assert_eq!(model.group(GroupId::new(1)), Some(&before));
+
+        // A rename cannot take a name another group holds, and cannot be empty.
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert_eq!(
+            model.apply(&ModelEdit::UpdateGroup {
+                before: before.clone(),
+                after: before.with_name("Walls".to_owned()),
+            }),
+            Err(ModelError::GroupNameTaken("Walls".to_owned()))
+        );
+        assert_eq!(
+            model.apply(&ModelEdit::UpdateGroup {
+                before: before.clone(),
+                after: before.with_name(String::new()),
+            }),
+            Err(ModelError::EmptyGroupName)
+        );
+        // Keeping its own name is not a duplicate of itself.
+        model
+            .apply(&ModelEdit::UpdateGroup {
+                before: before.clone(),
+                after: before.with_color([1, 2, 3]),
+            })
+            .expect("a recolour that keeps its name is fine");
+        // A group may not be renamed onto another id.
+        assert_eq!(
+            model.apply(&ModelEdit::UpdateGroup {
+                before: before.clone(),
+                after: group(9, "Elsewhere", [0, 0, 0]),
+            }),
+            Err(ModelError::GroupRenamed(GroupId::new(1)))
+        );
+    }
+
+    #[test]
+    fn beams_in_counts_the_members_of_a_group() {
+        let mut model = model_with_two_nodes();
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
+        model
+            .apply(&ModelEdit::AddBeam(
+                beam(2, 1, 2).with_group(GroupId::new(2)),
+            ))
+            .unwrap();
+        assert_eq!(model.beams_in(GroupId::new(1)), 1);
+        assert_eq!(model.beams_in(GroupId::new(2)), 1);
+        assert_eq!(model.beams_in(GroupId::new(7)), 0);
+        // Moving the member moves the count with it.
+        model
+            .apply(&ModelEdit::UpdateBeam {
+                before: beam(2, 1, 2).with_group(GroupId::new(2)),
+                after: beam(2, 1, 2),
+            })
+            .unwrap();
+        assert_eq!(model.beams_in(GroupId::new(1)), 2);
+        assert_eq!(model.beams_in(GroupId::new(2)), 0);
+        // A group holding no member can go, and one that does may not.
+        model
+            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert!(model.group(GroupId::new(2)).is_none());
+    }
+
+    #[test]
+    fn the_default_group_is_the_lowest_id() {
+        let mut model = Model::default();
+        assert_eq!(model.default_group(), GroupId::new(1));
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert_eq!(model.default_group(), GroupId::new(1));
+        // Deleting it would leave the new members joining the next one - but it is only
+        // removable while it is empty, and nothing holds it yet.
+        model
+            .apply(&ModelEdit::RemoveGroup(group(
+                1,
+                "Default",
+                [250, 250, 250],
+            )))
+            .unwrap();
+        assert_eq!(model.default_group(), GroupId::new(2));
+    }
+
+    #[test]
+    fn the_current_group_is_the_one_a_new_member_joins() {
+        let mut model = Model::default();
+        // A fresh model creates into its default group, and a group it does not hold is refused.
+        assert_eq!(model.current_group(), GroupId::new(1));
+        assert!(!model.set_current_group(GroupId::new(9)), "no such group");
+
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert!(model.set_current_group(GroupId::new(2)));
+        assert_eq!(model.current_group(), GroupId::new(2));
+
+        // Adding another group never steals the pick: only `model group current` moves it.
+        model
+            .apply(&ModelEdit::AddGroup(group(3, "Roof", [1, 1, 1])))
+            .unwrap();
+        assert_eq!(model.current_group(), GroupId::new(2));
+
+        // Removing the group that is current falls back to the default one.
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert!(model.set_current_group(GroupId::new(2)));
+        model
+            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .unwrap();
+        assert_eq!(model.current_group(), GroupId::new(1));
+        assert!(
+            model.group(model.current_group()).is_some(),
+            "the current group always names one the model holds"
+        );
     }
 }

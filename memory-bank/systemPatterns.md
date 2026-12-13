@@ -17,8 +17,10 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
                            PropertiesLayout / PropertiesTab = the properties panel: whether it is
-                           shown, which of its two sheets (`nodes`, `beams`) is the open tab, and
-                           its width - one pane whose body is the node table or the beam table,
+                           shown, which of its three sheets (`nodes`, `beams`, `groups`) is the open
+                           tab, and
+                           its width - one pane whose body is the node table, the beam table or the
+                           group table,
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
                            (size, colour, hover/selection emphasis, the length of a selected
                            beam's local-gizmo axes, the size of the mid handle that marks a
@@ -47,16 +49,20 @@ src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
                            helpers, COMMAND_REFERENCE
-src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams -
-                           `model node add` / `model beam add` cut the member a created node lands
-                           inside, `model beam split <id> <distance>` cuts one at a distance from its
-                           start - the middle snapping is that same cut at half the length -
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams and
+                           groups - `model node add` / `model beam add` cut the member a created node
+                           lands inside, `model beam split <id> <distance>` cuts one at a distance from
+                           its start - the middle snapping is that same cut at half the length -
                            `split_edits` / `split_member` - `model node move by <dx> <dy> <dz>` and the
                            `translate_edits` plan behind every move: the selection by one vector, the
                            cuts it makes and the merges a node landing on another one causes, all in
-                           one batch - `model clean` - the properties panel, the two tools, the two
-                           dialogs, and `delete` - the selection expansion of the context menu and the
-                           `Del` key)
+                           one batch - `model beam group <id> <group>`, and `model group add|rename|
+                           color|current|delete`: `unique_group_name` appends a number to a taken name,
+                           `current_group` picks the group a new member joins (its effect is
+                           `Effect::CurrentGroup`, not a model edit), `rgb`
+                           and `group_color_text` bridge a group's colour to `#RRGGBB` - `model clean` -
+                           the properties panel, the two tools, the two dialogs, and `delete` - the
+                           selection expansion of the context menu and the `Del` key)
 src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicates, cut_at_nodes and
                            join_crossings over a scratch copy, repeated until a pass changes nothing
                            (MAX_PASSES / MAX_FIXES_PER_PASS make an endless loop impossible), plus
@@ -68,23 +74,32 @@ src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), Comman
                            docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
                            command printed + the ModelEdit that made it)
-src/model/mod.rs           Model resource (nodes and beams by id + the two next-id counters),
-                           apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin
+src/model/mod.rs           Model resource (groups, nodes and beams by id + the three next-id counters),
+                           apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin - the
+                           model always holds at least one group (the **current** one is the group a
+                           new beam joins; `default_group` is the lowest id, the one it falls back to)
+                           and every beam names one the model holds; `current_group` /
+                           `set_current_group` = the pick, project state the history never records
+src/model/group.rs         GroupId and Group (id + unique user-defined name + colour as [u8; 3]),
+                           DEFAULT_GROUP_NAME / DEFAULT_GROUP_COLOR (250/250/250) - the records that
+                           paint the members
 src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
-src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, and its orientation: a
-                           rotation about its own axis in radians, measured from the horizontal), plus
+src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, its group, and its
+                           orientation: a rotation about its own axis in radians, measured from the
+                           horizontal), plus
                            `middle` (the midpoint the middle snapping captures), `with_end` (the end a
                            merge re-hangs), `is_on_segment` / ON_BEAM_TOLERANCE (the inside a node
                            created there cuts apart) and `crossing` / CROSSING_SINE (the point two
                            members meet at, interior to both, within that same tolerance)
-src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-or-nothing Batch)
-                           and its exact inverse
+src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update, group Add/Remove/Update + the
+                           all-or-nothing Batch) and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
                            zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within)
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
-                           the context menu and the snap popup), escape_tool (Esc drops a live move,
+                           the context menu, the snap popup and the group picker), escape_tool (Esc
+                           drops a live move,
                            puts the armed editing tool down through its own command, else queues
                            `select clear`)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
@@ -102,7 +117,10 @@ src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tile
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
                            edge (`Select` / `Creating Node` / `Creating Beam` / `Moving`,
                            active_tool_text), the selection count beside it (`3 nodes`, `2 beams`,
-                           `5 multiple items`), the
+                           `5 multiple items`), then `Current Group: <name>` - the group a new member
+                           joins - which opens the list of the model's groups on a click
+                           (GroupPicker: anchor, rect, fresh) and queues `model group current <id>`;
+                           the
                            project's display units on its right edge (`Unit: m | deg | kN`) and the
                            icon-only controls after that one, laid out from the right edge (so `ALL` is
                            the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`
@@ -112,7 +130,8 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            `snap middle toggle`, StatusIcon::BeamSnap (a member with an hourglass on it)
                            `snap beam toggle`, StatusIcon::Ortho (the perpendicular-lines glyph)
                            `snap ortho toggle`, StatusIcon::GridSnap (the lattice with its node ringed)
-                           `snap grid toggle`
+                           `snap grid toggle`; StatusBarData bundles the resources it reads, because a
+                           Bevy system holds at most sixteen parameters
 src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
                            keeps its old docked strip for the panel tests
 src/ui/selection_overlay.rs the selection overlay: a filled ring around every selected node's marker
@@ -154,15 +173,23 @@ src/ui/node_table.rs       the `Nodes` sheet of the properties panel: an egui_ex
                            command per committed gesture, never per frame; no colour column (one colour
                            paints them all) and no body title (the panel's tab names the sheet)
 src/ui/beam_table.rs       the `Beams` sheet of the properties panel: the same sheet idiom over the
-                           model's beams - id, the two (read-only) ends, an editable orientation,
+                           model's beams - id, the two (read-only) ends, a group combo box (colour
+                           swatch + name, `model beam group <id> <group>`), an editable orientation,
                            delete, and a `+` row that joins two typed node ids; a committed orientation
-                           fills every beam selected in the 3D view when the edited row is one of them;
-                           it carries no body title either
+                           or a picked group fills every beam selected in the 3D view when the edited
+                           row is one of them; it carries no body title either
+src/ui/group_table.rs      the `Groups` sheet of the properties panel: id, an editable name
+                           (`model group rename`), the colour swatch (`model group color`, one command
+                           per pick), the read-only **member count**, delete, and a `+` row that creates
+                           a group from a typed name and a picked colour (`model group add` - the
+                           command appends a number to a taken name); the **id cell picks** the current
+                           group (`model group current <id>`, the row of which is the chosen line);
+                           `colour_of` is shared with the group cell of the beam table
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
-                           (`Nodes`, `Beams` - chrome tab colours, a click queues `properties tab …`)
-                           and properties_panel (draws the strip, publishes the body, captures the
-                           pointer)
+                           (`Nodes`, `Beams`, `Groups` - chrome tab colours, a click queues
+                           `properties tab …`) and properties_panel (draws the strip, publishes the
+                           body, captures the pointer)
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
@@ -229,8 +256,9 @@ src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (
                            carries the `NodeId` it stands for, so the graphical move can hide it while
                            the ghost stands in its place
 src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
-                           beam, between the positions of its two nodes, rebuilt on change); each
-                           member carries the `BeamId`, for the same reason
+                           beam, between the positions of its two nodes, painted in the colour of
+                           **its group** - `group_colour`, the one answer the ghosts share - rebuilt on
+                           change); each member carries the `BeamId`, for the same reason
 src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press on a node **of the
                            selection** (`MoveTool::grab`) or on a selected **member, by its middle**
                            (`MoveTool::grab_beam`) writes (`MoveGrab`: the `MovePivot` - the node or the
@@ -242,8 +270,11 @@ src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press
                            captures), the `MoveMode`/`Kind`/`Live` vocabulary the block reads, the
                            ghost (a translucent marker per moved node - the selected ones and both ends
                            of every selected beam, `Selection::moved_nodes` - and a member per attached
-                           or picked beam, spawned on its place, rebuilt on a selection change, moved by
-                           `MoveTool::delta`, in `nodes|beams ghost opacity`) and the **handle of the
+                           or picked beam, in the colour of **its group**, spawned on its place,
+                           rebuilt on a selection, model or display change, moved by
+                           `MoveTool::delta`, in `nodes|beams ghost opacity`; `GhostAssets` holds the
+                           two meshes and an RGBA-keyed material palette, so a group recolour repaints
+                           the members of that group) and the **handle of the
                            member in hand** (`MoveTool::handle_point`: the middle of the ghost member,
                            drawn by `crate::ui::selection_overlay` as the node snapping's hover ring,
                            only for a `MovePivot::Beam`)
@@ -384,6 +415,20 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     selection highlights are **filled rings around the marker**, painted by `selection_overlay` (sand
     gold `#FAC882`, 4 points over the marker diameter; near-white `#FAFAFA`, 6 points; both settings), so
     the node stays visible inside them;
+  - **a member is painted by its group** (`src/model/group.rs`): a group is a record with a unique
+    user-defined name and a colour (`[u8; 3]` in the model, so the domain stays free of the GUI
+    library), every beam names one, and the model refuses a beam whose group it does not hold. A fresh
+    model holds one group, `Default` (id 1, RGB 250/250/250); a new member joins the **current**
+    group (`model group current`, `Model::set_current_group` - project state written by
+    `Effect::CurrentGroup`, never recorded on the history), and removing the current group falls back
+    to `default_group` (the lowest id). The **last group can never be removed**, and one that still
+    holds members is refused too - so no member is ever left without a colour. `model group
+    add|rename` makes a taken name unique by appending a number (`Walls`, `Walls 2`, …) *in the
+    command*, so a typed line and the `+` row of the group table behave alike, and the model's own
+    `GroupNameTaken` check is the safety net. The one colour conversion (`group_colour` in
+    `viewport/beams.rs`) is what the scene, the two ghosts and the crosshair's preview line all
+    promise, and there is no user beam colour any more: `BeamDisplay` carries the thickness and the
+    highlights only;
   - **a gesture is one command**: the node table keeps a `NodeDraft` per row and commits with
     `model node move` when the drag or the typed edit ends, and the node tool
     queues one `model node add` per click (press and release on the same spot), so one user action is
@@ -419,12 +464,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     it is drawing - the first end the user placed and the point the crosshair stands on, the frozen
     one while the pointer is away - and the beam tool keeps one `BeamGhost` cylinder between them,
     turned from its own `+Y` and scaled to `BeamDisplay::radius()` and the member's length, painted
-    in the beam colour at the transparency `beams ghost opacity` sets (`BeamDisplay::ghost_alpha`,
-    `AlphaMode::Blend`, unlit). So the ghost is the member as it will look, and once it exists the
-    opaque member stands in its place; the preview line beside the crosshair carries the same colour
-    and alpha. The ghost writes its transform and material only when the published member or the
-    display changed (`run_if`) and only what differs, so the reactive shell sleeps; a member of no
-    length - the frame that places an end - hides it instead of drawing a needle.
+    in the colour of the **default group** the member will join (`default_member_colour`) at the
+    transparency `beams ghost opacity` sets (`BeamDisplay::ghost_alpha`, `AlphaMode::Blend`, unlit).
+    So the ghost is the member as it will look, and once it exists the opaque member stands in its
+    place; the preview line beside the crosshair carries the same colour and alpha. The ghost writes
+    its transform and material only when the published member, the display or the model changed
+    (`run_if`) and only what differs, so the reactive shell sleeps; a member of no length - the frame
+    that places an end - hides it instead of drawing a needle.
   - **A member chains, and the member just placed never blinks out** (`place`/`preview_line` in
     `src/ui/tool_cursor.rs`): a finished member hands its far end on as the next member's first end,
     so the chain restarts exactly where the click landed - which means the frame that places the far

@@ -94,7 +94,7 @@ mod tests {
     use crate::ui::selection_menu::SelectionMenu;
     use crate::ui::settings_file_dialog::SettingsFileDialog;
     use crate::ui::shortcuts_dialog::ShortcutsDialog;
-    use crate::ui::status_bar::SnapPopup;
+    use crate::ui::status_bar::{GroupPicker, SnapPopup};
     use crate::ui::ui_settings::UiSettingsDialog;
     use crate::ui::units_dialog::UnitsDialog;
 
@@ -112,6 +112,7 @@ mod tests {
             .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<GroupPicker>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()
             .add_systems(Update, apply_shortcuts);

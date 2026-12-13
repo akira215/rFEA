@@ -225,7 +225,7 @@ mod tests {
 
     use super::*;
     use crate::app::settings::AngleUnit;
-    use crate::model::{Beam, ModelEdit, Node, NodeId};
+    use crate::model::{Beam, GroupId, ModelEdit, Node, NodeId};
 
     /// A model with two nodes and one beam between them, at `0.5 rad`.
     fn model_with_a_beam() -> Model {
@@ -244,6 +244,7 @@ mod tests {
                 NodeId::new(1),
                 NodeId::new(2),
                 0.5,
+                GroupId::new(1),
             )))
             .expect("both ends exist");
         model

@@ -197,7 +197,13 @@ beams_frame_opacity = "Opacity:"
 
 beam_table_start = "start"
 beam_table_end = "end"
+beam_table_group = "group"
 beam_table_orientation = "orientation"
+
+properties_tab_groups = "Groups"
+group_table_name = "name"
+group_table_color = "color"
+group_table_beams = "beams"
 
 menu_node_delete = "Delete"
 menu_node_move = "Move…"
@@ -227,6 +233,7 @@ cursor_move = "Move"
 cursor_dist = "Dist"
 cursor_from_start = "From start"
 status_units = "Unit:"
+status_current_group = "Current Group"
 
 button_add = "Add"
 button_delete = "Delete"

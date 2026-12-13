@@ -38,7 +38,7 @@
 //! drawn by `crate::ui::selection_overlay`): a node is grabbed where its own marker already is, a
 //! member at a middle where nothing stands.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use bevy::light::NotShadowCaster;
 use bevy::material::AlphaMode;
@@ -392,13 +392,7 @@ impl Plugin for MoveToolPlugin {
             // published there: the ghost and the block's crosshair describe the same frame.
             .add_systems(
                 PostUpdate,
-                (
-                    follow_ghost,
-                    settle_preview,
-                    follow_display.run_if(|nodes: Res<NodeDisplay>, beams: Res<BeamDisplay>| {
-                        nodes.is_changed() || beams.is_changed()
-                    }),
-                )
+                (follow_ghost, settle_preview)
                     .chain()
                     .after(EguiPostUpdateSet::EndPass),
             );
@@ -609,79 +603,84 @@ struct MoveMember {
 /// The meshes and materials every ghost is drawn with, built once.
 ///
 /// The glyphs are the unit sphere and the unit cylinder the real markers and members use, so a
-/// ghost is the object as it will look - only translucent (`nodes|beams ghost opacity`) - and one
-/// material each is repainted when the display changes instead of leaking a material per frame.
+/// ghost is the object as it will look - only translucent (`nodes|beams ghost opacity`). The
+/// materials are a **palette keyed by the final RGBA**: a node ghost takes `nodes color` and a
+/// member ghost the colour of its own group, each at its own transparency, so a recoloured group
+/// repaints the members of that group and not the scene.
 #[derive(Resource)]
 struct GhostAssets {
     /// The unit sphere a node ghost is scaled from.
     marker_mesh: Handle<Mesh>,
     /// The unit cylinder a member ghost is scaled from.
     member_mesh: Handle<Mesh>,
-    /// The node colour at `nodes ghost opacity`.
-    marker_material: Handle<StandardMaterial>,
-    /// The beam colour at `beams ghost opacity`.
-    member_material: Handle<StandardMaterial>,
+    /// One translucent, unlit material per colour in use.
+    palette: HashMap<[u8; 4], Handle<StandardMaterial>>,
 }
 
 impl FromWorld for GhostAssets {
     fn from_world(world: &mut World) -> Self {
-        let nodes = *world.resource::<NodeDisplay>();
-        let beams = *world.resource::<BeamDisplay>();
         let marker_mesh = world
             .resource_mut::<Assets<Mesh>>()
             .add(Sphere::new(1.0).mesh());
         let member_mesh = world
             .resource_mut::<Assets<Mesh>>()
             .add(Cylinder::new(1.0, 1.0).mesh());
-        let marker_material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(ghost_marker_material(nodes));
-        let member_material = world
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(ghost_member_material(beams));
         Self {
             marker_mesh,
             member_mesh,
-            marker_material,
-            member_material,
+            palette: HashMap::new(),
         }
     }
 }
 
-/// The material of a ghost marker: the node colour at the transparency `nodes ghost opacity` sets.
-fn ghost_marker_material(display: NodeDisplay) -> StandardMaterial {
-    let color = display.color();
-    StandardMaterial {
-        base_color: Color::srgba_u8(color.r(), color.g(), color.b(), display.ghost_alpha()),
-        unlit: true,
-        alpha_mode: AlphaMode::Blend,
-        ..default()
+impl GhostAssets {
+    /// The translucent, unlit material for `rgba`, created on first use.
+    fn material(
+        &mut self,
+        rgba: [u8; 4],
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Handle<StandardMaterial> {
+        let [red, green, blue, alpha] = rgba;
+        self.palette
+            .entry(rgba)
+            .or_insert_with(|| {
+                materials.add(StandardMaterial {
+                    base_color: Color::srgba_u8(red, green, blue, alpha),
+                    unlit: true,
+                    alpha_mode: AlphaMode::Blend,
+                    ..default()
+                })
+            })
+            .clone()
     }
 }
 
-/// The material of a ghost member: the beam colour at `beams ghost opacity`.
-fn ghost_member_material(display: BeamDisplay) -> StandardMaterial {
-    let color = display.color();
-    StandardMaterial {
-        base_color: Color::srgba_u8(color.r(), color.g(), color.b(), display.ghost_alpha()),
-        unlit: true,
-        alpha_mode: AlphaMode::Blend,
-        ..default()
-    }
+/// The colour a ghost marker is painted with: the node colour at `nodes ghost opacity`.
+fn node_ghost_rgba(display: NodeDisplay) -> [u8; 4] {
+    let colour = display.color();
+    [colour.r(), colour.g(), colour.b(), display.ghost_alpha()]
+}
+
+/// The colour a ghost member is painted with: the colour of **its group** at `beams ghost opacity`.
+fn member_ghost_rgba(model: &Model, beam: &Beam, display: BeamDisplay) -> [u8; 4] {
+    let colour = super::beams::member_colour(model, beam);
+    [colour.r(), colour.g(), colour.b(), display.ghost_alpha()]
 }
 
 /// Keeps the ghost on the selection the gesture is moving, while one is in flight.
 ///
-/// The **set** of entities changes only with the selection or the model - a grab starting or
-/// ending, a node added or removed, another object picked - so it is rebuilt only then, and the
-/// per-frame part is [`follow_ghost`]: the reactive shell sleeps while neither changed.
+/// The **set** of entities changes only with the selection, the model (a group recolour repaints
+/// the members of that group) or the display (a size, a colour or a transparency) - so it is
+/// rebuilt only then, and the per-frame part is [`follow_ghost`]: the reactive shell sleeps while
+/// nothing changed.
 #[allow(clippy::too_many_arguments)]
 fn rebuild_ghost(
     mut commands: Commands,
     tool: Res<MoveTool>,
     model: Res<Model>,
     selection: Res<Selection>,
-    assets: Res<GhostAssets>,
+    mut assets: ResMut<GhostAssets>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     nodes: Res<NodeDisplay>,
     beams: Res<BeamDisplay>,
     markers: Query<Entity, With<MoveMarker>>,
@@ -690,7 +689,12 @@ fn rebuild_ghost(
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let now = tool.is_previewing();
-    if *live == now && !selection.is_changed() && !model.is_changed() {
+    if *live == now
+        && !selection.is_changed()
+        && !model.is_changed()
+        && !nodes.is_changed()
+        && !beams.is_changed()
+    {
         return;
     }
     *live = now;
@@ -712,6 +716,7 @@ fn rebuild_ghost(
     let delta = tool.delta().unwrap_or(DVec3::ZERO);
     let moved = selection.moved_nodes(&model);
     let radius = nodes.radius();
+    let marker_material = assets.material(node_ghost_rgba(*nodes), &mut materials);
     for id in &moved {
         let Some(node) = model.node(*id) else {
             continue;
@@ -720,7 +725,7 @@ fn rebuild_ghost(
             MoveMarker { node: *id },
             Name::new(format!("MoveGhostNode {id}")),
             Mesh3d(assets.marker_mesh.clone()),
-            MeshMaterial3d(assets.marker_material.clone()),
+            MeshMaterial3d(marker_material.clone()),
             Transform::from_translation(world(node.position + delta))
                 .with_scale(Vec3::splat(radius)),
             Visibility::Visible,
@@ -728,7 +733,8 @@ fn rebuild_ghost(
         ));
     }
     let radius = beams.radius();
-    for (id, start, end) in ghosted_members(&model, &selection) {
+    for beam in ghosted_members(&model, &selection) {
+        let (start, end) = (beam.start, beam.end);
         let (Some(from), Some(to)) = (model.node(start), model.node(end)) else {
             continue;
         };
@@ -742,11 +748,14 @@ fn rebuild_ghost(
         };
         let transform =
             member_transform(moved(start, from.position), moved(end, to.position), radius);
+        // A member ghost is the colour its group paints it - the preview promises exactly what
+        // the rebuilt scene will show.
+        let material = assets.material(member_ghost_rgba(&model, beam, *beams), &mut materials);
         commands.spawn((
             MoveMember { start, end },
-            Name::new(format!("MoveGhostBeam {id}")),
+            Name::new(format!("MoveGhostBeam {}", beam.id)),
             Mesh3d(assets.member_mesh.clone()),
-            MeshMaterial3d(assets.member_material.clone()),
+            MeshMaterial3d(material),
             transform.unwrap_or_default(),
             match transform {
                 Some(_) => Visibility::Visible,
@@ -765,7 +774,7 @@ fn rebuild_ghost(
 /// A member with an end inside follows that end, which is what makes the ghost show the geometry the
 /// selection will have rather than a copy of the scene. Since the moved set holds both ends of a
 /// selected member, a selected beam always ghosts as a whole.
-fn ghosted_members(model: &Model, selection: &Selection) -> Vec<(BeamId, NodeId, NodeId)> {
+fn ghosted_members<'a>(model: &'a Model, selection: &Selection) -> Vec<&'a Beam> {
     let moved = selection.moved_nodes(model);
     model
         .beams()
@@ -774,7 +783,6 @@ fn ghosted_members(model: &Model, selection: &Selection) -> Vec<(BeamId, NodeId,
                 || moved.contains(&beam.end)
                 || selection.contains_beam(beam.id)
         })
-        .map(|beam| (beam.id, beam.start, beam.end))
         .collect()
 }
 
@@ -927,7 +935,7 @@ fn hide_moved_geometry(
     let nodes = selection.moved_nodes(&model);
     let beams: BTreeSet<BeamId> = ghosted_members(&model, &selection)
         .into_iter()
-        .map(|(id, _, _)| id)
+        .map(|beam| beam.id)
         .collect();
     for (marker, mut visibility) in &mut markers {
         let wanted = if nodes.contains(&marker.node) {
@@ -966,36 +974,6 @@ fn hide_moved_geometry(
 fn settle_preview(mut tool: ResMut<MoveTool>) {
     if tool.is_lingering() {
         tool.settle_linger();
-    }
-}
-
-/// Repaints the ghost when the node or beam display changes, so the preview keeps promising the
-/// colour and the transparency the objects will have.
-fn follow_display(
-    nodes: Res<NodeDisplay>,
-    beams: Res<BeamDisplay>,
-    assets: Res<GhostAssets>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    let wanted = [
-        (
-            assets.marker_material.clone(),
-            ghost_marker_material(*nodes).base_color,
-        ),
-        (
-            assets.member_material.clone(),
-            ghost_member_material(*beams).base_color,
-        ),
-    ];
-    for (handle, color) in wanted {
-        let Some(mut material) = materials.get_mut(&handle) else {
-            continue;
-        };
-        if material.base_color != color {
-            material.base_color = color;
-            redraw.write(RequestRedraw);
-        }
     }
 }
 
@@ -1231,10 +1209,12 @@ mod tests {
         let model = model_with_a_beam();
         let mut selection = Selection::default();
         selection.replace(selected(&[1]), Default::default());
-        assert_eq!(
-            ghosted_members(&model, &selection),
-            [(BeamId::new(1), NodeId::new(1), NodeId::new(2))]
-        );
+        // The one member the selected node carries.
+        let ghosted: Vec<BeamId> = ghosted_members(&model, &selection)
+            .into_iter()
+            .map(|beam| beam.id)
+            .collect();
+        assert_eq!(ghosted, [BeamId::new(1)]);
         // The other end moves the same member, and an unselected node moves nothing.
         selection.replace(selected(&[2]), Default::default());
         assert_eq!(ghosted_members(&model, &selection).len(), 1);
@@ -1362,14 +1342,13 @@ mod tests {
         query.iter(app.world()).collect()
     }
 
-    /// A ghost material set for a headless test: the handles point at no asset, which is enough for
-    /// the entity bookkeeping the rebuild owns.
+    /// A ghost material set for a headless test: the meshes point at no asset and the palette is
+    /// empty, which is enough for the entity bookkeeping the rebuild owns.
     fn ghost_assets() -> GhostAssets {
         GhostAssets {
             marker_mesh: Handle::default(),
             member_mesh: Handle::default(),
-            marker_material: Handle::default(),
-            member_material: Handle::default(),
+            palette: HashMap::new(),
         }
     }
 
@@ -1439,6 +1418,7 @@ mod tests {
             .insert_resource(NodeDisplay::default())
             .insert_resource(BeamDisplay::default())
             .insert_resource(ghost_assets())
+            .init_resource::<Assets<StandardMaterial>>()
             .add_message::<RequestRedraw>()
             .add_systems(Update, rebuild_ghost);
         let mut selection = Selection::default();

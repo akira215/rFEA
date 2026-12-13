@@ -73,9 +73,11 @@ use crate::app::settings::{
 };
 use crate::command::{CommandRequest, beam_add_command, beam_split_command, node_add_command};
 use crate::i18n::Language;
+use crate::model::Model;
 use crate::model::units::{format_length, parse_length};
 use crate::viewport::{
-    AimConstraint, AxisDirection, OrbitCamera, ViewProjection, pick_axis, world,
+    AimConstraint, AxisDirection, OrbitCamera, ViewProjection, current_member_colour, pick_axis,
+    world,
 };
 
 /// Id of the egui layer the crosshair is painted in.
@@ -628,8 +630,11 @@ pub(crate) struct CursorScene<'w> {
     beam_tool: ResMut<'w, BeamTool>,
     /// The modes of the editing tools: the ortho lock decides what the fields of the block are.
     snap: Res<'w, SnapSettings>,
-    /// The beam colour the preview of the end already taken is drawn with.
+    /// The beam display: the preview of the end already taken is drawn at its thickness and
+    /// transparency.
     beams: Res<'w, BeamDisplay>,
+    /// The model: the preview line takes the colour of the group the member will join.
+    model: Res<'w, Model>,
     /// The projection the point is projected with.
     projection: Res<'w, ViewProjection>,
     /// The band the docked panels leave to the 3D view.
@@ -859,7 +864,9 @@ pub(crate) fn tool_cursor(
             .placed
             .and_then(|placed| Some([project(placed.from)?, project(placed.to)?]));
         if let Some([from, to]) = preview_line(chain, placed) {
-            let colour = scene.beams.color();
+            // The member the line promises will join the current group, so it is painted in the
+            // colour of that group - the same one the ghost cylinder uses.
+            let colour = current_member_colour(&scene.model);
             painter.line_segment(
                 [from, to],
                 egui::Stroke::new(

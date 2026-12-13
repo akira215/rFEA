@@ -6,7 +6,7 @@
 //! undo history exact - one model change is one entry carrying the change itself, so
 //! `undo` and `redo` replay edits instead of trying to reconstruct state.
 
-use super::{Beam, Node};
+use super::{Beam, Group, Node};
 
 /// One reversible change to the model.
 ///
@@ -35,12 +35,23 @@ pub(crate) enum ModelEdit {
     AddBeam(Beam),
     /// A beam was deleted.
     RemoveBeam(Beam),
-    /// A beam was edited - its ends or its orientation.
+    /// A beam was edited - its ends, its orientation or its group.
     UpdateBeam {
         /// The beam as it was before the change.
         before: Beam,
         /// The beam as it is after the change.
         after: Beam,
+    },
+    /// A group was created.
+    AddGroup(Group),
+    /// A group was deleted.
+    RemoveGroup(Group),
+    /// A group was edited - its name or its colour.
+    UpdateGroup {
+        /// The group as it was before the change.
+        before: Group,
+        /// The group as it is after the change.
+        after: Group,
     },
     /// Several changes that belong to one action.
     ///
@@ -69,6 +80,12 @@ impl ModelEdit {
                 before: after.clone(),
                 after: before.clone(),
             },
+            Self::AddGroup(group) => Self::RemoveGroup(group.clone()),
+            Self::RemoveGroup(group) => Self::AddGroup(group.clone()),
+            Self::UpdateGroup { before, after } => Self::UpdateGroup {
+                before: after.clone(),
+                after: before.clone(),
+            },
             Self::Batch(edits) => {
                 Self::Batch(edits.iter().rev().map(ModelEdit::inverted).collect())
             }
@@ -80,7 +97,7 @@ impl ModelEdit {
 mod tests {
     use bevy::math::DVec3;
 
-    use super::super::{Beam, BeamId, NodeId};
+    use super::super::{Beam, BeamId, Group, GroupId, NodeId};
     use super::*;
 
     fn node(id: u64) -> Node {
@@ -89,6 +106,10 @@ mod tests {
 
     fn beam(id: u64) -> Beam {
         Beam::between(BeamId::new(id), NodeId::new(1), NodeId::new(2))
+    }
+
+    fn group(id: u64) -> Group {
+        Group::new(GroupId::new(id), format!("Group {id}"), [10, 20, 30])
     }
 
     #[test]
@@ -105,6 +126,16 @@ mod tests {
             ModelEdit::UpdateBeam {
                 before: turn.clone(),
                 after: turn.with_orientation(0.75),
+            },
+            ModelEdit::UpdateBeam {
+                before: turn.clone(),
+                after: turn.with_group(GroupId::new(2)),
+            },
+            ModelEdit::AddGroup(group(2)),
+            ModelEdit::RemoveGroup(group(3)),
+            ModelEdit::UpdateGroup {
+                before: group(1),
+                after: group(1).with_color([0, 255, 0]),
             },
             ModelEdit::Batch(vec![ModelEdit::Add(node(7)), ModelEdit::AddBeam(turn)]),
         ];
@@ -154,6 +185,16 @@ mod tests {
         assert_eq!(
             ModelEdit::RemoveBeam(beam.clone()).inverted(),
             ModelEdit::AddBeam(beam)
+        );
+
+        let group = group(3);
+        assert_eq!(
+            ModelEdit::AddGroup(group.clone()).inverted(),
+            ModelEdit::RemoveGroup(group.clone())
+        );
+        assert_eq!(
+            ModelEdit::RemoveGroup(group.clone()).inverted(),
+            ModelEdit::AddGroup(group)
         );
     }
 

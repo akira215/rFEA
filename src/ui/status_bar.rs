@@ -2,16 +2,20 @@
 //!
 //! It belongs to the chrome - the same frame surface and the same height as the
 //! application bar - and holds the display units of the project on its right edge,
-//! followed by the icon-only controls that switch a mode on and off.
+//! followed by the icon-only controls that switch a mode on and off, and, on its left
+//! edge, the tool in hand, the selection count and the **current group** - the group every
+//! member created from now on joins.
 //! A control never changes the application itself: it queues the command the user
 //! could have typed, so the control and the console prompt are the same action and the
 //! log stays the truth. A control with a setting of its own - the node-snap radius - opens a
-//! small popup on a **right click**, and the popup queues its line the same way.
+//! small popup on a **right click**, and the popup queues its line the same way; the
+//! `Current Group` section opens the list of the model's groups on a **left click**.
 //!
 //! The glyphs are painted with egui primitives, like the tool sidedock's: they stay
 //! crisp at any DPI, follow the theme colour and cost no asset loading inside the UI
 //! pass.
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 use bevy_egui::{EguiContexts, egui};
@@ -19,13 +23,15 @@ use bevy_egui::{EguiContexts, egui};
 use super::app_bar::bar_height;
 use super::chrome;
 use super::gizmo::context_menu_style;
+use super::group_table::colour_of;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BeamTool, FontSettings, GuiColors, MenuSettings, NodeTool, SNAP_RADIUS_MAX, SNAP_RADIUS_MIN,
     SnapSettings, UnitSettings,
 };
-use crate::command::{CommandRequest, snap_node_radius_command};
+use crate::command::{CommandRequest, group_current_command, snap_node_radius_command};
 use crate::i18n::{Language, Translations};
+use crate::model::Model;
 use crate::viewport::{MoveTool, Selection};
 
 /// Id of the root ui the bar is built in.
@@ -36,6 +42,18 @@ const PANEL_ID: &str = "rfea_status_bar";
 
 /// Id of the area the node-snap radius popup is drawn in.
 const POPUP_ID: &str = "rfea_snap_node_popup";
+
+/// Id of the area the current-group list is drawn in.
+const PICKER_ID: &str = "rfea_group_picker";
+
+/// Smallest width of the current-group list, in egui points.
+const GROUP_PICKER_WIDTH: f32 = 140.0;
+
+/// Tallest the current-group list grows before it scrolls, in egui points.
+const GROUP_PICKER_MAX_HEIGHT: f32 = 320.0;
+
+/// Side of the colour swatch drawn before a group's name, in egui points.
+const SWATCH_SIZE: f32 = 10.0;
 
 /// Smallest side of an icon button, in egui points.
 const ICON_MIN: f32 = 8.0;
@@ -225,6 +243,81 @@ enum IconAction {
     Settings(egui::Pos2),
 }
 
+/// Where the list of the model's groups is open.
+///
+/// Widget-owned transient state: the anchor point and the rectangle the list took on the last
+/// pass, never persisted. A pick queues `model group current <id>` - the list never writes the
+/// model itself.
+#[derive(Resource, Debug)]
+pub(crate) struct GroupPicker {
+    /// Position the list was opened at; `None` while it is closed.
+    at: Option<egui::Pos2>,
+    /// The rectangle the list took on the last pass, so the camera ignores it.
+    rect: egui::Rect,
+    /// Whether it was opened this frame: the click that opened it must not close it.
+    fresh: bool,
+}
+
+impl Default for GroupPicker {
+    /// Closed.
+    fn default() -> Self {
+        Self {
+            at: None,
+            rect: egui::Rect::NOTHING,
+            fresh: false,
+        }
+    }
+}
+
+impl GroupPicker {
+    /// Whether the list is on screen.
+    pub(crate) fn is_open(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Whether `pos` lands on the list.
+    fn contains(&self, pos: egui::Pos2) -> bool {
+        self.is_open() && self.rect.contains(pos)
+    }
+
+    /// Opens the list at `position`.
+    fn open(&mut self, position: egui::Pos2) {
+        self.at = Some(position);
+        self.fresh = true;
+    }
+
+    /// Puts the list away.
+    fn close(&mut self) {
+        self.at = None;
+        self.rect = egui::Rect::NOTHING;
+    }
+}
+
+/// What the status bar reads: the modes of the editing tools, the selection, the display units and
+/// the model of the project (its current group).
+///
+/// Grouped into one [`SystemParam`] so the system keeps a handful of parameters - a Bevy system
+/// holds at most sixteen.
+#[derive(SystemParam)]
+pub(crate) struct StatusBarData<'w> {
+    /// The snapping modes the icon-only controls stand for.
+    snap: Res<'w, SnapSettings>,
+    /// The node tool, which names the tool in hand.
+    tool: Res<'w, NodeTool>,
+    /// The beam tool, which names the tool in hand.
+    beam_tool: Res<'w, BeamTool>,
+    /// The graphical move, which the left edge reports while it is in flight.
+    move_tool: Res<'w, MoveTool>,
+    /// What is selected, which the left edge counts.
+    selection: Res<'w, Selection>,
+    /// The display units of the project, printed on the right edge.
+    units: Res<'w, UnitSettings>,
+    /// The contextual-menu look the popups are drawn with.
+    menu: Res<'w, MenuSettings>,
+    /// The model, whose **current group** the left edge names.
+    model: Res<'w, Model>,
+}
+
 /// Draws the status bar: the active tool on its left edge and the display units plus
 /// its icon-only controls on the right.
 #[allow(clippy::too_many_arguments)]
@@ -233,14 +326,9 @@ pub(crate) fn status_bar(
     colors: Res<GuiColors>,
     fonts: Res<FontSettings>,
     language: Res<Language>,
-    snap: Res<SnapSettings>,
-    tool: Res<NodeTool>,
-    beam_tool: Res<BeamTool>,
-    move_tool: Res<MoveTool>,
-    selection: Res<Selection>,
-    units: Res<UnitSettings>,
-    menu: Res<MenuSettings>,
+    data: StatusBarData,
     mut popup: ResMut<SnapPopup>,
+    mut picker: ResMut<GroupPicker>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -253,34 +341,37 @@ pub(crate) fn status_bar(
     // command a click queues stays English.
     let t = language.translations();
     let was_open = popup.is_open();
+    let picker_was_open = picker.is_open();
 
     let (lines, bar) = draw_status_bar(
         &ctx,
         status_height(*fonts),
-        *snap,
-        *tool,
-        *beam_tool,
-        move_tool.is_grab(),
-        selection.node_count(),
-        selection.beam_count(),
-        *units,
+        *data.snap,
+        *data.tool,
+        *data.beam_tool,
+        data.move_tool.is_grab(),
+        data.selection.node_count(),
+        data.selection.beam_count(),
+        *data.units,
+        &data.model,
         t,
         *colors,
-        *menu,
+        *data.menu,
         &mut popup,
+        &mut picker,
     );
     for line in lines {
         requests.write(CommandRequest::new(line));
     }
-    if popup.is_open() != was_open {
+    if popup.is_open() != was_open || picker.is_open() != picker_was_open {
         redraw.write(RequestRedraw);
     }
 
     // The bar sits on top of the 3D viewport, so the camera must not react to
-    // pointers that land on it - or on the popup it opened.
+    // pointers that land on it - or on a popup it opened.
     let hovered = ctx
         .input(|input| input.pointer.hover_pos())
-        .is_some_and(|pos| bar.contains(pos) || popup.contains(pos));
+        .is_some_and(|pos| bar.contains(pos) || popup.contains(pos) || picker.contains(pos));
     capture.capture(hovered);
 }
 
@@ -358,10 +449,12 @@ fn draw_status_bar(
     nodes: usize,
     beams: usize,
     units: UnitSettings,
+    model: &Model,
     t: &Translations,
     colors: GuiColors,
     menu: MenuSettings,
     popup: &mut SnapPopup,
+    picker: &mut GroupPicker,
 ) -> (Vec<String>, egui::Rect) {
     // The bar is a strip of its own, so it is built in a root ui spanning the window;
     // the bottom panel then reserves its height there, exactly like the application
@@ -420,13 +513,21 @@ fn draw_status_bar(
                                 .selectable(false),
                         );
                     }
+                    // The group every member created from now on joins, and the list to pick
+                    // another one from: a control, so the bar and the group table are two doors
+                    // to the same command.
+                    ui.add_space(ICON_SPACING * 2.0);
+                    if let Some(at) = current_group_section(ui, model, t, colors) {
+                        picker.open(at);
+                    }
                 });
             });
         });
 
     // The radius popup belongs to the node-snap icon and is drawn over the viewport, above the
-    // bar, so it never resizes the strip.
+    // bar, so it never resizes the strip; the list of the groups sits above the bar the same way.
     snap_popup(ctx, popup, snap, t, menu, &mut lines);
+    group_popup(ctx, picker, model, menu, &mut lines);
 
     (lines, response.response.rect)
 }
@@ -469,6 +570,47 @@ fn units_section(
     ui.painter()
         .galley_with_override_text_color(origin, galley, color);
     response.clicked()
+}
+
+/// Draws the current-group section - `Current Group: Walls` - and returns where its list should
+/// open when it was clicked.
+///
+/// A control, not a read-out: a click opens the list of the model's groups ([`group_popup`]), and
+/// a pick queues `model group current <id>`. The plate reads like the units section - the frame
+/// surface at rest - and its lettering is derived from the surface it sits on.
+fn current_group_section(
+    ui: &mut egui::Ui,
+    model: &Model,
+    t: &Translations,
+    colors: GuiColors,
+) -> Option<egui::Pos2> {
+    let name = model
+        .group(model.current_group())
+        .map_or("?", |group| group.name.as_str());
+    let text = format!("{}: {name}", t.status_current_group);
+    // Measured first, so the plate hugs the text at any menu font size.
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        font,
+        chrome::foregrounds(colors.background_frame).strong,
+    );
+    let height = ui.available_height().max(ICON_MIN);
+    let size = egui::vec2(
+        galley.size().x + SECTION_PADDING * 2.0,
+        height.max(galley.size().y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    let fill = chrome::tab_fill(false, response.hovered(), colors);
+    let color = chrome::foregrounds(fill).strong;
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(ICON_ROUNDING), fill);
+    let origin = rect.center() - galley.size() * 0.5;
+    ui.painter()
+        .galley_with_override_text_color(origin, galley, color);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.clicked().then(|| rect.left_top())
 }
 
 /// Draws one icon-only control and reports what the user asked for with it.
@@ -593,6 +735,83 @@ fn snap_popup(
     }
 }
 
+/// Draws the list of the model's groups that the `Current Group` section opens, and queues the line
+/// a pick asks for.
+///
+/// A widget-owned transient: a pick queues one `model group current <id>` line and closes the
+/// list, so the list, the group table and a typed command are one action. `Esc`, or a click
+/// outside it, puts it away without queueing anything. The contextual-menu style is swapped in for
+/// the pass - the same mechanism as the radius popup - so the user's menu colours apply.
+fn group_popup(
+    ctx: &egui::Context,
+    picker: &mut GroupPicker,
+    model: &Model,
+    menu: MenuSettings,
+    lines: &mut Vec<String>,
+) {
+    if picker.at.is_none() {
+        picker.rect = egui::Rect::NOTHING;
+        return;
+    }
+    let previous = ctx.global_style();
+    let theme = ctx.theme();
+    ctx.set_style_of(theme, context_menu_style(&previous, menu));
+
+    let current = model.current_group();
+    let mut picked = None;
+    let area = egui::Area::new(PICKER_ID.into())
+        .order(egui::Order::Foreground)
+        .fixed_pos(picker.at.unwrap_or_default())
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.global_style()).show(ui, |ui| {
+                ui.set_min_width(GROUP_PICKER_WIDTH);
+                // One entry per group, in id order, each with the colour it paints its members
+                // with; the group that already is current is the chosen one. A long list scrolls
+                // instead of growing past the top of the window.
+                egui::ScrollArea::vertical()
+                    .max_height(GROUP_PICKER_MAX_HEIGHT)
+                    .show(ui, |ui| {
+                        for group in model.groups() {
+                            ui.horizontal(|ui| {
+                                let (swatch, _) = ui.allocate_exact_size(
+                                    egui::vec2(SWATCH_SIZE, SWATCH_SIZE),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(swatch, 2.0, colour_of(group.color));
+                                if ui
+                                    .selectable_label(group.id == current, &group.name)
+                                    .clicked()
+                                {
+                                    picked = Some(group.id);
+                                }
+                            });
+                        }
+                    });
+            });
+        });
+    ctx.set_style_of(theme, previous);
+
+    picker.rect = area.response.rect;
+    if let Some(group) = picked {
+        lines.push(group_current_command(group));
+        picker.close();
+        return;
+    }
+
+    // `Esc`, or a click that missed the list, puts it away - the same rule as every other popup
+    // of the shell. The click that opened it is not one of them.
+    let outside = ctx
+        .input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()))
+        .is_some_and(|pos| !picker.rect.contains(pos));
+    let dismissed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        || (outside && ctx.input(|i| i.pointer.any_click()) && !picker.fresh);
+    picker.fresh = false;
+    if dismissed {
+        picker.close();
+    }
+}
+
 /// Paints the glyph of `icon` inside `glyph`, in `color`.
 ///
 /// Every coordinate is a fraction of the box, so one implementation serves any bar
@@ -657,6 +876,7 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
 mod tests {
     use super::*;
     use crate::app::settings::{AngleUnit, ForceUnit, LengthUnit};
+    use crate::model::{Group, GroupId, ModelEdit};
 
     /// The viewport a headless pass draws the bar into.
     const SCREEN: egui::Rect = egui::Rect {
@@ -726,6 +946,32 @@ mod tests {
         units: UnitSettings,
         popup: &mut SnapPopup,
     ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
+        pass_group(
+            ctx,
+            events,
+            snap,
+            tool,
+            selected,
+            units,
+            &Model::default(),
+            popup,
+            &mut GroupPicker::default(),
+        )
+    }
+
+    /// One headless pass of the bar whose radius popup and group list outlive the pass.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_group(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        snap: SnapSettings,
+        tool: NodeTool,
+        selected: usize,
+        units: UnitSettings,
+        model: &Model,
+        popup: &mut SnapPopup,
+        picker: &mut GroupPicker,
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -747,10 +993,12 @@ mod tests {
                 selected,
                 0,
                 units,
+                model,
                 t,
                 colors,
                 MenuSettings::default(),
                 popup,
+                picker,
             );
             hit = lines;
             strip = rect;
@@ -1092,6 +1340,176 @@ mod tests {
             !popup.contains(pos),
             "a closed popup still holds the pointer"
         );
+    }
+
+    #[test]
+    fn the_current_group_is_named_on_the_left_edge_and_its_list_picks_another() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddGroup(Group::new(
+                GroupId::new(2),
+                "Walls".to_owned(),
+                [0x10, 0x20, 0x30],
+            )))
+            .expect("the id is free");
+        let mut popup = SnapPopup::default();
+        let mut picker = GroupPicker::default();
+
+        // The bar names the group every member created from now on joins.
+        let (_, _, shapes) = pass_group(
+            &ctx,
+            Vec::new(),
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        let caption = format!("{}: Default", t.status_current_group);
+        let section =
+            text_rect(&shapes, &caption).expect("the bar does not name the current group");
+        let pos = section.center();
+
+        // A left click opens the list of the groups, and queues nothing of its own.
+        pass_group(
+            &ctx,
+            vec![egui::Event::PointerMoved(pos)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        pass_group(
+            &ctx,
+            vec![button(pos, true)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        let (lines, _, _) = pass_group(
+            &ctx,
+            vec![button(pos, false)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        assert!(lines.is_empty(), "opening the list queued {lines:?}");
+        assert!(picker.is_open(), "the section did not open the list");
+
+        // The list is painted from its second pass on, it holds every group, and it stays inside
+        // the window - it hangs from the section on the bottom edge.
+        let (_, _, shapes) = pass_group(
+            &ctx,
+            Vec::new(),
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        let walls = text_rect(&shapes, "Walls").expect("the list does not hold the groups");
+        assert!(
+            SCREEN.contains_rect(picker.rect),
+            "the list left the window: {:?}",
+            picker.rect
+        );
+        assert!(
+            picker.rect.intersects(section),
+            "the list does not hang from the section: {:?} vs {section:?}",
+            picker.rect
+        );
+
+        // Picking a group queues its line and closes the list.
+        let walls = walls.center();
+        pass_group(
+            &ctx,
+            vec![egui::Event::PointerMoved(walls)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        pass_group(
+            &ctx,
+            vec![button(walls, true)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        let (lines, _, _) = pass_group(
+            &ctx,
+            vec![button(walls, false)],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        assert_eq!(lines, ["model group current 2"]);
+        assert!(!picker.is_open(), "the pick did not close the list");
+
+        // The section follows the model, so the group the command bus applied is the one it
+        // names - and `Esc` closes a list it opened, queueing nothing.
+        assert!(model.set_current_group(GroupId::new(2)));
+        let (_, _, shapes) = pass_group(
+            &ctx,
+            Vec::new(),
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        let caption = format!("{}: Walls", t.status_current_group);
+        let section = text_rect(&shapes, &caption).expect("the bar does not follow the pick");
+        picker.open(section.center());
+        let (lines, _, _) = pass_group(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            SnapSettings::default(),
+            NodeTool::default(),
+            0,
+            UnitSettings::default(),
+            &model,
+            &mut popup,
+            &mut picker,
+        );
+        assert!(!picker.is_open(), "Esc did not close the list");
+        assert!(lines.is_empty(), "closing the list queued {lines:?}");
     }
 
     #[test]

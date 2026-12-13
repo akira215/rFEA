@@ -11,10 +11,14 @@
 //! about its own axis, measured from the horizontal. The sections that will hang off it
 //! are positioned by that angle, so the convention is pinned by a test rather than left
 //! to a comment.
+//!
+//! It also names the **group** it belongs to ([`super::group`]), and the group is what
+//! paints it: a member carries no colour of its own, so the 3D view and every sheet read the
+//! colour of the group.
 
 use bevy::math::{DQuat, DVec3};
 
-use super::NodeId;
+use super::{GroupId, NodeId};
 
 /// Identifier of a beam.
 ///
@@ -74,33 +78,53 @@ pub(crate) struct Beam {
     /// from the horizontal and positive looking from [`Self::start`] towards
     /// [`Self::end`].
     pub(crate) orientation: f64,
+    /// The group the member belongs to - the record whose colour paints it.
+    ///
+    /// The model refuses a beam whose group it does not hold, exactly like it refuses one
+    /// whose ends are missing, so a member always has a group to take its colour from.
+    pub(crate) group: GroupId,
 }
 
 impl Beam {
-    /// A beam with the given id, ends and orientation.
-    pub(crate) fn new(id: BeamId, start: NodeId, end: NodeId, orientation: f64) -> Self {
+    /// A beam with the given id, ends, orientation and group.
+    pub(crate) fn new(
+        id: BeamId,
+        start: NodeId,
+        end: NodeId,
+        orientation: f64,
+        group: GroupId,
+    ) -> Self {
         Self {
             id,
             start,
             end,
             orientation,
+            group,
         }
     }
 
     /// A beam between `start` and `end` with an orientation of zero (its local reference
-    /// axis horizontal).
+    /// axis horizontal) in the default group.
     ///
     /// Only the tests build a beam directly: the application goes through the command bus,
     /// which builds the record the model hands out an id for.
     #[cfg(test)]
     pub(crate) fn between(id: BeamId, start: NodeId, end: NodeId) -> Self {
-        Self::new(id, start, end, 0.0)
+        Self::new(id, start, end, 0.0, GroupId::new(1))
     }
 
     /// The same beam, turned to `orientation` radians.
     pub(crate) fn with_orientation(&self, orientation: f64) -> Self {
         Self {
             orientation,
+            ..self.clone()
+        }
+    }
+
+    /// The same beam, in `group`.
+    pub(crate) fn with_group(&self, group: GroupId) -> Self {
+        Self {
+            group,
             ..self.clone()
         }
     }
@@ -321,12 +345,19 @@ mod tests {
     }
 
     #[test]
-    fn a_new_beam_holds_its_id_its_ends_and_its_angle() {
-        let beam = Beam::new(BeamId::new(1), NodeId::new(2), NodeId::new(3), 0.5);
+    fn a_new_beam_holds_its_id_its_ends_its_angle_and_its_group() {
+        let beam = Beam::new(
+            BeamId::new(1),
+            NodeId::new(2),
+            NodeId::new(3),
+            0.5,
+            GroupId::new(4),
+        );
         assert_eq!(beam.id, BeamId::new(1));
         assert_eq!(beam.start, NodeId::new(2));
         assert_eq!(beam.end, NodeId::new(3));
         assert_eq!(beam.orientation, 0.5);
+        assert_eq!(beam.group, GroupId::new(4));
         assert!(!beam.is_degenerate());
         // A beam whose two ends are one node is degenerate: the model refuses it.
         assert!(Beam::between(BeamId::new(1), NodeId::new(2), NodeId::new(2)).is_degenerate());
@@ -340,11 +371,23 @@ mod tests {
         assert_eq!(turned.orientation, 1.25);
         assert_eq!(turned.start, beam.start);
         assert_eq!(turned.end, beam.end);
+        assert_eq!(turned.group, beam.group);
+        // A member that changes group keeps everything else.
+        let regrouped = turned.with_group(GroupId::new(7));
+        assert_eq!(regrouped.id, beam.id);
+        assert_eq!(regrouped.group, GroupId::new(7));
+        assert_eq!(regrouped.orientation, 1.25);
     }
 
     #[test]
     fn moving_an_end_keeps_the_identity_and_leaves_the_other_one_alone() {
-        let beam = Beam::new(BeamId::new(3), NodeId::new(1), NodeId::new(2), 0.5);
+        let beam = Beam::new(
+            BeamId::new(3),
+            NodeId::new(1),
+            NodeId::new(2),
+            0.5,
+            GroupId::new(1),
+        );
         let rehung = beam.with_end(NodeId::new(2), NodeId::new(9));
         assert_eq!(rehung.id, beam.id);
         assert_eq!(rehung.start, NodeId::new(1));

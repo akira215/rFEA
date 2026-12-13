@@ -33,7 +33,7 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::model::units::format_length;
-use crate::model::{BeamId, Model, ModelEdit, NodeId};
+use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
@@ -225,6 +225,11 @@ pub(crate) enum Effect {
     BeamTool(BeamTool),
     /// Replace the nodes and beams selected in the 3D view.
     Selection(Selection),
+    /// Make `group` the group a newly created member joins (`model group current`).
+    ///
+    /// Not a [`Effect::Model`]: the history records changes to the geometry, and picking the
+    /// group new members join is a project setting.
+    CurrentGroup(GroupId),
     /// Replace how the beams are drawn and highlighted.
     Beams(BeamDisplay),
     /// Replace how the crosshair of an armed creation tool is drawn.
@@ -609,11 +614,6 @@ pub(crate) fn beam_size_command(size: f32) -> String {
     format!("beams size {}", tenths(size))
 }
 
-/// The command that paints **every** beam with `color`.
-pub(crate) fn beam_color_command(color: bevy_egui::egui::Color32) -> String {
-    format!("beams color {}", format_color(color))
-}
-
 /// The command that sets how long one axis of a selected beam's local gizmo is drawn, in
 /// points.
 pub(crate) fn beam_gizmo_size_command(size: f32) -> String {
@@ -636,6 +636,39 @@ pub(crate) fn beam_snap_size_command(size: f32) -> String {
 /// records is the very command a user could type - and the one that reproduces the cut.
 pub(crate) fn beam_split_command(id: BeamId, distance: f64, unit: LengthUnit) -> String {
     format!("model beam split {} {}", id, format_length(unit, distance))
+}
+
+/// The command that creates a group named `name` and painted `color`.
+///
+/// The name is quoted, so a name with spaces reaches the command as one argument; the colour is
+/// the swatch of the `+` row of the group table, so what the field shows is what the line says.
+pub(crate) fn group_add_command(name: &str, color: bevy_egui::egui::Color32) -> String {
+    format!("model group add \"{name}\" {}", format_color(color))
+}
+
+/// The command that renames group `id` to `name`, quoted like [`group_add_command`].
+pub(crate) fn group_rename_command(id: GroupId, name: &str) -> String {
+    format!("model group rename {} \"{name}\"", id)
+}
+
+/// The command that paints every member of group `id` with `color`.
+pub(crate) fn group_color_command(id: GroupId, color: bevy_egui::egui::Color32) -> String {
+    format!("model group color {} {}", id, format_color(color))
+}
+
+/// The command that deletes group `id`.
+pub(crate) fn group_delete_command(id: GroupId) -> String {
+    format!("model group delete {}", id)
+}
+
+/// The command that makes `group` the group a newly created member joins.
+pub(crate) fn group_current_command(group: GroupId) -> String {
+    format!("model group current {group}")
+}
+
+/// The command that puts beam `id` in group `group`.
+pub(crate) fn beam_group_command(id: BeamId, group: GroupId) -> String {
+    format!("model beam group {} {}", id, group)
 }
 
 /// Which of the two highlight lines a `beams` command is about.
@@ -699,11 +732,10 @@ pub(crate) fn beam_ghost_opacity_command(opacity: f32) -> String {
 /// Like [`nodes_commands`], these are the lines the console prints and the lines the
 /// fields of the `Beams` frame stand for, so the log always contains the exact commands
 /// that reproduce the display.
-pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 10] {
+pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 9] {
     let display = display.clamped();
     [
         beam_size_command(display.size()),
-        beam_color_command(display.color()),
         beam_gizmo_size_command(display.gizmo_size()),
         beam_middle_size_command(display.middle_size()),
         beam_snap_size_command(display.snap_size()),
@@ -1130,6 +1162,17 @@ pub(crate) fn dispatch_commands(
                         targets.tiles.request(LayoutRequest::Focus {
                             pane: Pane::Properties,
                         });
+                    }
+                }
+                Effect::CurrentGroup(group) => {
+                    // Project state the history does not record: picking the group a new member
+                    // joins is not a change to the model. The model refuses an id it does not
+                    // hold, which the command has already validated.
+                    if !targets.model.set_current_group(group) {
+                        lines.push(LogLine::new(
+                            LogKind::Error,
+                            format!("group {group} is not in the model"),
+                        ));
                     }
                 }
                 Effect::Model { edit, label } => {
@@ -2582,7 +2625,7 @@ mod tests {
         apply_undo(&mut model, &mut history, &mut undo_lines);
         assert_eq!(
             undo_lines[0].text,
-            "undid beam 2 added between node 3 and node 4"
+            "undid beam 2 added between node 3 and node 4 in group 1"
         );
         assert!(model.beam(crate::model::BeamId::new(1)).is_some());
         assert!(model.beam(crate::model::BeamId::new(2)).is_none());

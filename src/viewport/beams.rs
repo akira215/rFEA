@@ -5,11 +5,11 @@
 //! node moves every beam attached to it, because a beam is drawn between the positions of the
 //! two nodes it names.
 //!
-//! A beam is drawn as a thin cylinder in the one colour the display settings give it, so its
-//! shade is the colour the user picked, whatever the lighting and the camera do - and two
-//! beams can never disagree. How thick it is drawn is a preference too (`BeamDisplay`,
-//! `beams size`), so the glyph is a **unit cylinder** scaled per member instead of a mesh
-//! rebuilt for every thickness.
+//! A beam is drawn as a thin cylinder in the colour of **its group** (`model group color`), so
+//! a run of members takes one colour at once and the 3D view can never disagree with the group
+//! table - the shade is what the user picked, whatever the lighting and the camera do. How
+//! thick it is drawn is a preference (`BeamDisplay`, `beams size`), so the glyph is a **unit
+//! cylinder** scaled per member instead of a mesh rebuilt for every thickness.
 
 use std::collections::HashMap;
 
@@ -18,7 +18,7 @@ use bevy::prelude::*;
 use bevy_egui::egui::Color32;
 
 use crate::app::settings::{BeamDisplay, to_color};
-use crate::model::{BeamId, Model};
+use crate::model::{Beam, BeamId, DEFAULT_GROUP_COLOR, GroupId, Model};
 
 use super::selection::world;
 
@@ -110,9 +110,8 @@ impl Plugin for BeamMarkersPlugin {
     }
 }
 
-/// The members `model` asks for, in id order, all in the one display colour.
-fn members_for(model: &Model, display: BeamDisplay) -> Vec<Member> {
-    let colour = display.color();
+/// The members `model` asks for, in id order, each in the colour of its group.
+fn members_for(model: &Model) -> Vec<Member> {
     model
         .beams()
         .filter_map(|beam| {
@@ -129,10 +128,30 @@ fn members_for(model: &Model, display: BeamDisplay) -> Vec<Member> {
                 translation: from + axis * 0.5,
                 rotation,
                 length,
-                colour,
+                colour: member_colour(model, beam),
             })
         })
         .collect()
+}
+
+/// The colour a member is painted with: the one of its group.
+///
+/// The model refuses a beam whose group it does not hold, so the fallback only shapes the
+/// answer - a member never takes a colour the group table does not show.
+pub(super) fn member_colour(model: &Model, beam: &Beam) -> Color32 {
+    group_colour(model, beam.group)
+}
+
+/// The colour `group` paints its members with, or the default group colour while the model has no
+/// such group (a state `Model::apply` refuses to create).
+///
+/// One answer for every place that promises a member's colour: the scene, the ghosts, the
+/// crosshair's preview line and the group table.
+pub(crate) fn group_colour(model: &Model, group: GroupId) -> Color32 {
+    let [red, green, blue] = model
+        .group(group)
+        .map_or(DEFAULT_GROUP_COLOR, |group| group.color);
+    Color32::from_rgb(red, green, blue)
 }
 
 /// Replaces the previous scene with the one the model describes.
@@ -151,7 +170,7 @@ fn rebuild_beam_markers(
     for entity in &members {
         commands.entity(entity).despawn();
     }
-    for member in members_for(&model, *display) {
+    for member in members_for(&model) {
         if member.length <= 0.0 {
             continue;
         }
@@ -182,8 +201,7 @@ mod tests {
     use bevy::math::DVec3;
 
     use super::*;
-    use crate::app::settings::BEAM_COLOR_DEFAULT;
-    use crate::model::{Beam, ModelEdit, Node, NodeId};
+    use crate::model::{Beam, Group, GroupId, ModelEdit, Node, NodeId};
 
     /// A model with two nodes and one beam between them.
     fn model_with_a_beam() -> Model {
@@ -208,13 +226,13 @@ mod tests {
 
     #[test]
     fn an_empty_model_draws_nothing() {
-        assert!(members_for(&Model::default(), BeamDisplay::default()).is_empty());
+        assert!(members_for(&Model::default()).is_empty());
     }
 
     #[test]
     fn a_beam_becomes_one_member_between_its_two_ends() {
         let model = model_with_a_beam();
-        let members = members_for(&model, BeamDisplay::default());
+        let members = members_for(&model);
         assert_eq!(members.len(), 1);
         // Halfway between the two nodes, four metres long, turned onto the beam.
         assert_eq!(members[0].translation, Vec3::new(2.0, 0.0, 0.0));
@@ -226,7 +244,7 @@ mod tests {
     #[test]
     fn a_member_is_the_unit_glyph_scaled_to_the_preference() {
         let model = model_with_a_beam();
-        let member = members_for(&model, BeamDisplay::default())[0];
+        let member = members_for(&model)[0];
         let transform = member_transform(member, BeamDisplay::default());
         // The default 0.8 cm member is a 0.4 cm radius, and as long as the beam.
         assert!((transform.scale.x - 0.004).abs() < 1e-6);
@@ -242,19 +260,46 @@ mod tests {
     }
 
     #[test]
-    fn a_member_takes_the_one_colour_of_the_display() {
-        let model = model_with_a_beam();
+    fn a_member_takes_the_colour_of_its_group() {
+        let mut model = model_with_a_beam();
+        // The group a fresh model holds is the near-white one.
         assert_eq!(
-            members_for(&model, BeamDisplay::default())[0].colour,
-            BEAM_COLOR_DEFAULT
+            members_for(&model)[0].colour,
+            Color32::from_rgb(250, 250, 250)
         );
-        let painted = BeamDisplay {
-            color: Color32::from_rgb(0x10, 0x20, 0x30),
-            ..BeamDisplay::default()
-        };
+
+        // A second group, painted another colour, and a second member that belongs to it: the
+        // two are drawn differently, and the display has no say in it.
+        let walls = Group::new(GroupId::new(2), "Walls".to_owned(), [0x10, 0x20, 0x30]);
+        model
+            .apply(&ModelEdit::AddGroup(walls.clone()))
+            .expect("the id is free");
+        model
+            .apply(&ModelEdit::Add(Node::new(
+                NodeId::new(3),
+                DVec3::new(4.0, 4.0, 0.0),
+            )))
+            .expect("the id is free");
+        model
+            .apply(&ModelEdit::AddBeam(
+                Beam::between(BeamId::new(2), NodeId::new(2), NodeId::new(3)).with_group(walls.id),
+            ))
+            .expect("both ends exist");
+        let members = members_for(&model);
+        assert_eq!(members[0].colour, Color32::from_rgb(250, 250, 250));
+        assert_eq!(members[1].colour, Color32::from_rgb(0x10, 0x20, 0x30));
+
+        // Recolouring the group repaints its members - one model change, no display setting.
+        let before = model.group(GroupId::new(2)).unwrap().clone();
+        model
+            .apply(&ModelEdit::UpdateGroup {
+                before,
+                after: walls.with_color([0xAB, 0xCD, 0xEF]),
+            })
+            .expect("the group exists");
         assert_eq!(
-            members_for(&model, painted)[0].colour,
-            Color32::from_rgb(0x10, 0x20, 0x30)
+            members_for(&model)[1].colour,
+            Color32::from_rgb(0xAB, 0xCD, 0xEF)
         );
     }
 }

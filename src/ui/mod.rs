@@ -26,6 +26,7 @@ pub(crate) mod chrome;
 pub(crate) mod console;
 mod fonts;
 pub(crate) mod gizmo;
+pub(crate) mod group_table;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod move_block;
@@ -49,6 +50,7 @@ use beam_table::{BeamTablePanel, beam_table_panel};
 use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
+use group_table::{GroupTablePanel, group_table_panel};
 use help::{HelpDialog, help_dialog};
 use move_block::{MoveBlock, move_block};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
@@ -59,7 +61,7 @@ use selection_overlay::selection_overlay;
 use settings_file_dialog::{SettingsFileDialog, settings_file_dialog};
 use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
-use status_bar::{SnapPopup, status_bar};
+use status_bar::{GroupPicker, SnapPopup, status_bar};
 use tiles::{TilesState, apply_viewport_to_camera, tiles_panel};
 use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
@@ -87,12 +89,14 @@ impl Plugin for UiPlugin {
             .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<GroupPicker>()
             .init_resource::<ToolCursor>()
             .init_resource::<MoveBlock>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
             .init_resource::<BeamTablePanel>()
+            .init_resource::<GroupTablePanel>()
             .init_resource::<PropertiesPanel>()
             .init_resource::<ViewportGizmo>()
             // The tile tree and the rectangle the 3D view takes. The tree is laid
@@ -140,6 +144,7 @@ impl Plugin for UiPlugin {
                         properties_panel,
                         node_table_panel,
                         beam_table_panel,
+                        group_table_panel,
                         console_panel,
                         // The rings, the ids and the highlight lines of the selection: an
                         // overlay on the 3D view, drawn after the panels so it knows the
@@ -272,6 +277,8 @@ pub(crate) struct Modals<'w> {
     menu: Res<'w, SelectionMenu>,
     /// The node-snap radius popup.
     popup: Res<'w, SnapPopup>,
+    /// The list of the model's groups the status bar opens.
+    groups: Res<'w, GroupPicker>,
 }
 
 impl Modals<'_> {
@@ -289,12 +296,12 @@ impl Modals<'_> {
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
     /// keyboard shortcut means nothing.
     ///
-    /// The context menu and the snap popup answer `Esc` themselves, so they own the
-    /// key for the same reason a dialog does.
+    /// The context menu, the snap popup and the list of the groups answer `Esc` themselves, so
+    /// they own the key for the same reason a dialog does.
     pub(crate) fn ui_owns_keyboard(&self, egui_wants: &EguiWantsInput) -> bool {
         ui_owns_keyboard(
             egui_wants,
-            self.any_open() || self.menu.is_open() || self.popup.is_open(),
+            self.any_open() || self.menu.is_open() || self.popup.is_open() || self.groups.is_open(),
         )
     }
 }
@@ -403,6 +410,7 @@ mod tests {
             .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<GroupPicker>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -430,6 +438,7 @@ mod tests {
             .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<GroupPicker>()
             .init_resource::<Selection>()
             .init_resource::<MoveTool>()
             .insert_resource(tool)
@@ -676,6 +685,7 @@ mod tests {
             .init_resource::<ShortcutsDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
+            .init_resource::<GroupPicker>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app
             .world_mut()

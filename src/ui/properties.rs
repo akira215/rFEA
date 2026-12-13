@@ -1,12 +1,12 @@
-//! The properties panel: the two sheets of the model as the tabs of one pane.
+//! The properties panel: the three sheets of the model as the tabs of one pane.
 //!
 //! The panel is one pane of the tiled workspace - stacked **under the tool sidedock** by
-//! default. Its **tab strip** - `Nodes`, `Beams` - picks which sheet the body holds, and
-//! the sheet draws itself into the rectangle this panel publishes ([`PropertiesPanel`]):
-//! the node table or the beam table, never both.
+//! default. Its **tab strip** - `Nodes`, `Beams`, `Groups` - picks which sheet the body holds,
+//! and the sheet draws itself into the rectangle this panel publishes ([`PropertiesPanel`]):
+//! the node table, the beam table or the group table, never more than one.
 //!
 //! The sheets have **no switch of their own**: `properties show|hide` is the only way a
-//! panel is put down or brought back, while `properties tab <nodes|beams>`, the tabs
+//! panel is put down or brought back, while `properties tab <nodes|beams|groups>`, the tabs
 //! themselves, the `Nodes`/`Beams` icons of the tool sidedock and arming the beam tool all
 //! pick the list. Every control queues the line the user could have typed, so the console
 //! records a tab click like any other action.
