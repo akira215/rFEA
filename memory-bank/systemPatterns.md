@@ -51,9 +51,18 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            `model node add` / `model beam add` cut the member a created node lands
                            inside, `model beam split <id> <distance>` cuts one at a distance from its
                            start - the middle snapping is that same cut at half the length -
-                           `split_edits` / `split_member` - the properties panel, the two tools, the two
+                           `split_edits` / `split_member` - `model node move by <dx> <dy> <dz>` and the
+                           `translate_edits` plan behind every move: the selection by one vector, the
+                           cuts it makes and the merges a node landing on another one causes, all in
+                           one batch - `model clean` - the properties panel, the two tools, the two
                            dialogs, and `delete` - the selection expansion of the context menu and the
                            `Del` key)
+src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicates, cut_at_nodes and
+                           join_crossings over a scratch copy, repeated until a pass changes nothing
+                           (MAX_PASSES / MAX_FIXES_PER_PASS make an endless loop impossible), plus
+                           `fold` - a command's change and its fixes as one Batch - which
+                           `apply_model_edit` runs after **every** model effect, so no history entry
+                           holds a geometry the cleaner has not finished with
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            docs/commands.md sync test
@@ -64,8 +73,10 @@ src/model/mod.rs           Model resource (nodes and beams by id + the two next-
 src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
 src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, and its orientation: a
                            rotation about its own axis in radians, measured from the horizontal), plus
-                           `middle` (the midpoint the middle snapping captures) and `is_on_segment` /
-                           ON_BEAM_TOLERANCE (the inside a node created there cuts apart)
+                           `middle` (the midpoint the middle snapping captures), `with_end` (the end a
+                           merge re-hangs), `is_on_segment` / ON_BEAM_TOLERANCE (the inside a node
+                           created there cuts apart) and `crossing` / CROSSING_SINE (the point two
+                           members meet at, interior to both, within that same tolerance)
 src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update + the all-or-nothing Batch)
                            and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
@@ -73,8 +84,9 @@ src/model/units.rs         length and angle boundary: metres/radians <-> project
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
-                           the context menu and the snap popup), escape_tool (Esc puts the armed
-                           editing tool down through its own command, else queues `select clear`)
+                           the context menu and the snap popup), escape_tool (Esc drops a live move,
+                           puts the armed editing tool down through its own command, else queues
+                           `select clear`)
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
@@ -88,8 +100,9 @@ src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tile
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
                            pane is the render camera's viewport)
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
-                           edge (`Select` / `Creating Node` / `Creating Beam`, active_tool_text), the
-                           selection count beside it (`3 nodes`, `2 beams`, `5 multiple items`), the
+                           edge (`Select` / `Creating Node` / `Creating Beam` / `Moving`,
+                           active_tool_text), the selection count beside it (`3 nodes`, `2 beams`,
+                           `5 multiple items`), the
                            project's display units on its right edge (`Unit: m | deg | kN`) and the
                            icon-only controls after that one, laid out from the right edge (so `ALL` is
                            the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`
@@ -121,9 +134,10 @@ src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a
                            member, `From start` and one field while `snap beam` captured a member -
                            the distance along it, live; a validated one queues `model beam split`). `X`
                            takes the keystrokes (digits, `.`, `-`, numpad or
-                           top row), `,` locks a field, hands over to the next and pins the aim to the
-                           plane/line the locks leave - published as `AimConstraint` - and on the last
-                           field (`Z`) it places the point like `Enter` (`apply`, `Stroke::Next`); `Enter`
+                           top row), `,` (or `Tab`, its twin at any time) locks a field and hands over
+                           to the next, pinning the aim to the plane/line the locks leave (published
+                           as `AimConstraint`), and on the last field (`Z`) it places the point like
+                           `Enter` (`apply`, `Stroke::Next`); `Enter`
                            or a left click queues the `model … add` line a click used to; a finished member
                            hands its far end to the next one (`place`, members chain, `Esc` ends the
                            chain, and `preview_line` keeps the member just placed drawn until the
@@ -131,7 +145,9 @@ src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a
                            locked), the beam's first end, the member last placed (`placed`) and the ortho
                            direction (`pick_axis`, read on the screen every frame)
                            and the mode flags, and it also hides the OS pointer while it draws; a pointer
-                           away from the view freezes it on its last point (`held`), never cancels it
+                           away from the view freezes it on its last point (`held`), never cancels it.
+                           `Axis`, `Stroke`, `stroke_of`, `field_row`, `paint_crosshair` and the block
+                           layout helpers are `pub(crate)`: the move block reuses them
 src/ui/node_table.rs       the `Nodes` sheet of the properties panel: an egui_extras `TableBuilder`
                            (sticky header, stripes, hover band tracked by the panel) over the model's
                            nodes - id, coordinates, delete, add - over per-row NodeDraft copies; one
@@ -156,6 +172,13 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
+src/ui/move_block.rs       the move block: the crosshair on the point the clicked node would take and
+                           the fields beside it - `Move` with `Dist`+`θ` (free plane), `ΔX`/`ΔY`/`ΔZ`
+                           (a capture) or one `+ΔX`/`-ΔY`/… field (ortho) - live and typable (`Axis`,
+                           `Stroke`, `stroke_of` shared with the creation crosshair), publishing the
+                           displacement they describe into `MoveTool::delta` and queueing one
+                           `model node move by <dx> <dy> <dz>` on `Enter`, a click or `,`/`Tab` on the last
+                           field
 src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes by a typed offset - one
                            `model node move` per node on OK, queued from the positions of that moment
 src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
@@ -202,9 +225,28 @@ src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
 src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (one unlit sphere per
-                           node in the one `NodeDisplay` colour, rebuilt on change)
+                           node in the one `NodeDisplay` colour, rebuilt on change); each marker
+                           carries the `NodeId` it stands for, so the graphical move can hide it while
+                           the ghost stands in its place
 src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
-                           beam, between the positions of its two nodes, rebuilt on change)
+                           beam, between the positions of its two nodes, rebuilt on change); each
+                           member carries the `BeamId`, for the same reason
+src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press on a node **of the
+                           selection** (`MoveTool::grab`) or on a selected **member, by its middle**
+                           (`MoveTool::grab_beam`) writes (`MoveGrab`: the `MovePivot` - the node or the
+                           member, origin, the
+                           point the pointer gives, the picked ortho axis, the `MoveCapture` - a node or
+                           a member's middle - and the mode, plus `fresh` for the press that started it),
+                           `aim_move` (ortho axis -> node/middle capture -> the horizontal plane through
+                           the grabbed point, with the moved set and their members excluded from the
+                           captures), the `MoveMode`/`Kind`/`Live` vocabulary the block reads, the
+                           ghost (a translucent marker per moved node - the selected ones and both ends
+                           of every selected beam, `Selection::moved_nodes` - and a member per attached
+                           or picked beam, spawned on its place, rebuilt on a selection change, moved by
+                           `MoveTool::delta`, in `nodes|beams ghost opacity`) and the **handle of the
+                           member in hand** (`MoveTool::handle_point`: the middle of the ghost member,
+                           drawn by `crate::ui::selection_overlay` as the node snapping's hover ring,
+                           only for a `MovePivot::Beam`)
 src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking, grid snapping, the
                            `snap middle` capture of a member's midpoint (`middle_under_pointer` ->
                            `NodeTool::middle`, the point the next click would use while it is captured),
@@ -230,12 +272,18 @@ src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the poi
                            creates nothing: the crosshair queues `model beam add`
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
                            screen-space node and beam picking, the latched hover, the
-                           `select node|beam`/`select clear` lines a click queues, the `snap_node`
-                           picker of the beam tool, `snap_beam_middle` (the midpoint capture of
-                           `snap middle`) and `snap_beam` (the point-along-a-member capture of
-                           `snap beam`, recovered projectively so it sits under the pointer); Selection
-                           (the two selected sets, the two hovered ids, and the Focus the open sheet
-                           follows)
+                           `select node|beam`/`select clear` lines a click queues - a click on a node
+                           **of the selection** starts the graphical move instead (`MoveTool::grab`),
+                           and one on a selected **member** grabs it by its middle
+                           (`MoveTool::grab_beam`) - the `snap_node` picker of the beam tool,
+                           `snap_beam_middle` (the midpoint
+                           capture of `snap middle`) and `snap_beam` (the point-along-a-member capture
+                           of `snap beam`, recovered projectively so it sits under the pointer), each
+                           with an `…_excluding` form the move uses to skip what travels with it;
+                           Selection (the two selected sets, the two hovered ids, the Focus the
+                           open sheet follows, and `moved_nodes` - the selected nodes plus both ends
+                           of every selected member, the one set the gesture, the ghost and
+                           `model node move by` all translate)
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
@@ -427,6 +475,18 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     (`split_edits` in `src/command/builtin.rs`) replace every member the new node lands **inside**
     (`Beam::is_on_segment`, strictly between the ends, within `ON_BEAM_TOLERANCE` = 1 µm) by its two
     halves, in the same orientation - one batch with the node, so one undo entry puts the member back.
+  - **the geometry is kept clean after every change** (`src/command/clean.rs`): `apply_model_edit`
+    folds `clean` into the command's `ModelEdit` **before** applying it, so the action and its repairs
+    are one `Batch` and one undo entry, and `undo`/`redo` replay a recorded batch verbatim (they never
+    re-run the cleaner). A pass applies four rules in this order - merge two nodes on one point
+    (`clean::merge_coincident`, the one implementation the move's `translate_edits` uses too), delete
+    the higher id of two members on the same node pair (compared as a **set**, so `a -> b` duplicates
+    `b -> a`), cut a member a node lies inside (`split_member`), and give two members that cross
+    (`Beam::crossing`) a node at the meeting point and cut both there - and the passes repeat until one
+    changes nothing, because a merge re-hangs members and can create a duplicate or a crossing. The
+    loop is bounded twice (`MAX_PASSES` = 32, `MAX_FIXES_PER_PASS` = 1024), so it can never spin; a
+    collinear overlap, a T-junction and a k-way crossing all fall out of the four rules (3+2, 3 and
+    4-then-3). `model clean` runs the same cleaner by hand and answers `geometry is clean`.
   - **beam snapping is the same idea along the whole member** (`SnapSettings::beam`, `snap beam`, the
     status bar's `Beam` icon, `F5`): both creation tools capture the point of the member under the
     pointer (`selection::snap_beam` -> `BeamTool::beam_snap` / `NodeTool::beam_snap`, a `BeamSnap` with
@@ -444,9 +504,53 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     the **snap handle** (an outlined hourglass - two closed-line triangles - `beams snap size`, `16` pt
     by default, node hover colour, drawn with the same thin `HANDLE_STROKE` line); no
     magnet follows it, because the crosshair already slides, and the middle capture wins over it.
+  - **the graphical move is a gesture of the select tool** (`src/viewport/move_tool.rs`,
+    `src/ui/move_block.rs`): a **press** on a node **that is in the selection**, or on a beam **of
+    the selection** (no `Shift`/`Ctrl`/`Alt`, so the click that toggles and the navigation styles' own
+    chords are left alone) writes a `MoveTool` grab - the clicked node's position, or the **middle of
+    the clicked member**, is its origin - and nothing is logged. The press is what starts it, so a
+    click (press and release) and a drag are the same gesture; the block consumes `MoveGrab::fresh` on
+    that frame, so the starting press is not also the click that ends the move.
+    **A selected member is its two nodes**: `Selection::moved_nodes` is the selected nodes plus both
+    ends of every selected beam, and it is the one set the gesture aims from, the ghost previews, the
+    hidden geometry comes from and the queued `model node move by` translates - so a member picked on
+    its own travels exactly as if its ends had been picked, and a member grabbed by its middle moves as
+    a whole.
+    `aim_move` turns the pointer into the point that grabbed point would take in one of three
+    geometries, in the same precedence the creation tools give their captures: the ortho lock's axis
+    (`pick_axis`, so a move can be a height), then a `snap node` / `snap middle` capture within the
+    snap radius (the moved set and the members it carries are excluded, they move too), then the
+    horizontal plane through
+    the node - never a `z` change - grid-snapped while `snap grid` is on. **A member grab marks its
+    middle** with the **node snapping's ring** (`MoveTool::handle_point` -> `draw_snap` in
+    `selection_overlay`): the band a hover paints, in `nodes hover color` at `nodes hover diameter`,
+    which **rides on the ghost** (`origin + delta`, so it follows the pointer with the member it
+    belongs to) and appears only for a `MovePivot::Beam` - a node is grabbed where its own marker
+    already is. The block asks for the aim in
+    that geometry's language (`Dist`+`θ`, `ΔX`/`ΔY`/`ΔZ`, one `+ΔX`/`-ΔY`/… field for the ortho axis);
+    a typed field wins over the live value for that field only, and the displacement the fields
+    describe is published into `MoveTool::delta`, which the ghost follows: a translucent marker per
+    selected node and a translucent member per beam attached to one **or picked itself**, spawned
+    already where they belong (a deferred spawn at the default transform would flash at the world
+    origin) and rebuilt only when the selection changes. The **real** markers and members of that
+    set are hidden while the gesture runs - `hide_moved_geometry`, and the selection overlay holds
+    back the rings, the ids and the local gizmos too - so the ghost *is* the geometry of the moment,
+    in the user's ghost colours and opacity; when the move ends everything comes back in its normal
+    appearance, and a validated move keeps the preview one more frame (`MoveTool::lingering`, ended
+    by `settle_preview`) so the geometry never blinks back to the place it is leaving before the
+    rebuilt scene takes over. The captured point is marked by
+    `selection_overlay` with the creation tools' own handles - the hover ring for a node, the mid
+    handle's triangle for a member's middle. `Enter`, a click or `,`/`Tab` on the last field queues the one
+    `model node move by <dx> <dy> <dz>` line; a zero displacement ends the gesture without a line.
+    The command plans the gesture on a **scratch copy** of the model, so a node landing on another
+    node is merged (the lower id keeps the point, the other's members are re-hung, a member that
+    would join the node to itself goes), a node landing inside a member is inserted into it, and two
+    selected nodes that trade places do not merge - one `Batch`, one undo entry.
   - **every editing tool is escapable** (`.clinerules/20-bevy.md` -> *Editing Tools*): `Esc` puts the
     tool in hand down by queueing its own `… off` line (`escape_tool` in `src/ui/mod.rs`, one entry per
     armed tool), never by writing the armed flag - so the log records the escape like any other action.
+    A **live move** is dropped there first: it is a gesture, not an armed tool, and it never changed
+    the model, so there is no line to queue and the selection it was moving stays picked.
     The shortcut is inert while the UI owns the keyboard (`EguiWantsInput::wants_any_keyboard_input()`
     or an open dialog), where `Esc` means "close" or "release".
   - **Keyboard shortcuts are a typed table, not a text map** (`src/shortcut/`): `ShortcutAction` is an

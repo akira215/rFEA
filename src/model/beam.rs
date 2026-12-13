@@ -105,6 +105,20 @@ impl Beam {
         }
     }
 
+    /// The same beam with the end `from` moved to `to`, keeping its id, its other end and its
+    /// orientation.
+    ///
+    /// This is the record change behind a merge: when a node lands on another one the rejected
+    /// node's members are re-hung on the node that keeps the point, so the member keeps its
+    /// identity and its angle and only the end that moved changes.
+    pub(crate) fn with_end(&self, from: NodeId, to: NodeId) -> Self {
+        Self {
+            start: if self.start == from { to } else { self.start },
+            end: if self.end == from { to } else { self.end },
+            ..self.clone()
+        }
+    }
+
     /// Whether both ends name the same node, which no beam may do.
     pub(crate) fn is_degenerate(&self) -> bool {
         self.start == self.end
@@ -167,6 +181,63 @@ impl Beam {
         (point - start).length() > ON_BEAM_TOLERANCE && (point - end).length() > ON_BEAM_TOLERANCE
     }
 
+    /// The point two members cross at, when their interiors meet and neither end is involved.
+    ///
+    /// Two straight segments meet in at most one point, and this answers it only when that point is
+    /// **strictly inside** both - an end is a node that is already there, and the "a node lies on a
+    /// member" rule cuts that member at it - and when the two are not parallel: collinear members
+    /// share a whole stretch, which the same node rule resolves piece by piece.
+    ///
+    /// The answer is halfway between the two points the two lines come closest at, so neither member
+    /// is bent by more than half the tolerance they were matched within ([`ON_BEAM_TOLERANCE`]).
+    pub(crate) fn crossing(a1: DVec3, a2: DVec3, b1: DVec3, b2: DVec3) -> Option<DVec3> {
+        let first = a2 - a1;
+        let second = b2 - b1;
+        let first_length = first.length();
+        let second_length = second.length();
+        // A member collapsed to a point has no inside, and one with no direction has no single
+        // closest point to its line.
+        if first_length <= ON_BEAM_TOLERANCE || second_length <= ON_BEAM_TOLERANCE {
+            return None;
+        }
+        // Parallel lines have no single crossing (they either never meet or share every point).
+        if first.cross(second).length() <= CROSSING_SINE * first_length * second_length {
+            return None;
+        }
+        // The parameters of the closest points, from the two-line least-squares solution.
+        let offset = a1 - b1;
+        let along_first_squared = first.dot(first);
+        let mixed = first.dot(second);
+        let along_second_squared = second.dot(second);
+        let first_offset = first.dot(offset);
+        let second_offset = second.dot(offset);
+        let denominator = along_first_squared * along_second_squared - mixed * mixed;
+        if denominator <= 0.0 || !denominator.is_finite() {
+            return None;
+        }
+        let along_first =
+            (mixed * second_offset - along_second_squared * first_offset) / denominator;
+        let along_second =
+            (along_first_squared * second_offset - mixed * first_offset) / denominator;
+        // Strictly inside both, and at least the tolerance away from either end - a crossing on an
+        // end is a node that is already there.
+        let interior = |along: f64, length: f64| {
+            along > 0.0
+                && along < 1.0
+                && along * length > ON_BEAM_TOLERANCE
+                && (1.0 - along) * length > ON_BEAM_TOLERANCE
+        };
+        if !interior(along_first, first_length) || !interior(along_second, second_length) {
+            return None;
+        }
+        let on_first = a1 + first * along_first;
+        let on_second = b1 + second * along_second;
+        if (on_first - on_second).length() > ON_BEAM_TOLERANCE {
+            return None;
+        }
+        Some((on_first + on_second) * 0.5)
+    }
+
     /// The direction the section's local reference axis points at, for a beam running
     /// along `axis`.
     ///
@@ -211,6 +282,14 @@ fn horizontal_axis(axis: DVec3) -> DVec3 {
 /// member can land a fraction of a micrometre beside it. Anything further away is a node of
 /// its own - and a point this close to either end belongs to that end's node.
 pub(crate) const ON_BEAM_TOLERANCE: f64 = 1e-6;
+
+/// How close to parallel two members may be and still count as crossing, as the sine of the angle
+/// between them.
+///
+/// Below it they are one line (or two lines that never meet): collinear members share a stretch
+/// rather than a point, and the "a node lies on a member" rule is what resolves them - piece by
+/// piece, at the nodes they touch.
+const CROSSING_SINE: f64 = 1e-9;
 
 #[cfg(test)]
 mod tests {
@@ -261,6 +340,24 @@ mod tests {
         assert_eq!(turned.orientation, 1.25);
         assert_eq!(turned.start, beam.start);
         assert_eq!(turned.end, beam.end);
+    }
+
+    #[test]
+    fn moving_an_end_keeps_the_identity_and_leaves_the_other_one_alone() {
+        let beam = Beam::new(BeamId::new(3), NodeId::new(1), NodeId::new(2), 0.5);
+        let rehung = beam.with_end(NodeId::new(2), NodeId::new(9));
+        assert_eq!(rehung.id, beam.id);
+        assert_eq!(rehung.start, NodeId::new(1));
+        assert_eq!(rehung.end, NodeId::new(9));
+        assert_eq!(rehung.orientation, 0.5);
+        // Either end can be the one that moves ...
+        let moved_start = beam.with_end(NodeId::new(1), NodeId::new(7));
+        assert_eq!(
+            (moved_start.start, moved_start.end),
+            (NodeId::new(7), NodeId::new(2))
+        );
+        // ... and an id that is not one of the ends leaves the member untouched.
+        assert_eq!(beam.with_end(NodeId::new(9), NodeId::new(8)), beam);
     }
 
     #[test]
@@ -367,6 +464,88 @@ mod tests {
         // The tolerance is what lets a rounded coordinate land on the member.
         let rounded = DVec3::new(3.0, 0.0, 0.0) + DVec3::new(0.0, 0.5 * ON_BEAM_TOLERANCE, 0.0);
         assert!(Beam::is_on_segment(start, end, rounded));
+    }
+
+    #[test]
+    fn two_members_cross_where_their_interiors_share_a_point() {
+        let along_x = (DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0));
+        // A member across the middle of the first one, and one across it obliquely.
+        let across = (DVec3::new(2.0, -1.0, 0.0), DVec3::new(2.0, 1.0, 0.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, across.0, across.1),
+            Some(DVec3::new(2.0, 0.0, 0.0))
+        );
+        let diagonal = (DVec3::new(2.0, -1.0, -1.0), DVec3::new(2.0, 1.0, 1.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, diagonal.0, diagonal.1),
+            Some(DVec3::new(2.0, 0.0, 0.0))
+        );
+        // Two skew members - one above the other, never meeting - are not a crossing.
+        let above = (DVec3::new(0.0, -1.0, 2.0), DVec3::new(4.0, 1.0, 2.0));
+        assert_eq!(Beam::crossing(along_x.0, along_x.1, above.0, above.1), None);
+    }
+
+    #[test]
+    fn a_crossing_on_an_end_is_a_node_and_not_a_crossing() {
+        let along_x = (DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0));
+        // A member ending **on** the first one: its end is a node, which the on-beam rule cuts at.
+        let ending = (DVec3::new(2.0, 1.0, 0.0), DVec3::new(2.0, 0.0, 0.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, ending.0, ending.1),
+            None
+        );
+        // Two members that merely touch end to end do not cross either.
+        let chained = (DVec3::new(4.0, 0.0, 0.0), DVec3::new(8.0, 0.0, 0.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, chained.0, chained.1),
+            None
+        );
+    }
+
+    #[test]
+    fn parallel_collinear_and_disjoint_members_never_cross() {
+        let along_x = (DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0));
+        // Parallel, side by side.
+        let beside = (DVec3::new(0.0, 1.0, 0.0), DVec3::new(4.0, 1.0, 0.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, beside.0, beside.1),
+            None
+        );
+        // Collinear, overlapping: they share a stretch, not a point.
+        let inside = (DVec3::new(1.0, 0.0, 0.0), DVec3::new(3.0, 0.0, 0.0));
+        assert_eq!(
+            Beam::crossing(along_x.0, along_x.1, inside.0, inside.1),
+            None
+        );
+        // Their lines meet, but outside both members.
+        let past = (DVec3::new(8.0, -1.0, 0.0), DVec3::new(8.0, 1.0, 0.0));
+        assert_eq!(Beam::crossing(along_x.0, along_x.1, past.0, past.1), None);
+        // A member collapsed to a point has no inside to cross.
+        assert_eq!(
+            Beam::crossing(DVec3::ONE, DVec3::ONE, beside.0, beside.1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_crossing_is_matched_within_the_on_beam_tolerance() {
+        let along_x = (DVec3::ZERO, DVec3::new(4.0, 0.0, 0.0));
+        let half = 0.5 * ON_BEAM_TOLERANCE;
+        // Two members that pass half a micrometre above each other in plan still cross: the answer
+        // is halfway between them, which is where a joint carries both.
+        let above = (DVec3::new(2.0, -1.0, half), DVec3::new(2.0, 1.0, half));
+        let point = Beam::crossing(along_x.0, along_x.1, above.0, above.1)
+            .expect("the two members meet within the tolerance");
+        assert!(
+            (point - DVec3::new(2.0, 0.0, half * 0.5)).length() < 1e-12,
+            "{point:?}"
+        );
+        // Twice the tolerance away is a miss, not a crossing.
+        let clear = (
+            DVec3::new(2.0, -1.0, 4.0 * ON_BEAM_TOLERANCE),
+            DVec3::new(2.0, 1.0, 4.0 * ON_BEAM_TOLERANCE),
+        );
+        assert_eq!(Beam::crossing(along_x.0, along_x.1, clear.0, clear.1), None);
     }
 
     #[test]

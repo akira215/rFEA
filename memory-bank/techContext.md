@@ -301,6 +301,21 @@ cargo add <crate>                                  # add deps; never hand-edit v
   `std-<hash>.dll not found` before `main`. `build.rs::copy_runtime_dlls` copies it into the profile
   folder (`PROFILE` names the ancestor of `OUT_DIR`); the file name carries the toolchain hash, so a new
   toolchain rebuilds the script and the copy follows.
+- **A `ResMut` borrow marks a resource changed, not a value change (STRICT)**: Bevy sets the
+  change tick on the *mutable deref*, so a setter like `selection.set_hovered_node(..)` marks
+  `Selection` changed even when the value is the same. `select_tool` called the two hover setters
+  every frame, which made `Selection::is_changed()` true on every frame - and the move ghost, whose
+  rebuild hangs on that signal, was despawned and re-spawned every frame, after Bevy's transform and
+  visibility propagation, so it never survived to be drawn. Guard the **call**
+  (`next != current && selection.set_hovered_node(next)`), never rely on "nothing changed" inside
+  the setter. The same trap applies to every resource a derived scene watches (`Model` is the safe
+  one: only the command bus writes it, and only on a real change).
+- **A scene spawned from `PostUpdate` is invisible on the frame it appears**: Bevy propagates
+  `Transform` and computes `ViewVisibility` in `PostUpdate`, before the commands a `PostUpdate`
+  system queues are applied, so an entity spawned there renders at the identity transform (or not at
+  all) - and with the reactive shell asleep, nothing may draw the next frame either. Spawn and hide
+  scene entities from `Update` (the move ghost's `rebuild_ghost` / `hide_moved_geometry` do), and
+  write `RequestRedraw` whenever they change.
 - **`AssetPlugin::file_path` must be absolute**: Bevy's `get_base_path()` prefers `BEVY_ASSET_ROOT`,
   then `CARGO_MANIFEST_DIR` (only `cargo run` sets it), then the executable's folder - so a relative
   `res` lost every shader when the binary was launched on its own. `app::asset_root()` picks `res/` beside

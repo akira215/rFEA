@@ -26,7 +26,7 @@ use crate::app::settings::{
 };
 use crate::command::{CommandRequest, snap_node_radius_command};
 use crate::i18n::{Language, Translations};
-use crate::viewport::Selection;
+use crate::viewport::{MoveTool, Selection};
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_status_bar_root";
@@ -236,6 +236,7 @@ pub(crate) fn status_bar(
     snap: Res<SnapSettings>,
     tool: Res<NodeTool>,
     beam_tool: Res<BeamTool>,
+    move_tool: Res<MoveTool>,
     selection: Res<Selection>,
     units: Res<UnitSettings>,
     menu: Res<MenuSettings>,
@@ -259,6 +260,7 @@ pub(crate) fn status_bar(
         *snap,
         *tool,
         *beam_tool,
+        move_tool.is_grab(),
         selection.node_count(),
         selection.beam_count(),
         *units,
@@ -282,17 +284,24 @@ pub(crate) fn status_bar(
     capture.capture(hovered);
 }
 
-/// The line the bar shows on its left edge: the tool in the user's hand, or `Select`
-/// while none is armed - the mode of the pointer when no tool is.
+/// The line the bar shows on its left edge: the tool in the user's hand, the move in flight, or
+/// `Select` while neither is - the mode of the pointer when no tool is.
 ///
 /// Every editing tool contributes its own line here, so the strip always answers "what
 /// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*). Only one
-/// tool is ever in hand, so the two flags never disagree.
-fn active_tool_text(tool: NodeTool, beam_tool: BeamTool, t: &Translations) -> &'static str {
+/// of them is ever in hand, so the flags never disagree.
+fn active_tool_text(
+    tool: NodeTool,
+    beam_tool: BeamTool,
+    moving: bool,
+    t: &Translations,
+) -> &'static str {
     if tool.armed {
         t.status_creating_node
     } else if beam_tool.armed {
         t.status_creating_beam
+    } else if moving {
+        t.status_moving
     } else {
         t.status_select
     }
@@ -345,6 +354,7 @@ fn draw_status_bar(
     snap: SnapSettings,
     tool: NodeTool,
     beam_tool: BeamTool,
+    moving: bool,
     nodes: usize,
     beams: usize,
     units: UnitSettings,
@@ -397,7 +407,8 @@ fn draw_status_bar(
                     // Read-outs, not selectable text: dragging them must not take the
                     // pointer from the camera.
                     ui.add(
-                        egui::Label::new(active_tool_text(tool, beam_tool, t)).selectable(false),
+                        egui::Label::new(active_tool_text(tool, beam_tool, moving, t))
+                            .selectable(false),
                     );
                     // How many objects are selected, quieter than the tool in hand, and
                     // absent while the selection is empty.
@@ -732,6 +743,7 @@ mod tests {
                 snap,
                 tool,
                 BeamTool::default(),
+                false,
                 selected,
                 0,
                 units,
@@ -1421,20 +1433,22 @@ mod tests {
             },
         ] {
             for language in Language::ALL {
-                let text = active_tool_text(tool, BeamTool::default(), language.translations());
+                let text =
+                    active_tool_text(tool, BeamTool::default(), false, language.translations());
                 assert!(!text.is_empty(), "{tool:?} has no line in {language:?}");
             }
         }
-        // The three states are told apart, in every language.
+        // The four states are told apart, in every language.
         for language in Language::ALL {
             let t = language.translations();
-            let select = active_tool_text(NodeTool::default(), BeamTool::default(), t);
+            let select = active_tool_text(NodeTool::default(), BeamTool::default(), false, t);
             let node = active_tool_text(
                 NodeTool {
                     armed: true,
                     ..NodeTool::default()
                 },
                 BeamTool::default(),
+                false,
                 t,
             );
             let beam = active_tool_text(
@@ -1443,16 +1457,21 @@ mod tests {
                     armed: true,
                     ..BeamTool::default()
                 },
+                false,
                 t,
             );
+            let moving = active_tool_text(NodeTool::default(), BeamTool::default(), true, t);
             assert_ne!(select, node, "{language:?}");
             assert_ne!(select, beam, "{language:?}");
             assert_ne!(node, beam, "{language:?}");
+            assert_ne!(select, moving, "{language:?}");
+            assert_ne!(moving, node, "{language:?}");
+            assert_ne!(moving, beam, "{language:?}");
         }
         // The English lines are the documented ones.
         let t = Language::English.translations();
         assert_eq!(
-            active_tool_text(NodeTool::default(), BeamTool::default(), t),
+            active_tool_text(NodeTool::default(), BeamTool::default(), false, t),
             "Select"
         );
         assert_eq!(
@@ -1462,6 +1481,7 @@ mod tests {
                     ..NodeTool::default()
                 },
                 BeamTool::default(),
+                false,
                 t
             ),
             "Creating Node"
@@ -1473,9 +1493,15 @@ mod tests {
                     armed: true,
                     ..BeamTool::default()
                 },
+                false,
                 t
             ),
             "Creating Beam"
+        );
+        // A move in flight names itself: the strip is the read-out of the gesture.
+        assert_eq!(
+            active_tool_text(NodeTool::default(), BeamTool::default(), true, t),
+            "Moving"
         );
     }
 

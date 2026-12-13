@@ -36,9 +36,13 @@ struct Marker {
     color: Color32,
 }
 
-/// A marker entity, kept so a rebuild can drop the previous scene.
+/// A marker entity, kept so a rebuild can drop the previous scene - and so the graphical move can
+/// hide the markers of the nodes it is moving, whose places are taken by the ghost.
 #[derive(Component, Debug, Clone, Copy)]
-struct NodeMarker;
+pub(super) struct NodeMarker {
+    /// The node it stands for.
+    pub(super) node: NodeId,
+}
 
 /// The marker mesh, built once and shared by every node.
 #[derive(Resource)]
@@ -139,7 +143,7 @@ fn rebuild_node_markers(
     }
     for marker in markers_for(&model, *display) {
         commands.spawn((
-            NodeMarker,
+            NodeMarker { node: marker.id },
             Name::new(format!("Node {}", marker.id)),
             Mesh3d(glyph.mesh.clone()),
             MeshMaterial3d(materials.handle(marker.color, &mut standard)),

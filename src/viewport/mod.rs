@@ -9,6 +9,7 @@ mod background;
 mod beam_tool;
 mod beams;
 mod grid;
+mod move_tool;
 mod node_tool;
 mod nodes;
 pub(crate) mod orbit;
@@ -25,11 +26,13 @@ use background::BackgroundPlugin;
 use beam_tool::BeamToolPlugin;
 use beams::BeamMarkersPlugin;
 use grid::GridPlugin;
+use move_tool::MoveToolPlugin;
 use node_tool::NodeToolPlugin;
 use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 use selection::NodeSelectPlugin;
 
+pub(crate) use move_tool::{Kind, Live, MoveCapture, MoveMode, MoveTool};
 pub(crate) use node_tool::{AimConstraint, AxisDirection, pick_axis};
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 pub(crate) use selection::{Focus, Selection, world, world_of};
@@ -47,6 +50,7 @@ impl Plugin for ViewportPlugin {
             BeamMarkersPlugin,
             NodeToolPlugin,
             BeamToolPlugin,
+            MoveToolPlugin,
             NodeSelectPlugin,
         ))
         .init_resource::<ViewProjection>()

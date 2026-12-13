@@ -50,6 +50,8 @@ dialog ignores it while it is waiting for a key).
 
 | Action id | Default | Runs |
 |---|---|---|
+| `undo` | `Ctrl+Z` | `undo` |
+| `redo` | `Ctrl+Y` | `redo` |
 | `toggle-ortho` | `F8` | `snap ortho toggle` |
 | `toggle-grid-snap` | `F9` | `snap grid toggle` |
 | `toggle-node-snap` | `F3` | `snap node toggle` |
@@ -59,12 +61,14 @@ dialog ignores it while it is waiting for a key).
 | `beam-tool` | `B` | `model beam tool toggle` |
 | `delete-selection` | `Del` | `delete` |
 
-Each line is the one the matching GUI control queues - the status bar's three icons for the snapping
-modes, the `Nodes` and `Beams` frame icons for the two tools, the context menu's `Delete` for the
-deletion - so a key and a click are one action. The two tools are modes: the key that arms one puts it
-down again, and arming the beam tool puts the node tool down, exactly like the icons. `delete` takes no
-argument: the objects it removes are the ones selected in the 3D view, one change each and beams first,
-so `undo` steps back through them object by object.
+Each line is the one the matching GUI control queues - `Edit ▸ Undo` and `Edit ▸ Redo` for the two
+history actions, the status bar's snapping icons for the snapping modes, the `Nodes` and `Beams` frame
+icons for the two tools, the context menu's `Delete` for the deletion - so a key and a click are one
+action. `undo` / `redo` step through the model changes a command made, a viewport gesture included: a
+graphical move is one `model node move by …` and therefore one entry on both stacks. The two tools are
+modes: the key that arms one puts it down again, and arming the beam tool puts the node tool down,
+exactly like the icons. `delete` takes no argument: the objects it removes are the ones selected in
+the 3D view, one change each and beams first, so `undo` steps back through them object by object.
 
 An action is code, not text: it owns the commands it queues, so `shortcuts.toml` can only
 say which key it has and can never carry a command of its own. Adding one is a variant of

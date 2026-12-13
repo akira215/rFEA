@@ -333,6 +333,18 @@ mod tests {
         ShortcutChord::parse("Ctrl+F9").expect("a named chord")
     }
 
+    /// The row the dialog shows for `action`.
+    ///
+    /// The rows follow [`ShortcutAction::ALL`], so a test names the action it means instead of
+    /// relying on where it sits in the table.
+    fn row_of(dialog: &ShortcutsDialog, action: ShortcutAction) -> &ShortcutRow {
+        dialog
+            .rows
+            .iter()
+            .find(|row| row.action == action)
+            .expect("every action has a row")
+    }
+
     #[test]
     fn open_copies_the_applied_bindings_and_centres_the_dialog() {
         let mut dialog = ShortcutsDialog::default();
@@ -358,7 +370,7 @@ mod tests {
         dialog.open(ShortcutBindings::defaults());
 
         assert_eq!(dialog.rows.len(), ShortcutAction::COUNT);
-        let row = &dialog.rows[0];
+        let row = row_of(&dialog, ShortcutAction::ToggleOrtho);
         assert_eq!(row.action, ShortcutAction::ToggleOrtho);
         assert_eq!(row.keys, "F8");
         assert_eq!(row.default, "F8");
@@ -370,8 +382,12 @@ mod tests {
             .with(ShortcutAction::ToggleOrtho, f9())
             .unwrap();
         dialog.refresh_rows();
-        assert_eq!(dialog.rows[0].keys, "Ctrl+F9");
-        assert_eq!(dialog.rows[0].default, "F8");
+        assert_eq!(row_of(&dialog, ShortcutAction::ToggleOrtho).keys, "Ctrl+F9");
+        assert_eq!(row_of(&dialog, ShortcutAction::ToggleOrtho).default, "F8");
+        // The two history actions come first, on the keys the Edit menu names.
+        assert_eq!(dialog.rows[0].action, ShortcutAction::Undo);
+        assert_eq!(row_of(&dialog, ShortcutAction::Undo).keys, "Ctrl+Z");
+        assert_eq!(row_of(&dialog, ShortcutAction::Redo).keys, "Ctrl+Y");
     }
 
     #[test]
@@ -385,7 +401,7 @@ mod tests {
 
         assert_eq!(dialog.draft.chord(ShortcutAction::ToggleOrtho), f9());
         assert_eq!(dialog.listening, None, "the capture is over");
-        assert_eq!(dialog.rows[0].keys, "Ctrl+F9");
+        assert_eq!(row_of(&dialog, ShortcutAction::ToggleOrtho).keys, "Ctrl+F9");
     }
 
     #[test]
@@ -413,7 +429,7 @@ mod tests {
 
         assert_eq!(dialog.draft, ShortcutBindings::defaults());
         assert_eq!(
-            dialog.rows[0].keys,
+            row_of(&dialog, ShortcutAction::ToggleOrtho).keys,
             ShortcutAction::ToggleOrtho.default_chord().to_text()
         );
         assert_eq!(dialog.listening, None);

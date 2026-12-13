@@ -7,10 +7,10 @@
 //! `Z`, in the project length unit.
 //!
 //! **The fields are the input.** `X` takes the keystrokes as soon as the tool is armed; a digit, a
-//! `.` or a `-` fills it, on the top row or on the numpad. `,` locks the field it was typed in and
-//! hands the keystrokes to the next one, so `1.5 , -2 , 0` fills the whole point from the keyboard -
-//! and on the last field (`Z`) it **places** the point, exactly like `Enter`, so a typed
-//! `1.5 , -2 , 0 ,` needs no separate validation key.
+//! `.` or a `-` fills it, on the top row or on the numpad. `,` (and `Tab`, its twin at any time)
+//! locks the field it was typed in and hands the keystrokes to the next one, so `1.5 , -2 , 0` fills
+//! the whole point from the keyboard - and on the last field (`Z`) it **places** the point, exactly
+//! like `Enter`, so a typed `1.5 , -2 , 0 ,` needs no separate validation key.
 //! `Enter` - or a left click in the view - places the point: the node tool queues one `model node
 //! add` and starts another node, the beam tool takes the end and asks for its pair, then queues one
 //! `model beam add` and starts the next member **at that end** - members chain, so a run of members
@@ -90,25 +90,25 @@ const CROSSHAIR_WIDTH: f32 = 1.4;
 /// Distance between the centre of the crosshair and the inner end of each stroke, in points.
 ///
 /// The gap keeps the exact point the click uses readable instead of painted over.
-const CROSSHAIR_GAP: f32 = 2.0;
+pub(crate) const CROSSHAIR_GAP: f32 = 2.0;
 
 /// Space between the crosshair and the block of text, in points.
-const BLOCK_GAP: f32 = 8.0;
+pub(crate) const BLOCK_GAP: f32 = 8.0;
 
 /// Space between two rows of the block, in points.
-const ROW_GAP: f32 = 2.0;
+pub(crate) const ROW_GAP: f32 = 2.0;
 
 /// Width the plate of one coordinate field is laid out in, in points.
 ///
 /// A constant, wide enough for a coordinate in millimetres: the block does not jump as the digits
 /// of a value arrive.
-const FIELD_WIDTH: f32 = 72.0;
+pub(crate) const FIELD_WIDTH: f32 = 72.0;
 
 /// Width the block is laid out in, in points: an axis letter, the gap after it and its field.
-const BLOCK_WIDTH: f32 = 100.0;
+pub(crate) const BLOCK_WIDTH: f32 = 100.0;
 
 /// Padding of a plate, in points.
-const PLATE_PADDING: i8 = 4;
+pub(crate) const PLATE_PADDING: i8 = 4;
 
 /// Width of the line previewing the member being drawn, in points.
 const PREVIEW_WIDTH: f32 = 1.6;
@@ -175,34 +175,50 @@ fn aim(tool: Tool, node_tool: NodeTool, beam_tool: BeamTool) -> Option<DVec3> {
     }
 }
 
-/// What one coordinate field of the crosshair holds.
+/// What one field of a block of fields holds.
+///
+/// The creation crosshair's three coordinates and the move's two or three quantities share this
+/// vocabulary: a field that has not been reached yet reads the value the tool publishes, the one
+/// taking the keystrokes holds what the user typed, and the ones locked with `,` hold the value the
+/// action will use.
 #[derive(Debug, Clone, PartialEq)]
-enum Axis {
-    /// Not reached yet: the field reads the point the tool publishes.
+pub(crate) enum Axis {
+    /// Not reached yet: the field reads the value the tool publishes.
     Live,
     /// Taking the keystrokes: what the user typed, `None` while nothing was.
     Entering(Option<String>),
-    /// Locked with `,`: the value the point will be placed with, in metres.
+    /// Locked with `,`: the value the point will be placed with, in the field's own unit.
     Locked(f64),
 }
 
 impl Axis {
-    /// The text the field shows, from the coordinate the crosshair stands on.
-    fn text(&self, live: f64, unit: LengthUnit) -> String {
+    /// The text the field shows, from the value the block stands on and the formatter of its unit.
+    pub(crate) fn display(&self, live: f64, format: impl Fn(f64) -> String) -> String {
         match self {
-            Self::Live | Self::Entering(None) => format_length(unit, live),
+            Self::Live | Self::Entering(None) => format(live),
             Self::Entering(Some(text)) => text.clone(),
-            Self::Locked(metres) => format_length(unit, *metres),
+            Self::Locked(value) => format(*value),
+        }
+    }
+
+    /// The text the field shows, in the project length unit.
+    fn text(&self, live: f64, unit: LengthUnit) -> String {
+        self.display(live, |value| format_length(unit, value))
+    }
+
+    /// The value the field would place, parsed by `parse` from what it shows; `None` when what was
+    /// typed is not a number of its unit.
+    pub(crate) fn parsed(&self, live: f64, parse: impl Fn(&str) -> Option<f64>) -> Option<f64> {
+        match self {
+            Self::Live | Self::Entering(None) => Some(live),
+            Self::Entering(Some(text)) => parse(text),
+            Self::Locked(value) => Some(*value),
         }
     }
 
     /// The value the field would place, in metres; `None` when what was typed is not a length.
     fn value(&self, live: f64, unit: LengthUnit) -> Option<f64> {
-        match self {
-            Self::Live | Self::Entering(None) => Some(live),
-            Self::Entering(Some(text)) => parse_length(unit, text),
-            Self::Locked(metres) => Some(*metres),
-        }
+        self.parsed(live, |text| parse_length(unit, text))
     }
 
     /// Whether the field is the one taking the keystrokes.
@@ -221,25 +237,30 @@ enum Phase {
     Second,
 }
 
-/// One thing the user asked the crosshair to do.
+/// One thing the user asked a block of fields to do.
+///
+/// The creation crosshair and the move block read the same keys through it, so a digit, a `.`, a
+/// `,` and `Enter` mean the same thing in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stroke {
+pub(crate) enum Stroke {
     /// A digit, a `.` or a `-` added to the field being entered.
     Type(char),
     /// Drop the last character of that field.
     Erase,
-    /// `,`: lock that field and hand the keystrokes to the next one.
+    /// `,` (or `Tab`): lock that field and hand the keystrokes to the next one.
     Next,
     /// `Enter`: place the point.
     Place,
 }
 
-/// Every key the entry understands, as the stroke it stands for.
+/// Every key a block of fields understands, as the stroke it stands for.
 ///
 /// The numpad and the top row are the same strokes: which one the user reaches for is not the
-/// crosshair's business. `NumpadDecimal` is a decimal point - the key is labelled so - while `,` and
-/// the numpad separator both move on to the next field.
-fn stroke_of(key: KeyCode) -> Option<Stroke> {
+/// crosshair's business. `NumpadDecimal` is a decimal point - the key is labelled so - while `,`,
+/// the numpad separator and `Tab` all move on to the next field: `Tab` is the comma's twin at any
+/// time, for a keyboard that cannot reach the comma (it is kept away from egui's own focus
+/// navigation, see [`crate::ui::keep_tab_for_the_blocks`]).
+pub(crate) fn stroke_of(key: KeyCode) -> Option<Stroke> {
     Some(match key {
         KeyCode::Digit0 | KeyCode::Numpad0 => Stroke::Type('0'),
         KeyCode::Digit1 | KeyCode::Numpad1 => Stroke::Type('1'),
@@ -254,7 +275,7 @@ fn stroke_of(key: KeyCode) -> Option<Stroke> {
         KeyCode::Period | KeyCode::NumpadDecimal => Stroke::Type('.'),
         KeyCode::Minus | KeyCode::NumpadSubtract => Stroke::Type('-'),
         KeyCode::Backspace => Stroke::Erase,
-        KeyCode::Comma | KeyCode::NumpadComma => Stroke::Next,
+        KeyCode::Comma | KeyCode::NumpadComma | KeyCode::Tab => Stroke::Next,
         KeyCode::Enter | KeyCode::NumpadEnter => Stroke::Place,
         _ => return None,
     })
@@ -264,7 +285,7 @@ fn stroke_of(key: KeyCode) -> Option<Stroke> {
 ///
 /// One decimal point and a minus sign in front of the number keep a slip from producing a value that
 /// can never be read back.
-fn types(character: char, typed: &str) -> bool {
+pub(crate) fn types(character: char, typed: &str) -> bool {
     match character {
         '.' => !typed.contains('.'),
         '-' => typed.is_empty(),
@@ -316,7 +337,8 @@ fn publish_ghost(
 /// Applies one stroke to the entry and reports whether it asked for the point to be placed.
 ///
 /// `live` is the point the crosshair stands on: what a field that was never typed in reads, and what
-/// `,` locks a field to. `,` on the last field (`Z`) also **places** the point, exactly like `Enter`.
+/// `,` (and `Tab`, its twin) locks a field to. `,` on the last field (`Z`) also **places** the point,
+/// exactly like `Enter`.
 fn apply(state: &mut ToolCursor, stroke: Stroke, live: DVec3, unit: LengthUnit) -> bool {
     // Placing is never refused by the fields: what the point is worth is decided when it is read
     // back, so a value that was locked cannot be unplaced by a later stroke.
@@ -484,7 +506,12 @@ fn beam_snap_place(
 /// Right and below by default; each axis flips to the other side when the block would leave the band
 /// the 3D view keeps, so it stays out of the panels and out of the crosshair's way. A view too small
 /// for either side keeps it inside the band anyway.
-fn anchor(centre: egui::Pos2, block: egui::Vec2, area: egui::Rect, gap: f32) -> egui::Pos2 {
+pub(crate) fn anchor(
+    centre: egui::Pos2,
+    block: egui::Vec2,
+    area: egui::Rect,
+    gap: f32,
+) -> egui::Pos2 {
     let x = if centre.x + gap + block.x <= area.max.x {
         centre.x + gap
     } else {
@@ -502,12 +529,12 @@ fn anchor(centre: egui::Pos2, block: egui::Vec2, area: egui::Rect, gap: f32) -> 
 }
 
 /// What the block takes, estimated before it is laid out: `rows` rows of text, one field wide.
-fn block_size(display: CursorDisplay, rows: f32) -> egui::Vec2 {
+pub(crate) fn block_size(display: CursorDisplay, rows: f32) -> egui::Vec2 {
     egui::vec2(BLOCK_WIDTH, rows * (display.text_size() + ROW_GAP))
 }
 
 /// The screen position of `point`, or `None` when it is behind the camera.
-fn screen_point(
+pub(crate) fn screen_point(
     camera: &OrbitCamera,
     window: egui::Rect,
     mode: ViewProjection,
@@ -554,7 +581,7 @@ fn plate(surface: egui::Color32, alpha: u8) -> egui::Color32 {
 /// how a pointer that went past the window's edge - on its way to another window, say - is told apart
 /// from one standing on the 3D view: the crosshair reads no point in either case, but only the second
 /// one is meant to be drawn.
-fn pointer_in_window(windows: &Query<&Window, With<PrimaryWindow>>) -> bool {
+pub(crate) fn pointer_in_window(windows: &Query<&Window, With<PrimaryWindow>>) -> bool {
     windows
         .single()
         .is_ok_and(|window| window.cursor_position().is_some())
@@ -984,17 +1011,18 @@ fn draw_block(ctx: &egui::Context, block: Block<'_>) {
         });
 }
 
-/// Draws one row of the block: the axis letter, then the value on the plate its state calls for.
+/// Draws one row of a block of fields: its name, then its value on the plate its state calls for.
 ///
-/// The field taking the keystrokes is plated with the crosshair's `field` colour, a field the user has
-/// locked with its `locked` colour, and a field that still reads the pointer with the frame surface -
-/// all three at the one transparency the crosshair settings share.
-fn row(
+/// The field taking the keystrokes is plated with the crosshair's `field` colour, a field the user
+/// has locked with its `locked` colour, and a field that still reads the pointer with the frame
+/// surface - all three at the one transparency the crosshair settings share. Shared with the move
+/// block (`crate::ui::move_block`), whose rows name and format their quantities differently but are
+/// drawn exactly like these.
+pub(crate) fn field_row(
     ui: &mut egui::Ui,
     letter: &str,
     axis: &Axis,
-    live: f64,
-    unit: LengthUnit,
+    text: String,
     display: CursorDisplay,
     colors: GuiColors,
 ) {
@@ -1023,7 +1051,7 @@ fn row(
                 ui.set_min_width(FIELD_WIDTH);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(axis.text(live, unit))
+                        egui::RichText::new(text)
                             .font(font)
                             .color(display.text_color()),
                     )
@@ -1033,8 +1061,24 @@ fn row(
     });
 }
 
+/// One row of the creation crosshair, its value formatted in the project length unit.
+fn row(
+    ui: &mut egui::Ui,
+    letter: &str,
+    axis: &Axis,
+    live: f64,
+    unit: LengthUnit,
+    display: CursorDisplay,
+    colors: GuiColors,
+) {
+    field_row(ui, letter, axis, axis.text(live, unit), display, colors);
+}
+
 /// Paints the crosshair: four strokes around the point, in the colour and at the span the user chose.
-fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2, display: CursorDisplay) {
+///
+/// Shared with the move block, which stands its own crosshair on the point a grabbed node would
+/// land on.
+pub(crate) fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2, display: CursorDisplay) {
     let half = display.half_span().max(CROSSHAIR_GAP);
     let stroke = egui::Stroke::new(CROSSHAIR_WIDTH, display.color());
     for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
@@ -1128,8 +1172,8 @@ impl Default for ToolCursor {
     }
 }
 
-/// The three fields of an entry that has not started: `X` takes the keystrokes.
-fn fresh() -> [Axis; 3] {
+/// The three fields of an entry that has not started: the first one takes the keystrokes.
+pub(crate) fn fresh() -> [Axis; 3] {
     [Axis::Entering(None), Axis::Live, Axis::Live]
 }
 
@@ -2067,7 +2111,8 @@ mod tests {
         assert_eq!(stroke_of(KeyCode::Enter), Some(Stroke::Place));
         // A key the entry has no use for types nothing.
         assert_eq!(stroke_of(KeyCode::KeyQ), None);
-        assert_eq!(stroke_of(KeyCode::Tab), None);
+        // `Tab` is the comma's twin: it locks the field and hands over, at any time.
+        assert_eq!(stroke_of(KeyCode::Tab), Some(Stroke::Next));
     }
 
     #[test]
@@ -2356,5 +2401,16 @@ mod tests {
         assert_eq!(half.plate_alpha(), 128);
         assert_eq!(plate.a(), 128);
         assert_eq!(plate.to_srgba_unmultiplied(), [0x30, 0x30, 0x30, 128]);
+    }
+
+    #[test]
+    fn tab_is_the_comma_twin_at_any_time() {
+        // `Tab` is the same stroke as `,` (and the numpad comma): lock the field it shows and hand
+        // the keystrokes to the next one - so a keyboard can reach the gesture without a comma.
+        assert_eq!(stroke_of(KeyCode::Tab), Some(Stroke::Next));
+        assert_eq!(stroke_of(KeyCode::Tab), stroke_of(KeyCode::Comma));
+        assert_eq!(stroke_of(KeyCode::Tab), stroke_of(KeyCode::NumpadComma));
+        // It is not the "place" stroke: `Enter` still validates from anywhere.
+        assert_eq!(stroke_of(KeyCode::Enter), Some(Stroke::Place));
     }
 }

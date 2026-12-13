@@ -34,6 +34,7 @@ use crate::app::settings::{BeamDisplay, BeamSnap, BeamTool, NodeDisplay, NodeToo
 use crate::command::CommandRequest;
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 
+use super::move_tool::MoveTool;
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 
 /// How far the pointer may travel between press and release and still count as a
@@ -146,6 +147,23 @@ impl Selection {
         self.beams = beams;
     }
 
+    /// The nodes a move of this selection translates.
+    ///
+    /// The selected nodes, plus **both ends of every selected beam**: a selected member moves with
+    /// its nodes, exactly as if the two ends had been picked. So a beam picked on its own follows
+    /// the gesture, and its ends take the same vector as the selected nodes - merged, cut and undone
+    /// the same way. The ghost previews this set and the `model node move by` line translates it.
+    pub(crate) fn moved_nodes(&self, model: &Model) -> BTreeSet<NodeId> {
+        let mut nodes = self.nodes.clone();
+        for id in &self.beams {
+            if let Some(beam) = model.beam(*id) {
+                nodes.insert(beam.start);
+                nodes.insert(beam.end);
+            }
+        }
+        nodes
+    }
+
     /// The kind of object that was picked last.
     pub(crate) fn focus(&self) -> Focus {
         self.focus
@@ -241,7 +259,7 @@ impl Pick {
 /// grouping the display settings keeps it inside the parameter count a Bevy system
 /// may hold.
 #[derive(SystemParam)]
-struct PickContext<'w> {
+pub(super) struct PickContext<'w> {
     /// The rectangle the 3D view takes this frame.
     view: Res<'w, TilesView>,
     /// How large the node markers are drawn.
@@ -253,7 +271,7 @@ struct PickContext<'w> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn select_tool(
+pub(super) fn select_tool(
     tool: Res<NodeTool>,
     beam_tool: Res<BeamTool>,
     capture: Res<UiPointerCapture>,
@@ -265,13 +283,16 @@ fn select_tool(
     model: Res<Model>,
     pick_context: PickContext,
     mut selection: ResMut<Selection>,
+    mut move_tool: ResMut<MoveTool>,
     mut press: Local<Option<Vec2>>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     // A tool in hand owns the viewport: the select tool is exactly the mode of "no tool
-    // armed", whichever tool that is.
-    let armed = tool.armed || beam_tool.armed;
+    // armed", whichever tool that is - and a move in flight is one of them, because it aims the
+    // pointer itself. Nothing is picked, nothing is highlighted and no click selects while it runs;
+    // the block validates the click that ends it.
+    let armed = tool.armed || beam_tool.armed || move_tool.is_grab();
     let Ok(window) = windows.single() else {
         return;
     };
@@ -326,15 +347,61 @@ fn select_tool(
         beam: selection.hovered_beam(),
     };
     let next = hover_after(armed, over_ui, pressed, current, picked);
-    let node = selection.set_hovered_node(next.node);
-    let beam = selection.set_hovered_beam(next.beam);
+    // The setters borrow the whole resource mutably, and Bevy marks a resource changed on any
+    // mutable borrow - so a call that would change nothing must not be made: `Selection` is the
+    // signal the ghost and the overlay read, and it has to mean "the picked objects changed", not
+    // "a frame ran".
+    let node = next.node != current.node && selection.set_hovered_node(next.node);
+    let beam = next.beam != current.beam && selection.set_hovered_beam(next.beam);
     if node || beam {
         redraw.write(RequestRedraw);
     }
 
+    // `Shift` adds the object to the selection - or drops it, when it is already in. A drag is a
+    // camera gesture in every navigation style, so a `Shift` click never moves the view. `Ctrl`
+    // and `Alt` are the navigation styles' own modifiers (Maya orbits with `Alt` + left drag), so
+    // they are read here to keep a press that starts a camera gesture out of the move.
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let camera_modifier = keys.pressed(KeyCode::ControlLeft)
+        || keys.pressed(KeyCode::ControlRight)
+        || keys.pressed(KeyCode::AltLeft)
+        || keys.pressed(KeyCode::AltRight);
     if buttons.just_pressed(MouseButton::Left) {
         // A press the UI took, or one that belongs to a tool, is not a select gesture.
         *press = (!over_ui && !armed).then_some(pointer);
+        // A press on a node **of the selection** grabs it - and a press on a **member** of the
+        // selection grabs the member by its middle. Either way the graphical move starts there: the
+        // release of the same press is what makes a click, so a click starts the move too, and a
+        // drag starts it on the way to wherever the pointer goes. `Shift` keeps toggling the set and
+        // the navigation styles keep their `Ctrl`/`Alt` chords, so only a bare press grabs. A press
+        // on anything else - an unselected node, an unselected beam, the empty view - still selects
+        // on release, which is the click that has always been there.
+        if !armed && !over_ui && !shift && !camera_modifier {
+            let pressed = pick(
+                &model,
+                *pick_context.nodes,
+                *pick_context.beams,
+                camera,
+                size,
+                mode,
+                pointer,
+            );
+            let grabbed = match pressed.node {
+                Some(id) if selection.contains_node(id) => move_tool.grab(id, &model),
+                // A node under the pointer wins over the member it belongs to (the picking's own
+                // rule), so the member is only grabbed when no node was.
+                None => match pressed.beam {
+                    Some(id) if selection.contains_beam(id) => move_tool.grab_beam(id, &model),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if grabbed {
+                *press = None;
+                redraw.write(RequestRedraw);
+                return;
+            }
+        }
     }
     if !buttons.just_released(MouseButton::Left) {
         return;
@@ -346,10 +413,6 @@ fn select_tool(
         return;
     }
 
-    // `Shift` adds the object to the selection - or drops it, when it is already in. A
-    // drag is a camera gesture in every navigation style, so a `Shift` click never moves
-    // the view.
-    let additive = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let line = match pick(
         &model,
         *pick_context.nodes,
@@ -359,7 +422,7 @@ fn select_tool(
         mode,
         pointer,
     )
-    .selection_line(additive)
+    .selection_line(shift)
     {
         Some(line) => line,
         // A click on the empty view clears the selection, and logs nothing while there
@@ -456,8 +519,39 @@ pub(crate) fn snap_node(
     pointer: Vec2,
     radius: f32,
 ) -> Option<NodeId> {
+    snap_node_excluding(
+        model,
+        display,
+        camera,
+        size,
+        mode,
+        pointer,
+        radius,
+        &BTreeSet::new(),
+    )
+}
+
+/// [`snap_node`], skipping the nodes in `excluded`.
+///
+/// The graphical move excludes the nodes it is moving - the selected ones and the ends of every
+/// selected member: they travel with the gesture, so a capture of one of them is not a point the
+/// grabbed point can land on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snap_node_excluding(
+    model: &Model,
+    display: NodeDisplay,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    radius: f32,
+    excluded: &BTreeSet<NodeId>,
+) -> Option<NodeId> {
     let mut best: Option<(NodeId, f32)> = None;
     for node in model.nodes() {
+        if excluded.contains(&node.id) {
+            continue;
+        }
         let world = world_of(node);
         let Some(centre) = camera.project(world, size, mode) else {
             continue;
@@ -490,8 +584,27 @@ pub(crate) fn snap_beam_middle(
     pointer: Vec2,
     radius: f32,
 ) -> Option<(BeamId, DVec3)> {
+    snap_beam_middle_excluding(model, camera, size, mode, pointer, radius, &BTreeSet::new())
+}
+
+/// [`snap_beam_middle`], skipping the members in `excluded`.
+///
+/// The graphical move excludes the members the moved set carries: they travel with the gesture, so
+/// their middle is not a point that stays where the capture says.
+pub(crate) fn snap_beam_middle_excluding(
+    model: &Model,
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    radius: f32,
+    excluded: &BTreeSet<BeamId>,
+) -> Option<(BeamId, DVec3)> {
     let mut best: Option<(BeamId, DVec3, f32)> = None;
     for beam in model.beams() {
+        if excluded.contains(&beam.id) {
+            continue;
+        }
         let Some((start, end)) = model.beam_ends(beam) else {
             continue;
         };

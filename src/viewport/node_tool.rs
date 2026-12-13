@@ -181,6 +181,23 @@ impl AxisDirection {
         }
     }
 
+    /// The label the graphical move writes in front of its one field: `+ΔX`, `-Y`…
+    ///
+    /// The sign is the side the pointer is on and the letter the axis it is locked to, so the field
+    /// reads "this much further along this axis" - the signed distance it asks for. `Δ` is the
+    /// Greek capital delta ("the change of"), a geometry symbol like the axis letters, so nothing
+    /// about it is translated.
+    pub(crate) fn delta_label(self) -> &'static str {
+        match self {
+            Self::PlusX => "+ΔX",
+            Self::MinusX => "-ΔX",
+            Self::PlusY => "+ΔY",
+            Self::MinusY => "-ΔY",
+            Self::PlusZ => "+ΔZ",
+            Self::MinusZ => "-ΔZ",
+        }
+    }
+
     /// `origin` moved `distance` metres along the direction.
     ///
     /// A negative distance walks the other way, which is why the crosshair passes the value it read
@@ -502,7 +519,7 @@ pub(super) fn aim_point(
 /// `value` on the nearest grid line, when snapping is on.
 ///
 /// Only a coordinate the pointer is free to move is snapped: a locked one is left alone.
-fn snap_coordinate(value: f64, scale: Option<f32>) -> f64 {
+pub(super) fn snap_coordinate(value: f64, scale: Option<f32>) -> f64 {
     match scale {
         Some(scale) => {
             let scale = f64::from(scale);
@@ -641,12 +658,21 @@ fn pointer_position(windows: &Query<&Window, With<PrimaryWindow>>) -> Option<Vec
 /// where the ray is parallel to it, has no answer at all, which is why the tool
 /// refuses it instead of inventing a point.
 pub(super) fn ground_point(ray: Ray3d) -> Option<Vec3> {
+    horizontal_point(ray, 0.0)
+}
+
+/// Where `ray` meets the horizontal plane `z = height`, or `None` when it never does.
+///
+/// The graphical move aims the clicked node on the plane **through the node** (`height` is its own
+/// `z`), so a node can slide horizontally without ever changing its height. A ray parallel to the
+/// plane - a view exactly edge-on to it - says nothing about where it would land.
+pub(super) fn horizontal_point(ray: Ray3d, height: f64) -> Option<Vec3> {
     // `Dir3` derefs to `Vec3`.
     let direction = *ray.direction;
     if direction.z.abs() < GRAZING {
         return None;
     }
-    let distance = -ray.origin.z / direction.z;
+    let distance = (height as f32 - ray.origin.z) / direction.z;
     (distance > 0.0).then(|| ray.origin + direction * distance)
 }
 
@@ -891,8 +917,13 @@ mod tests {
             AxisDirection::MinusZ,
         ];
         let labels = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
-        for (direction, label) in directions.into_iter().zip(labels) {
+        let delta_labels = ["+ΔX", "-ΔX", "+ΔY", "-ΔY", "+ΔZ", "-ΔZ"];
+        for ((direction, label), delta_label) in
+            directions.into_iter().zip(labels).zip(delta_labels)
+        {
             assert_eq!(direction.label(), label);
+            // The move's one field names the same sign and the same axis, one delta further.
+            assert_eq!(direction.delta_label(), delta_label);
             assert!((direction.unit().length() - 1.0).abs() < 1e-9, "{label}");
             // The two directions of an axis are each other's opposite, and a step is the offset the
             // crosshair places its second end with - so the pair cannot drift apart.

@@ -14,6 +14,10 @@ use super::chord::ShortcutChord;
 /// One thing a keyboard shortcut can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ShortcutAction {
+    /// Undo the last change made to the model (`undo`).
+    Undo,
+    /// Re-do the change the last `undo` reverted (`redo`).
+    Redo,
     /// Flip the ortho lock of the beam tool (`snap ortho toggle`).
     ToggleOrtho,
     /// Flip grid snapping (`snap grid toggle`).
@@ -37,7 +41,9 @@ pub(crate) enum ShortcutAction {
 
 impl ShortcutAction {
     /// Every action, in the order the files and the dialog list them.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
+        Self::Undo,
+        Self::Redo,
         Self::ToggleOrtho,
         Self::ToggleGridSnap,
         Self::ToggleNodeSnap,
@@ -54,14 +60,16 @@ impl ShortcutAction {
     /// Position of the action in the binding table.
     pub(crate) fn index(self) -> usize {
         match self {
-            Self::ToggleOrtho => 0,
-            Self::ToggleGridSnap => 1,
-            Self::ToggleNodeSnap => 2,
-            Self::ToggleMiddleSnap => 3,
-            Self::ToggleBeamSnap => 4,
-            Self::NodeTool => 5,
-            Self::BeamTool => 6,
-            Self::DeleteSelection => 7,
+            Self::Undo => 0,
+            Self::Redo => 1,
+            Self::ToggleOrtho => 2,
+            Self::ToggleGridSnap => 3,
+            Self::ToggleNodeSnap => 4,
+            Self::ToggleMiddleSnap => 5,
+            Self::ToggleBeamSnap => 6,
+            Self::NodeTool => 7,
+            Self::BeamTool => 8,
+            Self::DeleteSelection => 9,
         }
     }
 
@@ -71,6 +79,8 @@ impl ShortcutAction {
     /// in one interface language has to keep working in another.
     pub(crate) fn id(self) -> &'static str {
         match self {
+            Self::Undo => "undo",
+            Self::Redo => "redo",
             Self::ToggleOrtho => "toggle-ortho",
             Self::ToggleGridSnap => "toggle-grid-snap",
             Self::ToggleNodeSnap => "toggle-node-snap",
@@ -96,6 +106,8 @@ impl ShortcutAction {
     /// here is the one the matching GUI control queues, so the two are one action.
     pub(crate) fn commands(self) -> &'static [&'static str] {
         match self {
+            Self::Undo => &["undo"],
+            Self::Redo => &["redo"],
             Self::ToggleOrtho => &["snap ortho toggle"],
             Self::ToggleGridSnap => &["snap grid toggle"],
             Self::ToggleNodeSnap => &["snap node toggle"],
@@ -110,6 +122,8 @@ impl ShortcutAction {
     /// The chord the action is bound to when the user has not changed it.
     pub(crate) fn default_chord(self) -> ShortcutChord {
         match self {
+            Self::Undo => ShortcutChord::new(KeyCode::KeyZ, true, false, false),
+            Self::Redo => ShortcutChord::new(KeyCode::KeyY, true, false, false),
             Self::ToggleOrtho => ShortcutChord::key(KeyCode::F8),
             Self::ToggleGridSnap => ShortcutChord::key(KeyCode::F9),
             Self::ToggleNodeSnap => ShortcutChord::key(KeyCode::F3),
@@ -232,6 +246,8 @@ mod tests {
         // The table the application ships: action id -> its default key -> the command
         // the action queues (the same line the matching GUI control sends).
         let shipped = [
+            ("undo", "Ctrl+Z", "undo"),
+            ("redo", "Ctrl+Y", "redo"),
             ("toggle-ortho", "F8", "snap ortho toggle"),
             ("toggle-grid-snap", "F9", "snap grid toggle"),
             ("toggle-node-snap", "F3", "snap node toggle"),

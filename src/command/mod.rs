@@ -49,6 +49,7 @@ use crate::ui::units_dialog::UnitsDialog;
 use crate::viewport::{Focus, Selection, ViewAxis, ViewProjection};
 
 mod builtin;
+mod clean;
 mod history;
 mod parser;
 mod registry;
@@ -565,6 +566,20 @@ pub(crate) fn node_move_command(id: NodeId, position: DVec3, unit: LengthUnit) -
         format_length(unit, position.x),
         format_length(unit, position.y),
         format_length(unit, position.z)
+    )
+}
+
+/// The command that translates every selected node by `delta`, in the project unit.
+///
+/// Built from metres, so the graphical move's fields and the `Move…` dialog write the same line
+/// for the same displacement: the console log then holds the exact command that reproduces the
+/// move, and the history holds one entry for the whole selection.
+pub(crate) fn node_move_by_command(delta: DVec3, unit: LengthUnit) -> String {
+    format!(
+        "model node move by {} {} {}",
+        format_length(unit, delta.x),
+        format_length(unit, delta.y),
+        format_length(unit, delta.z)
     )
 }
 
@@ -1118,12 +1133,14 @@ pub(crate) fn dispatch_commands(
                     }
                 }
                 Effect::Model { edit, label } => {
+                    let unit = targets.units.length;
                     apply_model_edit(
                         &mut targets.model,
                         &mut targets.history,
                         edit,
                         label,
                         &mut lines,
+                        unit,
                     );
                     prune_selection(&targets.model, &mut targets.selection);
                 }
@@ -1299,13 +1316,26 @@ pub(crate) fn dispatch_commands(
 ///
 /// The two halves belong together: a change that is not recorded could not be taken
 /// back, so they happen in one place and only here.
+///
+/// The **geometry cleaner** runs here too (`clean::fold`): the change and the fixes it makes
+/// necessary travel as one `Batch`, so one `undo` takes the action and its repairs back together and
+/// the history never holds a geometry the cleaner has not finished with. `undo` and `redo` replay the
+/// recorded batch as it is, so the cleaner never runs on a replay - the state a replay lands on was
+/// canonical when it was recorded.
 fn apply_model_edit(
     model: &mut Model,
     history: &mut History,
     edit: ModelEdit,
     label: String,
     lines: &mut Vec<LogLine>,
+    unit: LengthUnit,
 ) {
+    let (edit, cleanup_lines) = clean::fold(model, edit, unit);
+    lines.extend(
+        cleanup_lines
+            .into_iter()
+            .map(|line| LogLine::new(LogKind::Output, line)),
+    );
     match model.apply(&edit) {
         Ok(()) => history.record(HistoryEntry::new(label, edit)),
         // A command validates against its own snapshot, so this is the safety net -
@@ -2343,9 +2373,14 @@ mod tests {
         let mut lines = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Model { edit, label } => {
-                    apply_model_edit(model, history, edit, label, &mut lines)
-                }
+                Effect::Model { edit, label } => apply_model_edit(
+                    model,
+                    history,
+                    edit,
+                    label,
+                    &mut lines,
+                    UnitSettings::default().length,
+                ),
                 other => panic!("`{line}` produced {other:?}"),
             }
         }
@@ -2425,6 +2460,136 @@ mod tests {
         assert_eq!(model.node(crate::model::NodeId::new(1)).cloned(), before);
     }
 
+    /// Applies the model effect of `line` against `selection`, the way the dispatcher does.
+    ///
+    /// The lines are returned verbatim - the echoed input, what the handler printed and what the
+    /// dispatcher added - so a failing test reads what the command said.
+    fn dispatch_model_with_selection(
+        line: &str,
+        model: &mut Model,
+        history: &mut History,
+        selection: Selection,
+    ) -> Vec<LogLine> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            model,
+            selection,
+            ..context(&registry)
+        };
+        let (mut lines, effects) = run_line(&registry, line, &context);
+        for effect in effects {
+            match effect {
+                Effect::Model { edit, label } => apply_model_edit(
+                    model,
+                    history,
+                    edit,
+                    label,
+                    &mut lines,
+                    UnitSettings::default().length,
+                ),
+                other => panic!("`{line}` produced {other:?}"),
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn the_graphical_move_is_one_change_the_history_takes_back() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        dispatch_model("model node add 0 0 0", &mut model, &mut history);
+        dispatch_model("model node add 2 0 0", &mut model, &mut history);
+        dispatch_model("model beam add 1 2", &mut model, &mut history);
+
+        // The very line the move block queues: node 2 onto node 1, which merges the two and takes
+        // the member between them with it.
+        let mut selection = Selection::default();
+        selection.replace(
+            [crate::model::NodeId::new(2)].into_iter().collect(),
+            Default::default(),
+        );
+        let lines = dispatch_model_with_selection(
+            "model node move by -2 0 0",
+            &mut model,
+            &mut history,
+            selection,
+        );
+        let printed: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            printed.contains(&"node 2 moved by (-2, 0, 0)"),
+            "{printed:?}"
+        );
+        assert!(
+            model.node(crate::model::NodeId::new(2)).is_none(),
+            "the move landed on node 1 and merged them"
+        );
+
+        // One undo takes the whole gesture back - the move, the merge and the member with it - and
+        // one redo replays it, so a move is exactly one entry on both stacks.
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut lines);
+        assert_eq!(lines[0].text, "undid node 2 moved by (-2, 0, 0)");
+        assert_eq!(
+            model
+                .node(crate::model::NodeId::new(2))
+                .expect("node 2 is back")
+                .position,
+            bevy::math::DVec3::new(2.0, 0.0, 0.0)
+        );
+        assert_eq!(model.nodes().count(), 2, "the merged node is back");
+        assert!(
+            model.beam(crate::model::BeamId::new(1)).is_some(),
+            "the member is back"
+        );
+
+        let mut lines = Vec::new();
+        apply_redo(&mut model, &mut history, &mut lines);
+        assert_eq!(lines[0].text, "redid node 2 moved by (-2, 0, 0)");
+        assert!(model.node(crate::model::NodeId::new(2)).is_none());
+    }
+
+    #[test]
+    fn a_member_that_makes_two_members_cross_is_cleaned_in_the_same_change() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        // Two members that cross at the origin - the second one created by a command, which is
+        // exactly when the cleaner has to act.
+        for line in [
+            "model node add 0 -1 0",
+            "model node add 0 1 0",
+            "model beam add 1 2",
+            "model node add -1 0 0",
+            "model node add 1 0 0",
+        ] {
+            dispatch_model(line, &mut model, &mut history);
+        }
+
+        let lines = dispatch_model("model beam add 3 4", &mut model, &mut history);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            texts.contains(&"beams 1 and 2 cross: node 5 added at (0, 0, 0)"),
+            "{texts:?}"
+        );
+        // The crossing was repaired by the very change that created the member: both members are
+        // cut at the new node, so neither of the two originals is left.
+        assert!(model.beam(crate::model::BeamId::new(1)).is_none());
+        assert!(model.beam(crate::model::BeamId::new(2)).is_none());
+        assert!(model.node(crate::model::NodeId::new(5)).is_some());
+        assert_eq!(model.beams().count(), 4);
+
+        // One undo takes the member, the crossing's node and the four halves back together.
+        let mut undo_lines = Vec::new();
+        apply_undo(&mut model, &mut history, &mut undo_lines);
+        assert_eq!(
+            undo_lines[0].text,
+            "undid beam 2 added between node 3 and node 4"
+        );
+        assert!(model.beam(crate::model::BeamId::new(1)).is_some());
+        assert!(model.beam(crate::model::BeamId::new(2)).is_none());
+        assert!(model.node(crate::model::NodeId::new(5)).is_none());
+        assert_eq!(model.beams().count(), 1);
+    }
+
     #[test]
     fn a_view_command_changes_nothing_on_the_history() {
         let mut model = Model::default();
@@ -2441,7 +2606,14 @@ mod tests {
         // is still empty.
         for effect in effects {
             if let Effect::Model { edit, label } = effect {
-                apply_model_edit(&mut model, &mut history, edit, label, &mut Vec::new());
+                apply_model_edit(
+                    &mut model,
+                    &mut history,
+                    edit,
+                    label,
+                    &mut Vec::new(),
+                    UnitSettings::default().length,
+                );
             }
         }
         assert_eq!(history.take_undo(), None);

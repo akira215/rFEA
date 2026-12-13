@@ -7,6 +7,11 @@
 //! **local gizmo** - three arrows from its start node: `x` along the member, `y` the
 //! reference axis the orientation angle turns and `z` normal to both, standing up at zero.
 //!
+//! The overlay also paints the points an action is about to use, as the marks the user already
+//! knows: the hover ring a node snapping paints (on the node a creation tool snapped to, on the node
+//! the move captured, and on the **middle of the member in hand**, which rides on the ghost), the
+//! mid handle's triangle, and the snap handle's hourglass.
+//!
 //! It is an egui overlay on the background layer, like the orientation gizmo, and for the
 //! same reasons: the text is crisp at any DPI without loading a font asset, nothing has to
 //! be added to the scene, a ring cannot z-fight with the marker it surrounds, and the
@@ -24,7 +29,9 @@ use bevy_egui::{EguiContexts, egui};
 use super::gizmo::{PanelBands, frame_color};
 use crate::app::settings::{BeamDisplay, BeamTool, FontSettings, NodeDisplay, NodeTool};
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
-use crate::viewport::{OrbitCamera, Selection, ViewProjection, world, world_of};
+use crate::viewport::{
+    MoveCapture, MoveTool, OrbitCamera, Selection, ViewProjection, world, world_of,
+};
 
 /// Id of the egui layer the overlay paints in.
 const LAYER_ID: &str = "rfea_selection_overlay";
@@ -271,6 +278,7 @@ pub(crate) fn selection_overlay(
     bands: PanelBands,
     tool: Res<BeamTool>,
     node_tool: Res<NodeTool>,
+    move_tool: Res<MoveTool>,
     cameras: Query<&OrbitCamera>,
 ) {
     // The three captures of the creation tools: the node the beam tool snapped to, the middle of
@@ -278,7 +286,16 @@ pub(crate) fn selection_overlay(
     let snapped = tool.snap;
     let middle = tool.middle.or(node_tool.middle);
     let beam_snap = tool.beam_snap.or(node_tool.beam_snap);
-    let drawing = snapped.is_some() || middle.is_some() || beam_snap.is_some();
+    // ... and the point the graphical move captured, which marks itself the same way: a ring for a
+    // node, the mid handle's triangle for a member's middle.
+    let move_capture = move_tool.grab_ref().and_then(|grab| grab.capture);
+    // The handle of the member in hand: a node ring on the middle of the ghost, while the gesture runs.
+    let move_handle = move_tool.handle_point();
+    let drawing = snapped.is_some()
+        || middle.is_some()
+        || beam_snap.is_some()
+        || move_capture.is_some()
+        || move_handle.is_some();
     if selection.is_empty()
         && selection.hovered_node().is_none()
         && selection.hovered_beam().is_none()
@@ -313,44 +330,58 @@ pub(crate) fn selection_overlay(
         ))
         .with_clip_rect(area);
 
-    // The beams first: a node's disc and id stay on top of a line they share an end with.
-    for id in selection.iter_beams() {
-        if let Some(beam) = model.beam(id) {
-            draw_beam(&painter, beam, Line::Selected, &model, camera, look);
+    // While a node of the selection is being moved, its markers and members are drawn **only** as
+    // ghosts (the move's preview stands in their place, `crate::viewport::move_tool`), so the
+    // rings, the ids, the highlight lines and the local gizmos of the selection are not painted:
+    // they would circle geometry the user no longer sees, at the place it is leaving.
+    if !move_tool.is_previewing() {
+        // The beams first: a node's disc and id stay on top of a line they share an end with.
+        for id in selection.iter_beams() {
+            if let Some(beam) = model.beam(id) {
+                draw_beam(&painter, beam, Line::Selected, &model, camera, look);
+            }
         }
-    }
-    let hovered_beam = selection
-        .hovered_beam()
-        .filter(|id| !selection.contains_beam(*id))
-        .and_then(|id| model.beam(id));
-    if let Some(beam) = hovered_beam {
-        draw_beam(&painter, beam, Line::Hovered, &model, camera, look);
+        let hovered_beam = selection
+            .hovered_beam()
+            .filter(|id| !selection.contains_beam(*id))
+            .and_then(|id| model.beam(id));
+        if let Some(beam) = hovered_beam {
+            draw_beam(&painter, beam, Line::Hovered, &model, camera, look);
+        }
+
+        for id in selection.iter_nodes() {
+            if let Some(node) = model.node(id) {
+                draw(&painter, node, Emphasis::Selected, camera, look);
+            }
+        }
+        // A hovered node that is also selected keeps its selected look: the stronger state
+        // wins, so the ring does not change as the pointer leaves.
+        let hovered_node = selection
+            .hovered_node()
+            .filter(|id| !selection.contains_node(*id))
+            .and_then(|id| model.node(id));
+        if let Some(node) = hovered_node {
+            draw(&painter, node, Emphasis::Hovered, camera, look);
+        }
+
+        // The local gizmo of every selected beam, drawn after the rings so a selected start node
+        // never covers the axes: `x` along the member, `y` the reference axis the orientation
+        // angle turns and `z` normal to both, so `z` stands up at zero orientation.
+        for id in selection.iter_beams() {
+            if let Some(beam) = model.beam(id)
+                && let Some(gizmo) = local_gizmo(beam, &model, camera, look)
+            {
+                draw_local_gizmo(&painter, gizmo, look);
+            }
+        }
     }
 
-    for id in selection.iter_nodes() {
-        if let Some(node) = model.node(id) {
-            draw(&painter, node, Emphasis::Selected, camera, look);
-        }
-    }
-    // A hovered node that is also selected keeps its selected look: the stronger state
-    // wins, so the ring does not change as the pointer leaves.
-    let hovered_node = selection
-        .hovered_node()
-        .filter(|id| !selection.contains_node(*id))
-        .and_then(|id| model.node(id));
-    if let Some(node) = hovered_node {
-        draw(&painter, node, Emphasis::Hovered, camera, look);
-    }
-
-    // The local gizmo of every selected beam, drawn after the rings so a selected start node
-    // never covers the axes: `x` along the member, `y` the reference axis the orientation
-    // angle turns and `z` normal to both, so `z` stands up at zero orientation.
-    for id in selection.iter_beams() {
-        if let Some(beam) = model.beam(id)
-            && let Some(gizmo) = local_gizmo(beam, &model, camera, look)
-        {
-            draw_local_gizmo(&painter, gizmo, look);
-        }
+    // The **middle of the member in hand**: a member is grabbed where no node stands, so the move
+    // marks the point every field is measured from with the ring the node snapping paints - and it
+    // rides on the ghost member, so it follows the pointer with the geometry it belongs to. A node
+    // grab needs none: that node's own marker is the handle.
+    if let Some(point) = move_handle {
+        draw_snap(&painter, point, camera, look);
     }
 
     // The node the beam tool is snapped to: the same ring a hover paints, so the user sees
@@ -367,6 +398,13 @@ pub(crate) fn selection_overlay(
     // same colour, sized by the user (`beams snap size`).
     if let Some(snap) = beam_snap {
         draw_snap_handle(&painter, snap.point, camera, look);
+    }
+    // The point the move's object snapping captured: the node's hover ring, or the mid handle's
+    // triangle - the same marks the creation tools draw for the same captures.
+    match move_capture {
+        Some(MoveCapture::Node(point)) => draw_snap(&painter, point, camera, look),
+        Some(MoveCapture::Middle(point)) => draw_middle(&painter, point, camera, look),
+        None => {}
     }
 }
 
@@ -484,10 +522,12 @@ fn paint_arrow(painter: &egui::Painter, origin: egui::Pos2, tip: egui::Pos2, col
     }
 }
 
-/// Draws the hover ring around the node the beam tool is snapped to, at `point`.
+/// Draws the hover ring around `point` - the circle a node's snapping paints.
 ///
-/// It is the ring a hover paints - same colour, same extra diameter, same band around the
-/// marker - because it means the same thing: this is the node the next click will use.
+/// It is the ring a hover paints - same colour, same extra diameter, same band around the marker -
+/// because it means the same thing: this is the point the next action will use. The beam tool draws
+/// it on the node it snapped to, the move on the node its snapping captured, and on the **middle of
+/// the member in hand**, where no marker stands.
 fn draw_snap(painter: &egui::Painter, point: DVec3, camera: &OrbitCamera, look: Look) {
     let world = world(point);
     let (Some(centre), Some(radius)) = (

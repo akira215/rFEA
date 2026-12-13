@@ -12,12 +12,12 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy_egui::input::EguiWantsInput;
-use bevy_egui::{EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
+use bevy_egui::{EguiInput, EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass};
 
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamTool, NodeTool};
 use crate::command::CommandRequest;
-use crate::viewport::Selection;
+use crate::viewport::{MoveTool, Selection};
 
 mod app_bar;
 pub(crate) mod beam_orientation_dialog;
@@ -28,6 +28,7 @@ mod fonts;
 pub(crate) mod gizmo;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
+pub(crate) mod move_block;
 pub(crate) mod move_nodes_dialog;
 pub(crate) mod node_table;
 pub(crate) mod properties;
@@ -49,6 +50,7 @@ use console::{ConsolePanel, console_panel};
 use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
 use help::{HelpDialog, help_dialog};
+use move_block::{MoveBlock, move_block};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
 use properties::{PropertiesPanel, properties_panel};
@@ -86,6 +88,7 @@ impl Plugin for UiPlugin {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<ToolCursor>()
+            .init_resource::<MoveBlock>()
             .init_resource::<ConsolePanel>()
             .init_resource::<SidebarPanel>()
             .init_resource::<NodeTablePanel>()
@@ -97,6 +100,10 @@ impl Plugin for UiPlugin {
             // rectangles it published.
             .init_resource::<TilesState>()
             .init_resource::<TilesView>()
+            // `Tab` is a field block's key while one is in hand, so egui must not read it as focus
+            // navigation; the filter runs in `Update`, after `bevy_egui` has translated the keys and
+            // before its pass reads them back.
+            .add_systems(Update, keep_tab_for_the_blocks)
             // The menu font size is applied first, so every panel below is laid
             // out with the size the user chose (the console reads its own size
             // from `FontSettings` directly). The bar runs next, so a click on its
@@ -138,6 +145,13 @@ impl Plugin for UiPlugin {
                         // overlay on the 3D view, drawn after the panels so it knows the
                         // band they left and before the dialogs, which must cover it.
                         selection_overlay,
+                    )
+                        .chain(),
+                    (
+                        // The move's crosshair and fields, drawn just before the creation
+                        // crosshair: the move reads the keys first, and only one of the two
+                        // gestures is ever live (a tool in hand ends the move).
+                        move_block,
                         // The creation crosshair, drawn last of the overlays: it stands where
                         // the armed tool would create something, writes the tool's name
                         // against it and lets the point be typed instead of clicked.
@@ -196,12 +210,14 @@ const SELECTION_CLEAR: &str = "select clear";
 
 /// Puts the armed editing tool down when the user presses `Esc`.
 ///
-/// **Every editing tool is escapable**, and escaping is a command: the shortcut queues
+/// **Every editing tool is escapable**, and escaping a *tool* is a command: the shortcut queues
 /// the tool's own `… off` line, so the console records it like any other action and
-/// nothing writes the tool state behind the command bus. The shortcut is inert while the
-/// UI owns the keyboard - a dialog, a popup or a focused text field - where `Esc`
-/// already means "close" or "release"; that is what stops it from disarming a tool on
-/// the way out of a dialog.
+/// nothing writes the tool state behind the command bus. A **live move** is the one gesture with
+/// nothing to queue: it never changed the model, so `Esc` only drops the grab and the selection it
+/// was moving stays picked. The shortcut is inert while the UI owns the keyboard - a dialog, a
+/// popup or a focused text field - where `Esc` already means "close" or "release"; that is what
+/// stops it from disarming a tool on the way out of a dialog.
+#[allow(clippy::too_many_arguments)]
 fn escape_tool(
     keys: Res<ButtonInput<KeyCode>>,
     egui_wants: Res<EguiWantsInput>,
@@ -209,12 +225,18 @@ fn escape_tool(
     tool: Res<NodeTool>,
     beam_tool: Res<BeamTool>,
     selection: Res<Selection>,
+    mut move_tool: ResMut<MoveTool>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
     if modals.ui_owns_keyboard(&egui_wants) {
+        return;
+    }
+    // The move in flight goes first: it is a gesture, not an armed tool, and the selection it was
+    // about must survive the escape. Nothing bridges: the geometry it hid comes back at once.
+    if move_tool.cancel() {
         return;
     }
 
@@ -301,6 +323,57 @@ fn escape_commands(
     node.into_iter().chain(beam).chain(clear)
 }
 
+/// Keeps `Tab` away from egui's focus navigation while a block of fields could take it.
+///
+/// `Tab` is the comma's twin in the creation crosshair and in the move block - both read it as
+/// `Stroke::Next`, "lock this field and hand over to the next one" - but egui reads the same key as
+/// "move the keyboard focus" and would hand it to the first focusable widget: a focus ring would
+/// appear on a menu button and, worse, the block would stop taking keystrokes because
+/// `EguiWantsInput::wants_any_keyboard_input()` would then be true. The event is removed from the
+/// **egui input** only; the blocks read Bevy's `KeyboardInput` messages, which are untouched.
+fn keep_tab_for_the_blocks(
+    tool: Res<NodeTool>,
+    beam_tool: Res<BeamTool>,
+    move_tool: Res<MoveTool>,
+    egui_wants: Res<EguiWantsInput>,
+    modals: Modals,
+    mut inputs: Query<&mut EguiInput>,
+) {
+    if !keeps_tab(
+        tool.armed || beam_tool.armed,
+        move_tool.is_grab(),
+        modals.any_open() || egui_wants.wants_any_keyboard_input(),
+    ) {
+        return;
+    }
+    for mut input in &mut inputs {
+        // Only write when there is a `Tab` to take, so an idle frame does not mark the input changed.
+        if input.0.events.iter().any(is_tab) {
+            input.0.events.retain(|event| !is_tab(event));
+        }
+    }
+}
+
+/// Whether a field block may take `Tab` this frame, which is exactly when egui must not.
+///
+/// It may while one of them is in the user's hand - a creation tool armed or a move in flight - and
+/// only while the UI is not using the keyboard itself: a dialog's widgets and the console prompt
+/// keep their own `Tab`, because that is where the focus should move then.
+fn keeps_tab(in_hand: bool, moving: bool, ui_owns_keyboard: bool) -> bool {
+    (in_hand || moving) && !ui_owns_keyboard
+}
+
+/// Whether `event` is the `Tab` key, which the field blocks read as `,`.
+fn is_tab(event: &bevy_egui::egui::Event) -> bool {
+    matches!(
+        event,
+        bevy_egui::egui::Event::Key {
+            key: bevy_egui::egui::Key::Tab,
+            ..
+        }
+    )
+}
+
 /// A modal owns the whole viewport: the camera must not orbit, pan or zoom behind
 /// it.
 ///
@@ -358,6 +431,7 @@ mod tests {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<Selection>()
+            .init_resource::<MoveTool>()
             .insert_resource(tool)
             .insert_resource(beam_tool)
             .add_message::<CommandRequest>()
@@ -518,5 +592,124 @@ mod tests {
         // One press puts the tool down; the selection is left for the next one.
         press_escape(&mut app);
         assert_eq!(queued(&mut app), [NODE_TOOL_ESCAPE]);
+    }
+
+    #[test]
+    fn a_live_move_escapes_without_touching_the_selection() {
+        let mut app = escape_app(NodeTool::default(), BeamTool::default());
+        let mut selection = Selection::default();
+        selection.replace(
+            [crate::model::NodeId::new(1)].into_iter().collect(),
+            Default::default(),
+        );
+        *app.world_mut().resource_mut::<Selection>() = selection;
+        // A move is in flight: the gesture never changed the model, so `Esc` only drops it.
+        let mut model = crate::model::Model::default();
+        model
+            .apply(&crate::model::ModelEdit::Add(crate::model::Node::at(
+                crate::model::NodeId::new(1),
+                bevy::math::DVec3::ZERO,
+            )))
+            .unwrap();
+        assert!(
+            app.world_mut()
+                .resource_mut::<MoveTool>()
+                .grab(crate::model::NodeId::new(1), &model)
+        );
+
+        press_escape(&mut app);
+
+        assert!(queued(&mut app).is_empty(), "a move queues no command");
+        assert!(!app.world().resource::<MoveTool>().is_grab());
+        // The selection it was about survives: escaping a gesture is not clearing the set.
+        assert!(!app.world().resource::<Selection>().is_empty());
+    }
+
+    #[test]
+    fn tab_is_a_block_key_only_while_a_block_can_take_it() {
+        // A creation tool armed, or a move in flight, hands `Tab` to the block ...
+        assert!(keeps_tab(true, false, false));
+        assert!(keeps_tab(false, true, false));
+        assert!(keeps_tab(true, true, false));
+        // ... while a dialog or the console prompt keeps its own focus navigation,
+        assert!(!keeps_tab(true, true, true));
+        assert!(!keeps_tab(false, true, true));
+        // ... and no block in hand means `Tab` is egui's.
+        assert!(!keeps_tab(false, false, false));
+    }
+
+    /// A key-press event for the egui input of a test.
+    fn key_event(key: bevy_egui::egui::Key) -> bevy_egui::egui::Event {
+        bevy_egui::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: bevy_egui::egui::Modifiers::NONE,
+        }
+    }
+
+    /// The egui events of `entity`, as the pass will read them.
+    fn events_of(app: &App, entity: Entity) -> Vec<bevy_egui::egui::Event> {
+        app.world()
+            .entity(entity)
+            .get::<EguiInput>()
+            .expect("the context input")
+            .0
+            .events
+            .clone()
+    }
+
+    #[test]
+    fn the_tab_filter_takes_tab_out_of_the_egui_input_while_a_block_is_in_hand() {
+        let mut app = App::new();
+        app.init_resource::<NodeTool>()
+            .init_resource::<BeamTool>()
+            .init_resource::<MoveTool>()
+            .init_resource::<EguiWantsInput>()
+            .init_resource::<UiSettingsDialog>()
+            .init_resource::<UnitsDialog>()
+            .init_resource::<SettingsFileDialog>()
+            .init_resource::<HelpDialog>()
+            .init_resource::<MoveNodesDialog>()
+            .init_resource::<BeamOrientationDialog>()
+            .init_resource::<ShortcutsDialog>()
+            .init_resource::<SelectionMenu>()
+            .init_resource::<SnapPopup>()
+            .add_systems(Update, keep_tab_for_the_blocks);
+        let entity = app
+            .world_mut()
+            .spawn(EguiInput(bevy_egui::egui::RawInput {
+                events: vec![
+                    key_event(bevy_egui::egui::Key::Tab),
+                    key_event(bevy_egui::egui::Key::Space),
+                ],
+                ..Default::default()
+            }))
+            .id();
+
+        // Nothing in hand: `Tab` stays egui's, so its own focus navigation keeps working.
+        app.update();
+        assert_eq!(events_of(&app, entity).len(), 2);
+        assert!(events_of(&app, entity).iter().any(is_tab));
+
+        // A tool in hand: the block's `Tab` is kept back and every other key is left alone.
+        *app.world_mut().resource_mut::<NodeTool>() = NodeTool {
+            armed: true,
+            ..NodeTool::default()
+        };
+        app.update();
+        let events = events_of(&app, entity);
+        assert!(!events.iter().any(is_tab), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                bevy_egui::egui::Event::Key {
+                    key: bevy_egui::egui::Key::Space,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
     }
 }

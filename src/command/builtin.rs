@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::math::DVec3;
 
+use super::clean;
 use super::parser::parse_color;
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{BeamHighlight, CommandError, Effect};
@@ -125,11 +126,19 @@ const SHORTCUT_ACTION_EXPECTED: &str = "a shortcut action id (type \"shortcut\" 
 const SHORTCUT_CHORD_EXPECTED: &str = "a key chord like \"F8\" or \"Ctrl+S\"";
 
 /// Usage line of the `model` command.
-const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | move [<id> <x> <y> <z>] | \
+const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
+                           move [<id> <x> <y> <z> | by <dx> <dy> <dz>] | \
                            delete <id> | tool [on|off|toggle]] | \
                            model beam [list | add <start> <end> | \
                            add <x1> <y1> <z1> <x2> <y2> <z2> | split <id> <distance> | \
-                           orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]]";
+                           orientation [<id> <angle>] | delete <id> | tool [on|off|toggle]] | \
+                           model clean";
+
+/// What `model clean` prints while the geometry already is canonical.
+const GEOMETRY_CLEAN: &str = "geometry is clean";
+
+/// What `model clean` records on the history when it fixed something.
+const GEOMETRY_CLEANED: &str = "geometry cleaned";
 
 /// What `model node move` with no node says while nothing is selected.
 const NO_SELECTION_TO_MOVE: &str = "no nodes are selected - select the nodes to move first";
@@ -332,7 +341,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             name: "model",
             usage: MODEL_USAGE,
             summary: "Print, create, move, orient or delete the nodes and beams of the model, \
-                      or arm a modelling tool.",
+                      clean its geometry, or arm a modelling tool.",
             scope: Scope::Model,
             run: model,
         },
@@ -2377,7 +2386,33 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             _ => Err(usage(MODEL_USAGE)),
         };
     }
+    if target.eq_ignore_ascii_case("clean") {
+        no_more_args(rest, MODEL_USAGE)?;
+        return clean_geometry(context);
+    }
     Err(usage(MODEL_USAGE))
+}
+
+/// `model clean`: runs the geometry cleaner over the model and applies what it finds.
+///
+/// The same cleaner every change runs (`super::clean`): it merges coincident nodes, deletes a member
+/// that duplicates another one, inserts a node that lies on a member into it, and gives two members
+/// that cross the node where they meet. Every change already leaves the model canonical, so this is
+/// the way to run it by hand - after loading a project, say, or to read what a model still holds.
+fn clean_geometry(context: &CommandContext<'_>) -> Result<CommandOutcome, CommandError> {
+    let cleanup = clean::clean(context.model, context.units.length);
+    let mut outcome = CommandOutcome::default();
+    for line in cleanup.lines {
+        outcome = outcome.line(line);
+    }
+    if cleanup.edits.is_empty() {
+        return Ok(outcome.line(GEOMETRY_CLEAN));
+    }
+    let label = GEOMETRY_CLEANED.to_owned();
+    Ok(outcome.line(label.clone()).effect(Effect::Model {
+        edit: ModelEdit::Batch(cleanup.edits),
+        label,
+    }))
 }
 
 /// `model node add <x> <y> <z>`: creates a node, and cuts the member it lands inside.
@@ -2386,6 +2421,17 @@ fn add_node(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         return Err(usage(MODEL_USAGE));
     };
     let position = parse_position(context.units.length, [x, y, z])?;
+
+    // A node landing where a node already stands is **merged** into it instead of stacking a
+    // second marker on the same point: the model holds one node per position, so the existing one
+    // simply is the node the user asked for. Nothing changes, and the line says which node it is.
+    if let Some(existing) = context.model.node_at(position) {
+        return Ok(CommandOutcome::text(format!(
+            "node {} is already at {}",
+            existing.id,
+            format_position(context.units.length, existing.position)
+        )));
+    }
 
     // The model hands out the id, and the change carries it, so a replayed addition
     // lands on the same node number.
@@ -2447,7 +2493,11 @@ fn split_edits(model: &Model, node: &Node, next_beam: &mut u64) -> (Vec<ModelEdi
 /// a free end of `model beam add`, the middle snapping) and a distance typed along it
 /// (`model beam split`). The middle snapping is the special case of the same cut: it is the
 /// distance that puts the node halfway along the member.
-fn split_member(beam: &Beam, node: &Node, next_beam: &mut u64) -> (Vec<ModelEdit>, String) {
+pub(super) fn split_member(
+    beam: &Beam,
+    node: &Node,
+    next_beam: &mut u64,
+) -> (Vec<ModelEdit>, String) {
     let first = Beam::new(
         BeamId::new(*next_beam),
         beam.start,
@@ -2471,16 +2521,26 @@ fn split_member(beam: &Beam, node: &Node, next_beam: &mut u64) -> (Vec<ModelEdit
     )
 }
 
-/// `model node move [<id> <x> <y> <z>]`: moves an existing node, or opens the dialog that
-/// moves the whole selection by one offset.
+/// `model node move [<id> <x> <y> <z> | by <dx> <dy> <dz>]`: moves an existing node, translates
+/// the whole selection by a vector, or opens the dialog that moves the selection by an offset.
 ///
 /// The bare form is the line a context menu queues: the dialog asks for one offset and
-/// sends one `model node move` line per selected node, so a menu item, a typed line and the
-/// node table's own edit all end up on the same undo history.
+/// sends one `model node move by` line, so a menu item, a typed line and the graphical move of
+/// the 3D view all end up on the same undo history entry.
+///
+/// **A node that lands on another node is merged with it**: both stand on one point, so the one
+/// with the higher id goes, its beams are re-hung on the node that keeps the point (a beam that
+/// would join that node to itself goes away), and a node that lands **inside** a member is
+/// inserted into it. All of it travels in the same batch, so one `undo` takes the whole move
+/// back - merges and cuts included.
 fn move_node(
     context: &CommandContext<'_>,
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
+    // `by` is the vector form: the selection moves, no node is named.
+    if args.first().is_some_and(|arg| arg == "by") {
+        return move_selection(context, &args[1..]);
+    }
     let [id, x, y, z] = args else {
         // Naming no node asks for the dialog of the selection - and with nothing selected
         // there is nothing it could move.
@@ -2494,16 +2554,193 @@ fn move_node(
         return Err(usage(MODEL_USAGE));
     };
     let before = existing_node(context, id)?.clone();
-    let after = before.moved(parse_position(context.units.length, [x, y, z])?);
-    let line = format!(
-        "node {} moved to {}",
-        after.id,
-        format_position(context.units.length, after.position)
+    let position = parse_position(context.units.length, [x, y, z])?;
+    let mut next_beam = context.model.next_beam_id().get();
+    let translation = translate_edits(
+        context.model,
+        &[before.id],
+        position - before.position,
+        &mut next_beam,
     );
-    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
-        edit: ModelEdit::Update { before, after },
-        label: line,
+    // The node was already there: nothing to change, and saying so is the whole answer.
+    if translation.edits.is_empty() {
+        return Ok(CommandOutcome::text(format!(
+            "node {} is already at {}",
+            before.id,
+            format_position(context.units.length, before.position)
+        )));
+    }
+    let merged = translation.merged_into(before.id);
+    let label = match merged {
+        Some(kept) => format!("node {} merged into node {kept}", before.id),
+        None => format!(
+            "node {} moved to {}",
+            before.id,
+            format_position(context.units.length, position)
+        ),
+    };
+    // A merged node is announced by the merge line itself, which the planner already printed.
+    let mut outcome = CommandOutcome::default();
+    if merged.is_none() {
+        outcome = outcome.line(label.clone());
+    }
+    for line in translation.lines {
+        outcome = outcome.line(line);
+    }
+    Ok(outcome.effect(Effect::Model {
+        edit: as_change(translation.edits),
+        label,
     }))
+}
+
+/// `model node move by <dx> <dy> <dz>`: translates everything the selection moves by one vector.
+///
+/// The one command every mode of the graphical move ends with: the 3D view only decides *what*
+/// vector the pointer means, and the whole gesture becomes this line - one batch, so one log line
+/// group and one undo entry for the whole selection.
+///
+/// What travels is `Selection::moved_nodes`: the selected nodes **and both ends of every selected
+/// beam**, so a member picked on its own moves exactly as if its two nodes had been picked, and a
+/// member grabbed by its middle moves as a whole.
+fn move_selection(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [x, y, z] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let delta = parse_position(context.units.length, [x, y, z])?;
+    if delta == DVec3::ZERO {
+        return Err(CommandError::InvalidValue {
+            value: args.join(" "),
+            expected: "a non-zero offset to move the selection by",
+        });
+    }
+    let nodes: Vec<NodeId> = context
+        .selection
+        .moved_nodes(context.model)
+        .into_iter()
+        .collect();
+    if nodes.is_empty() {
+        return Err(CommandError::Unavailable(NO_SELECTION_TO_MOVE));
+    }
+    let mut next_beam = context.model.next_beam_id().get();
+    let translation = translate_edits(context.model, &nodes, delta, &mut next_beam);
+    if translation.edits.is_empty() {
+        return Ok(CommandOutcome::text("nothing moved"));
+    }
+    let label = match nodes.as_slice() {
+        [id] => format!(
+            "node {} moved by {}",
+            id,
+            format_position(context.units.length, delta)
+        ),
+        _ => format!(
+            "{} nodes moved by {}",
+            nodes.len(),
+            format_position(context.units.length, delta)
+        ),
+    };
+    let mut outcome = CommandOutcome::text(label.clone());
+    for line in translation.lines {
+        outcome = outcome.line(line);
+    }
+    Ok(outcome.effect(Effect::Model {
+        edit: as_change(translation.edits),
+        label,
+    }))
+}
+
+/// What translating a set of nodes by one vector changes, as one batch.
+struct Translation {
+    /// The edits, in the order the model applies them: the translations, then the cuts of the
+    /// members a node landed inside, then the merges - each merge's beam edits before its removal.
+    edits: Vec<ModelEdit>,
+    /// The lines the cuts and the merges print, in the order they happened.
+    lines: Vec<String>,
+    /// The `(gone, kept)` pairs of the nodes that ended up on top of another one.
+    merged: Vec<(NodeId, NodeId)>,
+}
+
+impl Translation {
+    /// The node `id` was merged into, or `None` while it kept its own point.
+    fn merged_into(&self, id: NodeId) -> Option<NodeId> {
+        self.merged
+            .iter()
+            .find(|(gone, _)| *gone == id)
+            .map(|(_, kept)| *kept)
+    }
+}
+
+/// The edits that translate `nodes` by `delta`, cut the members they land inside, and merge the
+/// nodes that end up on one point - with the lines the cuts and the merges print.
+///
+/// The plan is built on a **scratch copy** of the model, so every step sees the result of the one
+/// before it: two selected nodes that trade places do not merge, a node landing on the member a
+/// previous step just cut splits the half it really lies in, and a node landing on another one is
+/// merged - the whole gesture is one `ModelEdit::Batch`, so one `undo` takes all of it back.
+///
+/// `next_beam` is the id the next member created by a cut takes; the caller seeds it from the
+/// model, and it moves on as the plan cuts members - only cuts allocate ids here.
+fn translate_edits(
+    model: &Model,
+    nodes: &[NodeId],
+    delta: DVec3,
+    next_beam: &mut u64,
+) -> Translation {
+    let mut scratch = model.clone();
+    let mut translation = Translation {
+        edits: Vec::new(),
+        lines: Vec::new(),
+        merged: Vec::new(),
+    };
+    // 1. Every node of the selection takes the same vector.
+    for id in nodes {
+        let Some(before) = scratch.node(*id).cloned() else {
+            continue;
+        };
+        let after = before.moved(before.position + delta);
+        // A node the vector leaves where it stands is not a change - the absolute form of `move`
+        // can name the position a node already has.
+        if after == before {
+            continue;
+        }
+        let edit = ModelEdit::Update { before, after };
+        if scratch.apply(&edit).is_ok() {
+            translation.edits.push(edit);
+        }
+    }
+    // 2. A node that landed **inside** a member is inserted into it: the same cut `model node add`
+    //    makes, in the same batch, so a node aimed at a member's middle really joins the member.
+    for id in nodes {
+        let Some(node) = scratch.node(*id).cloned() else {
+            continue;
+        };
+        let (splits, lines) = split_edits(&scratch, &node, next_beam);
+        for edit in splits {
+            if scratch.apply(&edit).is_ok() {
+                translation.edits.push(edit);
+            }
+        }
+        translation.lines.extend(lines);
+    }
+    // 3. Two nodes on one point are one node: the lower id keeps the point, the other one's beams
+    //    are re-hung on it (a beam that would join it to itself goes away), and the node is deleted.
+    //    The cleaner's own rule, so a move and the automatic pass can never disagree about a merge.
+    let mut cleanup = clean::Cleanup::default();
+    clean::merge_coincident(&mut scratch, &mut cleanup, &mut translation.merged);
+    translation.edits.append(&mut cleanup.edits);
+    translation.lines.append(&mut cleanup.lines);
+    translation
+}
+
+/// The change one translation is: the edits as one batch, or the single edit it holds when there is
+/// only one - so a plain `move` stays the `Update` it has always been.
+fn as_change(mut edits: Vec<ModelEdit>) -> ModelEdit {
+    if edits.len() == 1 {
+        return edits.remove(0);
+    }
+    ModelEdit::Batch(edits)
 }
 
 /// `model node delete <id>`: deletes an existing node, and the beams attached to it.
@@ -2903,7 +3140,7 @@ fn parse_position(unit: LengthUnit, [x, y, z]: [&String; 3]) -> Result<DVec3, Co
 }
 
 /// Formats a position the way the console prints it: `(1, 2, 0)`.
-fn format_position(unit: LengthUnit, position: DVec3) -> String {
+pub(super) fn format_position(unit: LengthUnit, position: DVec3) -> String {
     format!(
         "({}, {}, {})",
         format_length(unit, position.x),
@@ -5214,7 +5451,7 @@ mod tests {
     fn model_add_leaves_a_member_alone_when_the_node_is_off_it() {
         let model = model_with_a_beam();
         // Off the line, and on line but past an end: neither is a cut.
-        for point in [["0", "2", "1"], ["3", "5", "0"], ["1", "2", "0"]] {
+        for point in [["0", "2", "1"], ["3", "5", "0"], ["2", "3", "-1"]] {
             let outcome = run_with_model(
                 "model",
                 &["node", "add", point[0], point[1], point[2]],
@@ -5693,8 +5930,9 @@ mod tests {
         selection
     }
 
-    /// Runs `select` with `args` against `model` and `selection`.
-    fn run_select(
+    /// Runs `name` with `args` against `model` and `selection`.
+    fn run_any(
+        name: &str,
         args: &[&str],
         model: &Model,
         selection: Selection,
@@ -5705,7 +5943,16 @@ mod tests {
             ..context_of(&registry, model)
         };
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        (registry.find("select").expect("registered").run)(&context, &args)
+        (registry.find(name).expect("command is registered").run)(&context, &args)
+    }
+
+    /// Runs `select` with `args` against `model` and `selection`.
+    fn run_select(
+        args: &[&str],
+        model: &Model,
+        selection: Selection,
+    ) -> Result<CommandOutcome, CommandError> {
+        run_any("select", args, model, selection)
     }
 
     /// Runs `name` with `args` against `model` and a selection of `ids`.
@@ -5715,13 +5962,7 @@ mod tests {
         model: &Model,
         ids: &[u64],
     ) -> Result<CommandOutcome, CommandError> {
-        let registry = CommandRegistry::default();
-        let context = CommandContext {
-            selection: selected(ids),
-            ..context_of(&registry, model)
-        };
-        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        (registry.find(name).expect("command is registered").run)(&context, &args)
+        run_any(name, args, model, selected(ids))
     }
 
     /// The selection an outcome applies.
@@ -6127,5 +6368,331 @@ mod tests {
         ] {
             assert!(run("beams", &args).is_err(), "accepted {args:?}");
         }
+    }
+
+    /// A model holding nodes `1` at `(0, 0, 0)`, `2` at `(2, 0, 0)` and `3` at `(2, 2, 0)`, with
+    /// the two members `1 -> 2` (beam `1`) and `2 -> 3` (beam `2`).
+    fn model_with_a_chain() -> Model {
+        let mut model = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(0.0, 0.0, 0.0)),
+            (2, DVec3::new(2.0, 0.0, 0.0)),
+            (3, DVec3::new(2.0, 2.0, 0.0)),
+        ] {
+            model
+                .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
+                .unwrap();
+        }
+        for (id, start, end) in [(1, 1, 2), (2, 2, 3)] {
+            model
+                .apply(&ModelEdit::AddBeam(Beam::between(
+                    BeamId::new(id),
+                    NodeId::new(start),
+                    NodeId::new(end),
+                )))
+                .unwrap();
+        }
+        model
+    }
+
+    #[test]
+    fn move_by_translates_the_selection_in_one_batch() {
+        let model = model_with_two_nodes();
+        let outcome = run_with_selection(
+            "model",
+            &["node", "move", "by", "1", "0", "0"],
+            &model,
+            &[1, 2],
+        )
+        .unwrap();
+
+        assert_eq!(outcome.lines, ["2 nodes moved by (1, 0, 0)"]);
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, "2 nodes moved by (1, 0, 0)");
+        assert!(
+            matches!(edit, ModelEdit::Batch(_)),
+            "the whole selection is one change"
+        );
+        let mut moved = model.clone();
+        moved.apply(&edit).unwrap();
+        assert_eq!(
+            moved.node(NodeId::new(1)).unwrap().position,
+            DVec3::new(2.0, 2.0, 0.0)
+        );
+        assert_eq!(
+            moved.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(0.0, 0.0, 2.0)
+        );
+        // The inverse is one step for the whole selection.
+        moved.apply(&edit.inverted()).unwrap();
+        assert_eq!(
+            moved.node(NodeId::new(1)).unwrap().position,
+            DVec3::new(1.0, 2.0, 0.0)
+        );
+        assert_eq!(
+            moved.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(-1.0, 0.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn move_by_carries_a_selected_member_with_its_two_nodes() {
+        let model = model_with_a_chain();
+        // Only beam `1` is picked: its two ends travel, exactly as if they had been picked, and the
+        // one node the member does not touch stays where it is.
+        let mut selection = Selection::default();
+        selection.replace(Default::default(), [BeamId::new(1)].into_iter().collect());
+        let outcome = run_any(
+            "model",
+            &["node", "move", "by", "0", "0", "1"],
+            &model,
+            selection,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["2 nodes moved by (0, 0, 1)"]);
+        let (edit, _) = model_change(outcome);
+        assert!(
+            matches!(edit, ModelEdit::Batch(_)),
+            "the member and its ends are one change"
+        );
+        let mut moved = model.clone();
+        moved.apply(&edit).unwrap();
+        assert_eq!(
+            moved.node(NodeId::new(1)).unwrap().position,
+            DVec3::new(0.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            moved.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(2.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            moved.node(NodeId::new(3)).unwrap().position,
+            DVec3::new(2.0, 2.0, 0.0)
+        );
+        assert_eq!(moved.beams().count(), 2, "both members survive the move");
+        // One undo puts the whole member back.
+        moved.apply(&edit.inverted()).unwrap();
+        assert_eq!(moved.node(NodeId::new(1)).unwrap().position, DVec3::ZERO);
+        assert_eq!(
+            moved.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(2.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn model_clean_reports_a_model_that_is_already_canonical() {
+        let model = model_with_a_chain();
+        let outcome = run_any("model", &["clean"], &model, Selection::default()).unwrap();
+        assert_eq!(outcome.lines, [GEOMETRY_CLEAN]);
+        assert!(outcome.effects.is_empty(), "a clean model is not a change");
+        // The verb takes no argument.
+        assert!(run_any("model", &["clean", "now"], &model, Selection::default()).is_err());
+    }
+
+    #[test]
+    fn model_clean_fixes_a_model_that_is_not_canonical() {
+        // A member on the nodes another one already joins, written straight into the model: no
+        // command leaves it this way, which is what makes this the run for a loaded project.
+        let mut model = model_with_a_chain();
+        model
+            .apply(&ModelEdit::AddBeam(Beam::between(
+                BeamId::new(3),
+                NodeId::new(2),
+                NodeId::new(1),
+            )))
+            .unwrap();
+
+        let outcome = run_any("model", &["clean"], &model, Selection::default()).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["beam 3 deleted: it duplicates beam 1", GEOMETRY_CLEANED]
+        );
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, GEOMETRY_CLEANED);
+        let mut fixed = model.clone();
+        fixed.apply(&edit).unwrap();
+        assert!(fixed.beam(BeamId::new(3)).is_none());
+        assert_eq!(fixed.beams().count(), 2);
+    }
+
+    #[test]
+    fn move_by_needs_a_selection_and_a_non_zero_offset() {
+        let model = model_with_two_nodes();
+        // Nothing selected: the same refusal the bare `move` gives.
+        let error =
+            run_with_model("model", &["node", "move", "by", "1", "0", "0"], &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SELECTION_TO_MOVE));
+        // A zero vector is nothing to move.
+        let error = run_with_selection(
+            "model",
+            &["node", "move", "by", "0", "0", "0"],
+            &model,
+            &[1],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CommandError::InvalidValue { .. }),
+            "{error}"
+        );
+        // The three coordinates are required, and each has to be a length.
+        for args in [
+            vec!["node", "move", "by"],
+            vec!["node", "move", "by", "1"],
+            vec!["node", "move", "by", "1", "2"],
+            vec!["node", "move", "by", "1", "2", "3", "4"],
+            vec!["node", "move", "by", "1", "x", "0"],
+        ] {
+            assert!(
+                run_with_selection("model", &args, &model, &[1]).is_err(),
+                "accepted {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_moved_onto_another_one_is_merged_into_it() {
+        let model = model_with_a_chain();
+        // Node 2 onto node 1: the lower id keeps the point.
+        let outcome = run_with_selection(
+            "model",
+            &["node", "move", "by", "-2", "0", "0"],
+            &model,
+            &[2],
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["node 2 moved by (-2, 0, 0)", "node 2 merged into node 1"]
+        );
+        let (edit, _) = model_change(outcome);
+
+        let mut merged = model.clone();
+        merged.apply(&edit).unwrap();
+        assert!(merged.node(NodeId::new(2)).is_none(), "the higher id goes");
+        assert_eq!(
+            merged.node(NodeId::new(1)).unwrap().position,
+            DVec3::new(0.0, 0.0, 0.0)
+        );
+        // The member between the two is gone - it would join node 1 to itself ...
+        assert!(merged.beam(BeamId::new(1)).is_none());
+        // ... and the member that hung from node 2 now hangs from node 1.
+        let beam = merged.beam(BeamId::new(2)).expect("the member survives");
+        assert_eq!((beam.start, beam.end), (NodeId::new(1), NodeId::new(3)));
+
+        // One undo puts the node and both members back exactly as they were.
+        merged.apply(&edit.inverted()).unwrap();
+        assert_eq!(
+            merged.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(2.0, 0.0, 0.0)
+        );
+        let beam = merged.beam(BeamId::new(2)).expect("the member is back");
+        assert_eq!((beam.start, beam.end), (NodeId::new(2), NodeId::new(3)));
+        assert!(merged.beam(BeamId::new(1)).is_some());
+    }
+
+    #[test]
+    fn a_node_moved_inside_a_member_is_inserted_into_it() {
+        let model = model_with_a_chain();
+        // Node 3 onto the middle of the member running from `(0, 0, 0)` to `(2, 0, 0)`.
+        let outcome = run_with_selection(
+            "model",
+            &["node", "move", "by", "-1", "-2", "0"],
+            &model,
+            &[3],
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "node 3 moved by (-1, -2, 0)",
+                "beam 1 split into beams 3 and 4"
+            ]
+        );
+        let (edit, _) = model_change(outcome);
+
+        let mut cut = model.clone();
+        cut.apply(&edit).unwrap();
+        assert_eq!(
+            cut.node(NodeId::new(3)).unwrap().position,
+            DVec3::new(1.0, 0.0, 0.0)
+        );
+        assert!(cut.beam(BeamId::new(1)).is_none(), "the member was cut");
+        let first = cut.beam(BeamId::new(3)).expect("the first half");
+        assert_eq!((first.start, first.end), (NodeId::new(1), NodeId::new(3)));
+        let second = cut.beam(BeamId::new(4)).expect("the second half");
+        assert_eq!((second.start, second.end), (NodeId::new(3), NodeId::new(2)));
+
+        // One undo puts the single member back and takes the halves away.
+        cut.apply(&edit.inverted()).unwrap();
+        assert!(cut.beam(BeamId::new(1)).is_some());
+        assert!(cut.beam(BeamId::new(3)).is_none());
+        assert_eq!(
+            cut.node(NodeId::new(3)).unwrap().position,
+            DVec3::new(2.0, 2.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn two_nodes_that_trade_places_do_not_merge() {
+        // Node 1 lands where node 2 stood, but node 2 leaves that point in the same gesture: the
+        // plan follows the result of every step, so nothing merges.
+        let mut model = Model::default();
+        for (id, position) in [
+            (1, DVec3::new(0.0, 0.0, 0.0)),
+            (2, DVec3::new(1.0, 0.0, 0.0)),
+        ] {
+            model
+                .apply(&ModelEdit::Add(Node::at(NodeId::new(id), position)))
+                .unwrap();
+        }
+        let outcome = run_with_selection(
+            "model",
+            &["node", "move", "by", "1", "0", "0"],
+            &model,
+            &[1, 2],
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["2 nodes moved by (1, 0, 0)"]);
+        let (edit, _) = model_change(outcome);
+        let mut moved = model.clone();
+        moved.apply(&edit).unwrap();
+        assert_eq!(
+            moved.node(NodeId::new(1)).unwrap().position,
+            DVec3::new(1.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            moved.node(NodeId::new(2)).unwrap().position,
+            DVec3::new(2.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn moving_a_node_where_it_already_is_changes_nothing() {
+        let model = model_with_a_chain();
+        let outcome =
+            run_with_model("model", &["node", "move", "1", "0", "0", "0"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 is already at (0, 0, 0)"]);
+        assert!(outcome.effects.is_empty(), "nothing changed");
+    }
+
+    #[test]
+    fn adding_a_node_where_one_stands_reuses_it() {
+        let model = model_with_a_node();
+        let outcome = run_with_model("model", &["node", "add", "1", "2", "0"], &model).unwrap();
+        assert_eq!(outcome.lines, ["node 1 is already at (1, 2, 0)"]);
+        assert!(outcome.effects.is_empty(), "nothing changed");
+    }
+
+    #[test]
+    fn the_graphical_move_queues_the_line_a_user_could_type() {
+        assert_eq!(
+            crate::command::node_move_by_command(DVec3::new(1.0, -0.5, 0.25), LengthUnit::Meter),
+            "model node move by 1 -0.5 0.25"
+        );
+        // The same displacement reads in the project unit, so a script and the viewport agree.
+        assert_eq!(
+            crate::command::node_move_by_command(DVec3::new(1.0, 0.0, 0.0), LengthUnit::Centimeter),
+            "model node move by 100 0 0"
+        );
     }
 }

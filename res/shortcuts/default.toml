@@ -14,6 +14,10 @@
 version = 1
 
 [shortcuts]
+# undo (the last change made to the model)
+undo = "Ctrl+Z"
+# redo (the change the last undo reverted)
+redo = "Ctrl+Y"
 # snap ortho toggle
 toggle-ortho = "F8"
 # snap grid toggle

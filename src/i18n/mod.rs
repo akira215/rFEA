@@ -109,6 +109,8 @@ impl Translations {
     /// `shortcuts.toml` and on the command line (`toggle-ortho`) stay English.
     pub(crate) fn shortcut_action(&self, action: ShortcutAction) -> &'static str {
         match action {
+            ShortcutAction::Undo => self.shortcut_undo,
+            ShortcutAction::Redo => self.shortcut_redo,
             ShortcutAction::ToggleOrtho => self.shortcut_toggle_ortho,
             ShortcutAction::ToggleGridSnap => self.shortcut_toggle_grid_snap,
             ShortcutAction::ToggleNodeSnap => self.shortcut_toggle_node_snap,

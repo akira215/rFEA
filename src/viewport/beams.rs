@@ -37,9 +37,13 @@ struct Member {
     colour: Color32,
 }
 
-/// A member entity, kept so a rebuild can drop the previous scene.
+/// A member entity, kept so a rebuild can drop the previous scene - and so the graphical move can
+/// hide the members of the beams it is moving, whose places are taken by the ghost.
 #[derive(Component, Debug, Clone, Copy)]
-struct BeamMember;
+pub(super) struct BeamMember {
+    /// The beam it stands for.
+    pub(super) beam: BeamId,
+}
 
 /// The member mesh, built once and shared by every beam.
 #[derive(Resource)]
@@ -152,7 +156,7 @@ fn rebuild_beam_markers(
             continue;
         }
         commands.spawn((
-            BeamMember,
+            BeamMember { beam: member.id },
             Name::new(format!("Beam {}", member.id)),
             Mesh3d(glyph.mesh.clone()),
             MeshMaterial3d(materials.handle(member.colour, &mut standard)),

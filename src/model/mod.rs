@@ -34,7 +34,7 @@ pub(crate) use node::{Node, NodeId};
 /// The model is **project** state: it is never written to the user settings file and
 /// `io/` will save it with the project document. It starts empty on every launch
 /// until that file exists.
-#[derive(Resource, Debug)]
+#[derive(Resource, Debug, Clone)]
 pub(crate) struct Model {
     /// Every node, ordered by id - the command list, the tool pane and the derived
     /// scene therefore iterate in the same, stable order.
