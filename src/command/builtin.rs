@@ -13,7 +13,9 @@ use bevy_egui::egui::Color32;
 use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
-use super::{BeamHighlight, CommandError, Effect, ExportRequest};
+use super::{
+    BeamHighlight, CommandError, Effect, ExportRequest, ProjectSaveMode, ProjectSaveRequest,
+};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
     FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
@@ -27,6 +29,7 @@ use crate::app::settings::{
     clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
+use crate::io::project::has_project_extension;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
@@ -144,8 +147,26 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            model clean";
 
 /// Usage line of the `file` command.
-const FILE_USAGE: &str =
-    "file [import [<file>] | export [<file> [<version>] | <format> [<version>]]]";
+const FILE_USAGE: &str = "file [new | open [<file>] | save [<file>] | save as [<file>] | \
+     recent [list|clear] | unsaved save|discard|cancel | import [<file>] | \
+     export [<file> [<version>] | <format> [<version>]]]";
+
+/// The path argument of `file open` / `file save`, or the `invalid value` error that names
+/// the project extension.
+///
+/// Like the drawing path, this never touches the disk: the extension is validated here so a
+/// typed line fails before anything is queued, and the dispatcher reports what the reader or
+/// the writer made of the file.
+fn project_path(text: &str) -> Result<PathBuf, CommandError> {
+    let path = PathBuf::from(text);
+    if !has_project_extension(&path) {
+        return Err(CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "a .rfea project file",
+        });
+    }
+    Ok(path)
+}
 
 /// The path argument of `file import` / `file export`, or the `invalid value` error
 /// that names the two formats.
@@ -301,8 +322,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "file",
             usage: FILE_USAGE,
-            summary: "Import the lines, polylines and points of a DXF or DWG drawing, \
-                      or export the beams as one.",
+            summary: "Open, save or create a project document, or import and export the \
+                      geometry as a DXF or DWG drawing.",
             scope: Scope::Model,
             run: file,
         },
@@ -3517,22 +3538,131 @@ fn describe_model(context: &CommandContext<'_>) -> CommandOutcome {
 }
 
 /// `quit`: closes the application.
-/// `file [import [<file>] | export [<file>]]`: reads a drawing into the model, or
-/// writes the members as one.
+/// `file [new | open|save|save as|recent|unsaved … | import … | export …]`: the project
+/// document and the drawing exchange.
 ///
-/// The bare form of either sub-command opens its picker; picking a file there queues the
-/// same line a typed path sends, so the two doors are one action. What the reader made of
-/// the file - the members, nodes and groups it added, or why it could not be read - is
-/// reported by the dispatcher, next to the read itself.
+/// `new` starts an empty project, `open` and `save` read and write the `.rfea` project file -
+/// the model, the project units, the grid's project-level fields and the reserved sections of
+/// the future features; `recent` lists (or forgets) the last seven files this user opened or
+/// saved, and `unsaved` answers the dialog that warns about work that is not on disk. `import`
+/// and `export` exchange the geometry with DXF/DWG drawings. The bare forms open their OS
+/// dialog; picking a file there queues the same line a typed path sends, so the two doors are
+/// one action. What the reader or writer made of the file is reported by the dispatcher.
 fn file(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(usage(FILE_USAGE));
     };
     match subcommand {
+        "new" => new_project(&args[1..]),
+        "open" => open_project(&args[1..]),
+        "save" => save_project(&args[1..]),
+        "recent" => recent_projects(_context, &args[1..]),
+        "unsaved" => unsaved_answer(&args[1..]),
         "import" => import_drawing(&args[1..]),
         "export" => export_drawing(&args[1..]),
         _ => Err(usage(FILE_USAGE)),
     }
+}
+
+/// `file new`: starts an empty project with the default project values.
+///
+/// The model, the project units, the grid's project-level fields and the current group go
+/// back to their defaults and the session detaches from its file. When the document has
+/// unsaved work the dispatcher holds the request and opens the "Unsaved changes" dialog
+/// instead, whose answers are [`recent_projects`]'s neighbours `file unsaved …`.
+fn new_project(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, FILE_USAGE)?;
+    Ok(CommandOutcome::default().effect(Effect::NewProject))
+}
+
+/// `file unsaved save|discard|cancel`: the answer to the "Unsaved changes" dialog.
+///
+/// The dialog's three buttons queue these lines, so a click and a typed answer are one
+/// action. `save` writes the current document - asking for a file name when the session has
+/// never been saved - and then performs the open/new that was waiting; `discard` performs it
+/// without saving; `cancel` leaves the project as it was.
+fn unsaved_answer(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let effect = match args {
+        [answer] if answer == "save" => Effect::SaveUnsaved,
+        [answer] if answer == "discard" => Effect::DiscardUnsaved,
+        [answer] if answer == "cancel" => Effect::CancelUnsaved,
+        _ => return Err(usage(FILE_USAGE)),
+    };
+    Ok(CommandOutcome::default().effect(effect))
+}
+
+/// `file recent [list | clear]`: the last project documents this user opened or saved.
+///
+/// The list itself lives in the settings file (`current.toml`) and is capped at seven
+/// entries, most recent first; `clear` forgets it through [`Effect::ClearRecent`], so the
+/// dispatcher stays the only writer.
+fn recent_projects(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        [] => Ok(recent_list(context)),
+        [command] if command == "list" => Ok(recent_list(context)),
+        [command] if command == "clear" => {
+            Ok(CommandOutcome::text("recent projects cleared").effect(Effect::ClearRecent))
+        }
+        _ => Err(usage(FILE_USAGE)),
+    }
+}
+
+/// The recent project files, one `recent project: <path>` line each.
+fn recent_list(context: &CommandContext<'_>) -> CommandOutcome {
+    if context.recent.is_empty() {
+        return CommandOutcome::text("no recent project");
+    }
+    let mut outcome = CommandOutcome::default();
+    for path in &context.recent {
+        outcome = outcome.line(format!("recent project: {}", path.display()));
+    }
+    outcome
+}
+
+/// `file open [<file>]`: reads a project document and replaces the model with it.
+///
+/// The read itself happens in the dispatcher, next to the history reset an open performs.
+/// Without a file the OS open dialog is opened and queues the same line with the path the
+/// user chose.
+fn open_project(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    match args {
+        [] => Ok(CommandOutcome::text("opened the Open dialog").effect(Effect::OpenProject(None))),
+        [path] => {
+            Ok(CommandOutcome::default().effect(Effect::OpenProject(Some(project_path(path)?))))
+        }
+        _ => Err(usage(FILE_USAGE)),
+    }
+}
+
+/// `file save [<file>] | file save as [<file>]`: writes the project document.
+///
+/// `save` writes the file the session is attached to; with no file and no current document
+/// the OS save dialog asks for one. `save as` always asks, unless a path is typed - the same
+/// line the dialog queues, so a typed name and a picked one are one action.
+fn save_project(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let request = match args {
+        [] => ProjectSaveRequest {
+            path: None,
+            mode: ProjectSaveMode::Save,
+        },
+        [command] if command == "as" => ProjectSaveRequest {
+            path: None,
+            mode: ProjectSaveMode::SaveAs,
+        },
+        [command, path] if command == "as" => ProjectSaveRequest {
+            path: Some(project_path(path)?),
+            mode: ProjectSaveMode::SaveAs,
+        },
+        [path] => ProjectSaveRequest {
+            path: Some(project_path(path)?),
+            mode: ProjectSaveMode::Save,
+        },
+        _ => return Err(usage(FILE_USAGE)),
+    };
+    Ok(CommandOutcome::default().effect(Effect::SaveProject(request)))
 }
 
 /// `file import [<file>]`: imports every line, polyline and point of a drawing.
@@ -3683,7 +3813,7 @@ fn settings_target(paths: SettingsPaths<'_>, text: &str) -> Result<PathBuf, Comm
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::*;
     use crate::app::settings::{
@@ -3752,6 +3882,7 @@ mod tests {
             model,
             selection: Selection::default(),
             settings: SettingsPaths::default(),
+            recent: Vec::new(),
             registry,
         }
     }
@@ -3903,6 +4034,166 @@ mod tests {
             run("file", &["export", "a.dxf", "2018", "extra"]),
             Err(CommandError::Usage { .. })
         ));
+    }
+
+    #[test]
+    fn file_opens_and_saves_the_project_document() {
+        // The bare forms ask for the OS dialog; the dialog queues the same line a typed
+        // path sends.
+        assert_eq!(
+            only_effect(run("file", &["open"]).unwrap()),
+            Effect::OpenProject(None)
+        );
+        assert_eq!(
+            only_effect(run("file", &["save"]).unwrap()),
+            Effect::SaveProject(ProjectSaveRequest {
+                path: None,
+                mode: ProjectSaveMode::Save,
+            })
+        );
+        assert_eq!(
+            only_effect(run("file", &["save", "as"]).unwrap()),
+            Effect::SaveProject(ProjectSaveRequest {
+                path: None,
+                mode: ProjectSaveMode::SaveAs,
+            })
+        );
+
+        // A typed path is carried as typed, whatever the case of its extension.
+        let path = r"C:\jobs\Frame.RFEA";
+        assert_eq!(
+            only_effect(run("file", &["open", path]).unwrap()),
+            Effect::OpenProject(Some(PathBuf::from(path)))
+        );
+        assert_eq!(
+            only_effect(run("file", &["save", path]).unwrap()),
+            Effect::SaveProject(ProjectSaveRequest {
+                path: Some(PathBuf::from(path)),
+                mode: ProjectSaveMode::Save,
+            })
+        );
+        assert_eq!(
+            only_effect(run("file", &["save", "as", path]).unwrap()),
+            Effect::SaveProject(ProjectSaveRequest {
+                path: Some(PathBuf::from(path)),
+                mode: ProjectSaveMode::SaveAs,
+            })
+        );
+
+        // A file that is not a project is refused before anything is queued.
+        for name in ["frame.toml", "frame"] {
+            let error = run("file", &["open", name]).unwrap_err();
+            assert!(error.to_string().contains(".rfea"), "{name}: {error}");
+            let error = run("file", &["save", name]).unwrap_err();
+            assert!(error.to_string().contains(".rfea"), "{name}: {error}");
+        }
+
+        // The save form takes a file or `as`, and open takes one file.
+        assert!(matches!(
+            run("file", &["open", "a.rfea", "b.rfea"]),
+            Err(CommandError::Usage { .. })
+        ));
+        assert!(matches!(
+            run("file", &["save", "a.rfea", "b.rfea"]),
+            Err(CommandError::Usage { .. })
+        ));
+        assert!(matches!(
+            run("file", &["save", "as", "a.rfea", "b.rfea"]),
+            Err(CommandError::Usage { .. })
+        ));
+    }
+
+    #[test]
+    fn file_recent_lists_and_clears_the_recent_projects() {
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let paths = vec![
+            PathBuf::from(r"C:\jobs\frame.rfea"),
+            PathBuf::from(r"C:\jobs\hall.rfea"),
+        ];
+        let context = CommandContext {
+            recent: paths.clone(),
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find("file").expect("the verb is registered");
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            (spec.run)(&context, &args)
+        };
+
+        // `recent` and `recent list` print one line per file, most recent first.
+        for listed in [run(&["recent"]).unwrap(), run(&["recent", "list"]).unwrap()] {
+            assert_eq!(
+                listed.lines,
+                [
+                    format!("recent project: {}", paths[0].display()),
+                    format!("recent project: {}", paths[1].display()),
+                ]
+            );
+            assert!(listed.effects.is_empty());
+        }
+
+        // `recent clear` forgets them through the dispatcher.
+        let cleared = run(&["recent", "clear"]).unwrap();
+        assert_eq!(cleared.effects, [Effect::ClearRecent]);
+        assert!(cleared.lines.iter().any(|line| line.contains("cleared")));
+
+        // A session with nothing remembered says so.
+        let empty = run_with(
+            "file",
+            &["recent"],
+            SettingsPaths::default(),
+            &Model::default(),
+        )
+        .unwrap();
+        assert_eq!(empty.lines, ["no recent project"]);
+
+        // The form takes no other argument.
+        assert!(matches!(
+            run(&["recent", "junk"]),
+            Err(CommandError::Usage { .. })
+        ));
+        assert!(matches!(
+            run(&["recent", "clear", "frame.rfea"]),
+            Err(CommandError::Usage { .. })
+        ));
+    }
+
+    #[test]
+    fn file_new_and_the_unsaved_answers_queue_their_effects() {
+        // `file new` starts an empty project; the dispatcher decides whether it must ask
+        // about unsaved work first.
+        assert_eq!(
+            only_effect(run("file", &["new"]).unwrap()),
+            Effect::NewProject
+        );
+
+        // The three answers of the "Unsaved changes" dialog.
+        assert_eq!(
+            only_effect(run("file", &["unsaved", "save"]).unwrap()),
+            Effect::SaveUnsaved
+        );
+        assert_eq!(
+            only_effect(run("file", &["unsaved", "discard"]).unwrap()),
+            Effect::DiscardUnsaved
+        );
+        assert_eq!(
+            only_effect(run("file", &["unsaved", "cancel"]).unwrap()),
+            Effect::CancelUnsaved
+        );
+
+        // The forms take no other argument.
+        for args in [
+            &["new", "extra"][..],
+            &["unsaved"][..],
+            &["unsaved", "maybe"][..],
+            &["unsaved", "save", "extra"][..],
+        ] {
+            assert!(
+                matches!(run("file", args), Err(CommandError::Usage { .. })),
+                "{args:?} was accepted"
+            );
+        }
     }
 
     /// The layout an outcome changes the console to.

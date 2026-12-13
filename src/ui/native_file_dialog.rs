@@ -1,4 +1,5 @@
-//! `File ▸ Import…` / `File ▸ Export…`: the operating system's file dialog.
+//! `File ▸ Open… / Save / Save as…`, `File ▸ Import… / Export…`: the operating system's
+//! file dialogs.
 //!
 //! The browser is the OS's own: `rfd` opens `IFileDialog` on Windows, `NSOpenPanel` /
 //! `NSSavePanel` on macOS and the XDG Desktop Portal on Linux (no GTK build
@@ -22,9 +23,11 @@ use bevy::window::RequestRedraw;
 
 use crate::app::persist::ConfigStore;
 use crate::command::{
-    CommandRequest, DrawingDialogMode, OpenDrawingDialog, OpenSettingsDialog, SettingsDialogMode,
+    CommandRequest, DrawingDialogMode, OpenDrawingDialog, OpenProjectDialog, OpenSettingsDialog,
+    ProjectDialogMode, SettingsDialogMode,
 };
 use crate::i18n::Language;
+use crate::io::project::{PROJECT_EXTENSION, PROJECT_FILE_NAME};
 use crate::io::{CadFormat, DrawingVersion};
 
 /// The extension the export dialog appends when the user types none.
@@ -36,6 +39,10 @@ const DEFAULT_EXTENSION: &str = "dxf";
 
 /// The extension every settings file uses, and the filter its dialog shows.
 const SETTINGS_EXTENSION: &str = "toml";
+
+/// The answer a dismissed `SavePending` dialog queues: the prompt's Save asks for a file name,
+/// and closing that dialog without one leaves the project as it was.
+const UNSAVED_CANCEL_COMMAND: &str = "file unsaved cancel";
 
 /// The name the settings save dialog starts from - a snapshot, never `current.toml`.
 const SETTINGS_FILE_NAME: &str = "settings.toml";
@@ -79,6 +86,66 @@ pub(crate) fn open_drawing_dialog(
             commands.write(CommandRequest::new(line));
             redraw.write(RequestRedraw);
         }
+    }
+}
+
+/// Opens the OS dialog the bare `file open` / `file save as` asked for.
+///
+/// An open picks an existing `.rfea` project document; a save asks for the name to write it
+/// to (starting from `project.rfea`). The path is queued as the line a typed path sends -
+/// `file open "<path>"` / `file save as "<path>"` - so a click and a typed name are one
+/// action and one entry on the log.
+///
+/// Runs after `dispatch_commands` so a click on the menu opens the dialog in the frame the
+/// command was received, not one later.
+pub(crate) fn open_project_dialog(
+    mut requests: MessageReader<OpenProjectDialog>,
+    language: Res<Language>,
+    mut commands: MessageWriter<CommandRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let t = language.translations();
+    for OpenProjectDialog(mode) in requests.read() {
+        let title = match mode {
+            ProjectDialogMode::Open => t.project_open_title,
+            ProjectDialogMode::Save | ProjectDialogMode::SavePending => t.project_save_title,
+        };
+        let dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("rFEA project (*.rfea)", &[PROJECT_EXTENSION]);
+        let chosen = match mode {
+            ProjectDialogMode::Open => dialog.pick_file(),
+            ProjectDialogMode::Save | ProjectDialogMode::SavePending => {
+                dialog.set_file_name(PROJECT_FILE_NAME).save_file()
+            }
+        };
+        let line = match (mode, chosen) {
+            (_, Some(path)) => {
+                let path = with_extension(path, PROJECT_EXTENSION);
+                // A path the command line cannot carry (it holds a quote) would queue
+                // nothing; when the prompt started the save, that is a cancel.
+                project_command(*mode, &path).or_else(|| {
+                    (*mode == ProjectDialogMode::SavePending)
+                        .then(|| UNSAVED_CANCEL_COMMAND.to_owned())
+                })
+            }
+            // A save the unsaved-changes prompt started was dismissed: the prompt's Save
+            // cannot go through, so the held-back open/new is cancelled with it.
+            (ProjectDialogMode::SavePending, None) => Some(UNSAVED_CANCEL_COMMAND.to_owned()),
+            (_, None) => None,
+        };
+        if let Some(line) = line {
+            commands.write(CommandRequest::new(line));
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+/// The line the project dialog queues for `path`.
+fn project_command(mode: ProjectDialogMode, path: &Path) -> Option<String> {
+    match mode {
+        ProjectDialogMode::Open => quoted("file open", path),
+        ProjectDialogMode::Save | ProjectDialogMode::SavePending => quoted("file save as", path),
     }
 }
 
@@ -301,6 +368,40 @@ mod tests {
         assert_eq!(
             with_extension(PathBuf::from("ada.txt"), SETTINGS_EXTENSION),
             PathBuf::from("ada.txt")
+        );
+    }
+
+    #[test]
+    fn a_project_path_becomes_the_line_the_user_could_have_typed() {
+        let path = Path::new(r"C:\jobs\frame.rfea");
+        assert_eq!(
+            project_command(ProjectDialogMode::Open, path).as_deref(),
+            Some(r#"file open "C:\jobs\frame.rfea""#)
+        );
+        assert_eq!(
+            project_command(ProjectDialogMode::Save, path).as_deref(),
+            Some(r#"file save as "C:\jobs\frame.rfea""#)
+        );
+        // A save the unsaved-changes prompt started writes the same line, and dismissing
+        // its dialog answers the prompt.
+        assert_eq!(
+            project_command(ProjectDialogMode::SavePending, path).as_deref(),
+            Some(r#"file save as "C:\jobs\frame.rfea""#)
+        );
+        assert_eq!(UNSAVED_CANCEL_COMMAND, "file unsaved cancel");
+        // A quote cannot be carried by the command line, so no line is queued.
+        assert_eq!(
+            project_command(ProjectDialogMode::Open, Path::new("/tmp/a\"b.rfea")),
+            None
+        );
+        // A name without an extension takes the project one.
+        assert_eq!(
+            with_extension(PathBuf::from("frame"), PROJECT_EXTENSION),
+            PathBuf::from("frame.rfea")
+        );
+        assert_eq!(
+            with_extension(PathBuf::from("frame.rfea"), PROJECT_EXTENSION),
+            PathBuf::from("frame.rfea")
         );
     }
 

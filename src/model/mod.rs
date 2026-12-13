@@ -14,6 +14,10 @@
 //! Only nodes, beams and the groups the members are painted with exist so far. Materials,
 //! sections, supports and loads arrive as new [`ModelEdit`] variants beside the node, beam and
 //! group ones and as new maps beside [`Model::nodes`], [`Model::beams`] and [`Model::groups`].
+//!
+//! The document format that stores the model is [`crate::io::project`]: it reads a file into
+//! [`Model::from_parts`] - the one door that validates a whole document against the same rules
+//! [`Model::apply`] enforces - and writes it back out of the iterators below.
 
 mod beam;
 mod edit;
@@ -33,10 +37,10 @@ pub(crate) use node::{Node, NodeId};
 
 /// The structure being edited.
 ///
-/// The model is **project** state: it is never written to the user settings file and
-/// `io/` will save it with the project document. It starts with the one `Default` group
-/// (and no geometry) on every launch until that file exists.
-#[derive(Resource, Debug, Clone)]
+/// The model is **project** state: it is never written to the user settings file.
+/// `file save` writes it with the project document (`crate::io::project`), and a session
+/// starts with the one `Default` group (and no geometry) until a document is opened.
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub(crate) struct Model {
     /// Every group, ordered by id - the command list, the group table and the derived
     /// scene therefore iterate in the same, stable order.
@@ -231,6 +235,71 @@ impl Model {
     /// The id the next beam created by the user takes.
     pub(crate) fn next_beam_id(&self) -> BeamId {
         BeamId::new(self.next_beam_id)
+    }
+
+    /// Builds a model from the records a project document holds.
+    ///
+    /// This is the one door a whole document comes in through, and it enforces the same rules
+    /// [`Self::apply`] does: every id unique, every group name non-empty and unique, every beam
+    /// ending on two nodes the document holds, in a group it holds and not on itself. The
+    /// current group falls back to [`Self::default_group`] while the document names none the
+    /// model holds, which is the same answer removing the current group gives.
+    ///
+    /// The next-id counters are derived from the records (`max + 1`). Reusing a number after
+    /// opening a document that dropped its highest record is safe: opening replaces the model
+    /// *and* clears the history and the selection, so no stale reference can alias it.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError`] when the records are inconsistent; the constructed model is dropped, so a
+    /// refused document changes nothing.
+    pub(crate) fn from_parts(
+        groups: Vec<Group>,
+        nodes: Vec<Node>,
+        beams: Vec<Beam>,
+        current_group: Option<GroupId>,
+    ) -> Result<Self, ModelError> {
+        if groups.is_empty() {
+            return Err(ModelError::NoGroup);
+        }
+        let mut model = Self {
+            groups: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            beams: BTreeMap::new(),
+            current_group: GroupId::new(1),
+            next_group_id: 1,
+            next_id: 1,
+            next_beam_id: 1,
+        };
+        for group in groups {
+            if model.groups.contains_key(&group.id) {
+                return Err(ModelError::GroupAlreadyExists(group.id));
+            }
+            model.check_group_name(&group.name)?;
+            model.next_group_id = model.next_group_id.max(group.id.get() + 1);
+            model.groups.insert(group.id, group);
+        }
+        for node in nodes {
+            if model.nodes.contains_key(&node.id) {
+                return Err(ModelError::AlreadyExists(node.id));
+            }
+            model.next_id = model.next_id.max(node.id.get() + 1);
+            model.nodes.insert(node.id, node);
+        }
+        for beam in beams {
+            if model.beams.contains_key(&beam.id) {
+                return Err(ModelError::BeamAlreadyExists(beam.id));
+            }
+            // The nodes and the groups are in place, so this is the same check an addition
+            // makes: loose ends, a missing group and a member on one node are refused.
+            model.check_beam(&beam)?;
+            model.next_beam_id = model.next_beam_id.max(beam.id.get() + 1);
+            model.beams.insert(beam.id, beam);
+        }
+        model.current_group = current_group
+            .filter(|id| model.groups.contains_key(id))
+            .unwrap_or_else(|| model.default_group());
+        Ok(model)
     }
 
     /// Applies `edit` to the model.
@@ -446,6 +515,9 @@ pub(crate) enum ModelError {
     /// The model always keeps one group for its members to join.
     #[error("the last group cannot be deleted - a beam needs a group")]
     LastGroup,
+    /// A document that holds no group cannot be a model.
+    #[error("the model needs at least one group")]
+    NoGroup,
 }
 
 /// Registers the domain model.
@@ -968,6 +1040,110 @@ mod tests {
         assert!(
             model.group(model.current_group()).is_some(),
             "the current group always names one the model holds"
+        );
+    }
+
+    #[test]
+    fn a_document_rebuilds_the_model_from_its_records() {
+        let groups = vec![
+            group(1, "Default", [250, 250, 250]),
+            group(2, "Walls", [10, 20, 30]),
+        ];
+        let nodes = vec![
+            Node::at(NodeId::new(1), position(1.0)),
+            Node::at(NodeId::new(2), position(2.0)),
+            Node::at(NodeId::new(7), position(7.0)),
+        ];
+        let beams = vec![beam(1, 1, 2).with_group(GroupId::new(2)), beam(4, 2, 7)];
+        let model = Model::from_parts(groups, nodes, beams, Some(GroupId::new(2)))
+            .expect("the records are consistent");
+
+        assert_eq!(model.groups().count(), 2);
+        assert_eq!(model.nodes().count(), 3);
+        assert_eq!(model.beams().count(), 2);
+        assert_eq!(model.current_group(), GroupId::new(2));
+        // The counters follow the highest record: a new node, beam and group get the next
+        // numbers instead of colliding with an id the document holds.
+        assert_eq!(model.next_id(), NodeId::new(8));
+        assert_eq!(model.next_beam_id(), BeamId::new(5));
+        assert_eq!(model.next_group_id(), GroupId::new(3));
+    }
+
+    #[test]
+    fn a_document_names_a_current_group_the_model_holds_or_takes_the_default_one() {
+        let groups = vec![
+            group(1, "Default", [250, 250, 250]),
+            group(2, "Walls", [10, 20, 30]),
+        ];
+        for wanted in [None, Some(GroupId::new(9))] {
+            let model = Model::from_parts(groups.clone(), Vec::new(), Vec::new(), wanted)
+                .expect("no geometry is consistent");
+            assert_eq!(model.current_group(), GroupId::new(1), "{wanted:?}");
+        }
+    }
+
+    #[test]
+    fn inconsistent_documents_are_refused() {
+        let groups = vec![group(1, "Default", [250, 250, 250])];
+        let nodes = vec![
+            Node::at(NodeId::new(1), position(1.0)),
+            Node::at(NodeId::new(2), position(2.0)),
+        ];
+
+        // A document needs at least one group ...
+        assert_eq!(
+            Model::from_parts(Vec::new(), nodes.clone(), Vec::new(), None),
+            Err(ModelError::NoGroup)
+        );
+        // ... unique ids ...
+        assert_eq!(
+            Model::from_parts(
+                groups.clone(),
+                vec![nodes[0].clone(), nodes[0].clone()],
+                Vec::new(),
+                None
+            ),
+            Err(ModelError::AlreadyExists(NodeId::new(1)))
+        );
+        assert_eq!(
+            Model::from_parts(
+                vec![group(1, "Default", [0, 0, 0]), group(1, "Other", [0, 0, 0])],
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+            Err(ModelError::GroupAlreadyExists(GroupId::new(1)))
+        );
+        // ... one name per group ...
+        assert_eq!(
+            Model::from_parts(
+                vec![
+                    group(1, "Default", [0, 0, 0]),
+                    group(2, "Default", [0, 0, 0])
+                ],
+                Vec::new(),
+                Vec::new(),
+                None,
+            ),
+            Err(ModelError::GroupNameTaken("Default".to_owned()))
+        );
+        // ... and a beam whose ends and group are in the document, both distinct.
+        assert_eq!(
+            Model::from_parts(groups.clone(), nodes.clone(), vec![beam(1, 1, 9)], None),
+            Err(ModelError::NodeMissing(NodeId::new(9)))
+        );
+        assert_eq!(
+            Model::from_parts(
+                groups.clone(),
+                nodes.clone(),
+                vec![beam(1, 1, 2).with_group(GroupId::new(9))],
+                None
+            ),
+            Err(ModelError::GroupMissing(GroupId::new(9)))
+        );
+        assert_eq!(
+            Model::from_parts(groups, nodes, vec![beam(1, 2, 2)], None),
+            Err(ModelError::DegenerateBeam(BeamId::new(1)))
         );
     }
 }

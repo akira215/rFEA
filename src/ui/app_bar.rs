@@ -22,6 +22,7 @@ use crate::app::settings::{
 };
 use crate::command::{CommandRequest, projection_command};
 use crate::i18n::{Language, Translations};
+use crate::io::project::ProjectState;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::viewport::ViewProjection;
 
@@ -70,6 +71,29 @@ const IMPORT_COMMAND: &str = "file import";
 fn export_command(format: CadFormat, version: DrawingVersion) -> String {
     format!("file export {} {}", format.extension(), version.name())
 }
+
+/// The command `File ▸ New` queues.
+///
+/// It starts an empty project: the model, the project units, the grid's project-level fields
+/// and the current group go back to their defaults.
+const NEW_PROJECT_COMMAND: &str = "file new";
+
+/// The command `File ▸ Open…` queues.
+///
+/// The bare form opens the OS open dialog; picking a file in it queues the same
+/// command with the path the user chose.
+const OPEN_PROJECT_COMMAND: &str = "file open";
+
+/// The command `File ▸ Save` queues.
+///
+/// It writes the project the session is attached to, or asks for a file name when the
+/// session has none yet.
+const SAVE_PROJECT_COMMAND: &str = "file save";
+
+/// The command `File ▸ Save as…` queues.
+///
+/// Always asks for a file name, which then becomes the project the session is attached to.
+const SAVE_PROJECT_AS_COMMAND: &str = "file save as";
 
 /// The command `File ▸ Load user settings…` queues.
 ///
@@ -123,6 +147,7 @@ pub(crate) fn app_bar(
     language: Res<Language>,
     projection: Res<ViewProjection>,
     store: Res<ConfigStore>,
+    project: Res<ProjectState>,
     mut requests: MessageWriter<CommandRequest>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
@@ -160,28 +185,62 @@ pub(crate) fn app_bar(
                 Some(chrome::foregrounds(colors.background_frame).strong);
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(t.menu_file, |ui| {
-                    // The live file, as context for the two items below: every change
-                    // ends up there. It is a label, not a control.
-                    match store.current_path().and_then(Path::file_name) {
-                        Some(current) => {
-                            ui.add_enabled(
-                                false,
-                                egui::Button::new(format!(
-                                    "{} {}",
-                                    t.file_current,
-                                    current.to_string_lossy()
-                                )),
-                            );
-                            ui.separator();
-                        }
-                        None => {
-                            ui.add_enabled(false, egui::Button::new(t.file_unavailable));
-                            ui.separator();
-                        }
-                    }
+                    // The project the session is editing, as context for the items below:
+                    // a label, not a control.
+                    let project_name = project
+                        .path()
+                        .and_then(Path::file_name)
+                        .map(|name| name.to_string_lossy().into_owned());
+                    let shown = project_name.as_deref().unwrap_or(t.file_untitled);
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(format!("{} {shown}", t.file_current)),
+                    );
+                    ui.separator();
 
-                    // The drawings come first: they are what a session usually opens
-                    // and closes with, while the settings files are housekeeping.
+                    // The project document comes first: it is the file a session opens,
+                    // saves and closes with.
+                    if ui.button(t.file_new).clicked() {
+                        requests.write(CommandRequest::new(NEW_PROJECT_COMMAND));
+                        ui.close();
+                    }
+                    if ui.button(t.file_open).clicked() {
+                        requests.write(CommandRequest::new(OPEN_PROJECT_COMMAND));
+                        ui.close();
+                    }
+                    if ui.button(t.file_save).clicked() {
+                        requests.write(CommandRequest::new(SAVE_PROJECT_COMMAND));
+                        ui.close();
+                    }
+                    if ui.button(t.file_save_as).clicked() {
+                        requests.write(CommandRequest::new(SAVE_PROJECT_AS_COMMAND));
+                        ui.close();
+                    }
+                    // The last files this user opened or saved: one item per project, most
+                    // recent first, each queueing the `file open` line a typed path sends.
+                    ui.menu_button(t.file_recent, |ui| {
+                        if store.recent().is_empty() {
+                            ui.add_enabled(false, egui::Button::new(t.file_no_recent));
+                        } else {
+                            for path in store.recent().paths() {
+                                let Some(line) = recent_command(path) else {
+                                    continue;
+                                };
+                                let name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string());
+                                if ui.button(name).clicked() {
+                                    requests.write(CommandRequest::new(line));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+
+                    // The drawings come next: they are what a session usually exchanges
+                    // with other tools, while the settings files are housekeeping.
                     if ui.button(t.file_import).clicked() {
                         requests.write(CommandRequest::new(IMPORT_COMMAND));
                         ui.close();
@@ -304,6 +363,19 @@ pub(crate) fn app_bar(
     capture.capture(hovered);
 }
 
+/// The line a recent-project item queues: `file open "<path>"`.
+///
+/// `None` for a path holding a double quote, which the command line cannot carry - the same
+/// refusal the native file dialogs apply, so a hand-edited settings file cannot produce a line
+/// that would not replay.
+fn recent_command(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    if text.contains('"') {
+        return None;
+    }
+    Some(format!("file open \"{text}\""))
+}
+
 /// The translated label of a projection mode.
 ///
 /// The `View ▸ <mode menu>` submenu and the contextual menu of the orientation gizmo
@@ -359,6 +431,49 @@ mod tests {
             names,
             ["2018", "2013", "2010", "2007", "2004", "2000", "R14"]
         );
+    }
+
+    #[test]
+    fn the_file_menu_opens_and_saves_the_project_through_the_commands() {
+        let t = Language::English.translations();
+        let french = Language::French.translations();
+
+        // The three items are labelled in the interface language ...
+        assert_eq!(t.file_open, "Open…");
+        assert_eq!(t.file_save, "Save");
+        assert_eq!(t.file_save_as, "Save as…");
+        assert_eq!(french.file_open, "Ouvrir…");
+        assert_ne!(t.file_open, t.file_save);
+        assert_ne!(t.file_save, t.file_save_as);
+        // ... and queue the verbs the user can type, never a direct write.
+        assert_eq!(NEW_PROJECT_COMMAND, "file new");
+        assert_eq!(OPEN_PROJECT_COMMAND, "file open");
+        assert_eq!(SAVE_PROJECT_COMMAND, "file save");
+        assert_eq!(SAVE_PROJECT_AS_COMMAND, "file save as");
+        // A session with no project shows the untitled label.
+        assert_eq!(t.file_untitled, "Untitled");
+        assert_eq!(t.file_new, "New");
+        assert_eq!(french.file_new, "Nouveau");
+    }
+
+    #[test]
+    fn open_recents_queues_the_open_line_of_each_project() {
+        let t = Language::English.translations();
+        let french = Language::French.translations();
+
+        // The submenu is labelled in the interface language, and an empty list still says
+        // what it is.
+        assert_eq!(t.file_recent, "Open recents");
+        assert_eq!(french.file_recent, "Ouvrir récents");
+        assert_eq!(t.file_no_recent, "No recent project");
+
+        // An item queues the line the user could have typed ...
+        assert_eq!(
+            recent_command(Path::new(r"C:\jobs\frame.rfea")).as_deref(),
+            Some(r#"file open "C:\jobs\frame.rfea""#)
+        );
+        // ... and a path the command line cannot carry queues nothing.
+        assert_eq!(recent_command(Path::new("/tmp/a\"b.rfea")), None);
     }
 
     #[test]

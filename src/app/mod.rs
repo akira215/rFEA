@@ -19,6 +19,7 @@ use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
+use crate::io::ProjectPlugin;
 use crate::model::ModelPlugin;
 use crate::shortcut::{ShortcutPlugin, ShortcutStore};
 use crate::ui::UiPlugin;
@@ -211,6 +212,9 @@ impl Plugin for AppShellPlugin {
             )
             .add_plugins((
                 ModelPlugin,
+                // The project document state: the file the session is attached to and the
+                // reserved sections an open carried.
+                ProjectPlugin,
                 ViewportPlugin,
                 UiPlugin,
                 CommandPlugin,

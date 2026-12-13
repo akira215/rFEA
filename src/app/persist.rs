@@ -512,6 +512,66 @@ impl LoadStatus {
     }
 }
 
+/// How many project files `File ▸ Open recents` remembers.
+pub(crate) const RECENT_LIMIT: usize = 7;
+
+/// The last project documents this user opened or saved, most recent first.
+///
+/// **User** state: it lives in `current.toml` (`recent`), never in the project document -
+/// which files this user worked on is not a property of the model. The dispatcher records a
+/// path after a successful `file open` / `file save`; an entry already in the list moves to
+/// the front instead of appearing twice, and the oldest one falls off at [`RECENT_LIMIT`].
+///
+/// Stored as a bare array of paths, so the file reads `recent = ["..."]` and a hand-edited
+/// list is accepted (the excess is cut off when the settings are read).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct RecentProjects(Vec<PathBuf>);
+
+impl RecentProjects {
+    /// The remembered files, most recent first.
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// Whether nothing has been opened or saved yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Records `path` as the most recent project.
+    ///
+    /// The path is stored absolute (a path typed relative to the working directory would
+    /// otherwise mean somewhere else the next time), an entry already present is moved to
+    /// the front rather than duplicated, and the list never grows past [`RECENT_LIMIT`].
+    pub(crate) fn remember(&mut self, path: &Path) {
+        let path = absolute(path);
+        self.0.retain(|other| !same_file(other, &path));
+        self.0.insert(0, path);
+        self.0.truncate(RECENT_LIMIT);
+    }
+
+    /// Forgets every remembered file.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The list pulled back to what the file may hold: at most [`RECENT_LIMIT`] entries.
+    fn clamped(mut self) -> Self {
+        self.0.truncate(RECENT_LIMIT);
+        self.0.retain(|path| !path.as_os_str().is_empty());
+        self
+    }
+}
+
+/// `path` made absolute against the working directory when it is not already.
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Everything a user settings file holds.
 ///
 /// This is the schema: a setting that is not reachable from here is not
@@ -560,6 +620,11 @@ pub(crate) struct SettingsFile {
     /// The arrangement of the tiled workspace: where every pane sits and how large
     /// it is. View state, like the panel layouts above.
     tiles: TilesFile,
+    /// The last `.rfea` project documents opened or saved, most recent first.
+    ///
+    /// User state like the window geometry: which files this user worked on is not a
+    /// property of the model, so it is never written into the project document.
+    recent: RecentProjects,
 }
 
 impl Default for SettingsFile {
@@ -582,6 +647,7 @@ impl Default for SettingsFile {
             menu: MenuSettings::default(),
             grid: GridLook::default(),
             tiles: TilesFile::default(),
+            recent: RecentProjects::default(),
         }
     }
 }
@@ -615,6 +681,11 @@ impl SettingsFile {
     /// The arrangement of the tiled workspace.
     pub(crate) fn tiles(&self) -> &TilesFile {
         &self.tiles
+    }
+
+    /// The last project documents opened or saved, most recent first.
+    pub(crate) fn recent(&self) -> &RecentProjects {
+        &self.recent
     }
 
     /// How large the node markers are drawn, in centimetres.
@@ -676,6 +747,7 @@ impl SettingsFile {
         clamped.nodes = self.nodes.clamped();
         clamped.beams = self.beams.clamped();
         clamped.cursor = self.cursor.clamped();
+        clamped.recent = self.recent.clone().clamped();
         clamped
     }
 }
@@ -751,6 +823,11 @@ impl ConfigStore {
         &self.file
     }
 
+    /// The recent project files, most recent first.
+    pub(crate) fn recent(&self) -> &RecentProjects {
+        self.file.recent()
+    }
+
     /// The live settings file every change is written to.
     pub(crate) fn current_path(&self) -> Option<&Path> {
         self.current.as_deref()
@@ -775,6 +852,15 @@ impl ConfigStore {
     pub(crate) fn set_colors(&mut self, colors: GuiColors) {
         if self.file.colors != colors {
             self.file.colors = colors;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces the recent project files, marking the file dirty when they differ.
+    pub(crate) fn set_recent(&mut self, recent: RecentProjects) {
+        let recent = recent.clamped();
+        if self.file.recent != recent {
+            self.file.recent = recent;
             self.dirty = true;
         }
     }
@@ -1726,6 +1812,12 @@ mod tests {
                 ],
                 root: Some(2),
             },
+            // The last project documents opened or saved: user state, so it round-trips
+            // through `current.toml` like the window geometry.
+            recent: RecentProjects(vec![
+                PathBuf::from(r"C:\jobs\frame.rfea"),
+                PathBuf::from(r"C:\jobs\hall.rfea"),
+            ]),
         }
     }
 
@@ -1887,9 +1979,44 @@ mod tests {
             "visible = false",
             "kind = \"vertical\"",
             "shares = [",
+            "recent = [",
+            "frame.rfea",
         ] {
             assert!(text.contains(expected), "{expected} missing from\n{text}");
         }
+    }
+
+    #[test]
+    fn the_recent_projects_keep_the_last_seven_most_recent_first() {
+        let folder = std::env::temp_dir();
+        let path = |name: &str| folder.join(format!("rfea-recent-{name}.rfea"));
+
+        let mut recent = RecentProjects::default();
+        assert!(recent.is_empty());
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            recent.remember(&path(name));
+        }
+        // Nine files were remembered: only the newest seven stay, newest first.
+        assert_eq!(recent.paths().len(), RECENT_LIMIT);
+        assert_eq!(recent.paths()[0], path("i"));
+        assert_eq!(recent.paths()[RECENT_LIMIT - 1], path("c"));
+
+        // Remembering a file already in the list moves it to the front, once.
+        recent.remember(&path("g"));
+        assert_eq!(recent.paths()[0], path("g"));
+        assert_eq!(
+            recent.paths().iter().filter(|p| **p == path("g")).count(),
+            1,
+            "the list holds a file twice"
+        );
+
+        // A relative name is remembered absolute, so it means the same file next time.
+        recent.remember(Path::new("frame.rfea"));
+        assert!(recent.paths()[0].is_absolute(), "{:?}", recent.paths()[0]);
+        assert!(recent.paths()[0].ends_with("frame.rfea"));
+
+        recent.clear();
+        assert!(recent.is_empty());
     }
 
     #[test]

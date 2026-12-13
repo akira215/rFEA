@@ -42,7 +42,10 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            (flat nodes, children as indices, shares and visibility)
 src/app/persist.rs         persistent data (pointer) + user settings files: SettingsFile schema,
                            ConfigStore (folder layout, save/load/save-as, write policy), PersistPlugin,
-                           restore_tiles (the workspace opens on startup where it was left)
+                           restore_tiles (the workspace opens on startup where it was left) and
+                           RecentProjects - the last seven `.rfea` files opened or saved, newest
+                           first, stored as `recent` in `current.toml` (user state, never in the
+                           project document)
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours; TilesView: the
                            rectangle the tile workspace gave the 3D pane
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
@@ -51,8 +54,20 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            helpers, COMMAND_REFERENCE; `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
-                           `DrawingDialogMode` and the `OpenDrawingDialog` message (mode, format,
-                           version) open the OS dialog for the bare forms; `SettingsDialogMode` /
+                           `OpenProject`/`SaveProject` read or write the `.rfea` project document
+                           (`io::project`), an open replacing the model, units and grid and
+                           clearing the history and the selection, a save writing the current
+                           path unless the line names one; a successful open or save records the
+                           file in the settings' recent projects (`remember_project`), and
+                           `ClearRecent` forgets the list; `NewProject` resets the project and
+                           `SaveUnsaved`/`DiscardUnsaved`/`CancelUnsaved` answer the unsaved
+                           prompt, which holds a `NewProject`/`OpenProject` back while
+                           `ProjectState::dirty`; the dispatcher marks the document dirty from
+                           `apply_model_edit`/`apply_undo`/`apply_redo` and from a units, grid or
+                           current-group change; `DrawingDialogMode` and the
+                           `OpenDrawingDialog` message (mode, format, version) open the OS dialog
+                           for the bare forms; `ProjectDialogMode` / `OpenProjectDialog` do the
+                           same for `file open` and the save forms without a file; `SettingsDialogMode` /
                            `OpenSettingsDialog` do the same for `settings load|save as`
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams and
                            groups - `model node add` / `model beam add` cut the member a created node
@@ -66,8 +81,10 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            taken name, `current_group` picks the group a new member joins (its effect is
                            `Effect::CurrentGroup`, not a model edit), `rgb`
                            and `group_color_text` bridge a group's colour to `#RRGGBB` - `model clean` -
-                           the properties panel, the two tools, the two dialogs, `file import|export`
-                           (the versioned `file export` and the typed path form) and `delete` - the
+                           the properties panel, the two tools, the two dialogs, `file new|open|save|
+                           save as|recent|unsaved` (the project document: `new` resets the project,
+                           `open`/`save` carry paths and the unsaved answers are commands) and the
+                           versioned `file import|export` - plus `delete`, the
                            selection expansion of the context menu and the `Del` key)
 src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicates, cut_at_nodes and
                            join_crossings over a scratch copy, repeated until a pass changes nothing
@@ -79,13 +96,16 @@ src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_c
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
-                           command printed + the ModelEdit that made it)
+                           command printed + the ModelEdit that made it); `clear` empties both
+                           when a project document replaces the model
 src/model/mod.rs           Model resource (groups, nodes and beams by id + the three next-id counters),
                            apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin - the
                            model always holds at least one group (the **current** one is the group a
                            new beam joins; `default_group` is the lowest id, the one it falls back to)
                            and every beam names one the model holds; `current_group` /
-                           `set_current_group` = the pick, project state the history never records
+                           `set_current_group` = the pick, project state the history never records;
+                           `from_parts` is the one door a whole project document is built through
+                           (the same rules `apply` enforces, counters = max id + 1)
 src/model/group.rs         GroupId and Group (id + unique user-defined name + colour as [u8; 3]),
                            DEFAULT_GROUP_NAME / DEFAULT_GROUP_COLOR (250/250/250) - the records that
                            paint the members
@@ -105,7 +125,8 @@ src/io/mod.rs              CAD exchange: CadFormat (DXF/DWG, by extension or com
                            DrawingVersion (2018…R14, the DXF/DWG file version each maps to),
                            CadError, the $INSUNITS metres table and the reverse code a project
                            unit exports with; `write` and `plan_file` are the two doors the
-                           dispatcher calls
+                           dispatcher calls; re-exports `project::ProjectPlugin` (the
+                           `ProjectState` resource of `file open|save`)
 src/io/import.rs           `file import`: reads a DXF/DWG through acadrust and plans the model change -
                            LINE is a beam, every polyline segment is a beam (the closing one too), POINT
                            is a node; endpoints are deduplicated on a micrometre key (the model's nodes
@@ -118,6 +139,15 @@ src/io/export.rs           `file export`: the model as a drawing - one layer per
                            no POINT entities, coordinates in the project unit and $INSUNITS set; the
                            document version is the requested DrawingVersion (DxfWriter::with_version,
                            dwg reads `document.version`), so `file export … R14` down-saves
+src/io/project.rs          the **project document** `file open|save` (`*.rfea`, TOML): the versioned
+                           ProjectFile schema (version = 1, [units], [grid], [model] current-group,
+                           [[groups]]/[[nodes]]/[[beams]]), the reserved sections ([sections],
+                           [materials], [supports], [loads], [load-combos], [joints], [results]) kept
+                           as opaque toml::Value tables and written back verbatim, ProjectError, the
+                           atomic `read`/`write` over `persist::write_text`, the `Model::from_parts`
+                           load door, and the ProjectState resource (`path`, `reserved`, `dirty` and
+                           `pending` + PendingProjectAction - what the "Unsaved changes" prompt holds
+                           back) + ProjectPlugin
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
@@ -130,8 +160,12 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
-                           - the File menu holds Import… and an Export… submenu of the two formats
-                           and their seven releases above the two settings-file items
+                           - the File menu shows the project document name (`Untitled` until the
+                           session is attached to one) and holds New, Open…/Save/Save as…, an Open
+                           recents submenu of the last seven files (each item queues
+                           `file open "<path>"`, each name-only item; `No recent project` while
+                           empty), Import… and an Export… submenu of the two formats and their
+                           seven releases, above the two settings-file items
 src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tiles` Tree + the saved
                            TilesFile + the queued LayoutRequests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
                            TilesBehavior (titles, tab/separator colours, the tab cursor - an arrow over a
@@ -235,18 +269,22 @@ src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes b
                            `model node move` per node on OK, queued from the positions of that moment
 src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
                            angle - one `model beam orientation` per beam the angle really turns
-src/ui/native_file_dialog.rs `File ▸ Import…` / `File ▸ Export…` and the settings dialogs of
-                           `settings load|save as`: the **operating system's** file dialog (`rfd` -
-                           IFileDialog / NSOpenPanel / XDG Desktop Portal) - DXF and DWG filters (or
-                           `*.toml` in the settings folder), the extension decides the format (no
-                           extension on export -> `.dxf`, or the chosen format's), the OS keeps the
-                           folder; it queues `file import "<file>"` /
-                           `file export "<file>" <release>` / `settings load|save as "<file>"` and
-                           never touches the disk. An export the menu chose gets one filter named
-                           with the release (`DWG 2013 (*.dwg)`) and a `drawing.dwg` default.
-                           Synchronous on the main thread, like every native modal;
-                           `import_command` / `export_command` / `settings_file_command` and the
-                           extension defaults are pure and tested
+src/ui/native_file_dialog.rs `File ▸ Open… / Save / Save as…`, `File ▸ Import…` / `File ▸ Export…`
+                           and the settings dialogs of `settings load|save as`: the **operating
+                           system's** file dialog (`rfd` - IFileDialog / NSOpenPanel / XDG Desktop
+                           Portal) - the `*.rfea` project filter, DXF and DWG filters (or `*.toml`
+                           in the settings folder), the extension decides the format (no extension
+                           on export -> `.dxf`, or the chosen format's; on a project -> `.rfea`),
+                           the OS keeps the folder; it queues `file open "<file>"` /
+                           `file save as "<file>"` (project, default name `project.rfea`), the
+                           prompt's `SavePending` mode answering `file unsaved cancel` when its
+                           dialog is dismissed, `file
+                           import "<file>"` / `file export "<file>" <release>` / `settings load|save
+                           as "<file>"` and never touches the disk. An export the menu chose gets
+                           one filter named with the release (`DWG 2013 (*.dwg)`) and a
+                           `drawing.dwg` default. Synchronous on the main thread, like every native
+                           modal; `import_command` / `export_command` / `project_command` /
+                           `settings_file_command` and the extension defaults are pure and tested
 src/ui/selection_menu.rs   the selection context menu: right-clicking the 3D view while something is
                            selected - three shapes (nodes, beams, mixed) whose items only queue
                            commands (`Delete`, `Move…`, `Orientation…`); SelectionMenu (where it is
@@ -256,6 +294,13 @@ src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-t
                            gizmo preview are the selectors (no listbox, no corner picker)
 src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
                            draggable via modal_drag; OK queues the `units …` lines)
+src/ui/unsaved_dialog.rs   the **"Unsaved changes"** modal: heading, the warning sentence
+                           ("You have unsaved changes. What would you like to do before
+                           leaving?", translated) and `Save` / `Discard` / `Cancel`, each
+                           queueing `file unsaved save|discard|cancel`; `Esc` and a backdrop
+                           click are Cancel. The open flag is dispatcher-driven (it opens the
+                           prompt with the action `ProjectState::pending` holds back), the widget
+                           closes it when it queues the answer
 src/ui/shortcuts_dialog.rs `Help ▸ Keyboard Shortcuts…` dialog: one row per shortcut action -
                            Action / Keys / Default / Commands - whose `Keys` cell captures the next
                            key press into a widget-owned draft; OK queues one `shortcut set` /
@@ -354,10 +399,11 @@ src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no to
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
-Planned, no files yet: materials, sections, supports and loads (the rest of `model/`),
-`solver/` assembly + solve + post-processing, the `plugin/` script/module host, and the `io/`
-project document behind `file new|open|save` - drawing import/export lives in `io/` today, but the
-nodes, the beams and the groups are still session-only.
+Planned, no files yet: materials, sections, supports, loads and joints (the rest of `model/` -
+their **reserved tables** already travel in the project document), `solver/` assembly + solve +
+post-processing (`[results]` is reserved the same way) and the `plugin/` script/module host.
+`file new` is not implemented: a session starts with the empty model and `file open` replaces
+it; `docs/project-file.md` documents the document format.
 
 `docs/` is the user-facing reference; `commands.md` is the authoritative command list and is
 embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a test).
@@ -378,7 +424,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `OpenShortcutsDialog`, `Shortcuts(ShortcutBindings)`,
   `FocusConsole`,
   `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
-  `LoadSettings(Option<PathBuf>)`, `Exit`).
+  `LoadSettings(Option<PathBuf>)`, `OpenProject(Option<PathBuf>)`,
+  `SaveProject(ProjectSaveRequest { path, mode })`, `NewProject`, `ClearRecent`,
+  `SaveUnsaved`, `DiscardUnsaved`, `CancelUnsaved`, `Exit`).
   The resources it writes are grouped in the `CommandTargets` `SystemParam`, so the write sites stay
   in one auditable place. Consequences to preserve:
   - command handlers are plain functions over
@@ -420,9 +468,49 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `dispatch_commands` applies `Effect::Model { edit, label }` through `Model::apply`, records the
   same edit (dropping the redo side) and prints `undid <label>` / `redid <label>` for
   `Effect::Undo` / `Effect::Redo`. The stacks are capped (200) and the entries carry the edit, so an
-  undo applies its exact inverse instead of reconstructing state. `undo` and `redo` are bound to
+  undo applies its exact inverse instead of reconstructing state. **Opening a project document
+  clears both stacks** (`History::clear`): a change of the previous model could not be undone
+  against the new one, so the history starts empty at a file boundary. `undo` and `redo` are bound to
   `Edit ▸ Undo|Redo` (`src/ui/app_bar.rs`) and stay `Scope::View`: a history verb never records
   itself.
+- **The project document is the whole session in one versioned file (STRICT, `docs/project-file.md`)**:
+  `file open|save|save as` (`src/io/project.rs`, effects `OpenProject`/`SaveProject`) read and write
+  a TOML `.rfea` file holding the groups, nodes and beams, the current group, the project units,
+  the grid's project-level fields and the **reserved** sections of the features to come. Rules:
+  - `version` (currently `1`) is the first key; a **newer** file is refused, never guessed at, and
+    an open that fails changes nothing. `#[serde(default)]` on every other field is what makes a
+    future key safe: an older file simply lacks it.
+  - the reserved sections (`sections`, `materials`, `supports`, `loads`, `load-combos`, `joints`,
+    `results`) are `toml::Value`, not typed records: this build carries them through, so a solver
+    build's results survive an open/save here (`ProjectState::reserved`).
+  - the document holds **project** state only - units and the grid's visibility/cell/subdivision
+    (the fade and greys stay in `current.toml`), never view state or user settings.
+  - the model is built through `Model::from_parts`, which runs the same rules `Model::apply`
+    enforces; conversion and validation errors are `ProjectError` values, printed as
+    `nothing opened: …` / `project not saved: …`.
+  - opening replaces `Model`, units and grid, clears the selection and the history, and attaches
+    `ProjectState` to the file; saving writes the current path (or a typed/dialogued one) with
+    `persist::write_text`, the atomic `.tmp` + rename. A dirty flag and the held-back action are
+    what the "Unsaved changes" prompt is built on (next bullets).
+  - the last **seven** documents a user opened or saved are remembered in `current.toml`
+    (`RecentProjects`, `recent = ["…"]`, newest first, absolute, no duplicate) - **user** state,
+    never part of the document. `File ▸ Open recents` and `file recent [list|clear]` read it;
+    the dispatcher records a path only after an open or save really succeeded, so a refused
+    document does not enter the list.
+  - `ProjectState.dirty` is set by the dispatcher when the model changes (a `Model` effect that
+    applied, an import, an undo/redo) **or** a project value the document stores changes (units,
+    the grid's visible/scale/subdivision, the current group), and cleared by `file open`,
+    `file save` and `file new`. `file new` resets the model, units, the grid's project fields,
+    the current group, the history, the selection and the session's file, keeping only the
+    user's own settings.
+  - a `file new` / `file open` while dirty is **held back** (`ProjectState.pending:
+    PendingProjectAction`, effect `NewProject` / `OpenProject`) and the dispatcher opens the
+    `ui::unsaved_dialog` prompt: its buttons queue `file unsaved save|discard|cancel`, so the
+    answer is a command. Save writes first (asking for a name through
+    `ProjectDialogMode::SavePending` when the session has none) and the dispatcher performs the
+    pending action after the write; Discard performs it at once; Cancel drops it. A save the
+    prompt did not start never consumes a pending action, and a dismissed `SavePending` dialog
+    queues `file unsaved cancel`.
 - **UI pointer capture**: `Context::is_pointer_over_egui()` cannot see background-layer panels, so
   the egui panels publish their own hit test into `app::input::UiPointerCapture` each frame
   (`reset` first, panels OR-in their hover) and the camera ignores captured pointers plus

@@ -18,6 +18,12 @@
   on the undo stack (`Edit ▸ Undo` = `undo`, `Edit ▸ Redo` = `redo`); a view-only action (camera,
   projection, grid display, panel layout, colours, fonts, language, dialogs) never is. See
   `memory-bank/systemPatterns.md` -> *Undo/redo is for the model, never for the view*.
+- **The project document is versioned (STRICT):** `file open|save|save as` read and write one
+  `.rfea` TOML file holding the model, the current group, the project units, the grid's
+  project-level fields and the reserved sections of the features still to come (`sections`,
+  `materials`, `supports`, `loads`, `load-combos`, `joints`, `results`). `version` is the first
+  key, a file from a newer rFEA is refused, and an open replaces the model and clears the undo
+  history. See `docs/project-file.md`.
 - **Localization (STRICT):** the interface chrome is translated (English, French) from compile-time
   `res/i18n/*.toml`; **commands, arguments, usage lines and all console output stay English** in every
   language (see `.clinerules/50-localization.md`).

@@ -1,4 +1,4 @@
-//! egui layer: the application bar, the docked tool bar, the docked console, the
+﻿//! egui layer: the application bar, the docked tool bar, the docked console, the
 //! orientation gizmo and the dialogs they open.
 //!
 //! Every system here is a thin layout pass over plain resources - no simulation
@@ -43,6 +43,7 @@ pub(crate) mod tiles;
 pub(crate) mod tool_cursor;
 pub(crate) mod ui_settings;
 pub(crate) mod units_dialog;
+pub(crate) mod unsaved_dialog;
 
 use app_bar::app_bar;
 use beam_orientation_dialog::{BeamOrientationDialog, beam_orientation_dialog};
@@ -54,7 +55,7 @@ use group_table::{GroupTablePanel, group_table_panel};
 use help::{HelpDialog, help_dialog};
 use move_block::{MoveBlock, move_block};
 use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
-use native_file_dialog::{open_drawing_dialog, open_settings_dialog};
+use native_file_dialog::{open_drawing_dialog, open_project_dialog, open_settings_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
 use properties::{PropertiesPanel, properties_panel};
 use selection_menu::{SelectionMenu, selection_menu};
@@ -66,6 +67,7 @@ use tiles::{TilesState, apply_viewport_to_camera, tiles_panel};
 use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
+use unsaved_dialog::{UnsavedDialog, unsaved_dialog};
 
 /// Composes the egui user interface.
 pub struct UiPlugin;
@@ -86,6 +88,7 @@ impl Plugin for UiPlugin {
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
+            .init_resource::<UnsavedDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
@@ -114,6 +117,7 @@ impl Plugin for UiPlugin {
                 (
                     open_drawing_dialog.after(crate::command::dispatch_commands),
                     open_settings_dialog.after(crate::command::dispatch_commands),
+                    open_project_dialog.after(crate::command::dispatch_commands),
                 ),
             )
             // The menu font size is applied first, so every panel below is laid
@@ -177,6 +181,10 @@ impl Plugin for UiPlugin {
                         shortcuts_dialog,
                         move_nodes_dialog,
                         beam_orientation_dialog,
+                        // The "Unsaved changes" prompt sits above the dialogs a command
+                        // opened and below the help viewer: it is a question about a file,
+                        // not a working surface.
+                        unsaved_dialog,
                         help_dialog,
                         orientation_gizmo,
                         // The selection context menu is drawn last: it must see the pointer
@@ -278,6 +286,8 @@ pub(crate) struct Modals<'w> {
     orientation: Res<'w, BeamOrientationDialog>,
     /// The keyboard shortcuts dialog.
     shortcuts: Res<'w, ShortcutsDialog>,
+    /// The "Unsaved changes" prompt.
+    unsaved: Res<'w, UnsavedDialog>,
     /// The selection context menu.
     menu: Res<'w, SelectionMenu>,
     /// The node-snap radius popup.
@@ -295,6 +305,7 @@ impl Modals<'_> {
             || self.move_nodes.is_open()
             || self.orientation.is_open()
             || self.shortcuts.is_open()
+            || self.unsaved.is_open()
     }
 
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
@@ -411,6 +422,7 @@ mod tests {
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
+            .init_resource::<UnsavedDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
@@ -438,6 +450,7 @@ mod tests {
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
+            .init_resource::<UnsavedDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
@@ -684,6 +697,7 @@ mod tests {
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
+            .init_resource::<UnsavedDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()

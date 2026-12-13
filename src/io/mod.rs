@@ -14,9 +14,14 @@
 //! Only what the model represents is exchanged: straight lines, the segments of a
 //! polyline (each one a member) and points (each one a node). Layers become the
 //! model's groups, whose colour paints the members.
+//!
+//! The **project document** ([`project`]) is the other side of this module: `file open` /
+//! `file save` read and write the model itself, with the project units, the grid's
+//! project-level fields and the reserved sections of the features that will consume it.
 
 mod export;
 mod import;
+pub(crate) mod project;
 
 use std::path::Path;
 
@@ -26,6 +31,7 @@ use crate::app::settings::LengthUnit;
 
 pub(crate) use export::write;
 pub(crate) use import::plan_file;
+pub use project::ProjectPlugin;
 
 /// Drawing format of an import or export file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

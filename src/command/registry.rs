@@ -140,6 +140,11 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) selection: Selection,
     /// Where the user settings files live.
     pub(crate) settings: SettingsPaths<'a>,
+    /// The recent project files, most recent first.
+    ///
+    /// Taken by value like the selection: a handful of paths, and the `recent` form lists
+    /// them on the console.
+    pub(crate) recent: Vec<PathBuf>,
     /// Every registered command, so `help` can list them.
     pub(crate) registry: &'a CommandRegistry,
 }

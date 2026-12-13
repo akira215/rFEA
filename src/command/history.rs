@@ -64,6 +64,16 @@ impl History {
         push(&mut self.undo, entry);
     }
 
+    /// Drops both stacks.
+    ///
+    /// Opening a project replaces the model as a whole, so no recorded change could be
+    /// undone against the new document: the history starts empty there, and `undo` answers
+    /// `nothing to undo` instead of reverting a change of the model the user left.
+    pub(crate) fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
     /// Takes the newest change to revert.
     ///
     /// The caller applies its inverse and hands the entry back through
@@ -191,5 +201,18 @@ mod tests {
         model.apply(&taken.edit).unwrap();
         history.redone(taken);
         assert_eq!(model.node(NodeId::new(1)), Some(&node));
+    }
+
+    #[test]
+    fn opening_a_document_starts_a_fresh_history() {
+        let mut history = History::default();
+        history.record(entry(1));
+        let taken = history.take_undo().expect("recorded");
+        history.undone(taken);
+
+        // Both sides belong to the model the session left, so both go.
+        history.clear();
+        assert_eq!(history.take_undo(), None);
+        assert_eq!(history.take_redo(), None);
     }
 }

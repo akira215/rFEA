@@ -43,19 +43,21 @@ Everything listed here can be typed into the command-line console panel
 | Camera | Z-up view: focus `(0, 0, 0.9)`, radius `9`, yaw `0.7 rad` measured from `+X`, pitch `0.35 rad` above the ground plane |
 | Projection | `perspective`; `view projection parallel` switches to the orthographic view (not persisted) |
 | Orientation gizmo | `top-right` corner of the 3D view, `96` points across (range `48 … 240`) |
-| Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis |
+| Ground grid | visible, cell size `1` unit with `10` cells per major line, fading distance `200` units; grey lines, red `X` axis, green `Y` axis. Visibility, cell size and subdivision are **project** state, saved in the project document (`file save`); the fading distance and the two greys are user settings (`current.toml`) |
 | Snapping | grid, node and middle snapping `off`, node capture radius `12` points, ortho lock `off`; **project** state - session-only, **not** saved in `current.toml` (see [`snap`](#snap)) |
 | Node tool | disarmed; **project** state - session-only, **not** saved in `current.toml`; the status bar reads `Select` until a tool is armed, `Creating Node` while it is (see [`model`](#model)) |
 | Beam tool | disarmed; **project** state like the node tool, and the two are mutually exclusive - arming one puts the other down (see [`model`](#model)) |
-| Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state - session-only until `io/` saves them (see [`model`](#model)) |
-| Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends, its **group** and an orientation about its own axis, measured from the horizontal - the **group's colour** paints the member; **project** state - session-only until `io/` saves them (see [`model`](#model)) |
-| Groups | one, `Default` (id `1`), painted RGB `250/250/250`; a group carries a **unique name** and a colour, every member belongs to one, and the group is what paints it (`model group …`). One group is the **current** one - the group every member created from now on joins (`model group current`), named by the status bar and marked as the chosen line of the group table; like the model, it is **project** state - session-only until `io/` saves it with the document (see [`model`](#model)) |
+| Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state, saved in the project document (`file save`, see [`file`](#file)) and never in `current.toml` (see [`model`](#model)) |
+| Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends, its **group** and an orientation about its own axis, measured from the horizontal - the **group's colour** paints the member; **project** state, saved in the project document (`file save`) (see [`model`](#model)) |
+| Groups | one, `Default` (id `1`), painted RGB `250/250/250`; a group carries a **unique name** and a colour, every member belongs to one, and the group is what paints it (`model group …`). One group is the **current** one - the group every member created from now on joins (`model group current`), named by the status bar and marked as the chosen line of the group table; like the model, it is **project** state, saved in the project document (`file save`) (see [`model`](#model)) |
 | Properties | shown, on the `Nodes` sheet, `320` points wide; **view** state, stored in `current.toml`; the panel holds the node table, the beam table and the group table as its three **tabs** (see [`properties`](#properties)) |
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
 | Node markers | `2.5` cm across (range `0 … 10`), painted `#E15555`; the hover ring `4` points wider than the marker in `#FAC882`, the selection ring `6` points wider in `#FAFAFA` (both `0 … 40`); the ghost marker the node tool previews at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
 | Beam display | `0.8` cm thick (range `0 … 50`); the hover line `2` points wider than the member in `#FAC882`, the selection line `2` points wider in `#FAFAFA` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); the mid handle of the middle snapping and the snap handle of the beam snapping are `16` points across (both range `0 … 40`, `0` hides one); the ghost member at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`beams`](#beams)). The members' **colour** is not a display setting: it is the one of their group (see [`model`](#model)) |
 | Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
-| Units | length `m`, angles `deg`, forces `kN`; **project** state - session-only, **not** saved in `current.toml` (see [`units`](#units)) |
+| Units | length `m`, angles `deg`, forces `kN`; **project** state, saved in the project document (`file save`), never in `current.toml` (see [`units`](#units)) |
+| Recent projects | none; the last seven `.rfea` files opened or saved, most recent first, listed by `File ▸ Open recents` (`file recent`); **user** state, stored in `recent` of `current.toml` (see [`file`](#file)) |
+| Unsaved changes | a `file new` or `file open` that would replace a document with unsaved work opens the **Unsaved changes** dialog: `Save` (write first, then continue), `Discard` (continue without saving) or `Cancel` (`Esc`, the backdrop); the held-back action waits until one is chosen (see [`file`](#file)) |
 | Keyboard shortcuts | `F8` ortho lock, `F9` grid snapping, `F3` node snapping, `F4` middle snapping, `F5` beam snapping, `N` node tool, `B` beam tool, `Del` delete the selection; **view** state, stored in `shortcuts.toml` next to `current.toml` (see [`shortcut`](#shortcut)) |
 | Window | `1280 x 720` physical pixels, placed by the window manager, not maximized |
 | Settings files | `user_settings/current.toml` (the live settings, always written) plus `user_settings/defaults.toml` (read-only defaults) and any snapshot saved with `save as` - see [Persistence](#persistence) |
@@ -220,12 +222,14 @@ save dialog is pointed at) is a **snapshot** taken with `settings save as`.
   the tiled workspace with its split shares (`[tiles]`), the window size and position and whether it is
   maximized. The camera pose, the projection and the console history are **not** stored.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
-  plane of the model, so they belong to the project rather than to the user - they are session state
-  until `io/` saves them with the project file (see [`grid`](#grid)).
+  plane of the model, so they belong to the project rather than to the user - `file save` writes
+  them in the project document (see [`grid`](#grid) and [`file`](#file)).
 - Also **not** stored: the project's display units (length, angle, force). They describe the model, so
-  they belong to the project rather than to the user - they are session state until `io/` saves them
-  with the project file (see [`units`](#units)).
-- Also **not** stored: the **nodes** of the model, the **groups** the members are painted with and the **current group** a new member joins, the two snapping modes with their capture radius and the armed tool. They are the project itself, so they are session state until `io/` saves them with the project document (see [`model`](#model) and [`snap`](#snap)).
+  they belong to the project rather than to the user - `file save` writes them in the project
+  document (see [`units`](#units) and [`file`](#file)).
+- Also **not** stored: the **nodes** of the model, the **groups** the members are painted with and the **current group** a new member joins. They are the project itself, so `file save` writes them
+  in the project document; the two snapping modes with their capture radius and the armed tool
+  stay session state (see [`file`](#file), [`model`](#model) and [`snap`](#snap)).
 - `current.toml` is written on exit (window close or `quit`) and at most once per second while the
   application runs; `settings save` writes it immediately.
 - `save as` takes a **copy**: it never moves the live file, so every later change keeps landing in
@@ -796,21 +800,69 @@ Effects: `Model { edit, label }` (one per deleted object).
 ### `file`
 
 ```
-file [import [<file>] | export [<file> [<version>] | <format> [<version>]]]
+file [new | open [<file>] | save [<file>] | save as [<file>] | recent [list|clear] |
+      unsaved save|discard|cancel | import [<file>] |
+      export [<file> [<version>] | <format> [<version>]]]
 ```
 
 | Form | Behaviour |
 |---|---|
+| `file new` | Starts an **empty project**: the model, the project units, the grid's visibility/cell/subdivision and the current group go back to their defaults, the session detaches from its file and the undo history is cleared. |
+| `file open` | Opens the **operating system's open dialog** with the `*.rfea` project filter; the file it returns is sent as the same command with that path. |
+| `file open <file>` | Reads a `.rfea` project document and **replaces the model** with it, with its units and grid. |
+| `file save` | Writes the project the session is attached to. A session that was never saved (or opened) asks for a file name first, exactly like `file save as`. |
+| `file save <file>` | Writes the project to that `.rfea` file and attaches the session to it. |
+| `file save as` | Opens the **operating system's save dialog**; the name it returns is sent as `file save as "<file>"`. |
+| `file save as <file>` | Writes the project to that `.rfea` file and attaches the session to it. |
+| `file recent` / `file recent list` | Prints the last seven project files opened or saved, one `recent project: <path>` line each, most recent first - or `no recent project`. |
+| `file recent clear` | Forgets the list (`recent projects cleared`). |
+| `file unsaved save` | The **Save** answer of the "Unsaved changes" dialog: writes the current document (asking for a file name when the session has none) and then performs the `file new` / `file open` that was waiting. |
+| `file unsaved discard` | The **Discard** answer: performs the waiting `file new` / `file open` without saving. |
+| `file unsaved cancel` | The **Cancel** answer: leaves the project exactly as it was (`cancelled - the project was left as it was`). |
 | `file import` | Opens the **operating system's open dialog** with the `DXF` and `DWG` filters; the file it returns is sent as the same command with that path. |
 | `file import <file>` | Reads a `.dxf` or `.dwg` drawing and adds its lines, polylines and points to the model. |
 | `file export` | Opens the **operating system's save dialog** with both filters at release `2018`; the name it returns is sent as the same command (a name with no extension takes `.dxf`). |
 | `file export <format> [<version>]` | Opens the save dialog on that format's filter, named with the release (`DWG 2013 (*.dwg)`); `<format>` is `dxf` or `dwg`. |
 | `file export <file> [<version>]` | Writes the beams of the model to that `.dxf` or `.dwg` drawing, as `<version>` (default `2018`). |
 
+- **The project document** is the `.rfea` file of the whole session: the groups, the nodes, the
+  beams (with their group and orientation), the current group, the project **units**, the
+  project-level fields of the **grid** (visibility, cell size, subdivision) and the reserved
+  sections of the features that will consume the model (`[sections]`, `[materials]`,
+  `[supports]`, `[loads]`, `[load-combos]`, `[joints]`, `[results]`). It carries a **version**
+  so a converter can migrate an older file, and a file from a newer rFEA is refused. The full
+  layout is described in [`project-file.md`](project-file.md).
+- **Opening replaces the model as a whole**: the geometry, the units and the grid come from
+  the file, the **undo history and the selection are cleared** (a change of the previous
+  document could not be undone against the new one), and the project file name is shown at
+  the top of the `File` menu. A document that cannot be read, comes from a newer rFEA, or
+  names a missing node or group changes nothing (`nothing opened: …`).
+- **Saving never changes the model**: `file save` writes the document of the moment to the
+  file the session is attached to, `file save as` asks for a new one and attaches the session
+  to it. A failure prints `project not saved: …` and leaves the file as it was.
+- **The last seven projects are remembered**: every successful `file open` and `file save`
+  records its file (absolute, most recent first, no duplicate), and `File ▸ Open recents`
+  lists them with one item per document, each queueing `file open "<path>"`. The list is
+  **user** state, stored in `recent = ["…"]` of `current.toml` - never in the project
+  document. A file that cannot be opened stays in the list until `file recent clear` (it may
+  be on a drive that is not mounted right now).
+- **Unsaved work is never thrown away silently**: `file new` and a `file open` (typed or picked)
+  that would replace a document whose model, units, grid visibility/cell/subdivision or current
+  group changed since it was opened, saved or created **hold the request back** and open the
+  **Unsaved changes** dialog. The dialog reads *You have unsaved changes. What would you like to
+  do before leaving?* and its three answers are the `file unsaved …` lines: `save` writes the
+  document first - asking for a file name when the session has none - and then performs the
+  waiting action, `discard` performs it without saving, `cancel` (also `Esc` or a click on the
+  backdrop) leaves everything as it was. A save the prompt started is the only thing that can
+  release the held-back action; a dismissed save dialog cancels it.
+- `file new` resets the **project**, not the application: the model, the display units, the
+  grid's visibility/cell/subdivision and the current group go back to their defaults and the
+  session detaches from its file (its `File` menu name becomes `Untitled`), while the user's
+  own settings (colours, fonts, the grid's fade and greys, panels) stay as they are.
 - `<version>` is a drawing release: `2018`, `2013`, `2010`, `2007`, `2004`, `2000` or `R14` (case-insensitive). Both formats support every one of them; the writer down-saves the drawing to the release, converting or omitting what that release cannot hold. An unknown release fails with `invalid value "…" - expected a drawing release (2018, 2013, 2010, 2007, 2004, 2000 or R14)`.
-- `<file>` is used as typed when it is an absolute path, and its **extension selects the format** (`.dxf` or `.dwg`, case-insensitive); any other extension fails with `invalid value "…" - expected a .dxf or .dwg file` before anything is read. A path with spaces is quoted, like any other argument.
-- The bare forms open the **operating system's file dialog** (`rfd`): `IFileDialog` on Windows, `NSOpenPanel` / `NSSavePanel` on macOS, the XDG Desktop Portal on Linux & BSDs (zenity is its fallback). The dialog owns no behaviour: the path it returns is queued as the very line a typed path sends - the export line keeps the release, e.g. `file export "frame.dwg" 2013`. The OS remembers the folder it was left on. On Linux the desktop must provide a portal backend or zenity at runtime - there is no GTK build dependency.
-- `File ▸ Export…` is a **submenu** listing the two formats and their seven releases (`DXF 2018` … `DWG R14`); each line queues the command above (`file export dwg 2013`), so the save dialog opens on the matching filter and the file is written as that release. The typed `file export` keeps the both-filters, `2018` behaviour.
+- `<file>` is used as typed when it is a path, and its **extension selects the format**: `.rfea` for the project document, `.dxf` or `.dwg` for the drawing exchange (all case-insensitive). Any other extension fails with `invalid value "…" - expected a .rfea project file` (or `a .dxf or .dwg file`) before anything is read or written. A path with spaces is quoted, like any other argument.
+- The bare forms open the **operating system's file dialog** (`rfd`): `IFileDialog` on Windows, `NSOpenPanel` / `NSSavePanel` on macOS, the XDG Desktop Portal on Linux & BSDs (zenity is its fallback). The dialog owns no behaviour: the path it returns is queued as the very line a typed path sends - the export line keeps the release, e.g. `file export "frame.dwg" 2013`, the project save queues `file save as "<file>"`. The OS remembers the folder it was left on. On Linux the desktop must provide a portal backend or zenity at runtime - there is no GTK build dependency.
+- **GUI bindings**: `File ▸ New` queues `file new`; `File ▸ Open…`, `File ▸ Save`, `File ▸ Save as…` queue `file open`, `file save` and `file save as`; `File ▸ Open recents` is a **submenu** of the last seven project files (file names, most recent first; a disabled `No recent project` while the list is empty), each item queueing `file open "<path>"`; the **Unsaved changes** dialog binds its three buttons to `file unsaved save`, `file unsaved discard` and `file unsaved cancel`; `File ▸ Import…` queues `file import`, and `File ▸ Export…` is a **submenu** listing the two formats and their seven releases (`DXF 2018` … `DWG R14`), each queueing `file export <format> <version>`, so the save dialog opens on the matching filter and the file is written as that release. The typed `file export` keeps the both-filters, `2018` behaviour.
 - **Import mapping** (`docs/cad-exchange.md` has the long version):
   - a `LINE` is one beam;
   - a `LWPOLYLINE`, `POLYLINE`, `POLYLINE2D` or `POLYLINE3D` is split into its **elementary segments**, the closing one included when it is closed - each segment is one beam (an arc segment is its chord: rFEA has no arc members);
@@ -821,9 +873,9 @@ file [import [<file>] | export [<file> [<version>] | <format> [<version>]]]
 - **Units**: the drawing's `$INSUNITS` says what one drawing unit is (1 inch, 4 millimetres, 6 metres, …). A drawing that carries none - or an unknown code - is read in the **project length unit**, so a `mm` project reads a unitless drawing as millimetres. Either way the console names the unit it used.
 - The whole import is **one change**: the groups, the nodes and the beams travel as one batch (and the geometry cleaner's fixes with them), so one [`undo`](#undo) takes the import back - including the groups it created.
 - **Export writes the beams and nothing else**: one **layer per group** (named after it, with its colour) and one `LINE` per member on the layer of its group; nodes are not written as `POINT` entities. Coordinates are written in the **project length unit**, and `$INSUNITS` names it (`4` mm, `5` cm, `6` m).
-- The import changes the model and is on the undo history; the export changes nothing and is not. A file that cannot be read, one that holds nothing the model represents, and a drawing already in the model all answer with their reason and change nothing (`nothing imported: …`, `nothing exported: …`).
+- The import changes the model and is on the undo history; the export changes nothing and is not. Opening a project starts a **new** history; saving and exporting never change one. A file that cannot be read, one that holds nothing the model represents, and a drawing already in the model all answer with their reason and change nothing (`nothing imported: …`, `nothing exported: …`).
 
-Effects: `ImportDrawing(Option<PathBuf>)` (`import`; `None` opens the OS dialog), `ExportDrawing(ExportRequest { path, format, version })` (`export`; a `None` path opens the OS dialog on the request's format and release).
+Effects: `OpenProject(Option<PathBuf>)` (`open`; `None` opens the OS dialog), `SaveProject(ProjectSaveRequest { path, mode })` (`save` / `save as`; a `None` path with `Save` writes the current project, anything else opens the OS dialog), `NewProject` (`new`), `ClearRecent` (`recent clear`), `SaveUnsaved` / `DiscardUnsaved` / `CancelUnsaved` (`unsaved save|discard|cancel`), `ImportDrawing(Option<PathBuf>)` (`import`; `None` opens the OS dialog), `ExportDrawing(ExportRequest { path, format, version })` (`export`; a `None` path opens the OS dialog on the request's format and release).
 
 ### `colors`
 
@@ -1167,9 +1219,10 @@ snap [grid|node|middle|beam|ortho [on|off|toggle] | node radius <points>]
   is on: a captured node is almost
   never on the axis, so nothing may promise an end the member cannot land on.
 - Every mode is **project** state, not a user setting: it describes the model being edited, so it is
-  **not** written to the live settings file and starts off on every launch until `io/` saves it with
-  the project file - the same split as the [grid](#grid)'s visibility, cell size and subdivision count
-  and the [units](#units). The capture radius is project state for the same reason.
+  **not** written to the live settings file. The project document does not store it yet either, so
+  the modes start off on every launch - unlike the [grid](#grid)'s visibility, cell size and
+  subdivision count and the [units](#units), which `file save` writes. The capture radius is
+  session state for the same reason.
 - The modes also have default keyboard shortcuts: `F9` grid snapping, `F3` node snapping, `F4` middle
   snapping, `F5` beam snapping and `F8` the ortho lock (see [`shortcut`](#shortcut)). Each queues its
   own `snap … toggle` line, so the key and the icon are one action.
@@ -1343,7 +1396,7 @@ model group [list | add <name> [<#rrggbb>] | rename <id> <name>
 - Only **one tool is ever in hand**: arming one puts the other down, which the dispatcher applies. The
   `Nodes` and `Beams` frame icons queue the same two `… toggle` lines the default keys `N` and `B`
   queue (see [`shortcut`](#shortcut)), so a tool can be picked with either hand.
-- Nodes, beams and groups are **project** state: they are not written to the live settings file and the model starts with its one `Default` group and no geometry on every launch until `io/` saves them with the project document.
+- Nodes, beams and groups are **project** state: they are not written to the live settings file. `file save` writes them in the project document ([`file`](#file)), and a fresh session starts with its one `Default` group and no geometry until a document is opened.
 - GUI controls: the `Nodes` and `Beams` frames of the tool sidedock carry the two tools, the [properties panel](#properties) is where the nodes, the beams and the groups are listed, created, edited and deleted, the status bar names the **current group** and opens the list of the groups, and the context menu deletes the selection or opens its dialog (see the bindings table above). A value reaches the model when the gesture ends, so dragging one is one command and not one per frame. A colour is not a `Beams` frame control any more: a member's colour is its group's, so it is the swatch of the group table (`model group color`), while the marker colour stays the `Nodes` frame's swatch (`nodes color`).
 - Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Delete` and `Move…`; beams → `Delete` and `Orientation…`; both → `Delete` and `Move…`. `Delete` queues the [`delete`](#delete) verb, which removes every selected object - **beams first**, one change each, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
 - While a tool is armed the **status bar** names it on its **left edge**: `Creating Node` or `Creating Beam` instead of `Select`. Beside it, the strip counts the selection (`3 nodes`, `2 beams`, or `5 multiple items` when both kinds are picked).
@@ -1403,7 +1456,6 @@ Effect: `Exit`.
 
 Reserved names, added to the list above only when the owning subsystem lands:
 
-- `file new|open|save|save-as` (the project document; [`file import` / `file export`](#file) exchange drawings already)
 - `model member|material|section|support|load …` (the rest of `model/`; the nodes and beams land above)
 - `solver run|results …` (needs `solver/`)
 - `history` (reads the undo stack; the stacks themselves are in `src/command/history.rs`)

@@ -2258,9 +2258,9 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
 /// Whether the editing tools snap, and how close a node has to be to capture the pointer.
 ///
 /// **Project** state, not a user setting: the snapping modes belong to the model being
-/// edited, so they live in the session and will be written by `io/` with the project file
-/// instead of into `current.toml` - the same split [`GridSettings`] uses for its
-/// project-level fields.
+/// edited, so they live in the session and are **not** written to `current.toml` - the same
+/// split [`GridSettings`] uses for its project-level fields. The project document does not
+/// store them yet: they start at their defaults on every launch.
 ///
 /// `grid` lands the node tool and the beam tool on the nearest node of the ground grid.
 /// `node` makes the **beam tool** capture a node instead of the ground under the pointer, so

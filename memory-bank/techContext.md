@@ -19,13 +19,20 @@
 Direct dependencies: `bevy`, `bevy_egui`, `egui_tiles` 0.17 (the tiled workspace), `winit` 0.30
 (`default-features = false`, used for the
 `Icon` type and `Window::is_maximized()`), `thiserror` 2.0.21 (`CommandError`), `anyhow` (app
-boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/app/persist.rs`, and
+boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/app/persist.rs`, the
+**project document** `*.rfea` in `src/io/project.rs`, and
 build-time parsing of `res/i18n/*.toml`), `acadrust` 0.6.9 (the DWG/DXF engine of
 `file import` / `file export`; `render`, `import` and the other optional features stay off),
-`rfd` 0.18 (the OS file dialogs of the same two commands; `gtk3` and `common-controls-v6` stay off).
+`rfd` 0.18 (the OS file dialogs of the same two commands and of `file open|save`;
+`gtk3` and `common-controls-v6` stay off).
 Build dependencies: `toml` 1.2 (i18n codegen, all targets)
 and `winresource` 0.1 (Windows only, embeds the exe icon + version metadata). Everything else in the
 lock file is transitive.
+
+The project document is plain TOML in a `.rfea` file - no new crate: `serde` derives the schema,
+`toml` parses and writes it, and `app::persist::write_text` is the shared atomic write (`.tmp` +
+rename). A file from a newer `version` is refused, so the format can evolve without a converter
+guessing.
 
 ## Bevy features enabled (and why)
 

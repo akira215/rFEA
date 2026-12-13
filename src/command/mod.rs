@@ -32,6 +32,7 @@ use crate::app::settings::{
     SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
+use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::format_length;
 use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId};
@@ -46,6 +47,7 @@ use crate::ui::sidebar::SidebarPanel;
 use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
+use crate::ui::unsaved_dialog::UnsavedDialog;
 use crate::viewport::{Focus, Selection, ViewAxis, ViewProjection};
 
 mod builtin;
@@ -167,6 +169,51 @@ impl SettingsDialogMode {
 /// folder and queues the line a typed path sends.
 #[derive(Message, Debug, Clone, Copy)]
 pub(crate) struct OpenSettingsDialog(pub(crate) SettingsDialogMode);
+
+/// Which door an `OpenProjectDialog` opens.
+///
+/// The bare `file open` and the save forms that have no file to write publish one; the
+/// path the dialog returns is queued as the line a typed path sends (`file open "…"` /
+/// `file save as "…"`), so the dialog never touches the document itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectDialogMode {
+    /// Pick a project document to open.
+    Open,
+    /// Pick the file name to save the project to.
+    Save,
+    /// Pick the name a save the unsaved-changes prompt started writes to; dismissing this
+    /// dialog answers the prompt with `file unsaved cancel`.
+    SavePending,
+}
+
+/// Ask the UI to open the OS project dialog of `mode`.
+///
+/// Published by the dispatcher for the forms that need a path and consumed by
+/// `ui::native_file_dialog`, which starts on the `*.rfea` filter and queues the line the
+/// user could have typed.
+#[derive(Message, Debug, Clone, Copy)]
+pub(crate) struct OpenProjectDialog(pub(crate) ProjectDialogMode);
+
+/// Which save form a `file save` line used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectSaveMode {
+    /// `file save`: writes the current project file when the session has one.
+    Save,
+    /// `file save as`: always asks for a file name.
+    SaveAs,
+}
+
+/// What an `Effect::SaveProject` asks for.
+///
+/// `path` is the file to write; while it is `None` a [`ProjectSaveMode::Save`] writes the
+/// project the session is attached to and anything else opens the OS save dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProjectSaveRequest {
+    /// The file to write, or `None` for the current one (or the dialog).
+    pub(crate) path: Option<PathBuf>,
+    /// The form the line used.
+    pub(crate) mode: ProjectSaveMode,
+}
 
 /// How a line of the console log is drawn and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +412,33 @@ pub(crate) enum Effect {
     /// Write the beams of the model to a DXF/DWG drawing, or open the OS save dialog
     /// for one when the request carries no path.
     ExportDrawing(ExportRequest),
+    /// Read a project document and replace the model with it; `None` opens the OS open
+    /// dialog.
+    ///
+    /// The read happens in the dispatcher, which also clears the undo history and the
+    /// selection: a project replaces the model as a whole, so no change of the previous
+    /// document could be undone against the new one.
+    OpenProject(Option<PathBuf>),
+    /// Write the project document, either the one the session is attached to or the one
+    /// the request names.
+    SaveProject(ProjectSaveRequest),
+    /// Forget the recent project files (`file recent clear`).
+    ClearRecent,
+    /// Start an empty project: the model, the project units, the grid's project-level fields
+    /// and the current group go back to their defaults, and the session is detached from its
+    /// file.
+    ///
+    /// When the document has unsaved work the request is held back and the "Unsaved changes"
+    /// dialog asks first; `SaveUnsaved` / `DiscardUnsaved` / `CancelUnsaved` are its answers.
+    NewProject,
+    /// Answer the unsaved-changes prompt with Save: write the document (asking for a file name
+    /// when the session has none) and then perform the held-back action.
+    SaveUnsaved,
+    /// Answer the unsaved-changes prompt with Discard: perform the held-back action without
+    /// saving.
+    DiscardUnsaved,
+    /// Answer the unsaved-changes prompt with Cancel: perform nothing.
+    CancelUnsaved,
     /// Quit the application.
     Exit,
 }
@@ -413,6 +487,7 @@ impl Plugin for CommandPlugin {
             .add_message::<AlignCamera>()
             .add_message::<OpenDrawingDialog>()
             .add_message::<OpenSettingsDialog>()
+            .add_message::<OpenProjectDialog>()
             .insert_resource(log)
             .init_resource::<CommandRegistry>()
             // The model history: the stacks every model change is recorded on. Only
@@ -1093,6 +1168,9 @@ pub(crate) struct CommandTargets<'w> {
     nodes: ResMut<'w, NodeDisplay>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
+    /// The project document the session is editing: where `file save` writes and the
+    /// reserved sections an open carried.
+    project: ResMut<'w, ProjectState>,
     /// The tiled workspace: where every pane sits and how large it is.
     tiles: ResMut<'w, TilesState>,
     /// The console log.
@@ -1124,6 +1202,8 @@ pub(crate) struct CommandPanels<'w> {
     move_nodes: ResMut<'w, MoveNodesDialog>,
     /// The `Beam orientation` dialog.
     orientation: ResMut<'w, BeamOrientationDialog>,
+    /// The "Unsaved changes" dialog.
+    unsaved: ResMut<'w, UnsavedDialog>,
 }
 
 /// Runs every queued line and applies the effects it produced.
@@ -1142,6 +1222,7 @@ pub(crate) fn dispatch_commands(
     mut aligns: MessageWriter<AlignCamera>,
     mut openers: MessageWriter<OpenDrawingDialog>,
     mut settings_openers: MessageWriter<OpenSettingsDialog>,
+    mut project_openers: MessageWriter<OpenProjectDialog>,
     mut windows: MessageWriter<ApplyWindow>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1183,6 +1264,7 @@ pub(crate) fn dispatch_commands(
                 current: current.as_deref(),
                 defaults: defaults.as_deref(),
             },
+            recent: targets.store.recent().paths().to_vec(),
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
@@ -1196,7 +1278,18 @@ pub(crate) fn dispatch_commands(
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
                 Effect::Nodes(next) => *targets.nodes = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
-                Effect::Grid(next) => *targets.grid = next.clamped(),
+                Effect::Grid(next) => {
+                    let next = next.clamped();
+                    let before = *targets.grid;
+                    // Only the grid's project-level fields live in the document: fading the
+                    // grid or recolouring it is a user setting, not unsaved work.
+                    if (before.visible, before.scale(), before.subdivision())
+                        != (next.visible, next.scale(), next.subdivision())
+                    {
+                        targets.project.mark_dirty();
+                    }
+                    *targets.grid = next;
+                }
                 Effect::Snap(next) => *targets.snap = next.clamped(),
                 Effect::Tool(next) => {
                     // One tool is ever in the user's hand.
@@ -1230,7 +1323,13 @@ pub(crate) fn dispatch_commands(
                         ));
                     }
                 }
-                Effect::Units(next) => *targets.units = next,
+                Effect::Units(next) => {
+                    // The display units are saved with the project document.
+                    if next != *targets.units {
+                        *targets.units = next;
+                        targets.project.mark_dirty();
+                    }
+                }
                 Effect::Selection(next) => {
                     // The open tab follows the last thing picked - a beam brings the beam
                     // table's tab to the front, a node the node table's - and only while
@@ -1251,7 +1350,13 @@ pub(crate) fn dispatch_commands(
                     // Project state the history does not record: picking the group a new member
                     // joins is not a change to the model. The model refuses an id it does not
                     // hold, which the command has already validated.
-                    if !targets.model.set_current_group(group) {
+                    let changed = targets.model.current_group() != group;
+                    if targets.model.set_current_group(group) {
+                        if changed {
+                            // The pick is saved with the project document.
+                            targets.project.mark_dirty();
+                        }
+                    } else {
                         lines.push(LogLine::new(
                             LogKind::Error,
                             format!("group {group} is not in the model"),
@@ -1260,22 +1365,30 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::Model { edit, label } => {
                     let unit = targets.units.length;
-                    apply_model_edit(
+                    if apply_model_edit(
                         &mut targets.model,
                         &mut targets.history,
                         edit,
                         label,
                         &mut lines,
                         unit,
-                    );
+                    ) {
+                        // The geometry is now ahead of the file: an open or a new project
+                        // must ask before throwing it away.
+                        targets.project.mark_dirty();
+                    }
                     prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Undo => {
-                    apply_undo(&mut targets.model, &mut targets.history, &mut lines);
+                    if apply_undo(&mut targets.model, &mut targets.history, &mut lines) {
+                        targets.project.mark_dirty();
+                    }
                     prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Redo => {
-                    apply_redo(&mut targets.model, &mut targets.history, &mut lines);
+                    if apply_redo(&mut targets.model, &mut targets.history, &mut lines) {
+                        targets.project.mark_dirty();
+                    }
                     prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Projection(next) => *targets.projection = next,
@@ -1430,14 +1543,17 @@ pub(crate) fn dispatch_commands(
                                 // The whole import is one batch: `apply_model_edit` folds
                                 // the cleaner over it and records it as one history entry,
                                 // so one `undo` takes the members and the groups back.
-                                apply_model_edit(
+                                if apply_model_edit(
                                     &mut targets.model,
                                     &mut targets.history,
                                     plan.edit,
                                     plan.label,
                                     &mut lines,
                                     targets.units.length,
-                                );
+                                ) {
+                                    // Imported geometry is unsaved work like any other.
+                                    targets.project.mark_dirty();
+                                }
                                 prune_selection(&targets.model, &mut targets.selection);
                             }
                             Err(error) => lines.push(LogLine::new(
@@ -1494,6 +1610,99 @@ pub(crate) fn dispatch_commands(
                         });
                     }
                 },
+                Effect::OpenProject(path) => match path {
+                    // Unsaved work always gets a say before the model it belongs to is
+                    // replaced: the request waits in `ProjectState` until the dialog answers.
+                    Some(path) if targets.project.dirty() => {
+                        targets
+                            .project
+                            .set_pending(PendingProjectAction::Open(path));
+                        panels.unsaved.open();
+                    }
+                    Some(path) => open_project_document(&mut targets, &path, &mut lines),
+                    None => {
+                        project_openers.write(OpenProjectDialog(ProjectDialogMode::Open));
+                    }
+                },
+                Effect::NewProject => {
+                    if targets.project.dirty() {
+                        targets.project.set_pending(PendingProjectAction::New);
+                        panels.unsaved.open();
+                    } else {
+                        start_new_project(&mut targets, &mut lines);
+                    }
+                }
+                Effect::SaveProject(request) => {
+                    // `file save` writes the file the session is attached to; every other
+                    // form without a path asks the user for one.
+                    let target = match request.path {
+                        Some(path) => Some(path),
+                        None if request.mode == ProjectSaveMode::Save => {
+                            targets.project.path().map(Path::to_path_buf)
+                        }
+                        None => None,
+                    };
+                    match target {
+                        Some(path) => {
+                            if save_project_document(&mut targets, &path, &mut lines) {
+                                // A save the unsaved-changes prompt started follows through
+                                // with the open/new the user asked for.
+                                if let Some(pending) = targets.project.take_pending() {
+                                    perform_pending(&mut targets, pending, &mut lines);
+                                }
+                            }
+                        }
+                        None => {
+                            project_openers.write(OpenProjectDialog(ProjectDialogMode::Save));
+                        }
+                    }
+                }
+                Effect::SaveUnsaved => {
+                    panels.unsaved.close();
+                    match targets.project.path().map(Path::to_path_buf) {
+                        Some(path) => {
+                            if save_project_document(&mut targets, &path, &mut lines) {
+                                if let Some(pending) = targets.project.take_pending() {
+                                    perform_pending(&mut targets, pending, &mut lines);
+                                }
+                            } else {
+                                // The save failed: the question has been answered, so the
+                                // held-back action is dropped rather than left to fire later.
+                                targets.project.clear_pending();
+                            }
+                        }
+                        // A session that was never saved needs a name first. The dialog it
+                        // opens queues `file save as`, which follows through on success, and
+                        // `file unsaved cancel` when it is dismissed.
+                        None => {
+                            project_openers
+                                .write(OpenProjectDialog(ProjectDialogMode::SavePending));
+                        }
+                    }
+                }
+                Effect::DiscardUnsaved => {
+                    panels.unsaved.close();
+                    match targets.project.take_pending() {
+                        Some(pending) => {
+                            lines.push(LogLine::new(LogKind::Output, "discarded unsaved changes"));
+                            perform_pending(&mut targets, pending, &mut lines);
+                        }
+                        None => lines.push(LogLine::new(LogKind::Output, "nothing to discard")),
+                    }
+                }
+                Effect::CancelUnsaved => {
+                    panels.unsaved.close();
+                    targets.project.clear_pending();
+                    lines.push(LogLine::new(
+                        LogKind::Output,
+                        "cancelled - the project was left as it was",
+                    ));
+                }
+                Effect::ClearRecent => {
+                    let mut recent = targets.store.recent().clone();
+                    recent.clear();
+                    targets.store.set_recent(recent);
+                }
                 Effect::Exit => {
                     exit.write(AppExit::Success);
                 }
@@ -1505,6 +1714,139 @@ pub(crate) fn dispatch_commands(
 
     if busy {
         redraw.write(RequestRedraw);
+    }
+}
+
+/// Records `path` as the most recent project of this user.
+///
+/// The list lives in the settings file (`current.toml`), never in the project document:
+/// which files a user worked on is user state, like the window geometry. It is written with
+/// the next save of the settings; `RecentProjects` keeps it at seven entries, newest first.
+fn remember_project(store: &mut ConfigStore, path: &Path) {
+    let mut recent = store.recent().clone();
+    recent.remember(path);
+    store.set_recent(recent);
+}
+
+/// Reads `path` and makes it the project of the session.
+///
+/// The document replaces the model, the project units and the grid's project-level fields;
+/// the selection and the undo history start empty, because no change of the previous
+/// document could be undone against the new one. The recent projects remember the file.
+fn open_project_document(targets: &mut CommandTargets<'_>, path: &Path, lines: &mut Vec<LogLine>) {
+    match crate::io::project::read(path) {
+        Ok(loaded) => {
+            let groups = loaded.model.groups().count();
+            let nodes = loaded.model.nodes().count();
+            let beams = loaded.model.beams().count();
+            if let Some(units) = loaded.units {
+                *targets.units = units;
+            }
+            // Only the project-level fields of the grid are the document's; the fading
+            // distance and the greys stay the user's.
+            if let Some(grid) = loaded.grid {
+                *targets.grid = GridSettings {
+                    visible: grid.visible,
+                    scale: grid.cell,
+                    subdivision: grid.subdivision,
+                    ..*targets.grid
+                }
+                .clamped();
+            }
+            *targets.model = loaded.model;
+            *targets.selection = Selection::default();
+            // A document replaces the model as a whole, so no change of the previous one
+            // could be undone against it: the stacks start empty.
+            targets.history.clear();
+            targets
+                .project
+                .set_loaded(path.to_path_buf(), loaded.reserved);
+            remember_project(&mut targets.store, path);
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!(
+                    "opened {}: {}, {}, {}",
+                    path.display(),
+                    plural(groups, "group"),
+                    plural(nodes, "node"),
+                    plural(beams, "beam")
+                ),
+            ));
+        }
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("nothing opened: {error}"),
+        )),
+    }
+}
+
+/// Writes the project to `path` and attaches the session to it.
+///
+/// Returns whether the file was written; the failure line is printed here, next to the write.
+fn save_project_document(
+    targets: &mut CommandTargets<'_>,
+    path: &Path,
+    lines: &mut Vec<LogLine>,
+) -> bool {
+    let file = ProjectFile::from_model(
+        &targets.model,
+        *targets.units,
+        *targets.grid,
+        targets.project.reserved().clone(),
+    );
+    match crate::io::project::write(path, &file) {
+        Ok(()) => {
+            targets.project.set_path(path.to_path_buf());
+            // A save is a session this user worked on, so it is a recent project too.
+            remember_project(&mut targets.store, path);
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!("saved {}", path.display()),
+            ));
+            true
+        }
+        Err(error) => {
+            lines.push(LogLine::new(
+                LogKind::Error,
+                format!("project not saved: {error}"),
+            ));
+            false
+        }
+    }
+}
+
+/// Starts an empty project: the model, the project units, the grid's project-level fields and
+/// the current group go back to their defaults, and the session is detached from its file.
+///
+/// The user's own settings (the grid's fade and greys, colours, panels) stay as they are: the
+/// `file new` command resets the *project*, not the application.
+fn start_new_project(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>) {
+    *targets.model = Model::default();
+    *targets.selection = Selection::default();
+    targets.history.clear();
+    *targets.units = UnitSettings::default();
+    let defaults = GridSettings::default();
+    *targets.grid = GridSettings {
+        visible: defaults.visible,
+        scale: defaults.scale(),
+        subdivision: defaults.subdivision(),
+        ..*targets.grid
+    }
+    .clamped();
+    // No file, no reserved sections, nothing unsaved: `file save` asks for a name again.
+    targets.project.reset();
+    lines.push(LogLine::new(LogKind::Output, "started a new project"));
+}
+
+/// Performs the `file new` / `file open` the unsaved-changes prompt was holding back.
+fn perform_pending(
+    targets: &mut CommandTargets<'_>,
+    pending: PendingProjectAction,
+    lines: &mut Vec<LogLine>,
+) {
+    match pending {
+        PendingProjectAction::Open(path) => open_project_document(targets, &path, lines),
+        PendingProjectAction::New => start_new_project(targets, lines),
     }
 }
 
@@ -1525,7 +1867,7 @@ fn apply_model_edit(
     label: String,
     lines: &mut Vec<LogLine>,
     unit: LengthUnit,
-) {
+) -> bool {
     let (edit, cleanup_lines) = clean::fold(model, edit, unit);
     lines.extend(
         cleanup_lines
@@ -1533,13 +1875,19 @@ fn apply_model_edit(
             .map(|line| LogLine::new(LogKind::Output, line)),
     );
     match model.apply(&edit) {
-        Ok(()) => history.record(HistoryEntry::new(label, edit)),
+        Ok(()) => {
+            history.record(HistoryEntry::new(label, edit));
+            true
+        }
         // A command validates against its own snapshot, so this is the safety net -
         // and it must not pretend the change happened.
-        Err(error) => lines.push(LogLine::new(
-            LogKind::Error,
-            format!("the model did not change: {error}"),
-        )),
+        Err(error) => {
+            lines.push(LogLine::new(
+                LogKind::Error,
+                format!("the model did not change: {error}"),
+            ));
+            false
+        }
     }
 }
 
@@ -1553,10 +1901,13 @@ fn plural(n: usize, noun: &str) -> String {
 }
 
 /// Reverts the last change made to the model and files it for `redo`.
-fn apply_undo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) {
+///
+/// Returns whether a change was taken back, which is what tells the dispatcher the document
+/// now differs from its file.
+fn apply_undo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) -> bool {
     let Some(entry) = history.take_undo() else {
         lines.push(LogLine::new(LogKind::Output, NOTHING_TO_UNDO));
-        return;
+        return false;
     };
     match model.apply(&entry.edit.inverted()) {
         Ok(()) => {
@@ -1565,19 +1916,23 @@ fn apply_undo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>
                 format!("undid {}", entry.label),
             ));
             history.undone(entry);
+            true
         }
-        Err(error) => lines.push(LogLine::new(
-            LogKind::Error,
-            format!("{} was not undone: {error}", entry.label),
-        )),
+        Err(error) => {
+            lines.push(LogLine::new(
+                LogKind::Error,
+                format!("{} was not undone: {error}", entry.label),
+            ));
+            false
+        }
     }
 }
 
 /// Re-applies the change the last `undo` reverted and files it for `undo` again.
-fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) {
+fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) -> bool {
     let Some(entry) = history.take_redo() else {
         lines.push(LogLine::new(LogKind::Output, NOTHING_TO_REDO));
-        return;
+        return false;
     };
     match model.apply(&entry.edit) {
         Ok(()) => {
@@ -1586,11 +1941,15 @@ fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>
                 format!("redid {}", entry.label),
             ));
             history.redone(entry);
+            true
         }
-        Err(error) => lines.push(LogLine::new(
-            LogKind::Error,
-            format!("{} was not redone: {error}", entry.label),
-        )),
+        Err(error) => {
+            lines.push(LogLine::new(
+                LogKind::Error,
+                format!("{} was not redone: {error}", entry.label),
+            ));
+            false
+        }
     }
 }
 
@@ -1810,6 +2169,7 @@ mod tests {
             model: empty_model(),
             selection: Selection::default(),
             settings: SettingsPaths::default(),
+            recent: Vec::new(),
             registry,
         }
     }
@@ -2556,14 +2916,16 @@ mod tests {
         let mut lines = Vec::new();
         for effect in effects {
             match effect {
-                Effect::Model { edit, label } => apply_model_edit(
-                    model,
-                    history,
-                    edit,
-                    label,
-                    &mut lines,
-                    UnitSettings::default().length,
-                ),
+                Effect::Model { edit, label } => {
+                    apply_model_edit(
+                        model,
+                        history,
+                        edit,
+                        label,
+                        &mut lines,
+                        UnitSettings::default().length,
+                    );
+                }
                 other => panic!("`{line}` produced {other:?}"),
             }
         }
@@ -2662,14 +3024,16 @@ mod tests {
         let (mut lines, effects) = run_line(&registry, line, &context);
         for effect in effects {
             match effect {
-                Effect::Model { edit, label } => apply_model_edit(
-                    model,
-                    history,
-                    edit,
-                    label,
-                    &mut lines,
-                    UnitSettings::default().length,
-                ),
+                Effect::Model { edit, label } => {
+                    apply_model_edit(
+                        model,
+                        history,
+                        edit,
+                        label,
+                        &mut lines,
+                        UnitSettings::default().length,
+                    );
+                }
                 other => panic!("`{line}` produced {other:?}"),
             }
         }

@@ -96,6 +96,7 @@ mod tests {
     use crate::ui::status_bar::{GroupPicker, SnapPopup};
     use crate::ui::ui_settings::UiSettingsDialog;
     use crate::ui::units_dialog::UnitsDialog;
+    use crate::ui::unsaved_dialog::UnsavedDialog;
 
     /// An app with the shortcut system and everything it reads.
     fn shortcut_app(bindings: ShortcutBindings) -> App {
@@ -108,6 +109,7 @@ mod tests {
             .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
+            .init_resource::<UnsavedDialog>()
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
