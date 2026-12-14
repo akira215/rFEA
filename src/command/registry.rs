@@ -4,16 +4,17 @@ use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 
-use super::{CommandError, Effect};
+use super::{CommandError, Effect, SectionTool};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
     GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
-    SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
+    SectionDisplay, SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
-use crate::model::Model;
+use crate::model::{ContourClose, Model};
 use crate::shortcut::ShortcutBindings;
+use crate::ui::section_view::SectionSelection;
 use crate::viewport::{Selection, ViewProjection};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
@@ -83,6 +84,30 @@ impl SettingsPaths<'_> {
     }
 }
 
+/// The custom-section editor as one command sees it.
+///
+/// The draft is **not a model**: it is transient, and the commands that edit it describe their
+/// change as view effects (`Effect::SectionPoint`, `SectionSelect`, …). What they must know to
+/// validate and phrase a line is copied here: whether a draft is open, how large it is (the
+/// command line names its points and lines **1-based**), what the user picked, which points a move
+/// would translate, and which creation tool is in hand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SectionSnapshot {
+    /// Whether a custom-section draft is open.
+    pub(crate) open: bool,
+    /// How many points the draft holds.
+    pub(crate) points: usize,
+    /// How many lines the draft holds.
+    pub(crate) lines: usize,
+    /// The picked points and lines, as indices into the draft.
+    pub(crate) selection: SectionSelection,
+    /// The points a move of that selection translates: the picked points and both ends of every
+    /// picked line.
+    pub(crate) moved: Vec<usize>,
+    /// The creation tool in hand, `None` in selection mode.
+    pub(crate) tool: Option<SectionTool>,
+}
+
 /// Read-only view of the application state a command may inspect while it runs.
 ///
 /// Commands never receive `Res`/`ResMut`; they get a copy of what they need and
@@ -101,6 +126,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) properties: PropertiesLayout,
     /// How large the node markers are drawn, in centimetres.
     pub(crate) nodes: NodeDisplay,
+    /// How the custom-section editor draws its points, its lines and the ring of an open point.
+    pub(crate) section_display: SectionDisplay,
     /// Menu and console font sizes currently applied.
     pub(crate) fonts: FontSettings,
     /// Interface language currently applied (commands themselves stay English).
@@ -140,6 +167,11 @@ pub(crate) struct CommandContext<'a> {
     /// Taken by value, unlike the model: a selection is a handful of ids, and the
     /// `toggle` form has to compute its answer from it.
     pub(crate) selection: Selection,
+    /// The custom-section draft as it stands: whether one is open, how large it is, what the user
+    /// picked in it and which tool is in hand.
+    pub(crate) section: SectionSnapshot,
+    /// What `section close` would add to that draft, or why there is none.
+    pub(crate) section_close: Option<ContourClose>,
     /// Where the user settings files live.
     pub(crate) settings: SettingsPaths<'a>,
     /// The recent project files, most recent first.
@@ -261,10 +293,10 @@ mod tests {
             .filter(|spec| spec.scope == Scope::Model)
             .map(|spec| spec.name)
             .collect();
-        // `model` edits the structure, `delete` removes what the selection names and
-        // `file` imports geometry: all three can change the model, so all three are
-        // recorded on the undo history.
-        assert_eq!(model_scoped, ["delete", "file", "model"]);
+        // `model` edits the structure, `section` adds and edits the profiles the groups are
+        // made of, `delete` removes what the selection names and `file` imports geometry: all
+        // four can change the model, so all four are recorded on the undo history.
+        assert_eq!(model_scoped, ["delete", "file", "model", "section"]);
 
         // The history verbs act on the history, never on the model: reverting a
         // change must not record itself as a change.

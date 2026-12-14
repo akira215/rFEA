@@ -34,6 +34,10 @@ pub(crate) mod move_nodes_dialog;
 pub(crate) mod native_file_dialog;
 pub(crate) mod node_table;
 pub(crate) mod properties;
+pub(crate) mod section_dialog;
+pub(crate) mod section_name_dialog;
+pub(crate) mod section_table;
+pub(crate) mod section_view;
 pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
 pub(crate) mod shortcuts_dialog;
@@ -58,12 +62,16 @@ use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
 use native_file_dialog::{open_drawing_dialog, open_project_dialog, open_settings_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
 use properties::{PropertiesPanel, properties_panel};
+use section_dialog::{SectionDialog, section_dialog};
+use section_name_dialog::{SectionNameDialog, section_name_dialog};
+use section_table::{SectionTablePanel, section_table_panel};
+use section_view::{SectionView, section_view};
 use selection_menu::{SelectionMenu, selection_menu};
 use selection_overlay::selection_overlay;
 use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{GroupPicker, SnapPopup, status_bar};
-use tiles::{TilesState, apply_viewport_to_camera, tiles_panel};
+use tiles::{PaneSlot, TilesState, apply_viewport_to_camera, tiles_panel};
 use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
@@ -99,6 +107,10 @@ impl Plugin for UiPlugin {
             .init_resource::<NodeTablePanel>()
             .init_resource::<BeamTablePanel>()
             .init_resource::<GroupTablePanel>()
+            .init_resource::<SectionTablePanel>()
+            .init_resource::<SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionView>()
             .init_resource::<PropertiesPanel>()
             .init_resource::<ViewportGizmo>()
             // The tile tree and the rectangle the 3D view takes. The tree is laid
@@ -157,6 +169,7 @@ impl Plugin for UiPlugin {
                         node_table_panel,
                         beam_table_panel,
                         group_table_panel,
+                        section_table_panel,
                         console_panel,
                         // The rings, the ids and the highlight lines of the selection: an
                         // overlay on the 3D view, drawn after the panels so it knows the
@@ -165,6 +178,9 @@ impl Plugin for UiPlugin {
                     )
                         .chain(),
                     (
+                        // The custom-section canvas is a pane body like the tables: it draws
+                        // into the rectangle the tile workspace published for it.
+                        section_view,
                         // The move's crosshair and fields, drawn just before the creation
                         // crosshair: the move reads the keys first, and only one of the two
                         // gestures is ever live (a tool in hand ends the move).
@@ -181,6 +197,8 @@ impl Plugin for UiPlugin {
                         shortcuts_dialog,
                         move_nodes_dialog,
                         beam_orientation_dialog,
+                        section_dialog,
+                        section_name_dialog,
                         // The "Unsaved changes" prompt sits above the dialogs a command
                         // opened and below the help viewer: it is a question about a file,
                         // not a working surface.
@@ -235,7 +253,9 @@ const SELECTION_CLEAR: &str = "select clear";
 /// nothing writes the tool state behind the command bus. A **live move** is the one gesture with
 /// nothing to queue: it never changed the model, so `Esc` only drops the grab and the selection it
 /// was moving stays picked. A **selection window** is the same kind of gesture: it never changed
-/// the selection, so `Esc` drops it and queues nothing either. The shortcut is inert while the UI owns the keyboard - a dialog, a
+/// the selection, so `Esc` drops it and queues nothing either. The section editor answers the same
+/// way - its own move and box are dropped first, then its `section tool … off` line goes down, so
+/// `Esc` leaves the canvas in its selection mode. The shortcut is inert while the UI owns the keyboard - a dialog, a
 /// popup or a focused text field - where `Esc` already means "close" or "release"; that is what
 /// stops it from disarming a tool on the way out of a dialog.
 #[allow(clippy::too_many_arguments)]
@@ -248,12 +268,15 @@ fn escape_tool(
     selection: Res<Selection>,
     mut move_tool: ResMut<MoveTool>,
     mut window: ResMut<SelectionWindow>,
+    mut section: ResMut<SectionView>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
-    if modals.ui_owns_keyboard(&egui_wants) {
+    // The section canvas' right-click menu owns the key while it is up: `Esc` closes it, and it
+    // never drops the edge in hand behind the menu's back.
+    if section.menu_open() || modals.ui_owns_keyboard(&egui_wants) {
         return;
     }
     // The move in flight goes first: it is a gesture, not an armed tool, and the selection it was
@@ -263,6 +286,20 @@ fn escape_tool(
     }
     // ... and a selection window too: dropping the rubber band changes no selection.
     if window.cancel() {
+        return;
+    }
+    // The section editor's own gestures are the same kind: a live move, then a box or a lasso.
+    if section.cancel_gesture() {
+        return;
+    }
+    // The tool in the hand of the **view in front** goes down through its own `… off` line. The
+    // section editor's line or point in hand is part of its tool, so `section tool … off` puts
+    // both down and leaves the editor in its selection mode; the 3D view keeps its `select clear`
+    // fallback for a press with no tool armed.
+    if matches!(section.pane, PaneSlot::At(_)) {
+        if let Some(tool) = section.armed() {
+            requests.write(CommandRequest::new(tool.off_command()));
+        }
         return;
     }
 
@@ -302,6 +339,12 @@ pub(crate) struct Modals<'w> {
     groups: Res<'w, GroupPicker>,
     /// The group sheet, only for the open state of its row context menu.
     group_table: Res<'w, GroupTablePanel>,
+    /// The section sheet, only for the open state of its method menu.
+    section_table: Res<'w, SectionTablePanel>,
+    /// The dialog that builds a parametric section.
+    section: Res<'w, SectionDialog>,
+    /// The dialog that asks for a custom section's name.
+    section_name: Res<'w, SectionNameDialog>,
 }
 
 impl Modals<'_> {
@@ -314,6 +357,8 @@ impl Modals<'_> {
             || self.orientation.is_open()
             || self.shortcuts.is_open()
             || self.unsaved.is_open()
+            || self.section.is_open()
+            || self.section_name.is_open()
     }
 
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
@@ -328,7 +373,8 @@ impl Modals<'_> {
                 || self.menu.is_open()
                 || self.popup.is_open()
                 || self.groups.is_open()
-                || self.group_table.menu_open(),
+                || self.group_table.menu_open()
+                || self.section_table.menu_open(),
         )
     }
 }
@@ -439,6 +485,10 @@ mod tests {
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
+            .init_resource::<SectionTablePanel>()
+            .init_resource::<SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionView>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -468,6 +518,10 @@ mod tests {
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
+            .init_resource::<SectionTablePanel>()
+            .init_resource::<SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionView>()
             .init_resource::<Selection>()
             .init_resource::<SelectionWindow>()
             .init_resource::<MoveTool>()
@@ -531,6 +585,33 @@ mod tests {
     #[test]
     fn escape_does_nothing_while_no_tool_is_armed() {
         let mut app = escape_app(NodeTool::default(), BeamTool::default());
+        press_escape(&mut app);
+        assert!(queued(&mut app).is_empty());
+    }
+
+    #[test]
+    fn escape_puts_the_section_tool_down_through_its_own_command() {
+        let mut app = escape_app(NodeTool::default(), BeamTool::default());
+        // The section editor is the view in front, with its line tool in hand - the state a fresh
+        // draft opens in.
+        {
+            let mut section = app.world_mut().resource_mut::<SectionView>();
+            section.pane = PaneSlot::At(bevy_egui::egui::Rect::from_min_size(
+                bevy_egui::egui::Pos2::ZERO,
+                bevy_egui::egui::vec2(400.0, 300.0),
+            ));
+        }
+        assert_eq!(
+            app.world().resource::<SectionView>().armed(),
+            Some(crate::command::SectionTool::Line)
+        );
+
+        press_escape(&mut app);
+        assert_eq!(queued(&mut app), ["section tool line off"]);
+
+        // The effect the line carries takes the tool - and the line in hand with it - down; the
+        // editor is then in its selection mode, where `Esc` has nothing left to put down.
+        app.world_mut().resource_mut::<SectionView>().set_tool(None);
         press_escape(&mut app);
         assert!(queued(&mut app).is_empty());
     }
@@ -737,6 +818,10 @@ mod tests {
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
+            .init_resource::<SectionTablePanel>()
+            .init_resource::<SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionView>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app
             .world_mut()

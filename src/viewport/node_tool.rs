@@ -60,6 +60,11 @@ const AXIS_PICK_REACH: f32 = 0.08;
 /// [`Self::Ortho`] is the other kind of lock: the beam tool's far end stays on one of the three world
 /// axes through the member's first end, and which one is the pointer's (see [`AxisDirection`]).
 ///
+/// The two kinds do not have the same weight: a **typed coordinate** owns its axis for good, so no
+/// object snap may take the pointer while one is locked, while the **ortho mode** is only where the
+/// pointer aims when nothing is under it - a node, a member's middle or a point along a member wins
+/// over it (see [`AimConstraint::lets_object_snaps`]).
+///
 /// A widget-owned transient like [`NodeTool::cursor`](crate::app::settings::NodeTool): the creation
 /// crosshair writes it, the two tools read it, and nothing about it is persisted or undoable.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
@@ -79,7 +84,7 @@ pub(crate) enum AimConstraint {
     /// Every axis locked: the point is the pointer's master, not its slave.
     Point(DVec3),
     /// The ortho lock: the aim stays on `axis`, the world axis through `origin` (the first end of the
-    /// member being drawn) the pointer is running along.
+    /// member being drawn) the pointer is running along - until an object snap takes the pointer.
     Ortho {
         /// The first end of the member, in metres.
         origin: DVec3,
@@ -89,9 +94,14 @@ pub(crate) enum AimConstraint {
 }
 
 impl AimConstraint {
-    /// Whether the pointer still has something to say: nothing is locked.
-    pub(super) fn is_free(self) -> bool {
-        self == Self::Ground
+    /// Whether an object snap may take the pointer.
+    ///
+    /// The precedence is **typed coordinate > object snap > ortho mode > free plane**: a locked
+    /// field is a value the user typed and a captured point cannot satisfy it, so nothing captures
+    /// while one is locked; the ortho mode is only the line the pointer runs along, so a node, a
+    /// member's middle or a point along a member under the pointer wins over it.
+    pub(super) fn lets_object_snaps(self) -> bool {
+        matches!(self, Self::Ground | Self::Ortho { .. })
     }
 }
 
@@ -125,7 +135,10 @@ impl AxisDirection {
     /// on the ground point could never express a height. A tie resolves in `X`, then `Y`, then `Z`
     /// order, an axis drawn too short to have a direction is skipped, and an offset inside
     /// [`AXIS_PICK_DEAD_ZONE`] points along nothing at all.
-    pub(crate) fn towards(offset: Vec2, axes: [(Self, Vec2); 3]) -> Option<Self> {
+    pub(crate) fn towards(
+        offset: Vec2,
+        axes: impl IntoIterator<Item = (Self, Vec2)>,
+    ) -> Option<Self> {
         if offset.length() < AXIS_PICK_DEAD_ZONE {
             return None;
         }
@@ -311,10 +324,11 @@ pub(super) fn preview_node(
     // stays where the user left it instead of blinking out.
     let away = pointer_away(tool.armed, pointer, capture.over_ui());
     let aiming = tool.armed && !away;
-    // The midpoint of a member captures the pointer, like the node snapping of the beam tool:
-    // nothing is captured while the crosshair has an axis locked, because the lock owns that
-    // coordinate and a capture must never promise a point the tool cannot land on.
-    let middle = if aiming && aim.is_free() {
+    // The midpoint of a member captures the pointer, like the node snapping of the beam tool: a
+    // **typed** coordinate owns its axis, so nothing is captured while one is locked - but the ortho
+    // mode does not own the point, so an object under the pointer wins over it
+    // (`AimConstraint::lets_object_snaps`).
+    let middle = if aiming && aim.lets_object_snaps() {
         middle_under_pointer(&pointer, &view, &poses, *projection, &model, &snap)
     } else {
         None
@@ -322,7 +336,7 @@ pub(super) fn preview_node(
     // The beam snapping captures a point **along** a member within the same radius. It answers
     // only when no middle was captured: the midpoint is the special case of the same capture, and
     // the mark the user sees must be the one the click uses.
-    let beam_snap = if aiming && aim.is_free() && middle.is_none() {
+    let beam_snap = if aiming && aim.lets_object_snaps() && middle.is_none() {
         beam_under_pointer(&pointer, &view, &poses, *projection, &model, &snap)
     } else {
         None
@@ -818,20 +832,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_free_aim_lets_the_magnet_capture_a_node() {
-        // The beam tool captures a node only while nothing is locked, so the ring it draws always
-        // promises an end the member can really land on.
-        assert!(AimConstraint::Ground.is_free());
-        assert!(!AimConstraint::Plane(1.0).is_free());
-        assert!(!AimConstraint::Line { x: 1.0, y: 2.0 }.is_free());
-        assert!(!AimConstraint::Point(DVec3::ZERO).is_free());
-        // The ortho lock owns two of the three coordinates as well, so the magnet stays off.
+    fn a_locked_coordinate_keeps_the_magnet_off_but_the_ortho_mode_does_not() {
+        // The tools capture an object only while no **coordinate** is locked, so the ring they draw
+        // always promises an end the tool can really land on...
+        assert!(AimConstraint::Ground.lets_object_snaps());
+        assert!(!AimConstraint::Plane(1.0).lets_object_snaps());
+        assert!(!AimConstraint::Line { x: 1.0, y: 2.0 }.lets_object_snaps());
+        assert!(!AimConstraint::Point(DVec3::ZERO).lets_object_snaps());
+        // ... but the ortho mode is only the line the pointer runs along: a node, a middle or a
+        // point along a member under the pointer wins over it (`snap ortho` never hides an object).
         assert!(
-            !AimConstraint::Ortho {
+            AimConstraint::Ortho {
                 origin: DVec3::ZERO,
                 axis: AxisDirection::PlusX
             }
-            .is_free()
+            .lets_object_snaps()
         );
     }
 

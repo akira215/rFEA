@@ -235,6 +235,12 @@ const CHEVRON_STROKE: f32 = 1.4;
 /// Space between the disclosure chevron and the title, in egui points.
 const CHEVRON_GAP: f32 = 6.0;
 
+/// Brightness a disabled frame's title keeps, as a fraction of its idle foreground.
+///
+/// A frame whose tool needs a view that is not in front (`sections` on the 3D view) still
+/// reads as a frame of the pane; only its title and body step back.
+const DISABLED_FRACTION: f32 = 0.45;
+
 /// Draws `add_body` as a collapsible frame of a tool pane, headed by a disclosure
 /// chevron and `title`.
 ///
@@ -243,11 +249,16 @@ const CHEVRON_GAP: f32 = 6.0;
 /// frame is closed and an open `v` while it is open, the way VS Code and Blender draw a
 /// disclosure.
 ///
+/// A frame that `enabled` is false for is drawn in the same place with a dimmed title,
+/// cannot be collapsed and hands its body a disabled [`egui::Ui`] - so a tool pane can
+/// show its frames on a view they cannot act on without hiding them.
+///
 /// Returns whether the header was clicked and leaves the state alone: the flag
 /// belongs to the panel that owns the frame.
 pub(crate) fn collapsible(
     ui: &mut egui::Ui,
     colors: crate::app::settings::GuiColors,
+    enabled: bool,
     open: bool,
     title: &str,
     add_body: impl FnOnce(&mut egui::Ui),
@@ -265,11 +276,19 @@ pub(crate) fn collapsible(
         let text_height = ui.text_style_height(&egui::TextStyle::Body);
         let (header, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), text_height + 2.0 * HEADER_PADDING),
-            egui::Sense::click(),
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
         );
-        clicked = response.clicked();
+        clicked = enabled && response.clicked();
 
-        let color = if response.hovered() {
+        let color = if !enabled {
+            // A frame that cannot be used keeps the top-level fill and only dims its
+            // title, so it still reads as a frame of the pane.
+            foregrounds.idle.gamma_multiply(DISABLED_FRACTION)
+        } else if response.hovered() {
             // The header lifts under the pointer in a shade derived from the
             // surface, so the frame keeps the top-level fill.
             ui.painter().rect_filled(
@@ -303,7 +322,9 @@ pub(crate) fn collapsible(
             // editor fills it, the reservation disappears.
             let start = ui.cursor().top();
             ui.add_space(BODY_GAP);
-            add_body(ui);
+            // A disabled frame draws its body inside a disabled scope: a widget in it is
+            // inert and a painted control reads `Ui::is_enabled` to dim itself.
+            ui.add_enabled_ui(enabled, add_body);
             let taken = ui.cursor().top() - start;
             if taken < BODY_MIN_HEIGHT {
                 ui.add_space(BODY_MIN_HEIGHT - taken);
@@ -457,6 +478,7 @@ mod tests {
             collapsible(
                 ui,
                 crate::app::settings::GuiColors::default(),
+                true,
                 open,
                 "Frame",
                 |_| ran = true,
@@ -491,7 +513,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ran = false;
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            let clicked = collapsible(ui, colors, false, "Frame", |_| ran = true);
+            let clicked = collapsible(ui, colors, true, false, "Frame", |_| ran = true);
             assert!(!clicked, "an untouched frame reports a click");
         });
 
@@ -570,10 +592,10 @@ mod tests {
             section(ui, colors, "Frame", |_| {});
         });
         let closed = surface_height(|ui| {
-            collapsible(ui, colors, false, "Frame", |_| {});
+            collapsible(ui, colors, true, false, "Frame", |_| {});
         });
         let open = surface_height(|ui| {
-            collapsible(ui, colors, true, "Frame", |_| {});
+            collapsible(ui, colors, true, true, "Frame", |_| {});
         });
 
         // A tool pane stacks several frames, so each one is a compact row: it has to
@@ -598,7 +620,7 @@ mod tests {
         // Inside the header row of a frame drawn at the top of the view.
         let pos = egui::pos2(60.0, 18.0);
 
-        let pass = |events: Vec<egui::Event>| -> bool {
+        let pass = |enabled: bool, events: Vec<egui::Event>| -> bool {
             let input = egui::RawInput {
                 screen_rect: Some(screen),
                 events,
@@ -606,7 +628,7 @@ mod tests {
             };
             let mut clicked = false;
             let mut output = ctx.run_ui(input, |ui| {
-                clicked = collapsible(ui, colors, true, "Frame", |_| {});
+                clicked = collapsible(ui, colors, enabled, true, "Frame", |_| {});
             });
             output.textures_delta.clear();
             clicked
@@ -614,12 +636,22 @@ mod tests {
 
         // egui hit-tests against the previous pass, so the pointer path needs a
         // warm-up frame before the press can land.
-        assert!(!pass(Vec::new()));
-        assert!(!pass(vec![egui::Event::PointerMoved(pos)]));
-        assert!(!pass(vec![button(pos, true)]));
+        assert!(!pass(true, Vec::new()));
+        assert!(!pass(true, vec![egui::Event::PointerMoved(pos)]));
+        assert!(!pass(true, vec![button(pos, true)]));
         assert!(
-            pass(vec![button(pos, false)]),
+            pass(true, vec![button(pos, false)]),
             "the header click was not reported"
+        );
+
+        // A disabled frame is drawn in the same place but cannot be collapsed: its controls
+        // act on a view that is not in front.
+        assert!(!pass(false, Vec::new()));
+        assert!(!pass(false, vec![egui::Event::PointerMoved(pos)]));
+        assert!(!pass(false, vec![button(pos, true)]));
+        assert!(
+            !pass(false, vec![button(pos, false)]),
+            "a disabled frame reported a click"
         );
     }
 

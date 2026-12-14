@@ -15,12 +15,12 @@
 //! only place that writes them. Commands therefore stay pure and testable, and
 //! the log stays honest - what the console shows is what actually happened.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use bevy::ecs::system::SystemParam;
-use bevy::math::DVec3;
+use bevy::math::{DVec2, DVec3};
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
 
@@ -28,20 +28,22 @@ use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
     GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SectionDisplay,
     SelectionWindowDisplay, SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::{CadFormat, DrawingVersion};
-use crate::model::units::format_length;
-use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId};
+use crate::model::units::{format_length, format_number};
+use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId, SectionId};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::move_nodes_dialog::MoveNodesDialog;
 use crate::ui::properties::PropertiesPanel;
+use crate::ui::section_name_dialog::SectionNameDialog;
+use crate::ui::section_view::SectionView;
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
@@ -58,7 +60,7 @@ mod registry;
 
 use history::{History, HistoryEntry, NOTHING_TO_REDO, NOTHING_TO_UNDO};
 use parser::format_color;
-use registry::{CommandContext, CommandRegistry, Scope, SettingsPaths};
+use registry::{CommandContext, CommandRegistry, Scope, SectionSnapshot, SettingsPaths};
 
 /// How many lines the console keeps; older lines are dropped.
 ///
@@ -215,6 +217,13 @@ pub(crate) struct ProjectSaveRequest {
     pub(crate) mode: ProjectSaveMode,
 }
 
+/// What an `Effect::SectionEditor` asks for: a fresh custom-section draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenSectionEditor {
+    /// The name the draft - and the editor tab - carry, already unique in the model.
+    pub(crate) name: String,
+}
+
 /// How a line of the console log is drawn and prefixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogKind {
@@ -350,6 +359,9 @@ pub(crate) enum Effect {
     CurrentGroup(GroupId),
     /// Replace how the beams are drawn and highlighted.
     Beams(BeamDisplay),
+    /// Replace how the custom-section editor draws the draft: its points, its lines and the ring
+    /// around a point that is still open.
+    SectionDisplay(SectionDisplay),
     /// Replace how the crosshair of an armed creation tool is drawn.
     Cursor(CursorDisplay),
     /// Replace how the selection window - the rubber band of the 3D view - is drawn.
@@ -389,6 +401,49 @@ pub(crate) enum Effect {
     OpenMoveNodesDialog,
     /// Open the dialog that turns the selected beams to a typed orientation.
     OpenBeamOrientationDialog,
+    /// Open the dialog that builds a parametric section.
+    OpenSectionDialog,
+    /// Open the dialog that asks for the name of a custom section.
+    OpenCustomSectionDialog,
+    /// Start the custom-section editor on a fresh draft with that name.
+    SectionEditor(OpenSectionEditor),
+    /// Append one drawn edge to the custom-section draft.
+    SectionLine {
+        /// Where the edge starts, in the section plane (SI metres).
+        start: DVec2,
+        /// Where the edge ends, in the section plane.
+        end: DVec2,
+    },
+    /// Append the edge that closes the drawn contour, ending the chain it was drawn with.
+    SectionClose {
+        /// Where the closing edge starts, in the section plane (SI metres).
+        start: DVec2,
+        /// The open start it closes onto.
+        end: DVec2,
+    },
+    /// Place one **point** of the custom-section draft (`section point`).
+    SectionPoint {
+        /// Where the point is, in the section plane (SI metres).
+        at: DVec2,
+    },
+    /// Replace the points and lines of the draft the user picked (`section select`).
+    SectionSelect {
+        /// The picked points, as indices into the draft.
+        points: BTreeSet<usize>,
+        /// The picked lines, as indices into the draft's lines.
+        lines: BTreeSet<usize>,
+    },
+    /// Translate the picked points of the draft (`section move by`).
+    SectionMove {
+        /// The points that travel - the picked ones and both ends of every picked line.
+        points: Vec<usize>,
+        /// The offset, in the section plane (SI metres).
+        by: DVec2,
+    },
+    /// Arm one creation tool of the section editor, or put it down (`None` = selection mode).
+    SectionTool(Option<SectionTool>),
+    /// Read the drawn contour: its inside, its holes and the mesh of its material.
+    FinishSection,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -704,6 +759,95 @@ pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 7] {
     ]
 }
 
+/// The command that sets the diameter of a draft point's marker, in millimetres.
+///
+/// Rounded to a tenth - the resolution the `Size:` field of the `Geometry` frame offers - so a
+/// dragged value and a typed one produce the same line.
+pub(crate) fn section_point_size_command(size: f32) -> String {
+    format!("sections point size {}", tenths(size))
+}
+
+/// The command that paints every draft point's marker with `color`.
+pub(crate) fn section_point_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections point color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that sets the thickness a drawn line is painted with, in points.
+pub(crate) fn section_line_width_command(width: f32) -> String {
+    format!("sections line width {}", tenths(width))
+}
+
+/// The command that paints every drawn line with `color`.
+pub(crate) fn section_line_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections line color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that sets how far **beyond** a point's marker the ring of an open point is drawn,
+/// in points.
+pub(crate) fn section_ring_diameter_command(diameter: f32) -> String {
+    format!("sections ring diameter {}", tenths(diameter))
+}
+
+/// The command that paints the ring of an open point with `color`.
+pub(crate) fn section_ring_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections ring color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The commands that would restore the point marker of the section editor: its size, then its
+/// colour.
+pub(crate) fn section_point_commands(display: SectionDisplay) -> [String; 2] {
+    [
+        section_point_size_command(display.point_size()),
+        section_point_color_command(display.point_color()),
+    ]
+}
+
+/// The commands that would restore the drawn line of the section editor: its thickness, then its
+/// colour.
+pub(crate) fn section_line_commands(display: SectionDisplay) -> [String; 2] {
+    [
+        section_line_width_command(display.line_width()),
+        section_line_color_command(display.line_color()),
+    ]
+}
+
+/// The commands that would restore the ring of an open point: its extra diameter, then its
+/// colour.
+pub(crate) fn section_ring_commands(display: SectionDisplay) -> [String; 2] {
+    [
+        section_ring_diameter_command(display.ring_diameter()),
+        section_ring_color_command(display.ring_color()),
+    ]
+}
+
+/// The commands that would restore `display`: the point marker, the line, then the ring of an
+/// open point.
+///
+/// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
+/// exact commands that reproduce what the section editor draws.
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 6] {
+    let [point_size, point_color] = section_point_commands(display);
+    let [line_width, line_color] = section_line_commands(display);
+    let [ring_diameter, ring_color] = section_ring_commands(display);
+    [
+        point_size,
+        point_color,
+        line_width,
+        line_color,
+        ring_diameter,
+        ring_color,
+    ]
+}
+
 /// The command that creates a node at `position`, in the project unit.
 ///
 /// Built from metres, so the 3D view's click, the typed coordinates of the creation
@@ -863,6 +1007,207 @@ pub(crate) fn group_current_command(group: GroupId) -> String {
 /// <id>`: the verb is what expands the group to those members, exactly as a typed line would.
 pub(crate) fn group_select_command(group: GroupId) -> String {
     format!("select group {group}")
+}
+
+/// The command that makes the members of `group` be made of `section`, or of none.
+pub(crate) fn group_section_command(group: GroupId, section: Option<SectionId>) -> String {
+    match section {
+        Some(section) => format!("model group section {} {}", group, section),
+        None => format!("model group section {} none", group),
+    }
+}
+
+/// The command that renames section `id` to `name`, quoted like [`group_rename_command`].
+pub(crate) fn section_rename_command(id: SectionId, name: &str) -> String {
+    format!("section rename {} \"{name}\"", id)
+}
+
+/// The command that deletes section `id`.
+pub(crate) fn section_delete_command(id: SectionId) -> String {
+    format!("section delete {}", id)
+}
+
+/// The line the Custom section's name dialog queues: open the editor on `name`.
+pub(crate) fn section_custom_command(name: &str) -> String {
+    format!("section custom \"{name}\"")
+}
+
+/// One drawn edge of the custom section - the line the section view's tool queues.
+///
+/// The coordinates are in the **millimetres** the section view works in, so a click and a
+/// typed coordinate mean the same thing.
+pub(crate) fn section_line_command(start: DVec2, end: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section line {} {} {} {}",
+        mm(start.x),
+        mm(start.y),
+        mm(end.x),
+        mm(end.y)
+    )
+}
+
+/// One **point** of the custom section - the line the section view's node tool queues.
+///
+/// The coordinates are in the **millimetres** the section view works in, so a click and a typed
+/// coordinate mean the same thing.
+pub(crate) fn section_point_command(at: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section point {} {}", mm(at.x), mm(at.y))
+}
+
+/// The canonical `section select …` line for `points` and `lines`.
+///
+/// The ids are **1-based** on the command line, like every other id of the application: the draft
+/// stores indices, and `section select` is the one place the two meet. The nodes come first and
+/// the ids ascend, so the line is the one `section select` prints back.
+pub(crate) fn section_select_command(points: &BTreeSet<usize>, lines: &BTreeSet<usize>) -> String {
+    if points.is_empty() && lines.is_empty() {
+        return "section select clear".to_owned();
+    }
+    let mut line = String::from("section select");
+    if !points.is_empty() {
+        line.push_str(" point");
+        for id in points {
+            line.push_str(&format!(" {}", id + 1));
+        }
+    }
+    if !lines.is_empty() {
+        line.push_str(" line");
+        for id in lines {
+            line.push_str(&format!(" {}", id + 1));
+        }
+    }
+    line
+}
+
+/// The command that translates the section draft's picked points by `by`, in millimetres.
+pub(crate) fn section_move_command(by: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section move by {} {}", mm(by.x), mm(by.y))
+}
+
+/// The line that arms or puts down `tool`; `armed` is the state it prints.
+pub(crate) fn section_tool_command(tool: SectionTool, armed: bool) -> String {
+    let state = if armed { "on" } else { "off" };
+    format!("section tool {} {state}", tool.name())
+}
+
+/// The five ways a section can be described - the menu the `Sections` sheet's `+` row opens.
+///
+/// Every method is a command line (`section dialog`, `section variable`, …), so the menu and the
+/// console mean the same thing: a click queues the line the user could have typed.
+/// [`Self::Parametric`] opens the dialog and [`Self::Custom`] the 2D editor; the other three
+/// answer with what they would open (`CommandError::Unavailable`, which the console prints)
+/// until their phase lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionMethod {
+    /// A shape and its dimensions - the Section dialog.
+    Parametric,
+    /// One profile interpolated between the two ends of a member.
+    Variable,
+    /// The commercial profile catalogue.
+    Library,
+    /// The profiles the user saved.
+    User,
+    /// A 2D-edit outline.
+    Custom,
+}
+
+impl SectionMethod {
+    /// Every method, in the order the menu lists them.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Parametric,
+        Self::Variable,
+        Self::Library,
+        Self::User,
+        Self::Custom,
+    ];
+
+    /// The `section` sub-command that asks for this method.
+    pub(crate) fn sub_command(self) -> &'static str {
+        match self {
+            Self::Parametric => "dialog",
+            Self::Variable => "variable",
+            Self::Library => "library",
+            Self::User => "user",
+            Self::Custom => "custom",
+        }
+    }
+
+    /// The line the menu queues.
+    pub(crate) fn command(self) -> String {
+        format!("section {}", self.sub_command())
+    }
+}
+
+/// The five drawing tools of the section editor - the icons of the `Geometry` frame.
+///
+/// Every tool is a command line (`section tool <name>`), so the `Geometry` frame and the console
+/// mean the same thing: a click queues the line the user could have typed. The line tool *is* the
+/// editor's own gesture and answers so; the other four answer with what they will draw
+/// (`CommandError::Unavailable`, which the console prints) until their phase lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionTool {
+    /// Places a point on the grid.
+    Node,
+    /// Draws an edge of the outline.
+    Line,
+    /// Draws an edge that guides the outline without being part of it.
+    Construction,
+    /// Draws a circular edge.
+    Circle,
+    /// Sets the radius of a circle.
+    Radius,
+}
+
+impl SectionTool {
+    /// Every tool, in the order the `Geometry` frame draws them.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Node,
+        Self::Line,
+        Self::Construction,
+        Self::Circle,
+        Self::Radius,
+    ];
+
+    /// The `section tool` argument that names this tool.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Line => "line",
+            Self::Construction => "construction",
+            Self::Circle => "circle",
+            Self::Radius => "radius",
+        }
+    }
+
+    /// The tool `text` names, or `None` when it names no tool.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == text)
+    }
+
+    /// The line that arms this tool - the `toggle` form of its icon.
+    pub(crate) fn toggle_command(self) -> String {
+        format!("section tool {} toggle", self.name())
+    }
+
+    /// The line that puts this tool down, leaving the editor in selection mode.
+    ///
+    /// A `… off` line is what `Esc` queues, so the console records the escape like any other
+    /// action (`.clinerules/20-bevy.md`, *editing tools*).
+    pub(crate) fn off_command(self) -> String {
+        format!("section tool {} off", self.name())
+    }
 }
 
 /// The command that puts beam `id` in group `group`.
@@ -1199,6 +1544,8 @@ pub(crate) struct CommandTargets<'w> {
     model: ResMut<'w, Model>,
     /// The nodes selected in the 3D view.
     selection: ResMut<'w, Selection>,
+    /// The custom-section draft the editor draws into.
+    section_view: ResMut<'w, SectionView>,
     /// The undo and redo stacks of the model.
     history: ResMut<'w, History>,
     /// Projection of the 3D view.
@@ -1209,6 +1556,8 @@ pub(crate) struct CommandTargets<'w> {
     sidebar: ResMut<'w, SidebarLayout>,
     /// How large the node markers are drawn, in centimetres.
     nodes: ResMut<'w, NodeDisplay>,
+    /// How the custom-section editor draws its points, its lines and the ring of an open point.
+    section_display: ResMut<'w, SectionDisplay>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
     /// The project document the session is editing: where `file save` writes and the
@@ -1245,6 +1594,10 @@ pub(crate) struct CommandPanels<'w> {
     move_nodes: ResMut<'w, MoveNodesDialog>,
     /// The `Beam orientation` dialog.
     orientation: ResMut<'w, BeamOrientationDialog>,
+    /// The dialog that builds a parametric section.
+    section_dialog: ResMut<'w, crate::ui::section_dialog::SectionDialog>,
+    /// The dialog that asks for a custom section's name.
+    section_name: ResMut<'w, SectionNameDialog>,
     /// The "Unsaved changes" dialog.
     unsaved: ResMut<'w, UnsavedDialog>,
 }
@@ -1286,6 +1639,7 @@ pub(crate) fn dispatch_commands(
             sidebar: *targets.sidebar,
             properties: *targets.properties,
             nodes: *targets.nodes,
+            section_display: *targets.section_display,
             fonts: *targets.fonts,
             language: *targets.language,
             navigation: *targets.navigation,
@@ -1303,6 +1657,15 @@ pub(crate) fn dispatch_commands(
             projection: *targets.projection,
             model: &targets.model,
             selection: targets.selection.clone(),
+            section: SectionSnapshot {
+                open: targets.section_view.has_draft(),
+                points: targets.section_view.point_count(),
+                lines: targets.section_view.line_count(),
+                selection: targets.section_view.selection().clone(),
+                moved: targets.section_view.moved_points(),
+                tool: targets.section_view.armed(),
+            },
+            section_close: targets.section_view.closing_line(),
             settings: SettingsPaths {
                 folder: folder.as_deref(),
                 current: current.as_deref(),
@@ -1321,6 +1684,7 @@ pub(crate) fn dispatch_commands(
                 Effect::Navigation(next) => *targets.navigation = next,
                 Effect::Gizmo(next) => *targets.gizmo = next.clamped(),
                 Effect::Nodes(next) => *targets.nodes = next.clamped(),
+                Effect::SectionDisplay(next) => *targets.section_display = next.clamped(),
                 Effect::Menu(next) => *targets.menu = next.clamped(),
                 Effect::Grid(next) => {
                     let next = next.clamped();
@@ -1528,6 +1892,61 @@ pub(crate) fn dispatch_commands(
                     panels
                         .orientation
                         .open(&targets.selection, &targets.model, *targets.units)
+                }
+                Effect::OpenSectionDialog => {
+                    panels.section_dialog.open(targets.model.current_group())
+                }
+                Effect::OpenCustomSectionDialog => panels.section_name.open(),
+                Effect::SectionEditor(open) => {
+                    targets.section_view.visible = true;
+                    if let Some(discarded) = targets.section_view.open(open.name) {
+                        lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!("the custom section \"{discarded}\" was discarded"),
+                        ));
+                    }
+                    // The editor is a tab of the 3D view's group: the command brings it to the
+                    // front, so the name the dialog took is the tab the user sees.
+                    targets.tiles.request(LayoutRequest::Focus {
+                        pane: Pane::SectionEditor,
+                    });
+                }
+                Effect::SectionLine { start, end } => {
+                    targets.section_view.push_line(start, end);
+                }
+                Effect::SectionClose { start, end } => {
+                    // The contour is closed: the chain the user was drawing ends here, so the
+                    // next click starts a new one instead of chording the closed outline.
+                    targets.section_view.close_contour(start, end);
+                }
+                Effect::SectionPoint { at } => {
+                    targets.section_view.push_point(at);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionSelect { points, lines } => {
+                    targets.section_view.set_selection(points, lines);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMove { points, by } => {
+                    targets.section_view.move_points(&points, by);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionTool(tool) => {
+                    targets.section_view.set_tool(tool);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::FinishSection => {
+                    // The editor reads its draft; the console says what the inside of the
+                    // contour turned out to be, or why it could not be read yet.
+                    match targets.section_view.finish() {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
                 }
                 Effect::FocusConsole => panels.console.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
@@ -2047,6 +2466,7 @@ fn apply_loaded_settings(
     *targets.gizmo = file.gizmo();
     *targets.nodes = file.nodes();
     *targets.beams = file.beams();
+    *targets.section_display = file.section_editor();
     *targets.menu = file.menu();
     // Only the fading distance and the two greys are user settings: the grid's
     // visibility, cell size and subdivision count describe the project.
@@ -2197,6 +2617,7 @@ mod tests {
             sidebar: SidebarLayout::default(),
             properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
+            section_display: SectionDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -2214,6 +2635,8 @@ mod tests {
             projection: ViewProjection::default(),
             model: empty_model(),
             selection: Selection::default(),
+            section: SectionSnapshot::default(),
+            section_close: None,
             settings: SettingsPaths::default(),
             recent: Vec::new(),
             registry,
@@ -3244,5 +3667,31 @@ mod tests {
         }
         assert_eq!(history.take_undo(), None);
         assert!(model.is_empty());
+    }
+
+    #[test]
+    fn every_section_method_is_one_command_line() {
+        let commands: Vec<String> = SectionMethod::ALL
+            .iter()
+            .map(|method| method.command())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "section dialog",
+                "section variable",
+                "section library",
+                "section user",
+                "section custom"
+            ]
+        );
+        // No two methods queue the same line.
+        for command in &commands {
+            assert_eq!(
+                commands.iter().filter(|other| *other == command).count(),
+                1,
+                "{command}"
+            );
+        }
     }
 }

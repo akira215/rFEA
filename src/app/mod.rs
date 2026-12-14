@@ -100,6 +100,9 @@ impl Plugin for AppShellPlugin {
         let nodes = store.settings().nodes();
         // How the beams are drawn and highlighted, for the same reason.
         let beams = store.settings().beams();
+        // How the custom-section editor draws its draft: the point marker, the line and the ring
+        // of a point that is still open.
+        let section_editor = store.settings().section_editor();
         // How the crosshair of an armed creation tool is drawn: its span and colour,
         // and the size and colour of the tool's name and coordinate fields.
         let cursor = store.settings().cursor();
@@ -142,6 +145,9 @@ impl Plugin for AppShellPlugin {
             .insert_resource(nodes)
             // How large the beams are drawn, in which colour, and how they are highlighted.
             .insert_resource(beams)
+            // How the custom-section editor draws its points, its lines and the ring of an open
+            // point; a display preference like the two above.
+            .insert_resource(section_editor)
             // How the crosshair of an armed creation tool is drawn, with the size and
             // colour of the tool's name and its three coordinate fields.
             .insert_resource(cursor)

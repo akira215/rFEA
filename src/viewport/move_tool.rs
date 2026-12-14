@@ -497,9 +497,12 @@ fn aim_move(
 
 /// Where the grabbed point would land, and which geometry that came from.
 ///
-/// Split from the system so a headless test can drive it: the ortho lock first (it owns two
-/// coordinates, so nothing may capture while it is on), then the object snapping - a node wins over
-/// a member's middle, because a node is a handle that is really there - and the free plane last.
+/// Split from the system so a headless test can drive it. The precedence is the one of the editing
+/// tools: the **object snapping** first - a node wins over a member's middle, because a node is a
+/// handle that is really there - then the **ortho lock**, which is only the line the pointer runs
+/// along when nothing is under it, and the free plane last. The axis is picked every frame while
+/// the ortho mode is on, so a capture that ends leaves the move on the axis the pointer is on
+/// instead of the one it had before.
 /// `moved` is the set that travels with the gesture and `attached` the members it carries: neither
 /// may be captured, because both are about to leave from under the pointer.
 #[allow(clippy::too_many_arguments)]
@@ -517,22 +520,13 @@ fn aim(
     moved: &BTreeSet<NodeId>,
     attached: &BTreeSet<BeamId>,
 ) -> (MoveMode, DVec3, AxisDirection, Option<MoveCapture>) {
-    if snap.ortho {
-        let axis = pick_axis(pointer, grab.origin, camera, size, mode).unwrap_or(grab.axis);
-        let target = ray
-            .and_then(|ray| {
-                aim_point(
-                    ray,
-                    AimConstraint::Ortho {
-                        origin: grab.origin,
-                        axis,
-                    },
-                    scale,
-                )
-            })
-            .unwrap_or(grab.target);
-        return (MoveMode::Axis, target, axis, None);
-    }
+    // The ortho axis follows the pointer all through the gesture, captured or not: it is what the
+    // move falls back on the moment the pointer leaves the object it was on.
+    let axis = snap
+        .ortho
+        .then(|| pick_axis(pointer, grab.origin, camera, size, mode))
+        .flatten()
+        .unwrap_or(grab.axis);
     if snap.node
         && let Some(id) = snap_node_excluding(
             model,
@@ -549,7 +543,7 @@ fn aim(
         return (
             MoveMode::Snapped,
             node.position,
-            grab.axis,
+            axis,
             Some(MoveCapture::Node(node.position)),
         );
     }
@@ -567,9 +561,24 @@ fn aim(
         return (
             MoveMode::Snapped,
             middle,
-            grab.axis,
+            axis,
             Some(MoveCapture::Middle(middle)),
         );
+    }
+    if snap.ortho {
+        let target = ray
+            .and_then(|ray| {
+                aim_point(
+                    ray,
+                    AimConstraint::Ortho {
+                        origin: grab.origin,
+                        axis,
+                    },
+                    scale,
+                )
+            })
+            .unwrap_or(grab.target);
+        return (MoveMode::Axis, target, axis, None);
     }
     let target = ray
         .and_then(|ray| horizontal_point(ray, grab.origin.z))
@@ -581,7 +590,7 @@ fn aim(
             )
         })
         .unwrap_or(grab.target);
-    (MoveMode::Plane, target, grab.axis, None)
+    (MoveMode::Plane, target, axis, None)
 }
 
 /// A translucent marker previewing where a selected node would land.
@@ -1104,6 +1113,37 @@ mod tests {
             (target - DVec3::new(4.0, 0.0, 0.0)).length() < 1e-4,
             "{target:?}"
         );
+    }
+
+    #[test]
+    fn an_object_snap_wins_over_the_ortho_lock() {
+        // The ortho mode is only the line the pointer runs along: a node under the pointer takes
+        // the moved geometry even while it is on.
+        let model = model_with([(1, DVec3::ZERO), (2, DVec3::new(0.0, 2.0, 0.0))]);
+        let camera = OrbitCamera::default_pose();
+        let snap = SnapSettings {
+            ortho: true,
+            node: true,
+            ..SnapSettings::default()
+        };
+        let grab = grab_of(&model, 1);
+        let (mode, target, _, captured) = aim(
+            &grab,
+            &camera,
+            Vec2::new(800.0, 600.0),
+            ViewProjection::Perspective,
+            centre_of(&model, &camera, 2),
+            None,
+            &model,
+            NodeDisplay::default(),
+            &snap,
+            None,
+            &selected(&[1]),
+            &BTreeSet::new(),
+        );
+        assert_eq!(mode, MoveMode::Snapped);
+        assert_eq!(target, DVec3::new(0.0, 2.0, 0.0));
+        assert_eq!(captured, Some(MoveCapture::Node(DVec3::new(0.0, 2.0, 0.0))));
     }
 
     #[test]

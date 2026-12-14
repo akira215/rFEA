@@ -73,7 +73,7 @@ use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
     BeamDisplay, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridLook, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, PropertiesLayout,
+    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, PropertiesLayout, SectionDisplay,
     SelectionWindowDisplay, SidebarLayout, TilesFile,
 };
 use crate::i18n::Language;
@@ -597,6 +597,9 @@ pub(crate) struct SettingsFile {
     /// How the beams are drawn: size, colour, the two highlight lines, the local-gizmo
     /// length, and the transparency of the ghost member being drawn.
     beams: BeamDisplay,
+    /// How the custom-section editor draws its draft: the point marker, the line and the ring
+    /// around a point that is still open.
+    section_editor: SectionDisplay,
     /// How the crosshair of an armed creation tool is drawn: its span and colour, and
     /// the size and colour of the tool's name and coordinate fields.
     cursor: CursorDisplay,
@@ -642,6 +645,7 @@ impl Default for SettingsFile {
             properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
             beams: BeamDisplay::default(),
+            section_editor: SectionDisplay::default(),
             cursor: CursorDisplay::default(),
             selection_window: SelectionWindowDisplay::default(),
             fonts: FontSettings::default(),
@@ -702,6 +706,11 @@ impl SettingsFile {
         self.beams
     }
 
+    /// How the custom-section editor draws its points, its lines and the ring of an open point.
+    pub(crate) fn section_editor(&self) -> SectionDisplay {
+        self.section_editor
+    }
+
     /// How the crosshair of an armed creation tool is drawn.
     pub(crate) fn cursor(&self) -> CursorDisplay {
         self.cursor
@@ -755,6 +764,7 @@ impl SettingsFile {
         clamped.properties = self.properties.clamped();
         clamped.nodes = self.nodes.clamped();
         clamped.beams = self.beams.clamped();
+        clamped.section_editor = self.section_editor.clamped();
         clamped.cursor = self.cursor.clamped();
         clamped.recent = self.recent.clone().clamped();
         clamped
@@ -914,6 +924,16 @@ impl ConfigStore {
         let beams = beams.clamped();
         if self.file.beams != beams {
             self.file.beams = beams;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces how the custom-section editor draws its draft - the point marker, the line and
+    /// the ring of an open point - marking the file dirty when it differs.
+    pub(crate) fn set_section_editor(&mut self, section_editor: SectionDisplay) {
+        let section_editor = section_editor.clamped();
+        if self.file.section_editor != section_editor {
+            self.file.section_editor = section_editor;
             self.dirty = true;
         }
     }
@@ -1460,6 +1480,8 @@ struct PersistedSettings<'w> {
     nodes: Res<'w, NodeDisplay>,
     /// How the beams are drawn and highlighted.
     beams: Res<'w, BeamDisplay>,
+    /// How the custom-section editor draws its points, its lines and the ring of an open point.
+    section_editor: Res<'w, SectionDisplay>,
     /// How the creation crosshair is drawn.
     cursor: Res<'w, CursorDisplay>,
     /// How the selection window is drawn.
@@ -1512,6 +1534,9 @@ fn capture_settings(
     }
     if settings.beams.is_changed() {
         store.set_beams(*settings.beams);
+    }
+    if settings.section_editor.is_changed() {
+        store.set_section_editor(*settings.section_editor);
     }
     if settings.cursor.is_changed() {
         store.set_cursor(*settings.cursor);
@@ -1625,8 +1650,8 @@ mod tests {
     use super::*;
     use crate::app::settings::{
         BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, PropertiesTab, SidebarSide,
-        SidebarTab, TileNode,
+        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, PropertiesTab,
+        SECTION_POINT_SIZE_MIN, SidebarSide, SidebarTab, TileNode,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -1776,6 +1801,16 @@ mod tests {
                 middle_size: 12.0,
                 snap_size: 18.0,
                 ghost_opacity: 0.2,
+            },
+            // ... and the section editor: the point marker, the drawn line and the ring of an
+            // open point, all six values not the default.
+            section_editor: SectionDisplay {
+                point_size: 3.5,
+                point_color: Color32::from_rgb(0x12, 0x34, 0x56),
+                line_width: 2.4,
+                line_color: Color32::from_rgb(0x65, 0x43, 0x21),
+                ring_diameter: 12.0,
+                ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
             // name and of the three coordinate fields, and the two plates with their transparency.
@@ -1989,6 +2024,13 @@ mod tests {
             "selection_color = \"#778899\"",
             "snap_size = 18.0",
             "ghost_opacity = 0.2",
+            "[section-editor]",
+            "point_size = 3.5",
+            "point_color = \"#123456\"",
+            "line_width = 2.4",
+            "line_color = \"#654321\"",
+            "ring_diameter = 12.0",
+            "ring_color = \"#770077\"",
             "[selection-window]",
             "crossing-color = \"#11FF11\"",
             "window-color = \"#2233FF\"",
@@ -2395,6 +2437,42 @@ mod tests {
 
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
         assert_eq!(read_settings(&dir.current()).0.fonts().menu(), 22.0);
+    }
+
+    #[test]
+    fn the_section_editor_display_is_persistent_data() {
+        let dir = TempDir::new("section-editor");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_section_editor(SectionDisplay {
+            point_size: 3.5,
+            point_color: Color32::from_rgb(0x12, 0x34, 0x56),
+            line_width: 2.4,
+            line_color: Color32::from_rgb(0x65, 0x43, 0x21),
+            ring_diameter: 12.0,
+            ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
+        });
+        assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
+
+        // A later start reads all six back: how the section editor draws belongs to the user's
+        // settings file, not to the session or to the model.
+        let (parsed, status) = read_settings(&dir.current());
+        assert_eq!(status, LoadStatus::Loaded);
+        let display = parsed.section_editor();
+        assert_eq!(display.point_size(), 3.5);
+        assert_eq!(display.point_color(), Color32::from_rgb(0x12, 0x34, 0x56));
+        assert_eq!(display.line_width(), 2.4);
+        assert_eq!(display.line_color(), Color32::from_rgb(0x65, 0x43, 0x21));
+        assert_eq!(display.ring_diameter(), 12.0);
+        assert_eq!(display.ring_color(), Color32::from_rgb(0x77, 0x00, 0x77));
+
+        // A hand-edited file with an unreadable value is pulled back into its range instead of
+        // poisoning the editor.
+        let text = std::fs::read_to_string(dir.current()).unwrap();
+        let edited = text.replace("point_size = 3.5", "point_size = -3.5");
+        std::fs::write(dir.current(), edited).unwrap();
+        let (parsed, _) = read_settings(&dir.current());
+        assert_eq!(parsed.section_editor().point_size(), SECTION_POINT_SIZE_MIN);
     }
 
     #[test]

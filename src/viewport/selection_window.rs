@@ -581,17 +581,18 @@ fn selection_window_tool(
 }
 
 /// The rectangle's corners as `min`/`max`, componentwise.
-fn normalized(a: Vec2, b: Vec2) -> (Vec2, Vec2) {
+/// The window `a`..`b` normalised to `(min, max)`.
+pub(crate) fn normalized(a: Vec2, b: Vec2) -> (Vec2, Vec2) {
     (a.min(b), a.max(b))
 }
 
 /// Whether `point` is inside the rectangle `min`..`max`.
-fn point_in_rect(point: Vec2, min: Vec2, max: Vec2) -> bool {
+pub(crate) fn point_in_rect(point: Vec2, min: Vec2, max: Vec2) -> bool {
     point.x >= min.x && point.x <= max.x && point.y >= min.y && point.y <= max.y
 }
 
 /// Whether the segment `a`..`b` has any part inside the rectangle `min`..`max`.
-fn segment_meets_rect(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
+pub(crate) fn segment_meets_rect(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
     if point_in_rect(a, min, max) || point_in_rect(b, min, max) {
         return true;
     }
@@ -637,7 +638,7 @@ fn on_segment(a: Vec2, b: Vec2, point: Vec2) -> bool {
 /// A ray is cast along `+X` and the crossings with the polygon's edges are counted - the even-odd
 /// rule, which is also right for a lasso that doubles back over itself. A polygon of fewer than
 /// three points encloses nothing.
-fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
+pub(crate) fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
     if polygon.len() < 3 {
         return false;
     }
@@ -657,7 +658,7 @@ fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
 }
 
 /// Whether the segment `a`..`b` has any part inside the closed polygon `polygon`.
-fn segment_meets_polygon(a: Vec2, b: Vec2, polygon: &[Vec2]) -> bool {
+pub(crate) fn segment_meets_polygon(a: Vec2, b: Vec2, polygon: &[Vec2]) -> bool {
     if polygon.len() < 3 {
         return false;
     }

@@ -37,9 +37,14 @@ use selection_window::SelectionWindowPlugin;
 pub(crate) use beam_tool::current_member_colour;
 pub(crate) use move_tool::{Kind, Live, MoveCapture, MoveMode, MoveTool};
 pub(crate) use node_tool::{AimConstraint, AxisDirection, pick_axis};
-pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
+pub(crate) use orbit::{
+    OrbitCamera, ViewAxis, ViewDrag, ViewProjection, ViewTransition, view_drag,
+};
 pub(crate) use selection::{Focus, Selection, world, world_of};
-pub(crate) use selection_window::{Band, SelectMode, SelectionWindow};
+pub(crate) use selection_window::{
+    Band, SelectMode, SelectionWindow, normalized, point_in_polygon, point_in_rect,
+    segment_meets_polygon, segment_meets_rect,
+};
 
 /// Registers the viewport background, the ground grid, the scene derived from the
 /// model, the modelling tools, its lighting and the camera controls.

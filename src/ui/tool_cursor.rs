@@ -378,7 +378,7 @@ fn apply(state: &mut ToolCursor, stroke: Stroke, live: DVec3, unit: LengthUnit) 
             // no next field to hand the keystrokes to, so `,` means nothing here. The beam-snap entry
             // is one field too - the distance from the member's start - and it is placed with
             // `Enter` or a click.
-            if state.ortho_origin().is_some() || state.beam_snap.is_some() {
+            if state.ortho_entry().is_some() || state.beam_snap.is_some() {
                 return false;
             }
             let Some(value) = state.fields[axis].value(coordinate(live, axis), unit) else {
@@ -674,7 +674,16 @@ pub(crate) fn tool_cursor(
         Some(Tool::Beam) => scene.beam_tool.beam_snap,
         None => None,
     };
-    state.hand(hand, scene.snap.ortho, capture);
+    // Whether an **object snap** holds the pointer this frame. The ortho mode stays armed while it
+    // does - the viewport keeps aiming on the axis - but the point is the object's, so the block
+    // shows the coordinates of the captured node or middle instead of the one ortho distance
+    // (`ToolCursor::ortho_entry`).
+    let held = match hand {
+        Some(Tool::Node) => scene.tool.middle.is_some(),
+        Some(Tool::Beam) => scene.beam_tool.snap.is_some() || scene.beam_tool.middle.is_some(),
+        None => false,
+    };
+    state.hand(hand, scene.snap.ortho, capture, held);
     // The keys belong to the crosshair unless a dialog, a popup or the console prompt owns the
     // keyboard - and they are drained every frame either way, so a keystroke typed into the prompt is
     // never replayed into a field once the prompt is gone.
@@ -798,7 +807,7 @@ pub(crate) fn tool_cursor(
                     redraw.write(RequestRedraw);
                 }
             } else {
-                let placed = if state.ortho_origin().is_some() {
+                let placed = if state.ortho_entry().is_some() {
                     state.ortho_point(point, unit)
                 } else {
                     point_of(&state, point, unit)
@@ -1142,6 +1151,15 @@ pub(crate) struct ToolCursor {
     /// so a capture taken or released restarts the fields - and the flag is what tells the two
     /// apart, because the captured point itself moves along the member every frame.
     beam_captured: bool,
+    /// Whether an **object snap** held the pointer when the entry last saw it - a captured node or a
+    /// captured middle.
+    ///
+    /// The ortho mode stays armed while it does (the viewport keeps aiming on the axis and this
+    /// struct keeps publishing it), but the point is the captured object's, so the entry is not the
+    /// ortho one (`ortho_entry`): the block shows the three coordinates and a click or `Enter` places
+    /// the node or the middle the pointer is on. A capture taken or released restarts the fields,
+    /// like `beam_captured` does, because what they mean changes with it.
+    captured: bool,
     /// What the crosshair is waiting for.
     phase: Phase,
     /// The first end of the member being drawn, in metres.
@@ -1171,6 +1189,7 @@ impl Default for ToolCursor {
             direction: AxisDirection::default(),
             beam_snap: None,
             beam_captured: false,
+            captured: false,
             phase: Phase::First,
             origin: None,
             placed: None,
@@ -1185,15 +1204,22 @@ pub(crate) fn fresh() -> [Axis; 3] {
 }
 
 impl ToolCursor {
-    /// Records the tool in hand, the ortho lock and the captured member, throwing the entry away
-    /// when what the fields mean changes.
+    /// Records the tool in hand, the ortho lock, the captured member and whether an object snap holds
+    /// the pointer, throwing the entry away when what the fields mean changes.
     ///
     /// A change of tool throws the whole entry away - a point typed for a node is not a member's end.
     /// A change of the ortho *mode* only restarts the fields: the first end in hand is still the end
     /// the user placed, but what is typed from now on means something else (a distance along an axis
-    /// instead of up to three coordinates). A member captured by `snap beam` changes them the same
-    /// way: the block asks for one distance along the member instead of three coordinates.
-    fn hand(&mut self, tool: Option<Tool>, ortho: bool, beam_snap: Option<BeamSnap>) {
+    /// instead of up to three coordinates). A member captured by `snap beam`, or a node or middle an
+    /// object snap took, changes them the same way: the block asks for one distance along the member
+    /// instead of three coordinates, or for the three coordinates instead of the ortho distance.
+    fn hand(
+        &mut self,
+        tool: Option<Tool>,
+        ortho: bool,
+        beam_snap: Option<BeamSnap>,
+        captured: bool,
+    ) {
         if self.tool != tool {
             self.tool = tool;
             self.abandon();
@@ -1202,9 +1228,10 @@ impl ToolCursor {
             self.ortho = ortho;
             self.restart();
         }
-        let captured = beam_snap.is_some();
-        if self.beam_captured != captured {
-            self.beam_captured = captured;
+        let beam = beam_snap.is_some();
+        if self.beam_captured != beam || self.captured != captured {
+            self.beam_captured = beam;
+            self.captured = captured;
             self.restart();
         }
         self.beam_snap = beam_snap;
@@ -1230,11 +1257,23 @@ impl ToolCursor {
     ///
     /// The lock belongs to the beam tool's *far* end - the first end of a member is placed like a node,
     /// free on the ground - so this answers `Some` exactly while a member is half drawn and the mode is
-    /// on.
+    /// on. It is what `constraint` publishes: the lock stays armed while an object snap holds the
+    /// pointer, so the aim falls straight back on the axis when the pointer leaves the object.
     fn ortho_origin(&self) -> Option<DVec3> {
         (self.ortho && self.tool == Some(Tool::Beam) && self.phase == Phase::Second)
             .then_some(self.origin)
             .flatten()
+    }
+
+    /// The **ortho entry**: one distance from the first end along the picked axis, while the lock is
+    /// armed and no object snap holds the pointer.
+    ///
+    /// The ortho mode only says which line the pointer runs along when nothing is under it, so a
+    /// captured node or middle suspends the entry without disarming the lock: the block shows the
+    /// three coordinates and a click or `Enter` places the captured point, while `constraint` keeps
+    /// publishing the axis (see `AimConstraint::lets_object_snaps`).
+    fn ortho_entry(&self) -> Option<DVec3> {
+        self.ortho_origin().filter(|_| !self.captured)
     }
 
     /// Keeps the ortho direction following the pointer.
@@ -1252,7 +1291,7 @@ impl ToolCursor {
     /// The one field the ortho lock shows: the direction the member is taking, and the distance from
     /// its first end to the point the crosshair stands on, in metres.
     fn ortho_field(&self, live: DVec3) -> Option<(AxisDirection, f64)> {
-        let origin = self.ortho_origin()?;
+        let origin = self.ortho_entry()?;
         Some((self.direction, (live - origin).dot(self.direction.unit())))
     }
 
@@ -1586,7 +1625,7 @@ mod tests {
     #[test]
     fn the_node_point_queues_one_add_and_starts_another_node() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false, None);
+        state.hand(Some(Tool::Node), false, None, false);
         type_text(&mut state, "1");
         assert_eq!(
             place(
@@ -1606,7 +1645,7 @@ mod tests {
     #[test]
     fn the_beam_takes_its_first_end_then_queues_the_member() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         let from = DVec3::new(0.0, 0.0, 0.0);
         let to = DVec3::new(1.5, -2.0, 0.0);
         // The first end queues nothing: the crosshair asks for its pair.
@@ -1642,7 +1681,7 @@ mod tests {
                 to: third
             })
         );
-        state.hand(None, false, None);
+        state.hand(None, false, None, false);
         assert_eq!(state.placed, None);
     }
 
@@ -1672,7 +1711,7 @@ mod tests {
     #[test]
     fn a_click_on_the_end_just_placed_keeps_the_chain_open() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         let from = DVec3::new(0.0, 0.0, 0.0);
         let to = DVec3::new(2.0, 0.0, 0.0);
         assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
@@ -1690,7 +1729,7 @@ mod tests {
     #[test]
     fn a_far_end_on_its_first_one_keeps_the_entry_open() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         let end = DVec3::new(1.0, 0.0, 0.0);
         assert_eq!(place(&mut state, Tool::Beam, end, LengthUnit::Meter), None);
         type_text(&mut state, "3");
@@ -1704,7 +1743,7 @@ mod tests {
     /// A beam entry with the ortho lock on, its first end already taken at `from`.
     fn ortho_beam(from: DVec3) -> ToolCursor {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), true, None);
+        state.hand(Some(Tool::Beam), true, None, false);
         state.origin = Some(from);
         state.phase = Phase::Second;
         state
@@ -1743,8 +1782,39 @@ mod tests {
 
         // The node tool never takes the lock, and neither does the first end of a member.
         let mut node = ToolCursor::default();
-        node.hand(Some(Tool::Node), true, None);
+        node.hand(Some(Tool::Node), true, None, false);
         assert_eq!(node.constraint(), AimConstraint::Ground);
+    }
+
+    #[test]
+    fn an_object_snap_suspends_the_ortho_entry_but_not_the_lock() {
+        let from = DVec3::new(1.0, 2.0, 0.0);
+        let live = DVec3::new(1.0, 4.0, 0.0);
+        let mut state = ortho_beam(from);
+        state.track(Some(AxisDirection::PlusY));
+        // With nothing captured the entry is the one ortho distance.
+        assert!(state.ortho_entry().is_some());
+        assert_eq!(state.ortho_field(live), Some((AxisDirection::PlusY, 2.0)));
+
+        // A captured node takes the point: the block turns into the three coordinates (live from
+        // the capture) while the lock stays armed, so leaving the node resumes the axis at once.
+        state.hand(Some(Tool::Beam), true, None, true);
+        assert_eq!(state.ortho_entry(), None);
+        assert_eq!(state.ortho_field(live), None);
+        assert_eq!(state.ortho_point(live, LengthUnit::Meter), None);
+        assert_eq!(state.fields, fresh(), "a capture restarts the entry");
+        assert_eq!(
+            state.constraint(),
+            AimConstraint::Ortho {
+                origin: from,
+                axis: AxisDirection::PlusY
+            },
+            "the lock is still armed"
+        );
+
+        // The capture released: the one ortho field is back.
+        state.hand(Some(Tool::Beam), true, None, false);
+        assert_eq!(state.ortho_field(live), Some((AxisDirection::PlusY, 2.0)));
     }
 
     #[test]
@@ -1813,16 +1883,16 @@ mod tests {
     #[test]
     fn a_change_of_tool_throws_the_entry_away() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false, None);
+        state.hand(Some(Tool::Node), false, None, false);
         type_text(&mut state, "1");
         stroke(&mut state, Stroke::Next);
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.entering(), Some(0));
         assert_eq!(state.constraint(), AimConstraint::Ground);
         // ... while the same tool kept in hand leaves the entry alone.
         type_text(&mut state, "2");
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         assert_eq!(state.fields[0], Axis::Entering(Some("2".to_owned())));
     }
 
@@ -1909,17 +1979,17 @@ mod tests {
     #[test]
     fn a_change_of_the_ortho_lock_restarts_the_fields_and_keeps_the_first_end() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         let from = DVec3::new(3.0, 0.0, 0.0);
         place(&mut state, Tool::Beam, from, LengthUnit::Meter);
         type_text(&mut state, "7");
         // Switching the lock on changes what the field means, so what was typed is thrown away ...
-        state.hand(Some(Tool::Beam), true, None);
+        state.hand(Some(Tool::Beam), true, None, false);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(from));
         // ... and switching it off gives the three coordinates back.
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.constraint(), AimConstraint::Ground);
     }
@@ -1938,7 +2008,7 @@ mod tests {
     fn the_beam_snap_entry_is_one_distance_from_the_start_of_the_member() {
         let snap = beam_snap();
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false, Some(snap));
+        state.hand(Some(Tool::Node), false, Some(snap), false);
         // The field reads the distance of the point the crosshair stands on, live while it slides
         // along the member: one metre in, so that is the number the block shows.
         assert_eq!(state.beam_field(), Some((snap, 1.0)));
@@ -1955,11 +2025,11 @@ mod tests {
 
         // A capture released restarts the fields - they mean the three coordinates again - and the
         // member is no longer what the entry reads.
-        state.hand(Some(Tool::Node), false, None);
+        state.hand(Some(Tool::Node), false, None, false);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.beam_field(), None);
         // ... and the capture coming back starts the one distance over.
-        state.hand(Some(Tool::Node), false, Some(snap));
+        state.hand(Some(Tool::Node), false, Some(snap), false);
         assert_eq!(state.fields, fresh());
         assert_eq!(state.beam_field(), Some((snap, 1.0)));
     }
@@ -1971,7 +2041,7 @@ mod tests {
 
         // The node tool creates the node on the member and cuts it, and starts the next node.
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Node), false, Some(snap));
+        state.hand(Some(Tool::Node), false, Some(snap), false);
         type_text(&mut state, "2.5");
         assert_eq!(
             beam_snap_place(&mut state, Tool::Node, snap, point, 2.5, LengthUnit::Meter).as_deref(),
@@ -1982,7 +2052,7 @@ mod tests {
         // The first end of a member is the same cut: the member the user draws starts at the node
         // the command created there.
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, Some(snap));
+        state.hand(Some(Tool::Beam), false, Some(snap), false);
         assert_eq!(
             beam_snap_place(&mut state, Tool::Beam, snap, point, 2.5, LengthUnit::Meter).as_deref(),
             Some("model beam split 3 2.5")
@@ -2022,7 +2092,7 @@ mod tests {
     #[test]
     fn the_ghost_stands_on_the_last_point_until_the_entry_goes_away() {
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         // Nothing is held before the pointer has stood on the view: there is no ghost to freeze.
         assert_eq!(state.held, None);
         let last = DVec3::new(1.0, 2.0, 0.0);
@@ -2032,7 +2102,7 @@ mod tests {
         place(&mut state, Tool::Beam, last, LengthUnit::Meter);
         assert_eq!(state.held, Some(last));
         // ... and only the entry going away drops it.
-        state.hand(None, false, None);
+        state.hand(None, false, None, false);
         assert_eq!(state.held, None);
     }
 
@@ -2046,7 +2116,7 @@ mod tests {
         // finishes the member instead of starting a new one.
         let from = DVec3::new(1.0, 2.0, 0.0);
         let mut state = ToolCursor::default();
-        state.hand(Some(Tool::Beam), false, None);
+        state.hand(Some(Tool::Beam), false, None, false);
         assert_eq!(place(&mut state, Tool::Beam, from, LengthUnit::Meter), None);
         type_text(&mut state, "2");
         stroke(&mut state, Stroke::Next);
@@ -2054,7 +2124,7 @@ mod tests {
 
         // A few frames with the pointer away from the view.
         for _ in 0..3 {
-            state.hand(Some(Tool::Beam), false, None);
+            state.hand(Some(Tool::Beam), false, None, false);
         }
         assert_eq!(state.phase, Phase::Second);
         assert_eq!(state.origin, Some(from));
@@ -2077,11 +2147,11 @@ mod tests {
         // The ortho axis is held the same way: the field the pointer returns to keeps its direction.
         let mut ortho = ortho_beam(from);
         ortho.track(Some(AxisDirection::MinusY));
-        ortho.hand(Some(Tool::Beam), true, None);
+        ortho.hand(Some(Tool::Beam), true, None, false);
         assert_eq!(ortho.direction, AxisDirection::MinusY);
 
         // Putting the tool down is what cancels it - `Esc`, the single-stage cancel.
-        state.hand(None, false, None);
+        state.hand(None, false, None, false);
         assert_eq!(state.phase, Phase::First);
         assert_eq!(state.origin, None);
         assert_eq!(state.fields, fresh());

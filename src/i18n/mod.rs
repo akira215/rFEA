@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::app::settings::{
     GizmoCorner, GradientDirection, NavigationStyle, PropertiesTab, SidebarTab,
 };
+use crate::command::{SectionMethod, SectionTool};
+use crate::model::Shape;
 use crate::shortcut::ShortcutAction;
 use crate::ui::sidebar::GeometryFrame;
 
@@ -175,6 +177,47 @@ impl Translations {
             PropertiesTab::Nodes => self.sidebar_frame_nodes,
             PropertiesTab::Beams => self.sidebar_frame_beams,
             PropertiesTab::Groups => self.properties_tab_groups,
+            PropertiesTab::Sections => self.sidebar_tab_sections,
+        }
+    }
+
+    /// Display name of a parametric profile family, translated.
+    ///
+    /// The Section dialog and the `Sections` sheet carry it; the profile tokens on the
+    /// command line (`round`, `pipe`, `rect`) stay English.
+    pub(crate) fn section_shape(&self, shape: Shape) -> &'static str {
+        match shape {
+            Shape::Round => self.section_shape_round,
+            Shape::Pipe => self.section_shape_pipe,
+            Shape::Rect => self.section_shape_rect,
+        }
+    }
+
+    /// Display name of a way a section can be described, translated.
+    ///
+    /// The `Sections` sheet's `+` row lists them; the line a pick queues stays English
+    /// (`section dialog`, `section library`, …).
+    pub(crate) fn section_method(&self, method: SectionMethod) -> &'static str {
+        match method {
+            SectionMethod::Parametric => self.section_method_parametric,
+            SectionMethod::Variable => self.section_method_variable,
+            SectionMethod::Library => self.section_method_library,
+            SectionMethod::User => self.section_method_user,
+            SectionMethod::Custom => self.section_method_custom,
+        }
+    }
+
+    /// Display name of one drawing tool of the section editor, translated.
+    ///
+    /// The `Geometry` frame of the `Sections` pane draws it as the hover text of the tool's
+    /// icon; the line a click queues stays English (`section tool node`, …).
+    pub(crate) fn section_tool(&self, tool: SectionTool) -> &'static str {
+        match tool {
+            SectionTool::Node => self.section_tool_node,
+            SectionTool::Line => self.section_tool_line,
+            SectionTool::Construction => self.section_tool_construction,
+            SectionTool::Circle => self.section_tool_circle,
+            SectionTool::Radius => self.section_tool_radius,
         }
     }
 
@@ -312,6 +355,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn section_method_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = SectionMethod::ALL.map(|method| table.section_method(method));
+            for label in labels {
+                assert!(!label.is_empty(), "{language:?} has an empty method label");
+            }
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} method {index} label {label:?} is not unique"
+                );
+            }
+        }
+        // A spot check pins the table: the names are translated, not copied.
+        assert_eq!(
+            Language::English
+                .translations()
+                .section_method(SectionMethod::User),
+            "User library"
+        );
+        assert_eq!(
+            Language::French
+                .translations()
+                .section_method(SectionMethod::Custom),
+            "Personnalisée"
+        );
+    }
+
+    #[test]
+    fn section_tool_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = SectionTool::ALL.map(|tool| table.section_tool(tool));
+            for label in labels {
+                assert!(
+                    !label.is_empty(),
+                    "{language:?} has an empty section tool label"
+                );
+            }
+            // Five icons, five names: a hover text has to identify its own button.
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} tool {index} label {label:?} is not unique"
+                );
+            }
+            for frame in [
+                table.section_frame_geometry,
+                table.section_frame_tessellation,
+            ] {
+                assert!(!frame.is_empty(), "{language:?} has an empty frame title");
+            }
+        }
+        // A spot check pins the table: the names are translated, not copied.
+        assert_eq!(
+            Language::English
+                .translations()
+                .section_tool(SectionTool::Construction),
+            "Construction line"
+        );
+        assert_eq!(
+            Language::French
+                .translations()
+                .section_tool(SectionTool::Radius),
+            "Rayon"
+        );
     }
 
     #[test]

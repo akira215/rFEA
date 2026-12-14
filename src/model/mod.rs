@@ -23,6 +23,8 @@ mod beam;
 mod edit;
 mod group;
 mod node;
+mod section;
+pub(crate) mod triangulate;
 pub(crate) mod units;
 
 use std::collections::BTreeMap;
@@ -34,6 +36,10 @@ pub(crate) use beam::{Beam, BeamId, ON_BEAM_TOLERANCE};
 pub(crate) use edit::ModelEdit;
 pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
 pub(crate) use node::{Node, NodeId};
+pub(crate) use section::{
+    ContourClose, Contours, Dimensions, DraftError, Edge, Loop, MeshSummary, Section, SectionDraft,
+    SectionId, SectionMesh, SectionProperties, Shape,
+};
 
 /// The structure being edited.
 ///
@@ -42,6 +48,8 @@ pub(crate) use node::{Node, NodeId};
 /// starts with the one `Default` group (and no geometry) until a document is opened.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub(crate) struct Model {
+    /// Every section, ordered by id - the profiles the groups' members are made of.
+    sections: BTreeMap<SectionId, Section>,
     /// Every group, ordered by id - the command list, the group table and the derived
     /// scene therefore iterate in the same, stable order.
     groups: BTreeMap<GroupId, Group>,
@@ -57,6 +65,9 @@ pub(crate) struct Model {
     /// undo history: picking a group is not a change to the geometry. The model keeps it pointing
     /// at a group it holds - removing the current one falls back to [`Self::default_group`].
     current_group: GroupId,
+    /// Id the next section created by the user gets. Ids are never reused, so this only
+    /// ever grows.
+    next_section_id: u64,
     /// Id the next group created by the user gets. Ids are never reused, so this only
     /// ever grows.
     next_group_id: u64,
@@ -75,10 +86,12 @@ impl Default for Model {
             DEFAULT_GROUP_COLOR,
         );
         Self {
+            sections: BTreeMap::new(),
             groups: BTreeMap::from([(default_group.id, default_group)]),
             nodes: BTreeMap::new(),
             beams: BTreeMap::new(),
             current_group: GroupId::new(1),
+            next_section_id: 1,
             next_group_id: 2,
             next_id: 1,
             next_beam_id: 1,
@@ -142,6 +155,52 @@ impl Model {
     /// How many members belong to group `id`.
     pub(crate) fn beams_in(&self, id: GroupId) -> usize {
         self.beams.values().filter(|beam| beam.group == id).count()
+    }
+
+    /// Every section, in id order.
+    pub(crate) fn sections(&self) -> impl Iterator<Item = &Section> {
+        self.sections.values()
+    }
+
+    /// The section `id`, or `None` when the model has no such section.
+    pub(crate) fn section(&self, id: SectionId) -> Option<&Section> {
+        self.sections.get(&id)
+    }
+
+    /// The id the next section created by the user takes.
+    pub(crate) fn next_section_id(&self) -> SectionId {
+        SectionId::new(self.next_section_id)
+    }
+
+    /// How many groups are made of section `id`.
+    pub(crate) fn groups_using(&self, id: SectionId) -> usize {
+        self.groups
+            .values()
+            .filter(|group| group.section == Some(id))
+            .count()
+    }
+
+    /// `wanted`, made unique among the sections of the model by appending a number.
+    ///
+    /// `IPE 200` becomes `IPE 200 2` while `IPE 200` is taken, then `IPE 200 3`, and so
+    /// on; `except` is the section a rename is about, which does not clash with its own
+    /// name. The loop ends because a model holds a finite number of sections.
+    pub(crate) fn unique_section_name(&self, wanted: &str, except: Option<SectionId>) -> String {
+        let taken = |name: &str| {
+            self.sections()
+                .any(|section| Some(section.id) != except && section.is_named(name))
+        };
+        if !taken(wanted) {
+            return wanted.to_owned();
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{wanted} {suffix}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
     }
 
     /// The id the next group created by the user takes.
@@ -253,7 +312,44 @@ impl Model {
     ///
     /// [`ModelError`] when the records are inconsistent; the constructed model is dropped, so a
     /// refused document changes nothing.
+    /// Builds a model from the records a project document holds, with no section.
+    ///
+    /// The shape the model tests use; a document that carries sections goes through
+    /// [`Self::from_document`], which is the same door with the sections in place.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError`] when the records are inconsistent; the constructed model is dropped,
+    /// so a refused document changes nothing.
+    #[cfg(test)]
     pub(crate) fn from_parts(
+        groups: Vec<Group>,
+        nodes: Vec<Node>,
+        beams: Vec<Beam>,
+        current_group: Option<GroupId>,
+    ) -> Result<Self, ModelError> {
+        Self::from_document(Vec::new(), groups, nodes, beams, current_group)
+    }
+
+    /// Builds a model from the records a project document holds.
+    ///
+    /// This is the one door a whole document comes in through, and it enforces the same rules
+    /// [`Self::apply`] does: every id unique, every section and group name non-empty and
+    /// unique, every group naming a section the document holds, every beam ending on two
+    /// nodes the document holds, in a group it holds and not on itself. The current group
+    /// falls back to [`Self::default_group`] while the document names none the model holds,
+    /// which is the same answer removing the current group gives.
+    ///
+    /// The next-id counters are derived from the records (`max + 1`). Reusing a number after
+    /// opening a document that dropped its highest record is safe: opening replaces the model
+    /// *and* clears the history and the selection, so no stale reference can alias it.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError`] when the records are inconsistent; the constructed model is dropped, so a
+    /// refused document changes nothing.
+    pub(crate) fn from_document(
+        sections: Vec<Section>,
         groups: Vec<Group>,
         nodes: Vec<Node>,
         beams: Vec<Beam>,
@@ -263,19 +359,30 @@ impl Model {
             return Err(ModelError::NoGroup);
         }
         let mut model = Self {
+            sections: BTreeMap::new(),
             groups: BTreeMap::new(),
             nodes: BTreeMap::new(),
             beams: BTreeMap::new(),
             current_group: GroupId::new(1),
+            next_section_id: 1,
             next_group_id: 1,
             next_id: 1,
             next_beam_id: 1,
         };
+        for section in sections {
+            if model.sections.contains_key(&section.id) {
+                return Err(ModelError::SectionAlreadyExists(section.id));
+            }
+            model.check_section_name(&section.name)?;
+            model.next_section_id = model.next_section_id.max(section.id.get() + 1);
+            model.sections.insert(section.id, section);
+        }
         for group in groups {
             if model.groups.contains_key(&group.id) {
                 return Err(ModelError::GroupAlreadyExists(group.id));
             }
             model.check_group_name(&group.name)?;
+            model.check_group_section(&group)?;
             model.next_group_id = model.next_group_id.max(group.id.get() + 1);
             model.groups.insert(group.id, group);
         }
@@ -319,11 +426,43 @@ impl Model {
     /// as a panic.
     pub(crate) fn apply(&mut self, edit: &ModelEdit) -> Result<(), ModelError> {
         match edit {
+            ModelEdit::AddSection(section) => {
+                if self.sections.contains_key(&section.id) {
+                    return Err(ModelError::SectionAlreadyExists(section.id));
+                }
+                self.check_section_name(&section.name)?;
+                // A replayed addition keeps the id it was created with, and the counter only
+                // moves forward: an undone addition leaves its number unused for good.
+                self.next_section_id = self.next_section_id.max(section.id.get() + 1);
+                self.sections.insert(section.id, section.clone());
+            }
+            ModelEdit::RemoveSection(section) => {
+                // A group is made of a section it names, so a section in use stays.
+                if self.groups_using(section.id) > 0 {
+                    return Err(ModelError::SectionInUse(section.id));
+                }
+                if self.sections.remove(&section.id).is_none() {
+                    return Err(ModelError::SectionNotFound(section.id));
+                }
+            }
+            ModelEdit::UpdateSection { before, after } => {
+                if before.id != after.id {
+                    return Err(ModelError::SectionRenamed(before.id));
+                }
+                if !self.sections.contains_key(&before.id) {
+                    return Err(ModelError::SectionNotFound(before.id));
+                }
+                if !after.is_named(&before.name) {
+                    self.check_section_name(&after.name)?;
+                }
+                self.sections.insert(after.id, after.clone());
+            }
             ModelEdit::AddGroup(group) => {
                 if self.groups.contains_key(&group.id) {
                     return Err(ModelError::GroupAlreadyExists(group.id));
                 }
                 self.check_group_name(&group.name)?;
+                self.check_group_section(group)?;
                 // A replayed addition keeps the id it was created with, and the counter only
                 // moves forward: an undone addition leaves its number unused for good.
                 self.next_group_id = self.next_group_id.max(group.id.get() + 1);
@@ -358,6 +497,7 @@ impl Model {
                 if !after.is_named(&before.name) {
                     self.check_group_name(&after.name)?;
                 }
+                self.check_group_section(after)?;
                 self.groups.insert(after.id, after.clone());
             }
             ModelEdit::Add(node) => {
@@ -459,6 +599,27 @@ impl Model {
         }
         Ok(())
     }
+
+    /// Refuses a group that names a section the model does not hold.
+    fn check_group_section(&self, group: &Group) -> Result<(), ModelError> {
+        match group.section {
+            Some(section) if !self.sections.contains_key(&section) => {
+                Err(ModelError::GroupSectionMissing(group.id, section))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
+    /// Refuses a section name another section already holds, and an empty one.
+    fn check_section_name(&self, name: &str) -> Result<(), ModelError> {
+        if name.trim().is_empty() {
+            return Err(ModelError::EmptySectionName);
+        }
+        if self.sections.values().any(|other| other.is_named(name)) {
+            return Err(ModelError::SectionNameTaken(name.to_owned()));
+        }
+        Ok(())
+    }
 }
 
 /// Why a [`ModelEdit`] could not be applied.
@@ -515,6 +676,27 @@ pub(crate) enum ModelError {
     /// The model always keeps one group for its members to join.
     #[error("the last group cannot be deleted - a beam needs a group")]
     LastGroup,
+    /// The edit names a section the model does not hold.
+    #[error("section {0} does not exist")]
+    SectionNotFound(SectionId),
+    /// The edit adds a section under an id that is already taken.
+    #[error("section {0} already exists")]
+    SectionAlreadyExists(SectionId),
+    /// The edit would move a section to a different id.
+    #[error("the edit renames section {0}")]
+    SectionRenamed(SectionId),
+    /// A group names a section the model does not hold.
+    #[error("group {0} names section {1}, which does not exist")]
+    GroupSectionMissing(GroupId, SectionId),
+    /// Another section already holds that name.
+    #[error("\"{0}\" is already the name of a section")]
+    SectionNameTaken(String),
+    /// A section was given no name.
+    #[error("a section needs a name")]
+    EmptySectionName,
+    /// A group is still made of the section, so removing it would leave the group without one.
+    #[error("section {0} is still used by a group - pick another section for that group first")]
+    SectionInUse(SectionId),
     /// A document that holds no group cannot be a model.
     #[error("the model needs at least one group")]
     NoGroup,

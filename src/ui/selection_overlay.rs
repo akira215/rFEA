@@ -30,7 +30,7 @@
 //! The overlay never interacts: it publishes no response, queues no command and asks for
 //! no redraw. It only draws what the selection, the hovers and the beam tool already say.
 
-use bevy::math::DVec3;
+use bevy::math::{DVec2, DVec3};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
@@ -38,6 +38,7 @@ use super::gizmo::{PanelBands, frame_color};
 use crate::app::settings::{
     BeamDisplay, BeamTool, FontSettings, NodeDisplay, NodeTool, SelectionWindowDisplay,
 };
+use crate::model::triangulate;
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 use crate::viewport::{
     Band, MoveCapture, MoveTool, OrbitCamera, SelectMode, Selection, SelectionWindow,
@@ -630,75 +631,23 @@ fn filled_polygon(points: &[egui::Pos2], color: egui::Color32) -> egui::Mesh {
     mesh
 }
 
-/// Ear-clipping triangulation of the simple polygon `points`, as index triples.
+/// Ear-clipping triangulation of the lasso `points`, as index triples.
+///
+/// The polygon is handed to the model's clipper (`crate::model::triangulate`), the one
+/// implementation the section mesh uses too. A lasso that crosses itself has no ear to clip, and
+/// the overlay has to fill *something*: the fan from the first vertex is the fallback it always
+/// had, which covers the convex hull instead of the outline but never draws nothing.
 fn ear_clip(points: &[egui::Pos2]) -> Vec<[u32; 3]> {
-    let mut triangles = Vec::new();
-    if points.len() < 3 {
-        return triangles;
+    let ring: Vec<DVec2> = points
+        .iter()
+        .map(|point| DVec2::new(f64::from(point.x), f64::from(point.y)))
+        .collect();
+    match triangulate::ear_clip(&ring) {
+        Ok(triangles) => triangles,
+        Err(_) => (1..points.len().saturating_sub(1))
+            .map(|index| [0, index as u32, (index + 1) as u32])
+            .collect(),
     }
-    let mut ring: Vec<usize> = (0..points.len()).collect();
-    if signed_area(points) < 0.0 {
-        ring.reverse();
-    }
-    let mut guard = 0;
-    while ring.len() > 3 && guard <= points.len() * points.len() {
-        guard += 1;
-        let mut ear = None;
-        for index in 0..ring.len() {
-            let previous = ring[(index + ring.len() - 1) % ring.len()];
-            let current = ring[index];
-            let next = ring[(index + 1) % ring.len()];
-            let (a, b, c) = (points[previous], points[current], points[next]);
-            if cross(a, b, c) <= 0.0 {
-                continue;
-            }
-            let contains = ring.iter().any(|&other| {
-                other != previous
-                    && other != current
-                    && other != next
-                    && point_in_triangle(points[other], a, b, c)
-            });
-            if !contains {
-                triangles.push([previous as u32, current as u32, next as u32]);
-                ear = Some(index);
-                break;
-            }
-        }
-        let Some(index) = ear else {
-            break;
-        };
-        ring.remove(index);
-    }
-    if ring.len() > 3 {
-        // A lasso that crosses itself has no ear to clip: fill a fan instead of nothing.
-        for index in 1..ring.len() - 1 {
-            triangles.push([ring[0] as u32, ring[index] as u32, ring[index + 1] as u32]);
-        }
-    } else if ring.len() == 3 {
-        triangles.push([ring[0] as u32, ring[1] as u32, ring[2] as u32]);
-    }
-    triangles
-}
-
-/// Twice the signed area of the polygon `points`; its sign is the winding.
-fn signed_area(points: &[egui::Pos2]) -> f32 {
-    let mut area = 0.0;
-    let mut previous = points.len() - 1;
-    for current in 0..points.len() {
-        area += points[previous].x * points[current].y - points[current].x * points[previous].y;
-        previous = current;
-    }
-    0.5 * area
-}
-
-/// Twice the signed area of the triangle `a`, `b`, `c`; positive when the turn is left.
-fn cross(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> f32 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-}
-
-/// Whether `point` is inside the positively wound triangle `a`, `b`, `c`.
-fn point_in_triangle(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
-    cross(a, b, point) >= 0.0 && cross(b, c, point) >= 0.0 && cross(c, a, point) >= 0.0
 }
 
 /// The local gizmo of `beam`, or `None` when its start node is behind the camera or its

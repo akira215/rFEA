@@ -25,6 +25,14 @@ const fn metres_per(unit: LengthUnit) -> f64 {
     }
 }
 
+/// The unit a **section profile's dimensions** are written in - always millimetres.
+///
+/// A steel profile is described in millimetres (`IPE 200` is `h=200`, `b=100`, `tw=5.6`),
+/// whatever the project length unit is, so `section add …` and the Section dialog read and
+/// print the dimensions in mm and the model still stores SI metres underneath. The project
+/// document keeps SI too (see `docs/project-file.md`); only this interface is fixed.
+pub(crate) const SECTION_UNIT: LengthUnit = LengthUnit::Millimeter;
+
 /// The length `value`, given in `unit`, in metres.
 pub(crate) fn to_metres(unit: LengthUnit, value: f64) -> f64 {
     value * metres_per(unit)

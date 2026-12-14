@@ -166,6 +166,21 @@ impl ViewAxis {
         matches!(self, Self::PosX | Self::PosY | Self::PosZ)
     }
 
+    /// The other end of the same axis: `-X` for `X`, and so on.
+    ///
+    /// The gizmo draws one spoke per positive end and a hollow ball opposite it, so the pairs
+    /// have to be told apart without a table of six names twice.
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            Self::PosX => Self::NegX,
+            Self::NegX => Self::PosX,
+            Self::PosY => Self::NegY,
+            Self::NegY => Self::PosY,
+            Self::PosZ => Self::NegZ,
+            Self::NegZ => Self::PosZ,
+        }
+    }
+
     /// The yaw and pitch that put the camera on this axis.
     ///
     /// The pole views use the yaw only as a roll: `view axis z` looks straight
@@ -579,6 +594,39 @@ fn drag_gesture(style: NavigationStyle, pointer: PointerState) -> Drag {
             (true, false) => Drag::Pan,
             _ => Drag::None,
         },
+    }
+}
+
+/// What a mouse drag does in a view, whatever the view is.
+///
+/// The 3D camera rotates its pose with [`Self::Rotate`] and the custom-section editor turns
+/// its Y–Z canvas in its own plane, but the **chords** are one table ([`drag_gesture`]): both
+/// views ask this function, so the user's `NavigationStyle` means the same thing in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewDrag {
+    /// The orbit chord: turn the view.
+    Rotate,
+    /// The pan chord: move what the view looks at.
+    Pan,
+}
+
+/// The gesture `style` binds to the buttons and keys held, for any view.
+pub(crate) fn view_drag(
+    style: NavigationStyle,
+    buttons: &ButtonInput<MouseButton>,
+    keys: &ButtonInput<KeyCode>,
+) -> Option<ViewDrag> {
+    let pointer = PointerState {
+        primary: buttons.pressed(MouseButton::Left),
+        middle: buttons.pressed(MouseButton::Middle),
+        shift: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        ctrl: keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+        alt: keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight),
+    };
+    match drag_gesture(style, pointer) {
+        Drag::Orbit => Some(ViewDrag::Rotate),
+        Drag::Pan => Some(ViewDrag::Pan),
+        Drag::None => None,
     }
 }
 

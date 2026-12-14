@@ -21,16 +21,20 @@
 //! ([`Model::from_parts`]); writing is [`write_text`](crate::app::persist::write_text), the
 //! atomic `.tmp` + rename every settings-like file uses.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use bevy::math::DVec3;
+use bevy::math::{DVec2, DVec3};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::app::persist::write_text;
 use crate::app::settings::{AngleUnit, ForceUnit, GridSettings, LengthUnit, UnitSettings};
-use crate::model::{Beam, BeamId, DEFAULT_GROUP_COLOR, Group, GroupId, Model, Node, NodeId};
+use crate::model::{
+    Beam, BeamId, Contours, DEFAULT_GROUP_COLOR, Dimensions, Edge, Group, GroupId, Loop, Model,
+    Node, NodeId, Section, SectionId, Shape,
+};
 
 /// Schema version this build writes and reads.
 ///
@@ -66,6 +70,13 @@ pub(crate) struct ProjectFile {
     /// The model-wide values that are not geometry.
     #[serde(default)]
     pub(crate) model: ProjectModel,
+    /// Every section, in id order - the profiles the groups are made of.
+    #[serde(
+        default,
+        deserialize_with = "sections_of",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) sections: Vec<SectionRecord>,
     /// Every group, in id order.
     #[serde(default)]
     pub(crate) groups: Vec<GroupRecord>,
@@ -75,9 +86,6 @@ pub(crate) struct ProjectFile {
     /// Every beam, in id order.
     #[serde(default)]
     pub(crate) beams: Vec<BeamRecord>,
-    /// Reserved: the future beam section records. Carried through unchanged.
-    #[serde(default = "empty_table")]
-    pub(crate) sections: toml::Value,
     /// Reserved: the future material records. Carried through unchanged.
     #[serde(default = "empty_table")]
     pub(crate) materials: toml::Value,
@@ -223,6 +231,9 @@ pub(crate) struct GroupRecord {
     pub(crate) name: String,
     /// The colour every member of the group is painted with.
     pub(crate) color: [u8; 3],
+    /// The section the members of the group are made of; missing means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) section: Option<u64>,
 }
 
 impl Default for GroupRecord {
@@ -231,6 +242,7 @@ impl Default for GroupRecord {
             id: 0,
             name: String::new(),
             color: DEFAULT_GROUP_COLOR,
+            section: None,
         }
     }
 }
@@ -241,6 +253,7 @@ impl From<&Group> for GroupRecord {
             id: group.id.get(),
             name: group.name.clone(),
             color: group.color,
+            section: group.section.map(SectionId::get),
         }
     }
 }
@@ -298,14 +311,218 @@ impl From<&Beam> for BeamRecord {
     }
 }
 
+/// One edge of a section contour: a straight line or a circular arc, in metres.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct EdgeRecord {
+    /// Where the edge starts, as `[u, v]` in metres.
+    pub(crate) from: [f64; 2],
+    /// Where the edge ends.
+    pub(crate) to: [f64; 2],
+    /// The circle the edge runs on, when it is not straight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arc: Option<ArcRecord>,
+}
+
+/// The circle a curved edge runs on, in metres.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct ArcRecord {
+    /// Centre of the circle, as `[u, v]`.
+    pub(crate) center: [f64; 2],
+    /// Radius of the circle.
+    pub(crate) radius: f64,
+    /// Whether the edge runs counter-clockwise from `from` to `to`.
+    pub(crate) ccw: bool,
+}
+
+/// One closed contour of a section: its edges, each starting where the previous ended.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct LoopRecord {
+    /// The edges, in order.
+    pub(crate) edges: Vec<EdgeRecord>,
+}
+
+/// One section of the document: its profile, its dimension table and its outline.
+///
+/// The outline is authoritative - it is what the section is measured from - and the
+/// `shape` and `definition` are the recipe the profile can be opened for editing with. A
+/// hand-written record may give the outline alone; one that gives only the recipe is
+/// rebuilt from it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct SectionRecord {
+    /// The id the model attributed to it.
+    pub(crate) id: u64,
+    /// The unique name the user gave it.
+    pub(crate) name: String,
+    /// The parametric family it was built from, e.g. `pipe`.
+    pub(crate) shape: Option<String>,
+    /// The dimension table, in metres, spelled as the command spells it.
+    pub(crate) definition: BTreeMap<String, f64>,
+    /// The outline, in metres.
+    pub(crate) contours: Vec<LoopRecord>,
+}
+
+impl From<&Section> for SectionRecord {
+    fn from(section: &Section) -> Self {
+        Self {
+            id: section.id.get(),
+            name: section.name.clone(),
+            shape: Some(section.shape.token().to_owned()),
+            definition: section
+                .dimensions
+                .iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect(),
+            contours: contour_records(&section.geometry),
+        }
+    }
+}
+
+/// The document records of the outline `contours`.
+fn contour_records(contours: &Contours) -> Vec<LoopRecord> {
+    contours
+        .loops
+        .iter()
+        .map(|contour| LoopRecord {
+            edges: contour.edges.iter().map(edge_record).collect(),
+        })
+        .collect()
+}
+
+/// The document record of one edge.
+fn edge_record(edge: &Edge) -> EdgeRecord {
+    EdgeRecord {
+        from: [edge.from.x, edge.from.y],
+        to: [edge.to.x, edge.to.y],
+        arc: edge.arc.map(|arc| ArcRecord {
+            center: [arc.center.x, arc.center.y],
+            radius: arc.radius,
+            ccw: arc.ccw,
+        }),
+    }
+}
+
+/// The outline the records describe; it is validated when the section is restored.
+fn contours_of_records(records: &[LoopRecord]) -> Contours {
+    Contours::of(
+        records
+            .iter()
+            .map(|contour| Loop {
+                edges: contour
+                    .edges
+                    .iter()
+                    .map(|record| {
+                        let from = DVec2::new(record.from[0], record.from[1]);
+                        let to = DVec2::new(record.to[0], record.to[1]);
+                        match record.arc {
+                            Some(arc) => Edge::arc(
+                                from,
+                                to,
+                                DVec2::new(arc.center[0], arc.center[1]),
+                                arc.radius,
+                                arc.ccw,
+                            ),
+                            None => Edge::line(from, to),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect(),
+    )
+}
+
+/// The section a record describes.
+///
+/// # Errors
+///
+/// [`ProjectError::Invalid`] when the record names no profile this build reads, a dimension
+/// the family does not take, or an outline that is not a section.
+fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
+    if record.id == 0 {
+        return Err(invalid("section 0 is not a valid id"));
+    }
+    let Some(shape_name) = record.shape else {
+        return Err(invalid(format!(
+            "section {} has no profile this build reads - only the parametric profiles ({}) \
+             are supported",
+            record.id,
+            shape_tokens()
+        )));
+    };
+    let shape = Shape::from_token(&shape_name).ok_or_else(|| {
+        invalid(format!(
+            "section {} names the profile \"{shape_name}\" - expected one of {}",
+            record.id,
+            shape_tokens()
+        ))
+    })?;
+    let mut pairs = Vec::with_capacity(record.definition.len());
+    for (name, value) in &record.definition {
+        let dimension = shape.dimension(name).ok_or_else(|| {
+            invalid(format!(
+                "section {}: \"{name}\" is not a dimension of the {} profile",
+                record.id,
+                shape.label()
+            ))
+        })?;
+        pairs.push((dimension.name, *value));
+    }
+    let dimensions = Dimensions::of(shape, pairs)
+        .map_err(|error| invalid(format!("section {}: {error}", record.id)))?;
+    Section::restore(
+        SectionId::new(record.id),
+        record.name,
+        shape,
+        dimensions,
+        contours_of_records(&record.contours),
+    )
+    .map_err(|error| invalid(format!("section {}: {error}", record.id)))
+}
+
+/// The profile tokens this build reads, as an error message lists them.
+fn shape_tokens() -> String {
+    Shape::ALL
+        .iter()
+        .map(|shape| shape.token())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Reads the `sections` key of a document.
+///
+/// An older build wrote its reserved `[sections]` table empty, and TOML reads that as a
+/// table: a document that holds no record is simply empty, never an error.
+fn sections_of<'de, D>(deserializer: D) -> Result<Vec<SectionRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    match value {
+        toml::Value::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                item.try_into::<SectionRecord>()
+                    .map_err(serde::de::Error::custom)
+            })
+            .collect(),
+        toml::Value::Table(_) => Ok(Vec::new()),
+        other => Err(serde::de::Error::custom(format!(
+            "sections is not a list of tables: {}",
+            other.type_str()
+        ))),
+    }
+}
+
 /// The reserved sections of the document, carried from one save to the next.
 ///
 /// This build does not interpret them; it only makes sure a file written by a build that
-/// does keeps its content when this one opens and saves it again.
+/// does keeps its content when this one opens and saves it again. Beam sections are no
+/// longer reserved: they are the typed `[[sections]]` array of [`ProjectFile`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReservedSections {
-    /// Future beam section records.
-    pub(crate) sections: toml::Value,
     /// Future material records.
     pub(crate) materials: toml::Value,
     /// Future node supports.
@@ -323,7 +540,6 @@ pub(crate) struct ReservedSections {
 impl Default for ReservedSections {
     fn default() -> Self {
         Self {
-            sections: empty_table(),
             materials: empty_table(),
             supports: empty_table(),
             loads: empty_table(),
@@ -353,10 +569,10 @@ impl ProjectFile {
             model: ProjectModel {
                 current_group: Some(model.current_group().get()),
             },
+            sections: model.sections().map(SectionRecord::from).collect(),
             groups: model.groups().map(GroupRecord::from).collect(),
             nodes: model.nodes().map(NodeRecord::from).collect(),
             beams: model.beams().map(BeamRecord::from).collect(),
-            sections: reserved.sections,
             materials: reserved.materials,
             supports: reserved.supports,
             loads: reserved.loads,
@@ -369,7 +585,6 @@ impl ProjectFile {
     /// The reserved tables, to hand to [`Self::from_model`] on the next save.
     pub(crate) fn reserved(&self) -> ReservedSections {
         ReservedSections {
-            sections: self.sections.clone(),
             materials: self.materials.clone(),
             supports: self.supports.clone(),
             loads: self.loads.clone(),
@@ -405,16 +620,20 @@ impl ProjectFile {
     fn into_parts(
         self,
     ) -> Result<(Model, Option<UnitSettings>, Option<ProjectGrid>), ProjectError> {
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for record in self.sections {
+            sections.push(section_of(record)?);
+        }
+
         let mut groups = Vec::with_capacity(self.groups.len());
         for record in self.groups {
             if record.id == 0 {
                 return Err(invalid("group 0 is not a valid id"));
             }
-            groups.push(Group::new(
-                GroupId::new(record.id),
-                record.name,
-                record.color,
-            ));
+            groups.push(
+                Group::new(GroupId::new(record.id), record.name, record.color)
+                    .with_section(record.section.map(SectionId::new)),
+            );
         }
 
         let mut nodes = Vec::with_capacity(self.nodes.len());
@@ -453,7 +672,7 @@ impl ProjectFile {
         }
 
         let current_group = self.model.current_group.map(GroupId::new);
-        let model = Model::from_parts(groups, nodes, beams, current_group)
+        let model = Model::from_document(sections, groups, nodes, beams, current_group)
             .map_err(|error| invalid(error.to_string()))?;
         let units = match self.units {
             Some(units) => Some(units.into_settings()?),
@@ -693,11 +912,21 @@ mod tests {
     use super::*;
     use crate::app::settings::{AngleUnit, ForceUnit, LengthUnit};
 
-    /// A model with two groups, three nodes and two members, in the second group.
+    /// A model with one section, two groups (the second made of it), three nodes and two
+    /// members, in the second group.
     fn sample_model() -> Model {
+        let section = Section::new(
+            SectionId::new(1),
+            "Pipe 20".to_owned(),
+            Shape::Pipe,
+            Dimensions::of(Shape::Pipe, [("d", 0.02), ("t", 0.002)])
+                .expect("the pipe dimensions fit"),
+        )
+        .expect("a pipe is a section");
         let groups = vec![
             Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR),
-            Group::new(GroupId::new(2), "Walls".to_owned(), [10, 20, 30]),
+            Group::new(GroupId::new(2), "Walls".to_owned(), [10, 20, 30])
+                .with_section(Some(SectionId::new(1))),
         ];
         let nodes = vec![
             Node::new(NodeId::new(1), DVec3::new(0.0, 0.0, 0.0)),
@@ -720,7 +949,7 @@ mod tests {
                 GroupId::new(2),
             ),
         ];
-        Model::from_parts(groups, nodes, beams, Some(GroupId::new(2)))
+        Model::from_document(vec![section], groups, nodes, beams, Some(GroupId::new(2)))
             .expect("the sample document is consistent")
     }
 
@@ -767,9 +996,8 @@ mod tests {
     fn a_model_round_trips_through_the_project_text() {
         let text = text_of(&document());
         // The reserved sections of the features that will consume the model are written
-        // out, so the file document says where they belong.
+        // out, so the file document says where they belong. Beam sections are typed now.
         for header in [
-            "[sections]",
             "[materials]",
             "[supports]",
             "[loads]",
@@ -782,6 +1010,10 @@ mod tests {
                 "{header} is missing from the document"
             );
         }
+        assert!(
+            text.contains("[[sections]]"),
+            "the section is not written: {text}"
+        );
 
         let loaded = parsed(&text).load().expect("it loads");
 
@@ -862,6 +1094,110 @@ mod tests {
         assert_eq!(loaded.units, None);
         assert_eq!(loaded.grid, None);
         assert_eq!(loaded.model.groups().count(), 1);
+    }
+
+    #[test]
+    fn an_old_empty_sections_table_still_opens() {
+        // What this build wrote before sections existed: a reserved `[sections]` table with
+        // nothing in it. It has to read as "no section", not as a parse error.
+        let text = format!(
+            "version = {PROJECT_VERSION}\n[[groups]]\nid = 1\nname = \"Default\"\n[sections]\n"
+        );
+        let loaded = parsed(&text).load().expect("an empty table is no section");
+        assert_eq!(loaded.model.sections().count(), 0);
+    }
+
+    #[test]
+    fn a_section_round_trips_with_its_outline_and_its_group() {
+        let text = text_of(&document());
+        assert!(text.contains("shape = \"pipe\""), "{text}");
+        assert!(text.contains("[sections.definition]"), "{text}");
+        assert!(text.contains("[[sections.contours]]"), "{text}");
+        assert!(text.contains("section = 1"), "{text}");
+
+        let loaded = parsed(&text).load().expect("it loads");
+        let section = loaded
+            .model
+            .section(SectionId::new(1))
+            .expect("the section came back");
+        assert_eq!(section.name, "Pipe 20");
+        assert_eq!(section.shape, Shape::Pipe);
+        assert_eq!(section.dimensions.get("d"), 0.02);
+        // The outline came back closed and measurable: the area of the pipe.
+        assert_eq!(
+            section.geometry.loops.len(),
+            2,
+            "the outline and its hole are stored"
+        );
+        let area = std::f64::consts::PI / 4.0 * (0.02_f64.powi(2) - 0.016_f64.powi(2));
+        assert!(
+            (section.properties.area - area).abs() < 1e-12,
+            "{} is not {area}",
+            section.properties.area
+        );
+        let group = loaded
+            .model
+            .group(GroupId::new(2))
+            .expect("the second group came back");
+        assert_eq!(group.section, Some(SectionId::new(1)));
+    }
+
+    #[test]
+    fn a_section_record_the_build_does_not_read_is_refused() {
+        // A profile family this build does not know.
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n\
+             [[sections]]\nid = 1\nname = \"Hex\"\nshape = \"hexagon\"\n"
+        );
+        let error = parsed(&text).load().expect_err("hexagon is not a profile");
+        assert!(error.to_string().contains("hexagon"), "{error}");
+
+        // A record without a profile (what a custom outline would write later).
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n\
+             [[sections]]\nid = 1\nname = \"Custom\"\n"
+        );
+        let error = parsed(&text).load().expect_err("a profile is needed");
+        assert!(error.to_string().contains("parametric"), "{error}");
+
+        // A missing dimension.
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n\
+             [[sections]]\nid = 1\nname = \"Pipe\"\nshape = \"pipe\"\n\
+             [sections.definition]\nd = 0.02\n"
+        );
+        let error = parsed(&text)
+            .load()
+            .expect_err("the wall thickness is missing");
+        assert!(error.to_string().contains('t'), "{error}");
+
+        // An outline whose edges do not meet.
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n\
+             [[sections]]\nid = 1\nname = \"Broken\"\nshape = \"round\"\n\
+             [sections.definition]\nd = 0.02\n\
+             [[sections.contours]]\n\
+             [[sections.contours.edges]]\nfrom = [0.0, 0.0]\nto = [0.01, 0.0]\n"
+        );
+        let error = parsed(&text).load().expect_err("the outline is open");
+        assert!(
+            error.to_string().contains("do not meet"),
+            "the error names the broken contour: {error}"
+        );
+    }
+
+    #[test]
+    fn a_group_cannot_name_a_section_the_document_lacks() {
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\nsection = 9\n"
+        );
+        let error = parsed(&text).load().expect_err("section 9 does not exist");
+        assert!(error.to_string().contains("section 9"), "{error}");
     }
 
     #[test]

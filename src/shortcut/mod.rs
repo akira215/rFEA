@@ -23,6 +23,7 @@ use bevy_egui::input::EguiWantsInput;
 
 use crate::command::{CommandLog, CommandRequest, dispatch_commands};
 use crate::ui::Modals;
+use crate::ui::section_view::SectionView;
 
 pub(crate) mod action;
 pub(crate) mod chord;
@@ -66,10 +67,12 @@ fn apply_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     egui_wants: Res<EguiWantsInput>,
     modals: Modals,
+    section: Res<SectionView>,
     bindings: Res<ShortcutBindings>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
-    if modals.ui_owns_keyboard(&egui_wants) {
+    // The section canvas' right-click menu owns the keyboard while it is up.
+    if section.menu_open() || modals.ui_owns_keyboard(&egui_wants) {
         return;
     }
     let Some(chord) = ShortcutChord::pressed(&keys) else {
@@ -92,6 +95,10 @@ mod tests {
     use crate::ui::group_table::GroupTablePanel;
     use crate::ui::help::HelpDialog;
     use crate::ui::move_nodes_dialog::MoveNodesDialog;
+    use crate::ui::section_dialog::SectionDialog;
+    use crate::ui::section_name_dialog::SectionNameDialog;
+    use crate::ui::section_table::SectionTablePanel;
+    use crate::ui::section_view::SectionView;
     use crate::ui::selection_menu::SelectionMenu;
     use crate::ui::shortcuts_dialog::ShortcutsDialog;
     use crate::ui::status_bar::{GroupPicker, SnapPopup};
@@ -115,6 +122,10 @@ mod tests {
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
+            .init_resource::<SectionTablePanel>()
+            .init_resource::<SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionView>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()
             .add_systems(Update, apply_shortcuts);

@@ -13,6 +13,8 @@
 //! A group is **project** state: it lives in the model, so `io/` saves it with the project
 //! document and it is never written to the user settings file.
 
+use super::SectionId;
+
 /// Identifier of a group.
 ///
 /// Like [`super::NodeId`] and [`super::BeamId`], the number is attributed by the model
@@ -73,12 +75,31 @@ pub(crate) struct Group {
     pub(crate) name: String,
     /// Colour every member of the group is painted with, as `[r, g, b]`.
     pub(crate) color: [u8; 3],
+    /// The section the members of the group are made of, or `None` while it has none.
+    ///
+    /// The section is a **model record** ([`super::Section`]), so a group keeps an id
+    /// rather than a profile: editing or renaming a section reaches every group made of it,
+    /// and the model refuses a group naming a section it does not hold.
+    pub(crate) section: Option<SectionId>,
 }
 
 impl Group {
-    /// A group with the given id, name and colour.
+    /// A group with the given id, name and colour, with no section yet.
     pub(crate) fn new(id: GroupId, name: String, color: [u8; 3]) -> Self {
-        Self { id, name, color }
+        Self {
+            id,
+            name,
+            color,
+            section: None,
+        }
+    }
+
+    /// The same group, made of `section` (or of none, when it is `None`).
+    pub(crate) fn with_section(&self, section: Option<SectionId>) -> Self {
+        Self {
+            section,
+            ..self.clone()
+        }
     }
 
     /// The same group, painted `color`.

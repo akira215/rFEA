@@ -26,6 +26,7 @@ use super::app_bar::bar_height;
 use super::chrome;
 use super::console::ConsolePanel;
 use super::properties::PropertiesPanel;
+use super::section_view::SectionView;
 use super::sidebar::SidebarPanel;
 use super::status_bar::status_height;
 use crate::app::input::{TilesView, UiPointerCapture};
@@ -55,15 +56,18 @@ pub(crate) enum Pane {
     ToolSidedock,
     /// The properties panel: the node table and the beam table as its two tabs.
     Properties,
+    /// The custom-section editor: the 2D Y–Z canvas, a tab of the 3D view's group.
+    SectionEditor,
 }
 
 impl Pane {
     /// Every pane, in the order the workspace stacks them.
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Viewport,
         Self::Console,
         Self::ToolSidedock,
         Self::Properties,
+        Self::SectionEditor,
     ];
 
     /// The saved name of this pane.
@@ -73,6 +77,7 @@ impl Pane {
             Self::Console => PaneKind::Console,
             Self::ToolSidedock => PaneKind::ToolSidedock,
             Self::Properties => PaneKind::Properties,
+            Self::SectionEditor => PaneKind::SectionEditor,
         }
     }
 
@@ -83,6 +88,7 @@ impl Pane {
             PaneKind::Console => Self::Console,
             PaneKind::ToolSidedock => Self::ToolSidedock,
             PaneKind::Properties => Self::Properties,
+            PaneKind::SectionEditor => Self::SectionEditor,
         }
     }
 
@@ -93,16 +99,18 @@ impl Pane {
             Self::Console => 1,
             Self::ToolSidedock => 2,
             Self::Properties => 3,
+            Self::SectionEditor => 4,
         }
     }
 
-    /// The translated tab title.
+    /// The translated tab title. The editor's is the section's name (see [`TilesBehavior`]).
     fn title(self, t: &Translations) -> &'static str {
         match self {
             Self::Viewport => t.pane_view_3d,
             Self::Console => t.command_line,
             Self::ToolSidedock => t.tool_sidedock,
             Self::Properties => t.pane_properties,
+            Self::SectionEditor => t.pane_section,
         }
     }
 }
@@ -231,7 +239,7 @@ pub(crate) struct TilesState {
     /// its tab.
     requests: Vec<LayoutRequest>,
     /// The rectangle each pane took in the last layout pass.
-    rects: [Option<egui::Rect>; 4],
+    rects: [Option<egui::Rect>; 5],
     /// The tree changed and the settings file has not been told yet.
     dirty: bool,
 }
@@ -249,7 +257,7 @@ impl Default for TilesState {
             tree,
             file,
             requests: Vec::new(),
-            rects: [None; 4],
+            rects: [None; 5],
             dirty: false,
         }
     }
@@ -309,7 +317,7 @@ impl TilesState {
         // `[tiles]` table gets the built workspace written on the first pass.
         self.dirty = file.is_empty() || stored != previous;
         self.file = stored;
-        self.rects = [None; 4];
+        self.rects = [None; 5];
         self.requests.clear();
     }
 
@@ -489,12 +497,14 @@ impl TilesState {
         console: ConsoleLayout,
         sidebar: SidebarLayout,
         properties: PropertiesLayout,
+        section_editor: bool,
     ) -> bool {
         let wanted = [
             (Pane::Viewport, true),
             (Pane::Console, console.visible),
             (Pane::ToolSidedock, sidebar.visible),
             (Pane::Properties, properties.visible),
+            (Pane::SectionEditor, section_editor),
         ];
         let mut changed = false;
         for (pane, visible) in wanted {
@@ -689,17 +699,22 @@ fn tree_from_layouts(
     properties: PropertiesLayout,
 ) -> Tree<Pane> {
     let mut tiles = Tiles::default();
+    // The 3D view and the custom-section editor share one tab group: the editor opens as a tab
+    // **against** the 3D view, and only one of the two is shown at a time.
     let view = tiles.insert_pane(Pane::Viewport);
+    let editor = tiles.insert_pane(Pane::SectionEditor);
+    let view_tabs = tiles.insert_tab_tile(vec![view, editor]);
+    tiles.set_visible(editor, false);
 
     let console_pane = tiles.insert_pane(Pane::Console);
     let console_tabs = tiles.insert_tab_tile(vec![console_pane]);
     let center = match console.dock {
-        DockSide::Bottom => tiles.insert_vertical_tile(vec![view, console_tabs]),
-        DockSide::Top => tiles.insert_vertical_tile(vec![console_tabs, view]),
-        DockSide::Left => tiles.insert_horizontal_tile(vec![console_tabs, view]),
-        DockSide::Right => tiles.insert_horizontal_tile(vec![view, console_tabs]),
+        DockSide::Bottom => tiles.insert_vertical_tile(vec![view_tabs, console_tabs]),
+        DockSide::Top => tiles.insert_vertical_tile(vec![console_tabs, view_tabs]),
+        DockSide::Left => tiles.insert_horizontal_tile(vec![console_tabs, view_tabs]),
+        DockSide::Right => tiles.insert_horizontal_tile(vec![view_tabs, console_tabs]),
     };
-    set_share_list(&mut tiles, center, &[(view, 5.0), (console_tabs, 2.0)]);
+    set_share_list(&mut tiles, center, &[(view_tabs, 5.0), (console_tabs, 2.0)]);
 
     // The tool sidedock takes a column and the properties panel is stacked **under** it:
     // the tools on top, the list of what they make below.
@@ -899,6 +914,15 @@ struct TilesBehavior<'a> {
     colors: GuiColors,
     /// Set by [`Behavior::on_edit`] when the user moved something.
     edited: bool,
+    /// Set by [`Behavior::resize_stroke`] while a separator is **hovered or dragged**.
+    ///
+    /// A separator's grab band straddles the edge of the panes it divides, so it lies *inside*
+    /// the 3D pane as well as beside it - which is why the workspace has to claim the pointer
+    /// there (see [`pointer_is_captured`]).
+    resizing: std::cell::Cell<bool>,
+    /// The custom-section draft the editor tab is titled with; `None` while none is open, where
+    /// the pane's own translated title stands.
+    editor_title: Option<&'a str>,
 }
 
 impl Behavior<Pane> for TilesBehavior<'_> {
@@ -909,7 +933,12 @@ impl Behavior<Pane> for TilesBehavior<'_> {
     }
 
     fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
-        pane.title(self.t).into()
+        // The editor's tab carries the name of the section being drawn, so the tab says what
+        // the canvas holds - the name the `section custom` line printed.
+        match pane {
+            Pane::SectionEditor => self.editor_title.unwrap_or(self.t.pane_section).into(),
+            other => other.title(self.t).into(),
+        }
     }
 
     fn tab_hover_cursor_icon(&self) -> egui::CursorIcon {
@@ -965,6 +994,11 @@ impl Behavior<Pane> for TilesBehavior<'_> {
     }
 
     fn resize_stroke(&self, _style: &egui::Style, resize_state: ResizeState) -> egui::Stroke {
+        if resize_state != ResizeState::Idle {
+            // The pointer is on a separator, or dragging one: it belongs to the workspace, even
+            // where the grab band covers the 3D pane (`pointer_is_captured`).
+            self.resizing.set(true);
+        }
         match resize_state {
             // Only the drag itself lights a separator. Hovering one used to paint the
             // drag edge colour too, which draws a bar the height of the whole
@@ -1016,6 +1050,7 @@ pub(crate) fn tiles_panel(
     mut sidebar: ResMut<SidebarPanel>,
     mut properties: ResMut<PropertiesPanel>,
     mut view: ResMut<TilesView>,
+    mut editor: ResMut<SectionView>,
     mut capture: ResMut<UiPointerCapture>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -1038,6 +1073,7 @@ pub(crate) fn tiles_panel(
         console.pane = PaneSlot::Hidden;
         sidebar.pane = PaneSlot::Hidden;
         properties.pane = PaneSlot::Hidden;
+        editor.pane = PaneSlot::Hidden;
         view.set_viewport(None);
         capture.capture(true);
         return;
@@ -1047,7 +1083,12 @@ pub(crate) fn tiles_panel(
     // The layout resources own *whether* a pane is shown, so they are mirrored into
     // the tree first: a request that opens a tab (`properties show`) needs the pane to
     // be in the layout, or there is no tab to open yet.
-    if state.sync_visibility(*console_layout, *sidebar_layout, *properties_layout) {
+    if state.sync_visibility(
+        *console_layout,
+        *sidebar_layout,
+        *properties_layout,
+        editor.visible,
+    ) {
         edited = true;
     }
     state.apply_pending(&mut edited);
@@ -1059,10 +1100,15 @@ pub(crate) fn tiles_panel(
             .layer_id(egui::LayerId::background())
             .max_rect(area),
     );
+    // The tab title has to outlive the behaviour: it keeps a slice while the tree draws, and the
+    // pane slots below borrow the same resource mutably.
+    let editor_title = editor.title().map(str::to_owned);
     let mut behavior = TilesBehavior {
         t: language.translations(),
         colors: *colors,
         edited: false,
+        resizing: std::cell::Cell::new(false),
+        editor_title: editor_title.as_deref(),
     };
     state.tree.ui(&mut behavior, &mut root);
     edited |= behavior.edited;
@@ -1078,15 +1124,41 @@ pub(crate) fn tiles_panel(
         &mut console,
         &mut sidebar,
         &mut properties,
+        &mut editor,
         &mut view,
     );
 
-    // The pointer is captured everywhere in the tiled area except on the 3D view
-    // itself; the tab bars and the separators sit outside every pane body, so they
-    // capture too, which is what keeps the camera out of a tile drag.
+    // The pointer is captured everywhere in the tiled area except on the 3D view itself; the tab
+    // bars and the separators sit outside every pane body, so they capture too, which is what
+    // keeps the camera and the selection window out of a tile drag. A separator is the exception
+    // that has to be spelled out: its grab band straddles the pane edge and therefore covers part
+    // of the 3D pane, so the rectangle test alone let a press there start a lasso while the user
+    // was grabbing the tool sidedock's edge.
     let pointer = ctx.input(|input| input.pointer.hover_pos());
-    let captured = pointer.is_some_and(|pos| area.contains(pos) && !view.contains(pos));
+    let captured = pointer_is_captured(pointer, behavior.resizing.get(), area, &view);
     capture.capture(captured);
+}
+
+/// Whether the workspace owns the pointer this frame.
+///
+/// Everything in the tiled area belongs to the workspace **except the 3D pane's body**, where the
+/// camera orbits and the selection window is drawn - plus a separator that is hovered or dragged,
+/// whose grab band straddles the pane edge and lies *inside* the 3D pane's rectangle. Without that
+/// last case a press on the tool sidedock's edge was an empty-view press: it armed the selection
+/// window, so the dock was resized under a lasso.
+fn pointer_is_captured(
+    pointer: Option<egui::Pos2>,
+    resizing: bool,
+    area: egui::Rect,
+    view: &TilesView,
+) -> bool {
+    let Some(position) = pointer else {
+        return false;
+    };
+    if !area.contains(position) {
+        return false;
+    }
+    resizing || !view.contains(position)
 }
 
 /// Copies the rectangles of the last pass into the panel resources and the 3D view.
@@ -1098,11 +1170,13 @@ fn publish_slots(
     console: &mut ConsolePanel,
     sidebar: &mut SidebarPanel,
     properties: &mut PropertiesPanel,
+    editor: &mut SectionView,
     view: &mut TilesView,
 ) {
     console.pane = slot(state.pane_rect(Pane::Console));
     sidebar.pane = slot(state.pane_rect(Pane::ToolSidedock));
     properties.pane = slot(state.pane_rect(Pane::Properties));
+    editor.pane = slot(state.pane_rect(Pane::SectionEditor));
     view.set_viewport(state.pane_rect(Pane::Viewport));
 }
 
@@ -1312,6 +1386,8 @@ mod tests {
                 t,
                 colors: GuiColors::default(),
                 edited: false,
+                resizing: std::cell::Cell::new(false),
+                editor_title: None,
             };
             state.tree.ui(&mut behavior, &mut root);
             edited = behavior.edited;
@@ -1537,6 +1613,8 @@ mod tests {
             t: Language::English.translations(),
             colors: GuiColors::default(),
             edited: false,
+            resizing: std::cell::Cell::new(false),
+            editor_title: None,
         };
         assert_eq!(behavior.tab_hover_cursor_icon(), egui::CursorIcon::Default);
     }
@@ -1551,8 +1629,14 @@ mod tests {
             t: Language::English.translations(),
             colors,
             edited: false,
+            resizing: std::cell::Cell::new(false),
+            editor_title: None,
         };
         let style = egui::Style::default();
+        assert!(
+            !behavior.resizing.get(),
+            "a separator at rest claims no pointer"
+        );
         for state in [ResizeState::Idle, ResizeState::Hovering] {
             assert_eq!(
                 behavior.resize_stroke(&style, state).color,
@@ -1564,6 +1648,99 @@ mod tests {
         assert_eq!(
             behavior.resize_stroke(&style, ResizeState::Dragging).color,
             colors.drag_edge
+        );
+        // A hovered or dragged separator claims the pointer for the workspace, which is what
+        // keeps a press on its grab band from starting a selection window.
+        assert!(behavior.resizing.get());
+    }
+
+    #[test]
+    fn a_pointer_on_a_separator_belongs_to_the_workspace_even_over_the_view() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut view = TilesView::default();
+        view.set_viewport(Some(egui::Rect::from_min_size(
+            egui::pos2(160.0, 0.0),
+            egui::vec2(240.0, 300.0),
+        )));
+        // The edge between the view and the tool sidedock: it is inside the view rectangle
+        // (`Rect::contains` is inclusive) and inside the separator's grab band.
+        let edge = egui::pos2(160.0, 120.0);
+        assert!(view.viewport().is_some_and(|rect| rect.contains(edge)));
+        assert!(
+            pointer_is_captured(Some(edge), true, area, &view),
+            "the separator owns the pointer it is grabbing"
+        );
+        // The same point with no separator under the pointer is a click on the empty view.
+        assert!(!pointer_is_captured(Some(edge), false, area, &view));
+        // Inside the view, away from every separator, the camera and the window own it.
+        assert!(!pointer_is_captured(
+            Some(egui::pos2(220.0, 120.0)),
+            false,
+            area,
+            &view
+        ));
+        // Outside the tiled area (the menu and status strips) the workspace claims nothing.
+        assert!(!pointer_is_captured(
+            Some(egui::pos2(200.0, -10.0)),
+            true,
+            area,
+            &view
+        ));
+        // A hidden 3D pane leaves the whole tiled area to the workspace.
+        let hidden = TilesView::default();
+        assert!(pointer_is_captured(
+            Some(egui::pos2(220.0, 120.0)),
+            false,
+            area,
+            &hidden
+        ));
+        // No pointer, no capture.
+        assert!(!pointer_is_captured(None, true, area, &view));
+    }
+
+    #[test]
+    fn the_custom_section_editor_is_a_hidden_tab_against_the_3d_view() {
+        let state = TilesState::default();
+        let editor = state
+            .pane_id(Pane::SectionEditor)
+            .expect("the editor pane is in the tree");
+        let view = state.pane_id(Pane::Viewport).expect("the 3D view is");
+        // Nothing to draw until a custom section is opened: the tab is not even shown.
+        assert!(!state.tree.tiles.is_visible(editor));
+        // It is a tab **of the 3D view's group**, so opening it hides the 3D view instead of
+        // taking a separate rectangle.
+        assert_eq!(
+            state.tree.tiles.parent_of(editor),
+            state.tree.tiles.parent_of(view)
+        );
+    }
+
+    #[test]
+    fn the_editor_tab_is_titled_with_the_section_and_falls_back_to_its_name() {
+        let mut behavior = TilesBehavior {
+            t: Language::English.translations(),
+            colors: GuiColors::default(),
+            edited: false,
+            resizing: std::cell::Cell::new(false),
+            editor_title: Some("Bar 2"),
+        };
+        assert_eq!(
+            behavior.tab_title_for_pane(&Pane::SectionEditor).text(),
+            "Bar 2"
+        );
+        assert_eq!(
+            behavior.tab_title_for_pane(&Pane::Viewport).text(),
+            "3D view"
+        );
+
+        // With no draft open the pane's own title stands, so the tab is never nameless.
+        let mut behavior = TilesBehavior {
+            editor_title: None,
+            ..behavior
+        };
+        assert_eq!(
+            behavior.tab_title_for_pane(&Pane::SectionEditor).text(),
+            "Section"
         );
     }
 }

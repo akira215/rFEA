@@ -641,11 +641,13 @@ pub(crate) enum PropertiesTab {
     Beams,
     /// The group table: the named, coloured buckets the members are painted with.
     Groups,
+    /// The section table: the profiles the groups' members are made of.
+    Sections,
 }
 
 impl PropertiesTab {
     /// Every tab, in the order the panel's tab strip shows them.
-    pub(crate) const ALL: [Self; 3] = [Self::Nodes, Self::Beams, Self::Groups];
+    pub(crate) const ALL: [Self; 4] = [Self::Nodes, Self::Beams, Self::Groups, Self::Sections];
 
     /// The name this tab has on the command line, e.g. `nodes`.
     pub(crate) fn name(self) -> &'static str {
@@ -653,6 +655,7 @@ impl PropertiesTab {
             Self::Nodes => "nodes",
             Self::Beams => "beams",
             Self::Groups => "groups",
+            Self::Sections => "sections",
         }
     }
 
@@ -662,7 +665,7 @@ impl PropertiesTab {
     }
 
     /// The names the `tab` sub-command accepts, for the `invalid value` error.
-    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes`, `beams` or `groups`";
+    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes`, `beams`, `groups` or `sections`";
 }
 
 /// Whether the properties panel is shown, which sheet it lists and how wide it is.
@@ -741,6 +744,8 @@ pub(crate) enum PaneKind {
     ToolSidedock,
     /// The properties panel: the node table, the beam table and the group table, as its tabs.
     Properties,
+    /// The custom-section editor: the 2D Y–Z canvas drawn beside the 3D view.
+    SectionEditor,
 }
 
 /// One node of the saved tile tree.
@@ -1874,6 +1879,189 @@ pub(crate) fn clamp_beam_snap_size(size: f32) -> f32 {
         size.clamp(BEAM_SNAP_SIZE_MIN, BEAM_SNAP_SIZE_MAX)
     } else {
         BEAM_SNAP_SIZE_DEFAULT
+    }
+}
+
+/// Smallest **point marker** the section editor may draw a draft point with, in millimetres.
+///
+/// `0` draws no dot - the point is still there, and the ring of an open point still marks it,
+/// so only the marker itself goes away.
+pub(crate) const SECTION_POINT_SIZE_MIN: f32 = 0.0;
+
+/// Largest point marker the section editor may draw a draft point with, in millimetres.
+pub(crate) const SECTION_POINT_SIZE_MAX: f32 = 20.0;
+
+/// Point marker the section editor starts with, in millimetres.
+///
+/// A point of the outline is a measurement of the section, so its marker is a **world** size in
+/// the section's own unit: it shrinks and grows with the zoom, like the lines around it.
+pub(crate) const SECTION_POINT_SIZE_DEFAULT: f32 = 2.0;
+
+/// Colour the point markers of the section editor start with.
+///
+/// Red, like the node markers of the 3D view: a draft point and a node mean the same thing - a
+/// point the geometry is built from.
+pub(crate) const SECTION_POINT_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0x55, 0x55);
+
+/// Smallest thickness a drawn line may be painted with, in points.
+pub(crate) const SECTION_LINE_WIDTH_MIN: f32 = 0.0;
+
+/// Largest thickness a drawn line may be painted with, in points.
+pub(crate) const SECTION_LINE_WIDTH_MAX: f32 = 8.0;
+
+/// Thickness a drawn line starts with, in points - the width the editor has always drawn with.
+pub(crate) const SECTION_LINE_WIDTH_DEFAULT: f32 = 1.6;
+
+/// Colour a drawn line starts with - the near-white the editor has always drawn with.
+pub(crate) const SECTION_LINE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
+
+/// Extra diameter of the ring around an **open** point, in points, the editor starts with.
+///
+/// The ring goes around the point's own marker, so its diameter is the marker's on-screen
+/// diameter **plus** this much: 8 points beyond the point, which is what `8 pt` reads as in the
+/// `Style` group of the `Sections` pane.
+pub(crate) const SECTION_RING_DIAMETER_DEFAULT: f32 = 8.0;
+
+/// Colour the ring around an open point starts with.
+///
+/// Red: the ring marks work left to do - a point that is connected to no line, or to one - so it
+/// is the colour of the point marker it surrounds.
+pub(crate) const SECTION_RING_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0x55, 0x55);
+
+/// How the custom-section editor draws the draft it is being given.
+///
+/// The draft is **points and the lines between them**, so the editor paints two things of its
+/// own: every point's marker (`point_size`, a world diameter in millimetres, and `point_color`)
+/// and every line (`line_width` in points of screen, and `line_color`).
+///
+/// A point that fewer than two lines meet is not part of the outline yet, so it is ringed - the
+/// ring is `ring_diameter` **beyond** the marker's own on-screen diameter, painted thin in
+/// `ring_color`. The ring is a read-out of the draft, never a record: connecting the point drops
+/// it, because the geometry has progressed.
+///
+/// All six values are display preferences, not project state: they belong to the user, are stored
+/// in the `[section-editor]` table of the settings file, and `sections point size 2` / `sections
+/// line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct SectionDisplay {
+    /// Diameter of a draft point's marker, in millimetres, kept inside
+    /// [`SECTION_POINT_SIZE_MIN`]..=[`SECTION_POINT_SIZE_MAX`].
+    pub(crate) point_size: f32,
+    /// Colour every draft point's marker is painted with.
+    #[serde(with = "hex_color", default = "section_point_color_default")]
+    pub(crate) point_color: Color32,
+    /// Thickness of a drawn line, in points, kept inside
+    /// [`SECTION_LINE_WIDTH_MIN`]..=[`SECTION_LINE_WIDTH_MAX`].
+    pub(crate) line_width: f32,
+    /// Colour every drawn line is painted with.
+    #[serde(with = "hex_color", default = "section_line_color_default")]
+    pub(crate) line_color: Color32,
+    /// Extra diameter of the ring around an open point, in points, kept inside
+    /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
+    pub(crate) ring_diameter: f32,
+    /// Colour of the ring around an open point.
+    #[serde(with = "hex_color", default = "section_ring_color_default")]
+    pub(crate) ring_color: Color32,
+}
+
+/// The point colour a settings file without a `point_color` key is drawn with.
+fn section_point_color_default() -> Color32 {
+    SECTION_POINT_COLOR_DEFAULT
+}
+
+/// The line colour a settings file without a `line_color` key is drawn with.
+fn section_line_color_default() -> Color32 {
+    SECTION_LINE_COLOR_DEFAULT
+}
+
+/// The ring colour a settings file without a `ring_color` key is drawn with.
+fn section_ring_color_default() -> Color32 {
+    SECTION_RING_COLOR_DEFAULT
+}
+
+impl SectionDisplay {
+    /// Every value floored and capped into its allowed range, the colours unchanged.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            point_size: clamp_section_point_size(self.point_size),
+            point_color: self.point_color,
+            line_width: clamp_section_line_width(self.line_width),
+            line_color: self.line_color,
+            ring_diameter: clamp_highlight_diameter(self.ring_diameter),
+            ring_color: self.ring_color,
+        }
+    }
+
+    /// Diameter of a draft point's marker, in millimetres, inside the allowed range.
+    pub(crate) fn point_size(self) -> f32 {
+        self.clamped().point_size
+    }
+
+    /// Colour every draft point's marker is painted with.
+    pub(crate) fn point_color(self) -> Color32 {
+        self.point_color
+    }
+
+    /// Thickness of a drawn line, in points, inside the allowed range.
+    pub(crate) fn line_width(self) -> f32 {
+        self.clamped().line_width
+    }
+
+    /// Colour every drawn line is painted with.
+    pub(crate) fn line_color(self) -> Color32 {
+        self.line_color
+    }
+
+    /// Extra diameter of the ring around an open point, in points, inside the allowed range.
+    pub(crate) fn ring_diameter(self) -> f32 {
+        self.clamped().ring_diameter
+    }
+
+    /// Colour of the ring around an open point.
+    pub(crate) fn ring_color(self) -> Color32 {
+        self.ring_color
+    }
+}
+
+impl Default for SectionDisplay {
+    /// The design default: a small red point marker - the brand red of the node markers - a
+    /// near-white line of the width the editor has always drawn, and a thin red ring 8 points
+    /// beyond a point that is still open.
+    fn default() -> Self {
+        Self {
+            point_size: SECTION_POINT_SIZE_DEFAULT,
+            point_color: SECTION_POINT_COLOR_DEFAULT,
+            line_width: SECTION_LINE_WIDTH_DEFAULT,
+            line_color: SECTION_LINE_COLOR_DEFAULT,
+            ring_diameter: SECTION_RING_DIAMETER_DEFAULT,
+            ring_color: SECTION_RING_COLOR_DEFAULT,
+        }
+    }
+}
+
+/// `size` floored and capped into
+/// [`SECTION_POINT_SIZE_MIN`]..=[`SECTION_POINT_SIZE_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`SECTION_POINT_SIZE_DEFAULT`] instead of poisoning the whole setting.
+pub(crate) fn clamp_section_point_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(SECTION_POINT_SIZE_MIN, SECTION_POINT_SIZE_MAX)
+    } else {
+        SECTION_POINT_SIZE_DEFAULT
+    }
+}
+
+/// `width` floored and capped into
+/// [`SECTION_LINE_WIDTH_MIN`]..=[`SECTION_LINE_WIDTH_MAX`].
+///
+/// A non-finite value falls back to [`SECTION_LINE_WIDTH_DEFAULT`].
+pub(crate) fn clamp_section_line_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(SECTION_LINE_WIDTH_MIN, SECTION_LINE_WIDTH_MAX)
+    } else {
+        SECTION_LINE_WIDTH_DEFAULT
     }
 }
 
@@ -3408,6 +3596,61 @@ mod tests {
             size: 10_000.0,
         };
         assert_eq!(cornered.clamped().corner, GizmoCorner::BottomLeft);
+    }
+
+    #[test]
+    fn the_section_editor_draws_red_points_and_keeps_its_line_look() {
+        let default = SectionDisplay::default();
+        // A 2 mm red point marker, the near-white 1.6 pt line the editor has always drawn and
+        // a thin red ring 8 pt beyond a point that is still open.
+        assert_eq!(default.point_size(), SECTION_POINT_SIZE_DEFAULT);
+        assert_eq!(default.point_size(), 2.0);
+        assert_eq!(default.point_color(), Color32::from_rgb(0xE1, 0x55, 0x55));
+        assert_eq!(default.line_width(), SECTION_LINE_WIDTH_DEFAULT);
+        assert_eq!(default.line_width(), 1.6);
+        assert_eq!(default.line_color(), Color32::from_rgb(0xFA, 0xFA, 0xFA));
+        assert_eq!(default.ring_diameter(), SECTION_RING_DIAMETER_DEFAULT);
+        assert_eq!(default.ring_diameter(), 8.0);
+        assert_eq!(default.ring_color(), Color32::from_rgb(0xE1, 0x55, 0x55));
+
+        // Out-of-range values are pulled back in; `0` is allowed - that is how a user hides
+        // the point markers or the ring without losing the geometry.
+        let sized = |point_size: f32, line_width: f32, ring_diameter: f32| SectionDisplay {
+            point_size,
+            line_width,
+            ring_diameter,
+            ..default
+        };
+        assert_eq!(sized(-4.0, -4.0, -4.0).clamped().point_size(), 0.0);
+        assert_eq!(sized(-4.0, -4.0, -4.0).clamped().line_width(), 0.0);
+        assert_eq!(sized(-4.0, -4.0, -4.0).clamped().ring_diameter(), 0.0);
+        assert_eq!(
+            sized(400.0, 400.0, 400.0).point_size(),
+            SECTION_POINT_SIZE_MAX
+        );
+        assert_eq!(
+            sized(400.0, 400.0, 400.0).line_width(),
+            SECTION_LINE_WIDTH_MAX
+        );
+        assert_eq!(
+            sized(400.0, 400.0, 400.0).ring_diameter(),
+            HIGHLIGHT_DIAMETER_MAX
+        );
+
+        // A non-finite value falls back instead of poisoning the setting; a colour is never
+        // touched by a size clamp. The ring reuses the node rings' rule, so a `nan` diameter
+        // falls back to no ring at all.
+        let corrupt = sized(f32::NAN, f32::NAN, f32::NAN).clamped();
+        assert_eq!(corrupt.point_size(), SECTION_POINT_SIZE_DEFAULT);
+        assert_eq!(corrupt.line_width(), SECTION_LINE_WIDTH_DEFAULT);
+        assert_eq!(corrupt.ring_diameter(), HIGHLIGHT_DIAMETER_MIN);
+        let green = SectionDisplay {
+            point_size: f32::INFINITY,
+            line_color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            ..default
+        };
+        assert_eq!(green.point_size(), SECTION_POINT_SIZE_DEFAULT);
+        assert_eq!(green.line_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
     }
 
     #[test]

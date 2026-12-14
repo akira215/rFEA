@@ -6,7 +6,7 @@
 //! undo history exact - one model change is one entry carrying the change itself, so
 //! `undo` and `redo` replay edits instead of trying to reconstruct state.
 
-use super::{Beam, Group, Node};
+use super::{Beam, Group, Node, Section};
 
 /// One reversible change to the model.
 ///
@@ -46,12 +46,23 @@ pub(crate) enum ModelEdit {
     AddGroup(Group),
     /// A group was deleted.
     RemoveGroup(Group),
-    /// A group was edited - its name or its colour.
+    /// A group was edited - its name, its colour or its section.
     UpdateGroup {
         /// The group as it was before the change.
         before: Group,
         /// The group as it is after the change.
         after: Group,
+    },
+    /// A section was created.
+    AddSection(Section),
+    /// A section was deleted.
+    RemoveSection(Section),
+    /// A section was edited - its name or its profile.
+    UpdateSection {
+        /// The section as it was before the change.
+        before: Section,
+        /// The section as it is after the change.
+        after: Section,
     },
     /// Several changes that belong to one action.
     ///
@@ -86,6 +97,12 @@ impl ModelEdit {
                 before: after.clone(),
                 after: before.clone(),
             },
+            Self::AddSection(section) => Self::RemoveSection(section.clone()),
+            Self::RemoveSection(section) => Self::AddSection(section.clone()),
+            Self::UpdateSection { before, after } => Self::UpdateSection {
+                before: after.clone(),
+                after: before.clone(),
+            },
             Self::Batch(edits) => {
                 Self::Batch(edits.iter().rev().map(ModelEdit::inverted).collect())
             }
@@ -97,7 +114,9 @@ impl ModelEdit {
 mod tests {
     use bevy::math::DVec3;
 
-    use super::super::{Beam, BeamId, Group, GroupId, NodeId};
+    use super::super::{
+        Beam, BeamId, Dimensions, Group, GroupId, NodeId, Section, SectionId, Shape,
+    };
     use super::*;
 
     fn node(id: u64) -> Node {
@@ -110,6 +129,16 @@ mod tests {
 
     fn group(id: u64) -> Group {
         Group::new(GroupId::new(id), format!("Group {id}"), [10, 20, 30])
+    }
+
+    fn section(id: u64) -> Section {
+        Section::new(
+            SectionId::new(id),
+            format!("Section {id}"),
+            Shape::Round,
+            Dimensions::of(Shape::Round, [("d", 0.02)]).expect("a round bar"),
+        )
+        .expect("the profile is a section")
     }
 
     #[test]
@@ -136,6 +165,12 @@ mod tests {
             ModelEdit::UpdateGroup {
                 before: group(1),
                 after: group(1).with_color([0, 255, 0]),
+            },
+            ModelEdit::AddSection(section(2)),
+            ModelEdit::RemoveSection(section(3)),
+            ModelEdit::UpdateSection {
+                before: section(1),
+                after: section(1).with_name("Renamed".to_owned()),
             },
             ModelEdit::Batch(vec![ModelEdit::Add(node(7)), ModelEdit::AddBeam(turn)]),
         ];
@@ -195,6 +230,16 @@ mod tests {
         assert_eq!(
             ModelEdit::RemoveGroup(group.clone()).inverted(),
             ModelEdit::AddGroup(group)
+        );
+
+        let section = section(4);
+        assert_eq!(
+            ModelEdit::AddSection(section.clone()).inverted(),
+            ModelEdit::RemoveSection(section.clone())
+        );
+        assert_eq!(
+            ModelEdit::RemoveSection(section.clone()).inverted(),
+            ModelEdit::AddSection(section)
         );
     }
 

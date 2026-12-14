@@ -97,7 +97,7 @@ fn axis_color(axis: ViewAxis) -> egui::Color32 {
 /// The same fixed palette the corner gizmo paints the world axes with, so a member's local
 /// frame and the orientation gizmo can never disagree about what red, green and blue mean.
 /// Anything outside `0 … 2` falls back to the first colour, which keeps the painter total.
-pub(crate) fn frame_color(index: usize) -> egui::Color32 {
+pub(crate) const fn frame_color(index: usize) -> egui::Color32 {
     match index {
         1 => egui::Color32::from_rgb(120, 200, 80),
         2 => egui::Color32::from_rgb(58, 132, 220),
@@ -130,6 +130,46 @@ impl ViewportGizmo {
     }
 }
 
+/// One axis a gizmo draws: the [`ViewAxis`] it stands for, the screen offset of its **positive**
+/// end from the hub in points, and the depth used to paint the far elements first.
+///
+/// The 3D orientation gizmo draws the three world axes `OrbitCamera::basis` projects; the section
+/// editor's canvas draws the two axes of its Y–Z plane turned by its roll ([`Self::on_plane`]).
+/// Both hand the same list to [`paint_gizmo`], so the two gizmos can never look different.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DrawnAxis {
+    /// The axis, for its colour, its letter and the click that snaps the view to it.
+    pub(crate) axis: ViewAxis,
+    /// Offset of the **positive** ball from the hub, in points; the negative ball is its
+    /// opposite.
+    pub(crate) offset: egui::Vec2,
+    /// Depth towards the viewer: larger is nearer and is painted last.
+    pub(crate) depth: f32,
+}
+
+impl DrawnAxis {
+    /// An axis of a **planar** gizmo - the section editor's Y–Z canvas - whose plane is turned
+    /// by `roll` radians, `+Y` to the right and `+Z` up at `roll = 0`.
+    ///
+    /// The ball distance is the one the 3D gizmo uses, so both gizmos are the same size for the
+    /// same `GizmoSettings::size`. Both axes lie in the plane, so neither is nearer.
+    pub(crate) fn on_plane(axis: ViewAxis, roll: f32, radius: f32) -> Self {
+        let (sin, cos) = roll.sin_cos();
+        let direction = match axis {
+            ViewAxis::PosY => egui::vec2(cos, -sin),
+            ViewAxis::NegY => egui::vec2(-cos, sin),
+            ViewAxis::PosZ => egui::vec2(-sin, -cos),
+            ViewAxis::NegZ => egui::vec2(sin, cos),
+            _ => egui::Vec2::ZERO,
+        };
+        Self {
+            axis,
+            offset: direction * (BALL_DISTANCE * radius),
+            depth: 0.0,
+        }
+    }
+}
+
 /// One drawn element of the gizmo.
 ///
 /// Everything is collected first and sorted with [`paint_order`], so elements
@@ -140,13 +180,17 @@ enum Glyph {
     Spoke {
         /// Axis the spoke belongs to; always a positive one.
         axis: ViewAxis,
+        /// Offset of the positive ball from the hub, in points.
+        offset: egui::Vec2,
         /// Depth of the positive direction along the view axis.
         depth: f32,
     },
-    /// One of the six end circles.
+    /// One of the end circles.
     Ball {
         /// Axis and side this ball stands for.
         axis: ViewAxis,
+        /// Offset of this ball from the hub, in points.
+        offset: egui::Vec2,
         /// Depth of the ball's direction along the view axis.
         depth: f32,
     },
@@ -161,6 +205,7 @@ impl Glyph {
     }
 
     /// Axis this element belongs to.
+    #[cfg(test)]
     fn axis(self) -> ViewAxis {
         match self {
             Self::Spoke { axis, .. } | Self::Ball { axis, .. } => axis,
@@ -199,14 +244,36 @@ fn project(camera: &OrbitCamera, axis: ViewAxis, radius: f32) -> (egui::Vec2, f3
     (offset, -direction.dot(forward))
 }
 
-/// Screen offset from the hub where the spoke of `axis` stops.
+/// The three positive world axes, as the 3D gizmo draws them for a gizmo of `radius` points.
+fn camera_axes(camera: &OrbitCamera, radius: f32) -> [DrawnAxis; 3] {
+    let mut axes = [DrawnAxis {
+        axis: ViewAxis::PosX,
+        offset: egui::Vec2::ZERO,
+        depth: 0.0,
+    }; 3];
+    let mut count = 0;
+    for axis in ViewAxis::ALL {
+        if !axis.is_positive() {
+            continue;
+        }
+        let (offset, depth) = project(camera, axis, radius);
+        axes[count] = DrawnAxis {
+            axis,
+            offset,
+            depth,
+        };
+        count += 1;
+    }
+    axes
+}
+
+/// Screen offset from the hub where the spoke of the positive ball at `offset` stops.
 ///
 /// It ends exactly on the near edge of the ball - one ball radius short of the
 /// ball centre, measured along the axis - so the coloured line never reaches inside
 /// the circle. The spoke itself always starts at the hub. An axis pointing straight
 /// at the viewer collapses onto the hub, so its spoke disappears with it.
-fn spoke_end(camera: &OrbitCamera, axis: ViewAxis, radius: f32) -> egui::Vec2 {
-    let (offset, _) = project(camera, axis, radius);
+fn spoke_end(offset: egui::Vec2, radius: f32) -> egui::Vec2 {
     let length = offset.length();
     if length <= f32::EPSILON {
         return egui::Vec2::ZERO;
@@ -215,23 +282,39 @@ fn spoke_end(camera: &OrbitCamera, axis: ViewAxis, radius: f32) -> egui::Vec2 {
     offset * (end / length)
 }
 
-/// The nine elements of the gizmo: six balls and the three positive spokes.
-fn glyphs(camera: &OrbitCamera) -> [Glyph; 9] {
-    let (_, _, forward) = camera.basis();
+/// The elements of a gizmo: both end balls of every axis, and the spoke of each positive one.
+///
+/// The list is always nine long; `axes.len() * 3` of it is filled.
+fn glyphs(axes: &[DrawnAxis]) -> ([Glyph; 9], usize) {
     let mut list = [Glyph::Ball {
         axis: ViewAxis::PosX,
+        offset: egui::Vec2::ZERO,
         depth: 0.0,
     }; 9];
-
-    for (index, axis) in ViewAxis::ALL.into_iter().enumerate() {
-        let depth = -axis.direction().dot(forward);
-        list[index] = Glyph::Ball { axis, depth };
-        // The positive axes of `ALL` are at 0, 2 and 4, i.e. index / 2.
-        if axis.is_positive() {
-            list[6 + index / 2] = Glyph::Spoke { axis, depth };
+    let mut count = 0;
+    for drawn in axes {
+        if drawn.axis.is_positive() {
+            list[count] = Glyph::Spoke {
+                axis: drawn.axis,
+                offset: drawn.offset,
+                depth: drawn.depth,
+            };
+            count += 1;
         }
+        list[count] = Glyph::Ball {
+            axis: drawn.axis,
+            offset: drawn.offset,
+            depth: drawn.depth,
+        };
+        count += 1;
+        list[count] = Glyph::Ball {
+            axis: drawn.axis.opposite(),
+            offset: -drawn.offset,
+            depth: -drawn.depth,
+        };
+        count += 1;
     }
-    list
+    (list, count)
 }
 
 /// The ball under `pointer`, if any.
@@ -241,14 +324,22 @@ fn glyphs(camera: &OrbitCamera) -> [Glyph; 9] {
 fn hit_test(
     center: egui::Pos2,
     radius: f32,
-    camera: &OrbitCamera,
+    axes: &[DrawnAxis],
     pointer: egui::Pos2,
 ) -> Option<ViewAxis> {
     let reach = BALL_RADIUS * HIT_RADIUS * radius;
     let mut best: Option<(f32, f32, ViewAxis)> = None;
 
-    for axis in ViewAxis::ALL {
-        let (offset, depth) = project(camera, axis, radius);
+    let (list, count) = glyphs(axes);
+    for glyph in &list[..count] {
+        let Glyph::Ball {
+            axis,
+            offset,
+            depth,
+        } = *glyph
+        else {
+            continue;
+        };
         let distance = (center + offset - pointer).length();
         if distance > reach {
             continue;
@@ -347,11 +438,16 @@ pub(crate) fn brighten(color: egui::Color32) -> egui::Color32 {
     egui::Color32::from_rgb(mix(color.r()), mix(color.g()), mix(color.b()))
 }
 
-/// Paints the disc, the six balls and the three spokes into `rect`.
-fn paint(
+/// Paints the disc, the balls and the spokes of `axes` into `rect`.
+///
+/// This is the one painter of every orientation gizmo: the 3D overlay hands it the world axes
+/// `camera_axes` projects, the section editor the two axes of its plane; the look - the Blender
+/// balls, the plain coloured spokes and the grey disc while the pointer is on the gizmo - is
+/// therefore the same in both views.
+pub(crate) fn paint_gizmo(
     ui: &egui::Ui,
     rect: egui::Rect,
-    camera: &OrbitCamera,
+    axes: &[DrawnAxis],
     hovered: Option<ViewAxis>,
     disc: bool,
 ) {
@@ -361,7 +457,7 @@ fn paint(
 
     if disc {
         // The grey circle Blender shows while the pointer is on the gizmo: it says
-        // "this area orbits the view".
+        // "this area turns the view".
         painter.circle_filled(
             center,
             radius,
@@ -378,16 +474,37 @@ fn paint(
     }
 
     // Farthest first, so the near elements cover the far ones.
-    let mut list = glyphs(camera);
-    list.sort_by(paint_order);
+    let (mut list, count) = glyphs(axes);
+    list[..count].sort_by(paint_order);
 
-    for glyph in list {
-        let axis = glyph.axis();
-        match glyph {
-            Glyph::Spoke { .. } => paint_spoke(painter, center, radius, camera, axis, hovered),
-            Glyph::Ball { .. } => paint_ball(painter, center, radius, camera, axis, hovered),
+    for glyph in &list[..count] {
+        match *glyph {
+            Glyph::Spoke { axis, offset, .. } => {
+                paint_spoke(painter, center, radius, offset, axis, hovered)
+            }
+            Glyph::Ball { axis, offset, .. } => {
+                paint_ball(painter, center, radius, offset, axis, hovered)
+            }
         }
     }
+}
+
+/// The rectangle a gizmo of `size` points takes inside `area`, in `corner`.
+///
+/// One placement rule for the 3D overlay and the section editor's canvas, so `gizmo corner` and
+/// `gizmo size` mean the same thing in both views.
+pub(crate) fn gizmo_rect(area: egui::Rect, corner: GizmoCorner, size: f32) -> egui::Rect {
+    egui::Rect::from_min_size(corner_anchor(area, corner, size), egui::Vec2::splat(size))
+}
+
+/// The ball under `pointer`, for a gizmo of `radius` points drawn from `axes`.
+pub(crate) fn gizmo_hit(
+    center: egui::Pos2,
+    radius: f32,
+    axes: &[DrawnAxis],
+    pointer: egui::Pos2,
+) -> Option<ViewAxis> {
+    hit_test(center, radius, axes, pointer)
 }
 
 /// Paints the coloured line that ties a positive ball to the hub.
@@ -398,11 +515,11 @@ fn paint_spoke(
     painter: &egui::Painter,
     center: egui::Pos2,
     radius: f32,
-    camera: &OrbitCamera,
+    offset: egui::Vec2,
     axis: ViewAxis,
     hovered: Option<ViewAxis>,
 ) {
-    let end = center + spoke_end(camera, axis, radius);
+    let end = center + spoke_end(offset, radius);
     let active = hovered == Some(axis);
     let width = if active {
         SPOKE_HOVER_WIDTH
@@ -422,11 +539,10 @@ fn paint_ball(
     painter: &egui::Painter,
     center: egui::Pos2,
     radius: f32,
-    camera: &OrbitCamera,
+    offset: egui::Vec2,
     axis: ViewAxis,
     hovered: Option<ViewAxis>,
 ) {
-    let (offset, _) = project(camera, axis, radius);
     let position = center + offset;
     let active = hovered == Some(axis);
     let ball_radius = BALL_RADIUS * radius * if active { HOVER_GROWTH } else { 1.0 };
@@ -601,14 +717,15 @@ pub(crate) fn orientation_gizmo(
                 ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click_and_drag());
             let center = rect.center();
             let radius = rect.width().min(rect.height()) * 0.5;
+            let axes = camera_axes(&camera, radius);
 
             hovered = pointer
                 .filter(|position| rect.contains(*position))
-                .and_then(|position| hit_test(center, radius, &camera, position));
-            paint(
+                .and_then(|position| hit_test(center, radius, &axes, position));
+            paint_gizmo(
                 ui,
                 rect,
-                &camera,
+                &axes,
                 hovered,
                 response.hovered() || response.dragged(),
             );
@@ -742,10 +859,15 @@ mod tests {
         OrbitCamera::default_pose()
     }
 
+    /// The world axes the 3D gizmo draws for a gizmo of radius `radius`.
+    fn axes(radius: f32) -> [DrawnAxis; 3] {
+        camera_axes(&camera(), radius)
+    }
+
     #[test]
     fn only_the_positive_axes_have_a_spoke() {
-        let list = glyphs(&camera());
-        let spokes: Vec<ViewAxis> = list
+        let (list, count) = glyphs(&axes(100.0));
+        let spokes: Vec<ViewAxis> = list[..count]
             .iter()
             .filter_map(|glyph| match glyph {
                 Glyph::Spoke { axis, .. } => Some(*axis),
@@ -756,7 +878,8 @@ mod tests {
         assert_eq!(spokes.len(), 3, "one spoke per positive axis");
         assert!(spokes.iter().all(|axis| axis.is_positive()));
         assert_eq!(
-            list.iter()
+            list[..count]
+                .iter()
                 .filter(|glyph| matches!(glyph, Glyph::Ball { .. }))
                 .count(),
             6,
@@ -770,11 +893,12 @@ mod tests {
     fn glyphs_are_painted_far_to_near() {
         // Looking straight down, `-Z` sits behind the `+Z` ball.
         let top = OrbitCamera::default_pose().with_view_axis(ViewAxis::PosZ);
-        let mut list = glyphs(&top);
-        list.sort_by(paint_order);
+        let (mut list, count) = glyphs(&camera_axes(&top, 100.0));
+        list[..count].sort_by(paint_order);
 
         let position = |axis: ViewAxis| {
-            list.iter()
+            list[..count]
+                .iter()
                 .position(|glyph| glyph.axis() == axis && matches!(glyph, Glyph::Ball { .. }))
                 .expect("every axis has a ball")
         };
@@ -791,7 +915,7 @@ mod tests {
 
         for axis in [ViewAxis::PosX, ViewAxis::PosY, ViewAxis::PosZ] {
             let (ball, _) = project(&orbit, axis, radius);
-            let end = spoke_end(&orbit, axis, radius);
+            let end = spoke_end(ball, radius);
 
             // The line points at the ball: same direction, shorter.
             assert!(end.length() > 0.0);
@@ -813,17 +937,17 @@ mod tests {
 
     #[test]
     fn a_spoke_is_painted_under_its_own_ball() {
-        let mut list = glyphs(&camera());
-        list.sort_by(paint_order);
+        let (mut list, count) = glyphs(&axes(100.0));
+        list[..count].sort_by(paint_order);
 
         for axis in [ViewAxis::PosX, ViewAxis::PosY, ViewAxis::PosZ] {
-            let spoke = list
+            let spoke = list[..count]
                 .iter()
                 .position(
                     |glyph| matches!(glyph, Glyph::Spoke { axis: other, .. } if *other == axis),
                 )
                 .expect("the positive axis has a spoke");
-            let ball = list
+            let ball = list[..count]
                 .iter()
                 .position(
                     |glyph| matches!(glyph, Glyph::Ball { axis: other, .. } if *other == axis),
@@ -875,19 +999,20 @@ mod tests {
         let orbit = camera();
         let center = egui::pos2(200.0, 200.0);
         let radius = 48.0;
+        let axes = camera_axes(&orbit, radius);
 
         for axis in ViewAxis::ALL {
             let (offset, _) = project(&orbit, axis, radius);
             // The default pose separates all six balls, so each is reachable.
             assert_eq!(
-                hit_test(center, radius, &orbit, center + offset),
+                hit_test(center, radius, &axes, center + offset),
                 Some(axis),
                 "{axis:?}"
             );
         }
 
         // Far outside the gizmo nothing is hit.
-        assert_eq!(hit_test(center, radius, &orbit, egui::pos2(0.0, 0.0)), None);
+        assert_eq!(hit_test(center, radius, &axes, egui::pos2(0.0, 0.0)), None);
     }
 
     #[test]
@@ -895,14 +1020,13 @@ mod tests {
         // A top view stacks `+Z` and `-Z` on the hub; the viewer sees `+Z`.
         let top = OrbitCamera::default_pose().with_view_axis(ViewAxis::PosZ);
         let center = egui::pos2(100.0, 100.0);
-        assert_eq!(hit_test(center, 60.0, &top, center), Some(ViewAxis::PosZ));
+        let axes = camera_axes(&top, 60.0);
+        assert_eq!(hit_test(center, 60.0, &axes, center), Some(ViewAxis::PosZ));
 
         // The bottom view sees the other one.
         let bottom = OrbitCamera::default_pose().with_view_axis(ViewAxis::NegZ);
-        assert_eq!(
-            hit_test(center, 60.0, &bottom, center),
-            Some(ViewAxis::NegZ)
-        );
+        let axes = camera_axes(&bottom, 60.0);
+        assert_eq!(hit_test(center, 60.0, &axes, center), Some(ViewAxis::NegZ));
     }
 
     #[test]
@@ -1072,11 +1196,10 @@ mod tests {
     fn the_gizmo_paints_only_coloured_spokes_and_no_rims() {
         // A headless paint pass: what the painter records is what the user sees.
         let ctx = egui::Context::default();
-        let orbit = camera();
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::Vec2::splat(200.0));
 
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            paint(ui, rect, &orbit, None, false);
+            paint_gizmo(ui, rect, &axes(100.0), None, false);
         });
 
         let mut segments = Vec::new();

@@ -7,34 +7,36 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use bevy::math::DVec3;
+use bevy::math::{DVec2, DVec3};
 use bevy_egui::egui::Color32;
 
 use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
-    BeamHighlight, CommandError, Effect, ExportRequest, ProjectSaveMode, ProjectSaveRequest,
+    BeamHighlight, CommandError, Effect, ExportRequest, OpenSectionEditor, ProjectSaveMode,
+    ProjectSaveRequest, SectionTool,
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
     FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
     GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
     MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile,
-    UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
+    SectionDisplay, SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings,
+    TilesFile, UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
     clamp_beam_snap_size, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
     clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
     clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
-    clamp_properties_width, clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
+    clamp_properties_width, clamp_section_line_width, clamp_section_point_size,
+    clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
 use crate::io::{CadFormat, DrawingVersion};
-use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
+use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
-    Beam, BeamId, DEFAULT_GROUP_COLOR, Group, GroupId, Model, ModelEdit, Node, NodeId,
-    ON_BEAM_TOLERANCE,
+    Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, Group, GroupId, Model, ModelEdit,
+    Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -56,7 +58,7 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
 
 /// Usage line of the `properties` command.
 const PROPERTIES_USAGE: &str =
-    "properties [show|hide|toggle | tab <nodes|beams|groups> | width <points>]";
+    "properties [show|hide|toggle | tab <nodes|beams|groups|sections> | width <points>]";
 
 /// Usage line of the `layout` command.
 const LAYOUT_USAGE: &str = "layout [reset]";
@@ -94,6 +96,11 @@ const NO_SELECTION_TO_DELETE: &str = "nothing is selected - click an object in t
 
 /// The modifiers a `select …` line may end with.
 const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
+
+/// Usage line of the `sections` command.
+const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrggbb>] | \
+                              line [width <points> | color <#rrggbb>] | \
+                              ring [diameter <points> | color <#rrggbb>]]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -145,8 +152,49 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            orientation [<id> <angle>] | group <id> <group> | \
                            delete <id> | tool [on|off|toggle]] | \
                            model group [list | add <name> [<#rrggbb>] | rename <id> <name> | \
-                           color <id> <#rrggbb> | current [<id>] | delete <id>] | \
+                           color <id> <#rrggbb> | current [<id>] | section <id> <section|none> | \
+                           delete <id>] | \
                            model clean";
+
+/// Usage line of the `section` command.
+const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable | library | user | \
+                             custom [<name>] | line <y1> <z1> <y2> <z2> | point <y> <z> | \
+                             close | finish | tool <node|line|construction|circle|radius> \
+                             [on|off|toggle] | select [point <id>…] [line <id>…] \
+                             [add|remove|toggle] | select clear | move by <dy> <dz> | \
+                             add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
+                             rename <id> <name> | delete <id>]";
+
+/// What the section editor's verbs answer while no draft is open.
+const NO_SECTION_OPEN: &str = "no custom section is open - type \"section custom\" to start one";
+
+/// What `section add` says while it is asked for a kind this build does not implement.
+const SECTION_KINDS: &str = "`parametric` (variable, library and imported sections are not \
+                             implemented yet)";
+
+/// What `section variable` answers while there is no variable section yet.
+const SECTION_VARIABLE_NOT_YET: &str = "a variable section is not available yet - it will interpolate one profile between the two \
+     ends of a member (see docs/sections.md)";
+
+/// What `section library` answers while there is no catalogue yet.
+const SECTION_LIBRARY_NOT_YET: &str = "the section library is not available yet - it will list the commercial profiles (see \
+     docs/sections.md)";
+
+/// What `section user` answers while there is no user library yet.
+const SECTION_USER_NOT_YET: &str = "the user section library is not available yet - it will hold the profiles the user saved \
+     (see docs/sections.md)";
+
+/// What `section tool construction` answers while there are no construction lines yet.
+const SECTION_CONSTRUCTION_NOT_YET: &str = "construction lines are not available yet - they will guide the outline without \
+     being part of it (see docs/sections.md)";
+
+/// What `section tool circle` answers while there is no circle tool yet.
+const SECTION_CIRCLE_NOT_YET: &str = "the circle tool is not available yet - it will draw a circular edge of the \
+     outline (see docs/sections.md)";
+
+/// What `section tool radius` answers while there is no radius tool yet.
+const SECTION_RADIUS_NOT_YET: &str = "the radius tool is not available yet - it will set the radius of the circle \
+     under the pointer (see docs/sections.md)";
 
 /// Usage line of the `file` command.
 const FILE_USAGE: &str = "file [new | open [<file>] | save [<file>] | save as [<file>] | \
@@ -415,6 +463,21 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                       clean its geometry, or arm a modelling tool.",
             scope: Scope::Model,
             run: model,
+        },
+        CommandSpec {
+            name: "section",
+            usage: SECTION_USAGE,
+            summary: "Print, create, rename or delete the beam profiles of the model.",
+            scope: Scope::Model,
+            run: section,
+        },
+        CommandSpec {
+            name: "sections",
+            usage: SECTIONS_USAGE,
+            summary: "Print or change how the section editor draws its points, its lines and the \
+                      ring of an open point.",
+            scope: Scope::View,
+            run: sections,
         },
         CommandSpec {
             name: "settings",
@@ -979,6 +1042,117 @@ fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> Co
             highlight,
             highlight.color(display),
         ))
+}
+
+/// `sections [point [size <mm> | color <#rrggbb>]] …`: prints or changes how the section editor
+/// draws the draft.
+///
+/// The draft is **points and the lines between them**, so the editor has three things of its own
+/// to paint: the marker of every point (its diameter in millimetres and its colour), every line
+/// (its thickness in points and its colour), and the thin ring around a point that fewer than two
+/// lines meet - the mark of an open point, which disappears as the geometry is built. None of the
+/// six values belongs to the model: they are display preferences stored per user in the
+/// `[section-editor]` table, and the fields of the `Geometry` frame queue the very lines a user
+/// could type.
+fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let mut display = context.section_display.clamped();
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_section_display(display));
+    };
+    let rest = &args[1..];
+    let drawn = match subcommand {
+        "point" => Drawn::Point,
+        "line" => Drawn::Line,
+        "ring" => Drawn::Ring,
+        _ => return Err(usage(SECTIONS_USAGE)),
+    };
+    let Some((attribute, value)) = rest.split_first() else {
+        // Naming one of the three without an attribute only asks for its pair.
+        return Ok(describe_drawn(display, drawn));
+    };
+    let [value] = value else {
+        return Err(usage(SECTIONS_USAGE));
+    };
+    let line = drawn.set(&mut display, attribute, value)?;
+    Ok(CommandOutcome::text(line).effect(Effect::SectionDisplay(display)))
+}
+
+/// Which of the three things the section editor draws a `sections …` form edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drawn {
+    /// The marker of a draft point.
+    Point,
+    /// The line between two points.
+    Line,
+    /// The ring around a point that is still open.
+    Ring,
+}
+
+impl Drawn {
+    /// The pair of canonical lines that reproduce this part.
+    fn commands(self, display: SectionDisplay) -> [String; 2] {
+        match self {
+            Self::Point => super::section_point_commands(display),
+            Self::Line => super::section_line_commands(display),
+            Self::Ring => super::section_ring_commands(display),
+        }
+    }
+
+    /// Sets one attribute of this part on `display`, and returns the line that reproduces the
+    /// value it stored.
+    fn set(
+        self,
+        display: &mut SectionDisplay,
+        attribute: &str,
+        value: &str,
+    ) -> Result<String, CommandError> {
+        let line = match (self, attribute) {
+            (Self::Point, "size") => {
+                display.point_size = parse_section_point_size(value)?;
+                super::section_point_size_command(display.point_size())
+            }
+            (Self::Point, "color") => {
+                display.point_color = parse_color(value)?;
+                super::section_point_color_command(display.point_color())
+            }
+            (Self::Line, "width") => {
+                display.line_width = parse_section_line_width(value)?;
+                super::section_line_width_command(display.line_width())
+            }
+            (Self::Line, "color") => {
+                display.line_color = parse_color(value)?;
+                super::section_line_color_command(display.line_color())
+            }
+            (Self::Ring, "diameter") => {
+                display.ring_diameter = parse_highlight_diameter(value)?;
+                super::section_ring_diameter_command(display.ring_diameter())
+            }
+            (Self::Ring, "color") => {
+                display.ring_color = parse_color(value)?;
+                super::section_ring_color_command(display.ring_color())
+            }
+            _ => return Err(usage(SECTIONS_USAGE)),
+        };
+        Ok(line)
+    }
+}
+
+/// Prints how the section editor draws the draft as the commands that would set it again.
+fn describe_section_display(display: SectionDisplay) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in super::sections_commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
+}
+
+/// Prints one of the three things the editor draws as the two commands that set it again.
+fn describe_drawn(display: SectionDisplay, drawn: Drawn) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for command in drawn.commands(display) {
+        outcome = outcome.line(command);
+    }
+    outcome
 }
 
 /// Parses a beam diameter in centimetres, clamped into the allowed range.
@@ -1627,6 +1801,38 @@ fn parse_highlight_diameter(text: &str) -> Result<f32, CommandError> {
         Ok(diameter) if diameter.is_finite() => {
             let diameter = clamp_highlight_diameter(diameter);
             Ok((diameter * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses a draft point's marker diameter, in millimetres, clamped into the allowed range and
+/// rounded to a tenth - the resolution the `Size:` field of the `Geometry` frame offers.
+fn parse_section_point_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in millimetres",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_section_point_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses a drawn line's thickness, in points, clamped into the allowed range and rounded to a
+/// tenth.
+fn parse_section_line_width(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a width in points",
+    };
+    match text.parse::<f32>() {
+        Ok(width) if width.is_finite() => {
+            let width = clamp_section_line_width(width);
+            Ok((width * 10.0).round() / 10.0)
         }
         _ => Err(invalid()),
     }
@@ -2585,6 +2791,7 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             "rename" => rename_group(context, &rest[1..]),
             "color" => recolor_group(context, &rest[1..]),
             "current" => current_group(context, &rest[1..]),
+            "section" => group_section(context, &rest[1..]),
             "delete" => delete_group(context, &rest[1..]),
             _ => Err(usage(MODEL_USAGE)),
         };
@@ -2596,7 +2803,662 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
     Err(usage(MODEL_USAGE))
 }
 
-/// `model clean`: runs the geometry cleaner over the model and applies what it finds.
+/// `section [list | properties <id> | add … | rename … | delete <id> | dialog]`: the beam
+/// profiles of the model.
+///
+/// A section is the cross-section of the members of a group: the model keeps it beside the
+/// geometry (`src/model/section`), measures its area, its two second moments, its torsion
+/// constant and its shear factors from the outline, and a group names the one its members
+/// are made of (`model group section`).
+fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_sections(context));
+    };
+    let rest = &args[1..];
+    match subcommand {
+        "list" => {
+            no_more_args(rest, SECTION_USAGE)?;
+            Ok(describe_sections(context))
+        }
+        "properties" => {
+            let [id] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            Ok(CommandOutcome::text(section_line(existing_section(
+                context, id,
+            )?)))
+        }
+        "add" => add_section(context, rest),
+        "rename" => rename_section(context, rest),
+        "delete" => delete_section(context, rest),
+        "dialog" => {
+            no_more_args(rest, SECTION_USAGE)?;
+            Ok(CommandOutcome::text("opened the Section dialog").effect(Effect::OpenSectionDialog))
+        }
+        // The four methods whose tool has not landed yet: the line exists, the menu queues it,
+        // and the console says what it will open.
+        "variable" => section_method(rest, SECTION_VARIABLE_NOT_YET),
+        "library" => section_method(rest, SECTION_LIBRARY_NOT_YET),
+        "user" => section_method(rest, SECTION_USER_NOT_YET),
+        "custom" => custom_section(context, rest),
+        "line" => add_section_line(context, rest),
+        "point" => add_section_point(context, rest),
+        "close" => close_section(context, rest),
+        "finish" => finish_section(context, rest),
+        "tool" => section_tool(context, rest),
+        "select" => section_select(context, rest),
+        "move" => move_section(context, rest),
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// `section tool <node|line|construction|circle|radius> [on|off|toggle]`: the drawing tool in hand.
+///
+/// The `Geometry` frame of the `Sections` pane queues the `toggle` form of these lines, and `Esc`
+/// queues `… off` - the console records the escape like any other action. Naming a tool without an
+/// action prints its state, like `model node tool`. Only `node` and `line` can be armed; the other
+/// three answer what they will draw until their phase lands, like the section methods without a
+/// tool. Arming one tool puts the other down: one creation tool is ever in the hand, and `None`
+/// (every tool down) is the editor's **selection mode**.
+fn section_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [name, action @ ..] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let tool = SectionTool::from_name(name).ok_or_else(|| CommandError::InvalidValue {
+        value: name.clone(),
+        expected: "`node`, `line`, `construction`, `circle` or `radius`",
+    })?;
+    // The three tools without a phase yet answer what they will draw, with the reference.
+    let not_yet = match tool {
+        SectionTool::Construction => Some(SECTION_CONSTRUCTION_NOT_YET),
+        SectionTool::Circle => Some(SECTION_CIRCLE_NOT_YET),
+        SectionTool::Radius => Some(SECTION_RADIUS_NOT_YET),
+        SectionTool::Node | SectionTool::Line => None,
+    };
+    if let Some(message) = not_yet {
+        return Err(CommandError::Unavailable(message));
+    }
+    let armed = context.section.tool == Some(tool);
+    let next = match action {
+        // Naming the tool without an action only asks for its state.
+        [] => armed,
+        [action] => match action.as_str() {
+            "on" => true,
+            "off" => false,
+            "toggle" => !armed,
+            _ => return Err(usage(SECTION_USAGE)),
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let state = next.then_some(tool);
+    let line = super::section_tool_command(tool, next);
+    if state == context.section.tool {
+        // Nothing changes: the line still reports the state it found.
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line).effect(Effect::SectionTool(state)))
+}
+
+/// A section method that has no tool yet: the arguments are checked like any other command's,
+/// then the line answers what it will open (`CommandError::Unavailable`, printed as a log line).
+fn section_method(args: &[String], message: &'static str) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, SECTION_USAGE)?;
+    Err(CommandError::Unavailable(message))
+}
+
+/// `section custom [<name>]`: asks for a custom section's name, or opens the editor on it.
+///
+/// The bare form opens the **name dialog** - the `Custom` item of the `Sections` sheet queues
+/// it - and its `OK` queues the named form. The named form makes the name unique in the model
+/// (`Bar` becomes `Bar 2` while it is taken, exactly like a group name) and opens the 2D editor
+/// as a tab of the 3D view, titled with it. A draft already open is replaced; the dispatcher
+/// prints the name it discarded.
+fn custom_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if args.is_empty() {
+        return Ok(CommandOutcome::text("opened the Custom section dialog")
+            .effect(Effect::OpenCustomSectionDialog));
+    }
+    let [name] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let wanted = section_name(name)?;
+    let name = context.model.unique_section_name(&wanted, None);
+    let line = format!("custom section \"{name}\" opened");
+    Ok(CommandOutcome::text(line).effect(Effect::SectionEditor(OpenSectionEditor { name })))
+}
+
+/// `section line <y1> <z1> <y2> <z2>`: appends one drawn line to the custom section.
+///
+/// The coordinates are **millimetres**. The line is the one the section view's line tool queues,
+/// so a click and a typed edge are one action. The draft is transient (like a dialog draft):
+/// the line is not on the undo history - saving the draft into the model is a later phase.
+fn add_section_line(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let [y1, z1, y2, z2] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let start = section_plane_point(y1, z1)?;
+    let end = section_plane_point(y2, z2)?;
+    if start == end {
+        return Err(CommandError::InvalidValue {
+            value: format!("{y1} {z1} {y2} {z2}"),
+            expected: "two different points",
+        });
+    }
+    let line = format!(
+        "section line ({}, {}) -> ({}, {}) added",
+        format_length(SECTION_UNIT, start.x),
+        format_length(SECTION_UNIT, start.y),
+        format_length(SECTION_UNIT, end.x),
+        format_length(SECTION_UNIT, end.y)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionLine { start, end }))
+}
+
+/// One point of the section plane, from the two millimetre coordinates of a command line.
+fn section_plane_point(y: &str, z: &str) -> Result<DVec2, CommandError> {
+    let text = format!("{y} {z}");
+    let expected = "a point in millimetres, as <y> <z>";
+    let y = parse_length(SECTION_UNIT, y).ok_or(CommandError::InvalidValue {
+        value: text.clone(),
+        expected,
+    })?;
+    let z = parse_length(SECTION_UNIT, z).ok_or(CommandError::InvalidValue {
+        value: text,
+        expected,
+    })?;
+    Ok(DVec2::new(y, z))
+}
+
+/// `section point <y> <z>`: places one **point** of the custom-section draft.
+///
+/// The coordinates are **millimetres**, like every other form of the editor. A point is the first
+/// class citizen of the draft - every line starts and ends at one - so the node tool places one
+/// point per click and this line places the same point when it is typed. A point the draft already
+/// holds is reused rather than duplicated, which is what makes the line idempotent, and a point no
+/// line uses yet is ringed by the canvas as open.
+fn add_section_point(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let [y, z] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let at = section_plane_point(y, z)?;
+    let line = format!(
+        "section point {} {}",
+        format_length(SECTION_UNIT, at.x),
+        format_length(SECTION_UNIT, at.y)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionPoint { at }))
+}
+
+/// What `section move by` answers while nothing of the draft is picked.
+const NO_SECTION_SELECTED: &str =
+    "nothing is selected in the section draft - click a point or a line first";
+
+/// The modifiers a `section select …` line may end with.
+const SECTION_SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
+
+/// `section select [point <id>…] [line <id>…] [add|remove|toggle] | section select clear`: prints
+/// or changes what is picked **in the custom-section draft**.
+///
+/// The 2D twin of [`select`], and the line every click, box and lasso of the editor queues: the
+/// ids are **1-based** (`point 1 … point <points>`, `line 1 … line <lines>`), `add`/`remove`/`toggle`
+/// act on the current pick and a form with no mode replaces it. `clear` empties it. The draft is
+/// transient, so nothing here is undoable and nothing is written to the project.
+fn section_select(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let section = &context.section;
+    let Some(target) = args.first().map(String::as_str) else {
+        return Ok(CommandOutcome::text(super::section_select_command(
+            section.selection.points(),
+            section.selection.lines(),
+        )));
+    };
+    if target == "clear" {
+        no_more_args(&args[1..], SECTION_USAGE)?;
+        let (points, lines) = (BTreeSet::new(), BTreeSet::new());
+        return Ok(
+            CommandOutcome::text(super::section_select_command(&points, &lines))
+                .effect(Effect::SectionSelect { points, lines }),
+        );
+    }
+
+    // The mode, if any, is the last word - exactly like `select`.
+    let (rest, mode) = match args.split_last() {
+        Some((last, rest)) if SECTION_SELECT_MODES.contains(&last.as_str()) => {
+            (rest, Some(last.as_str()))
+        }
+        Some(_) => (args, None),
+        None => return Err(usage(SECTION_USAGE)),
+    };
+    let mut named_points = BTreeSet::new();
+    let mut named_lines = BTreeSet::new();
+    let mut group: Option<bool> = None;
+    for token in rest {
+        match token.as_str() {
+            "point" => group = Some(true),
+            "line" => group = Some(false),
+            _ => match group {
+                Some(true) => {
+                    named_points.insert(draft_id(
+                        token,
+                        section.points,
+                        "a point id the draft holds",
+                    )?);
+                }
+                Some(false) => {
+                    named_lines.insert(draft_id(
+                        token,
+                        section.lines,
+                        "a line id the draft holds",
+                    )?);
+                }
+                // An id with no `point`/`line` in front of it names nothing.
+                None => return Err(usage(SECTION_USAGE)),
+            },
+        }
+    }
+
+    let mut points = section.selection.points().clone();
+    let mut lines = section.selection.lines().clone();
+    match mode {
+        Some("add") => {
+            points.extend(named_points);
+            lines.extend(named_lines);
+        }
+        Some("remove") => {
+            points.retain(|id| !named_points.contains(id));
+            lines.retain(|id| !named_lines.contains(id));
+        }
+        Some("toggle") => {
+            for id in named_points {
+                if !points.remove(&id) {
+                    points.insert(id);
+                }
+            }
+            for id in named_lines {
+                if !lines.remove(&id) {
+                    lines.insert(id);
+                }
+            }
+        }
+        // `SECTION_SELECT_MODES` is the only set of words that gets here.
+        Some(_) => return Err(usage(SECTION_USAGE)),
+        None => {
+            points = named_points;
+            lines = named_lines;
+        }
+    }
+    Ok(
+        CommandOutcome::text(super::section_select_command(&points, &lines))
+            .effect(Effect::SectionSelect { points, lines }),
+    )
+}
+
+/// A 1-based id of the draft, as the index the draft stores; `expected` is what an unreadable
+/// value is refused with.
+fn draft_id(text: &str, count: usize, expected: &'static str) -> Result<usize, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected,
+    };
+    let id: usize = text.parse().map_err(|_| invalid())?;
+    match id {
+        0 => Err(invalid()),
+        _ if id > count => Err(invalid()),
+        _ => Ok(id - 1),
+    }
+}
+
+/// `section move by <dy> <dz>`: translates the picked points of the draft by one offset.
+///
+/// What travels is [`SectionSelection::moved`]: the picked points **and both ends of every picked
+/// line**, so a line picked on its own moves exactly as if its two points had been picked - the 2D
+/// twin of `model node move by`. The offset is in **millimetres**, and the move is limited to the
+/// section plane by construction: there is no `X` to move along.
+fn move_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let Some((keyword, rest)) = args.split_first() else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if keyword != "by" {
+        return Err(usage(SECTION_USAGE));
+    }
+    let [y, z] = rest else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let by = section_plane_point(y, z)?;
+    if by == DVec2::ZERO {
+        return Err(CommandError::InvalidValue {
+            value: args.join(" "),
+            expected: "a non-zero offset to move the selection by",
+        });
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let offset = format!(
+        "({}, {})",
+        format_length(SECTION_UNIT, by.x),
+        format_length(SECTION_UNIT, by.y)
+    );
+    let text = match points.as_slice() {
+        [_] => format!("1 point moved by {offset}"),
+        _ => format!("{} points moved by {offset}", points.len()),
+    };
+    Ok(CommandOutcome::text(text).effect(Effect::SectionMove { points, by }))
+}
+
+/// `section close`: adds the edge that closes the drawn contour.
+///
+/// The editor computes the edge - from the last point drawn back to the open start of its chain,
+/// the walk going back while a point meets two edges - and this line queues it. A contour that is
+/// closed already, or one with nothing to close, answers so and adds nothing. The edge is part of
+/// the transient draft, like every other one, so it is not an undo entry.
+fn close_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, SECTION_USAGE)?;
+    let Some(close) = context.section_close else {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    };
+    match close {
+        ContourClose::Line { start, end } => {
+            let text = format!(
+                "section line ({}, {}) -> ({}, {}) added",
+                format_length(SECTION_UNIT, start.x),
+                format_length(SECTION_UNIT, start.y),
+                format_length(SECTION_UNIT, end.x),
+                format_length(SECTION_UNIT, end.y)
+            );
+            Ok(CommandOutcome::text(text).effect(Effect::SectionClose { start, end }))
+        }
+        ContourClose::AlreadyClosed => Ok(CommandOutcome::text("the contour is already closed")),
+        ContourClose::Nothing => Ok(CommandOutcome::text("nothing to close")),
+    }
+}
+
+/// `section finish`: reads the drawn contour and meshes the material inside it.
+///
+/// Every chain has to be closed first (`section close`). The editor then decides which loops are
+/// outlines and which are holes - by containment, whichever way they were drawn - and turns the
+/// material into triangles; the dispatcher prints what it found (`finished: 1 outline, 1 hole, 8
+/// triangles, A 1 cm2`) or why the contour cannot be read yet. The mesh is what the stress
+/// computation will run on; turning it into a section record is the next phase.
+fn finish_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, SECTION_USAGE)?;
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    Ok(CommandOutcome::default().effect(Effect::FinishSection))
+}
+
+/// `section add parametric <shape> <name> [<dimension>=<value>…] [group <id>]`: builds a
+/// profile and, when the line names a group, makes that group's members of it.
+///
+/// The dimensions are the ones the family takes ([`Shape::dimensions`]), typed in
+/// **millimetres** whatever the project length unit is (a profile is described in mm), and
+/// printed back in mm so the line reproduces the profile. The profile is measured as it is
+/// built, so the line prints the
+/// area, the two second moments, the torsion constant and the shear factors the solver will
+/// read. The name is made unique in the model, exactly like a group name.
+fn add_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let Some(kind) = args.first().map(String::as_str) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if kind != "parametric" {
+        return Err(CommandError::InvalidValue {
+            value: kind.to_owned(),
+            expected: SECTION_KINDS,
+        });
+    }
+    let Some(shape_token) = args.get(1) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let shape = Shape::from_token(shape_token).ok_or_else(|| CommandError::InvalidValue {
+        value: shape_token.clone(),
+        expected: "a profile: `round`, `pipe` or `rect`",
+    })?;
+    let Some(name) = args.get(2) else {
+        return Err(usage(SECTION_USAGE));
+    };
+
+    let mut pairs = Vec::new();
+    let mut group = None;
+    let mut index = 3;
+    while index < args.len() {
+        let token = &args[index];
+        if token.eq_ignore_ascii_case("group") {
+            let Some(id) = args.get(index + 1) else {
+                return Err(usage(SECTION_USAGE));
+            };
+            group = Some(existing_group(context, id)?.clone());
+            index += 2;
+            continue;
+        }
+        let Some((key, value)) = token.split_once('=') else {
+            return Err(usage(SECTION_USAGE));
+        };
+        let dimension = shape
+            .dimension(key)
+            .ok_or_else(|| CommandError::InvalidValue {
+                value: key.to_owned(),
+                expected: "a dimension of the profile (type \"section\" to read the list)",
+            })?;
+        let metres =
+            parse_length(SECTION_UNIT, value).ok_or_else(|| CommandError::InvalidValue {
+                value: token.clone(),
+                expected: "a length in millimetres, written as <dimension>=<value>",
+            })?;
+        pairs.push((dimension.name, metres));
+        index += 1;
+    }
+
+    let dimensions = Dimensions::of(shape, pairs)
+        .map_err(|error| CommandError::Parse(format!("section: {error}")))?;
+    let wanted = section_name(name)?;
+    let name = context.model.unique_section_name(&wanted, None);
+    let profile = Section::new(context.model.next_section_id(), name, shape, dimensions)
+        .map_err(|error| CommandError::Parse(format!("section: {error}")))?;
+    let line = format!(
+        "section {} added: {} ({})",
+        profile.id,
+        profile.name,
+        profile.properties.text()
+    );
+    let edit = match group {
+        Some(before) => {
+            let id = profile.id;
+            ModelEdit::Batch(vec![
+                ModelEdit::AddSection(profile),
+                ModelEdit::UpdateGroup {
+                    before: before.clone(),
+                    after: before.with_section(Some(id)),
+                },
+            ])
+        }
+        None => ModelEdit::AddSection(profile),
+    };
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model { edit, label: line }))
+}
+
+/// `section rename <id> <name>`: gives a section another name.
+///
+/// The same uniqueness rule as a group: a name another section holds gets a number appended,
+/// so a rename can never collide, and renaming to the name it already has changes nothing.
+fn rename_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, name] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let before = existing_section(context, id)?.clone();
+    let wanted = section_name(name)?;
+    let name = context.model.unique_section_name(&wanted, Some(before.id));
+    if before.name == name {
+        return Ok(CommandOutcome::text(format!(
+            "section {} is already named {}",
+            before.id, before.name
+        )));
+    }
+    let after = before.with_name(name);
+    let line = format!("section {} renamed to {}", after.id, after.name);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateSection { before, after },
+        label: line,
+    }))
+}
+
+/// `section delete <id>`: deletes a section no group is made of.
+///
+/// A group is made of the section it names, so the model refuses to remove one still in use -
+/// pick another section for that group first (`model group section <group> <section|none>`).
+fn delete_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let section = existing_section(context, id)?.clone();
+    if context.model.groups_using(section.id) > 0 {
+        return Err(CommandError::InvalidValue {
+            value: id.clone(),
+            expected: "the id of a section no group uses (pick another section for that group first)",
+        });
+    }
+    let line = format!("section {} deleted", section.id);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::RemoveSection(section),
+        label: line,
+    }))
+}
+
+/// Prints every section of the model, in id order, with its computed properties.
+fn describe_sections(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for section in context.model.sections() {
+        outcome = outcome.line(section_line(section));
+    }
+    if context.model.sections().next().is_none() {
+        outcome = outcome.line("no sections in the model");
+    }
+    outcome
+}
+
+/// One section as the console prints it: id, name, the profile that built it and the values
+/// measured from its outline.
+fn section_line(section: &Section) -> String {
+    format!(
+        "section {} {} ({}) {}",
+        section.id,
+        section.name,
+        section.profile_text(),
+        section.properties.text()
+    )
+}
+
+/// The section a command names, or the `invalid value` error that lists the ids.
+fn existing_section<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a Section, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "the id of an existing section",
+    };
+    let id = SectionId::parse(text).ok_or_else(invalid)?;
+    context.model.section(id).ok_or_else(invalid)
+}
+
+/// A section name as typed, trimmed - or the `invalid value` error when it is unusable.
+///
+/// Like a group name it may hold spaces (`section add parametric round "Bar 2" d=20`), which
+/// is why the sheets quote it on the line they queue; the double quote itself therefore
+/// cannot be part of a name.
+fn section_name(text: &str) -> Result<String, CommandError> {
+    let name = text.trim();
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a section name (no double quote)",
+    };
+    if name.is_empty() || name.contains('"') {
+        return Err(invalid());
+    }
+    Ok(name.to_owned())
+}
+
+/// `model group section <id> <section|none>`: makes a group's members of a section, or of none.
+///
+/// The section is part of the group record, so this is one `UpdateGroup` - one undo entry -
+/// and every member of the group takes its profile at once. A section another group already
+/// uses can be shared: profiles are records of their own, not copies.
+fn group_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, target] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_group(context, id)?.clone();
+    let section = if target.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(existing_section(context, target)?.id)
+    };
+    let after = before.with_section(section);
+    let line = section_binding_line(&after);
+    if before == after {
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateGroup { before, after },
+        label: line,
+    }))
+}
+
+/// The line that binds a group to its section, as the console prints it.
+fn section_binding_line(group: &Group) -> String {
+    match group.section {
+        Some(section) => format!("group {} section {}", group.id, section),
+        None => format!("group {} section none", group.id),
+    }
+}
 ///
 /// The same cleaner every change runs (`super::clean`): it merges coincident nodes, deletes a member
 /// that duplicates another one, inserts a node that lies on a member into it, and gives two members
@@ -3543,13 +4405,22 @@ fn describe_groups(context: &CommandContext<'_>) -> CommandOutcome {
 fn group_line(context: &CommandContext<'_>, group: &Group) -> String {
     let members = context.model.beams_in(group.id);
     let noun = if members == 1 { "beam" } else { "beams" };
+    let profile = match group.section {
+        Some(id) => context
+            .model
+            .section(id)
+            .map(|section| format!("section {} ({})", id, section.name))
+            .unwrap_or_else(|| format!("section {id}")),
+        None => "no section".to_owned(),
+    };
     format!(
-        "group {} {} {}, {} {}",
+        "group {} {} {}, {} {}, {}",
         group.id,
         group.name,
         group_color_text(group.color),
         members,
-        noun
+        noun,
+        profile
     )
 }
 
@@ -3946,9 +4817,14 @@ mod tests {
         GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
         MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
+    use crate::app::settings::{
+        HIGHLIGHT_DIAMETER_MAX, SECTION_LINE_WIDTH_MAX, SECTION_POINT_SIZE_MAX,
+        SECTION_POINT_SIZE_MIN,
+    };
     use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
-    use crate::command::registry::CommandRegistry;
+    use crate::command::registry::{CommandRegistry, SectionSnapshot};
     use crate::model::Model;
+    use crate::ui::section_view::SectionSelection;
     use crate::viewport::Selection;
     use bevy_egui::egui::Color32;
 
@@ -3989,6 +4865,7 @@ mod tests {
             sidebar: SidebarLayout::default(),
             properties: PropertiesLayout::default(),
             nodes: NodeDisplay::default(),
+            section_display: SectionDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -4006,6 +4883,8 @@ mod tests {
             projection: ViewProjection::default(),
             model,
             selection: Selection::default(),
+            section: SectionSnapshot::default(),
+            section_close: None,
             settings: SettingsPaths::default(),
             recent: Vec::new(),
             registry,
@@ -4381,6 +5260,14 @@ mod tests {
     fn nodes_of(outcome: CommandOutcome) -> NodeDisplay {
         match only_effect(outcome) {
             Effect::Nodes(display) => display,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// The section editor display an outcome applies.
+    fn sections_of(outcome: CommandOutcome) -> SectionDisplay {
+        match only_effect(outcome) {
+            Effect::SectionDisplay(display) => display,
             other => panic!("unexpected effect {other:?}"),
         }
     }
@@ -5282,6 +6169,100 @@ mod tests {
         // An unknown corner names the corners that are accepted.
         let error = run("gizmo", &["corner", "middle"]).unwrap_err();
         assert!(error.to_string().contains("top-right"), "{error}");
+    }
+
+    #[test]
+    fn sections_print_and_change_how_the_editor_draws() {
+        // Printing changes nothing and reproduces every value the `Geometry` frame shows - the
+        // red 2 mm point marker, the near-white line the editor has always drawn, the red ring
+        // of an open point.
+        let printed = run("sections", &[]).unwrap();
+        assert_eq!(
+            printed.lines,
+            [
+                "sections point size 2",
+                "sections point color #E15555",
+                "sections line width 1.6",
+                "sections line color #FAFAFA",
+                "sections ring diameter 8",
+                "sections ring color #E15555",
+            ]
+        );
+        assert!(printed.effects.is_empty(), "printing must change nothing");
+
+        // Naming one of the three only asks for its pair.
+        assert_eq!(
+            run("sections", &["point"]).unwrap().lines,
+            ["sections point size 2", "sections point color #E15555"]
+        );
+        assert_eq!(
+            run("sections", &["line"]).unwrap().lines,
+            ["sections line width 1.6", "sections line color #FAFAFA"]
+        );
+        assert_eq!(
+            run("sections", &["ring"]).unwrap().lines,
+            ["sections ring diameter 8", "sections ring color #E15555"]
+        );
+
+        // A value reaches the display and is echoed as the command that set it.
+        let sized = run("sections", &["point", "size", "3.5"]).unwrap();
+        assert_eq!(sized.lines, ["sections point size 3.5"]);
+        assert_eq!(sections_of(sized).point_size(), 3.5);
+
+        // Out-of-range values are pulled into the range, and a finer one is rounded to the
+        // resolution the fields offer - so the printed line reproduces it.
+        assert_eq!(
+            sections_of(run("sections", &["point", "size", "99"]).unwrap()).point_size(),
+            SECTION_POINT_SIZE_MAX
+        );
+        assert_eq!(
+            sections_of(run("sections", &["point", "size", "-2"]).unwrap()).point_size(),
+            SECTION_POINT_SIZE_MIN
+        );
+        assert_eq!(
+            sections_of(run("sections", &["line", "width", "99"]).unwrap()).line_width(),
+            SECTION_LINE_WIDTH_MAX
+        );
+        assert_eq!(
+            sections_of(run("sections", &["line", "width", "2.26"]).unwrap()).line_width(),
+            2.3
+        );
+        assert_eq!(
+            sections_of(run("sections", &["ring", "diameter", "99"]).unwrap()).ring_diameter(),
+            HIGHLIGHT_DIAMETER_MAX
+        );
+
+        // The three colours go through the same `#rrggbb` parser as every other colour.
+        let painted = run("sections", &["point", "color", "#00FF00"]).unwrap();
+        assert_eq!(painted.lines, ["sections point color #00FF00"]);
+        assert_eq!(
+            sections_of(painted).point_color(),
+            Color32::from_rgb(0x00, 0xFF, 0x00)
+        );
+        assert_eq!(
+            run("sections", &["line", "color", "#ff0000"])
+                .unwrap()
+                .lines,
+            ["sections line color #FF0000"]
+        );
+        assert_eq!(
+            sections_of(run("sections", &["ring", "color", "#010203"]).unwrap()).ring_color(),
+            Color32::from_rgb(0x01, 0x02, 0x03)
+        );
+
+        // A missing, malformed or foreign attribute, an unknown part and a trailing argument are
+        // all the usage line - the reference stays the single answer.
+        for args in [
+            vec!["point", "size"],
+            vec!["point", "size", "big"],
+            vec!["point", "width", "2"],
+            vec!["line", "size", "2"],
+            vec!["ring", "width", "2"],
+            vec!["ring", "diameter", "8", "extra"],
+            vec!["nope"],
+        ] {
+            assert!(run("sections", &args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -6597,11 +7578,11 @@ mod tests {
         // A fresh model holds the one default group and no member.
         assert_eq!(
             run("model", &["group"]).unwrap().lines,
-            ["group 1 Default #FAFAFA, 0 beams"]
+            ["group 1 Default #FAFAFA, 0 beams, no section"]
         );
         assert_eq!(
             run("model", &["group", "list"]).unwrap().lines,
-            ["group 1 Default #FAFAFA, 0 beams"]
+            ["group 1 Default #FAFAFA, 0 beams, no section"]
         );
         // A model with a member counts it, and a second group lists beside the first.
         let mut model = model_with_a_beam();
@@ -6617,8 +7598,8 @@ mod tests {
                 .unwrap()
                 .lines,
             [
-                "group 1 Default #FAFAFA, 1 beam",
-                "group 2 Walls #102030, 0 beams"
+                "group 1 Default #FAFAFA, 1 beam, no section",
+                "group 2 Walls #102030, 0 beams, no section"
             ]
         );
         // Reading the groups changes nothing.
@@ -6976,7 +7957,11 @@ mod tests {
         // The whole model lists its groups, then its nodes, then its beams.
         assert_eq!(
             run("model", &[]).unwrap().lines,
-            ["group 1 Default #FAFAFA, 0 beams", NO_NODES, NO_BEAMS]
+            [
+                "group 1 Default #FAFAFA, 0 beams, no section",
+                NO_NODES,
+                NO_BEAMS
+            ]
         );
         assert_eq!(run("model", &["node"]).unwrap().lines, [NO_NODES]);
         assert_eq!(run("model", &["node", "list"]).unwrap().lines, [NO_NODES]);
@@ -8094,5 +9079,650 @@ mod tests {
             crate::command::node_move_by_command(DVec3::new(1.0, 0.0, 0.0), LengthUnit::Centimeter),
             "model node move by 100 0 0"
         );
+    }
+
+    /// A model holding the one `Bar` section (a round bar, 2 cm across) and no geometry.
+    fn model_with_a_section() -> Model {
+        let mut model = Model::default();
+        let section = Section::new(
+            model.next_section_id(),
+            "Bar".to_owned(),
+            Shape::Round,
+            Dimensions::of(Shape::Round, [("d", 0.02)]).expect("the dimensions fit"),
+        )
+        .expect("a round bar is a section");
+        model
+            .apply(&ModelEdit::AddSection(section))
+            .expect("the id is free");
+        model
+    }
+
+    #[test]
+    fn section_add_builds_a_profile_and_prints_its_values() {
+        let model = Model::default();
+        let outcome = run_with_model(
+            "section",
+            &["add", "parametric", "round", "Bar", "d=20"],
+            &model,
+        )
+        .unwrap();
+        let line = outcome.lines[0].clone();
+        assert!(
+            line.starts_with("section 1 added: Bar (A 3.142 cm2"),
+            "{line}"
+        );
+        let (edit, label) = model_change(outcome);
+        assert_eq!(label, line);
+        let ModelEdit::AddSection(section) = edit else {
+            panic!("`add` did not add a section: {edit:?}");
+        };
+        assert_eq!(section.id, SectionId::new(1));
+        assert_eq!(section.name, "Bar");
+        assert_eq!(section.shape, Shape::Round);
+        // The dimensions are millimetres: 20 mm is the 2 cm the area above measures.
+        assert_eq!(section.dimensions.get("d"), 0.02);
+    }
+
+    #[test]
+    fn section_add_reads_the_dimensions_in_millimetres_whatever_the_project_unit() {
+        // The same `d=20` in a centimetre project is still 20 mm - a profile is described in
+        // millimetres, never in the project's length unit.
+        let model = Model::default();
+        let registry = CommandRegistry::default();
+        let metric = CommandContext {
+            units: UnitSettings {
+                length: LengthUnit::Centimeter,
+                ..UnitSettings::default()
+            },
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find("section").expect("registered");
+        let args = ["add", "parametric", "round", "Bar", "d=20"]
+            .map(str::to_owned)
+            .to_vec();
+        let outcome = (spec.run)(&metric, &args).expect("20 mm is 2 cm");
+        assert!(
+            outcome.lines[0].starts_with("section 1 added: Bar (A 3.142 cm2"),
+            "{:?}",
+            outcome.lines
+        );
+    }
+
+    #[test]
+    fn section_add_assigns_the_group_in_the_same_change() {
+        let model = Model::default();
+        let outcome = run_with_model(
+            "section",
+            &["add", "parametric", "round", "Bar", "d=20", "group", "1"],
+            &model,
+        )
+        .unwrap();
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::Batch(edits) = edit else {
+            panic!("`add … group` did not send a batch: {edit:?}");
+        };
+        let [
+            ModelEdit::AddSection(section),
+            ModelEdit::UpdateGroup { after, .. },
+        ] = edits.as_slice()
+        else {
+            panic!("unexpected batch: {edits:?}");
+        };
+        assert_eq!(after.section, Some(section.id));
+    }
+
+    #[test]
+    fn section_add_makes_the_name_unique_and_refuses_unusable_profiles() {
+        // A name another section holds gets a number appended.
+        let model = model_with_a_section();
+        let outcome = run_with_model(
+            "section",
+            &["add", "parametric", "round", "Bar", "d=20"],
+            &model,
+        )
+        .unwrap();
+        assert!(
+            outcome.lines[0].starts_with("section 2 added: Bar 2 "),
+            "{:?}",
+            outcome.lines
+        );
+
+        // An unknown family, a missing dimension, an unknown one and a bad value.
+        let model = Model::default();
+        let error = run_with_model(
+            "section",
+            &["add", "parametric", "hex", "H", "d=20"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("hex"), "{error}");
+        let error = run_with_model(
+            "section",
+            &["add", "parametric", "pipe", "P", "d=20"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains('t'), "{error}");
+        let error = run_with_model(
+            "section",
+            &["add", "parametric", "round", "R", "d=20", "b=1"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains('b'), "{error}");
+        let error = run_with_model(
+            "section",
+            &["add", "parametric", "round", "R", "d=x"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("d=x"), "{error}");
+        let error = run_with_model(
+            "section",
+            &["add", "parametric", "round", "R", "d=0"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("positive"), "{error}");
+        // A kind this build does not implement is refused by name.
+        let error = run_with_model("section", &["add", "library", "IPE 200"], &model).unwrap_err();
+        assert!(error.to_string().contains("parametric"), "{error}");
+    }
+
+    #[test]
+    fn section_list_rename_delete_and_the_dialog() {
+        let model = model_with_a_section();
+        let lines = run_with_model("section", &["list"], &model).unwrap().lines;
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("section 1 Bar (round d=20) A 3.142 cm2"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            run_with_model("section", &["properties", "1"], &model)
+                .unwrap()
+                .lines,
+            lines
+        );
+
+        // A rename is one change; the same name changes nothing.
+        let outcome = run_with_model("section", &["rename", "1", "Beam"], &model).unwrap();
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateSection { before, after } = edit else {
+            panic!("`rename` did not update a section");
+        };
+        assert_eq!(before.name, "Bar");
+        assert_eq!(after.name, "Beam");
+        let outcome = run_with_model("section", &["rename", "1", "Bar"], &model).unwrap();
+        assert!(outcome.effects.is_empty(), "the name did not change");
+        assert_eq!(outcome.lines, ["section 1 is already named Bar"]);
+
+        // Deleting a section no group uses removes it.
+        let outcome = run_with_model("section", &["delete", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["section 1 deleted"]);
+        assert!(matches!(
+            model_change(outcome).0,
+            ModelEdit::RemoveSection(_)
+        ));
+
+        // The dialog is a view effect, and an empty model says it holds no section.
+        let empty = Model::default();
+        assert_eq!(
+            run_with_model("section", &[], &empty).unwrap().lines,
+            ["no sections in the model"]
+        );
+        let outcome = run_with_model("section", &["dialog"], &empty).unwrap();
+        assert_eq!(outcome.lines, ["opened the Section dialog"]);
+        assert_eq!(only_effect(outcome), Effect::OpenSectionDialog);
+        // Unreadable arguments fail with the usage line.
+        assert!(run_with_model("section", &["properties"], &empty).is_err());
+        assert!(run_with_model("section", &["nope"], &empty).is_err());
+    }
+
+    /// Runs `name` against a snapshot whose input is aimed at an open custom section.
+    fn run_in_custom_section(
+        name: &str,
+        args: &[&str],
+        model: &Model,
+    ) -> Result<CommandOutcome, CommandError> {
+        run_in_section(
+            name,
+            args,
+            SectionSnapshot {
+                open: true,
+                ..SectionSnapshot::default()
+            },
+            model,
+        )
+    }
+
+    /// Runs `name` against a snapshot whose section editor holds `section`.
+    fn run_in_section(
+        name: &str,
+        args: &[&str],
+        section: SectionSnapshot,
+        model: &Model,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            section,
+            ..context_of(&registry, model)
+        };
+        let spec = registry.find(name).expect("command is registered");
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (spec.run)(&context, &args)
+    }
+
+    #[test]
+    fn every_section_method_has_a_line_and_the_unbuilt_ones_say_so() {
+        let model = Model::default();
+        // Parametric is the dialog.
+        let outcome = run_with_model("section", &["dialog"], &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::OpenSectionDialog);
+        // Three methods are valid lines that answer what they will open, with the reference.
+        for (method, needle) in [
+            ("variable", "variable section"),
+            ("library", "section library"),
+            ("user", "user section library"),
+        ] {
+            let error = run_with_model("section", &[method], &model).unwrap_err();
+            assert!(error.to_string().contains(needle), "{method}: {error}");
+            assert!(
+                error.to_string().contains("docs/sections.md"),
+                "{method}: {error}"
+            );
+        }
+        // `Custom` has its tool: the bare form asks for the name.
+        let outcome = run_with_model("section", &["custom"], &model).unwrap();
+        assert_eq!(outcome.lines, ["opened the Custom section dialog"]);
+        assert_eq!(only_effect(outcome), Effect::OpenCustomSectionDialog);
+        // A method takes at most the one name; the usage line is the answer.
+        assert!(run_with_model("section", &["library", "IPE"], &model).is_err());
+        assert!(
+            run_with_model("section", &["custom", "A", "B"], &model).is_err(),
+            "a custom section has one name"
+        );
+    }
+
+    #[test]
+    fn every_section_tool_arms_and_the_unbuilt_ones_say_so() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let line_armed = SectionSnapshot {
+            tool: Some(SectionTool::Line),
+            ..open.clone()
+        };
+        let node_armed = SectionSnapshot {
+            tool: Some(SectionTool::Node),
+            ..open.clone()
+        };
+
+        // Naming a tool without an action prints its state, like `model node tool`.
+        let outcome = run_in_section("section", &["tool", "line"], line_armed, &model).unwrap();
+        assert!(outcome.effects.is_empty(), "naming a tool changes nothing");
+        assert_eq!(outcome.lines, ["section tool line on"]);
+        assert_eq!(
+            run_in_section("section", &["tool", "node"], open.clone(), &model)
+                .unwrap()
+                .lines,
+            ["section tool node off"]
+        );
+
+        // `on` arms the tool - the effect carries one tool at a time, so arming one puts the
+        // other down (`SectionView::set_tool` does it).
+        let outcome =
+            run_in_section("section", &["tool", "node", "on"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool node on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Node))
+        );
+
+        // `off` is what `Esc` queues: every tool down is the editor's selection mode.
+        let outcome = run_in_section(
+            "section",
+            &["tool", "node", "off"],
+            node_armed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool node off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+
+        // `toggle` flips the tool it names.
+        let outcome =
+            run_in_section("section", &["tool", "node", "toggle"], open.clone(), &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Node))
+        );
+        let outcome =
+            run_in_section("section", &["tool", "node", "toggle"], node_armed, &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+
+        // The three tools without a phase yet answer what they will draw, with the reference -
+        // whatever action the line carries.
+        for (tool, needle) in [
+            ("construction", "construction lines"),
+            ("circle", "circle tool"),
+            ("radius", "radius tool"),
+        ] {
+            for args in [vec!["tool", tool], vec!["tool", tool, "on"]] {
+                let error = run_in_section("section", &args, open.clone(), &model).unwrap_err();
+                assert!(error.to_string().contains(needle), "{tool}: {error}");
+                assert!(
+                    error.to_string().contains("docs/sections.md"),
+                    "{tool}: {error}"
+                );
+            }
+        }
+
+        // A tool is named, not described: a missing or unknown name, an unknown action and a
+        // trailing argument are the usage line.
+        assert!(run_with_model("section", &["tool"], &model).is_err());
+        assert!(run_in_section("section", &["tool", "bolt"], open.clone(), &model).is_err());
+        assert!(run_in_section("section", &["tool", "line", "up"], open.clone(), &model).is_err());
+        assert!(run_in_section("section", &["tool", "line", "on", "x"], open, &model).is_err());
+
+        // Every icon of the `Geometry` frame is one of these tools, in the order it draws them,
+        // and only the two the editor implements can be armed.
+        assert_eq!(
+            SectionTool::ALL.map(SectionTool::name),
+            ["node", "line", "construction", "circle", "radius"]
+        );
+        for tool in SectionTool::ALL {
+            let name = tool.name();
+            assert_eq!(SectionTool::from_name(name), Some(tool));
+            assert_eq!(tool.toggle_command(), format!("section tool {name} toggle"));
+            assert_eq!(tool.off_command(), format!("section tool {name} off"));
+        }
+    }
+
+    #[test]
+    fn the_section_editor_takes_points_selection_and_moves() {
+        let model = Model::default();
+        let open = || SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+
+        // A point is one effect, in SI metres; a typed coordinate and a click mean the same.
+        let outcome = run_in_section("section", &["point", "10", "5"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section point 10 5"]);
+        let Effect::SectionPoint { at } = only_effect(outcome) else {
+            panic!("`section point` did not place a point");
+        };
+        assert!((at - DVec2::new(0.01, 0.005)).length() < 1e-12);
+        // Without a draft the line says how to start one; a missing or unreadable coordinate is
+        // refused.
+        let error = run_with_model("section", &["point", "10", "5"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+        assert!(run_in_section("section", &["point", "10"], open(), &model).is_err());
+        assert!(run_in_section("section", &["point", "x", "5"], open(), &model).is_err());
+
+        // `section select` names ids 1-based and replaces, adds, removes and toggles - the line a
+        // click, a box and a lasso all queue.
+        let draft = SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 2,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section(
+            "section",
+            &["select", "point", "1", "3", "line", "2"],
+            draft.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section select point 1 3 line 2"]);
+        let Effect::SectionSelect { points, lines } = only_effect(outcome) else {
+            panic!("`section select` did not pick");
+        };
+        assert_eq!(points, BTreeSet::from([0, 2]));
+        assert_eq!(lines, BTreeSet::from([1]));
+
+        let mut selection = SectionSelection::default();
+        selection.replace(BTreeSet::from([0]), BTreeSet::from([1]));
+        let picked = SectionSnapshot {
+            selection,
+            ..draft.clone()
+        };
+        // A bare form prints what is picked.
+        assert_eq!(
+            run_in_section("section", &["select"], picked.clone(), &model)
+                .unwrap()
+                .lines,
+            ["section select point 1 line 2"]
+        );
+        for (args, expected) in [
+            (
+                vec!["select", "point", "2", "add"],
+                "section select point 1 2 line 2",
+            ),
+            (
+                vec!["select", "point", "1", "remove"],
+                "section select line 2",
+            ),
+            (
+                vec!["select", "point", "1", "toggle"],
+                "section select line 2",
+            ),
+            (
+                vec!["select", "line", "2", "toggle"],
+                "section select point 1",
+            ),
+        ] {
+            assert_eq!(
+                run_in_section("section", &args, picked.clone(), &model)
+                    .unwrap()
+                    .lines,
+                [expected],
+                "{args:?}"
+            );
+        }
+        // `clear` empties it.
+        let outcome = run_in_section("section", &["select", "clear"], picked, &model).unwrap();
+        assert_eq!(outcome.lines, ["section select clear"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionSelect {
+                points: BTreeSet::new(),
+                lines: BTreeSet::new()
+            }
+        );
+        // An id the draft does not hold, `0`, an id with no kind in front of it and an unknown
+        // mode are refused; so is any of them without a draft.
+        for args in [
+            vec!["select", "point", "4"],
+            vec!["select", "point", "0"],
+            vec!["select", "1"],
+            vec!["select", "point", "1", "drop"],
+        ] {
+            assert!(
+                run_in_section("section", &args, draft.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        assert!(run_with_model("section", &["select", "point", "1"], &model).is_err());
+
+        // `section move by` translates the moved set - the picked points and both ends of the
+        // picked lines - as one effect, in SI metres.
+        let moving = SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 1,
+            moved: vec![0, 1, 2],
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section(
+            "section",
+            &["move", "by", "10", "-5"],
+            moving.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["3 points moved by (10, -5)"]);
+        let Effect::SectionMove { points, by } = only_effect(outcome) else {
+            panic!("`section move by` did not move");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert!((by - DVec2::new(0.01, -0.005)).length() < 1e-12);
+        // Nothing picked, a zero offset, a missing `by` and no draft are refused.
+        let error =
+            run_in_section("section", &["move", "by", "10", "0"], open(), &model).unwrap_err();
+        assert!(error.to_string().contains("nothing is selected"), "{error}");
+        assert!(
+            run_in_section("section", &["move", "by", "0", "0"], moving.clone(), &model).is_err()
+        );
+        assert!(run_in_section("section", &["move", "10", "0"], moving, &model).is_err());
+        assert!(run_with_model("section", &["move", "by", "10", "0"], &model).is_err());
+    }
+
+    #[test]
+    fn a_custom_section_is_named_uniquely_and_drawn_edge_by_edge() {
+        let model = model_with_a_section();
+        // The name a user types is made unique in the model, exactly like a group's.
+        let outcome = run_with_model("section", &["custom", "Bar"], &model).unwrap();
+        assert_eq!(outcome.lines, ["custom section \"Bar 2\" opened"]);
+        let Effect::SectionEditor(open) = only_effect(outcome) else {
+            panic!("`section custom <name>` did not open the editor");
+        };
+        assert_eq!(open.name, "Bar 2");
+        // A blank name is refused like any other record's.
+        assert!(run_with_model("section", &["custom", "\"\""], &model).is_err());
+
+        // `section line` needs an open draft: without one it says how to start.
+        let error = run_with_model("section", &["line", "0", "0", "100", "0"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+
+        // With one open, an edge typed in millimetres is one effect in SI metres.
+        let outcome =
+            run_in_custom_section("section", &["line", "0", "0", "100", "0"], &model).unwrap();
+        assert_eq!(outcome.lines, ["section line (0, 0) -> (100, 0) added"]);
+        let Effect::SectionLine { start, end } = only_effect(outcome) else {
+            panic!("`section line` did not append an edge");
+        };
+        assert_eq!(start, DVec2::ZERO);
+        assert!((end - DVec2::new(0.1, 0.0)).length() < 1e-12);
+
+        // An edge of no length and an unreadable coordinate are refused, not drawn.
+        assert!(
+            run_in_custom_section("section", &["line", "0", "0", "0", "0"], &model).is_err(),
+            "two different points make an edge"
+        );
+        assert!(
+            run_in_custom_section("section", &["line", "0", "0", "x", "0"], &model).is_err(),
+            "a coordinate is a number"
+        );
+        assert!(run_in_custom_section("section", &["line", "0", "0"], &model).is_err());
+    }
+
+    #[test]
+    fn a_custom_section_is_closed_on_the_open_end_its_chain_started_from() {
+        // No draft: the line answers how to start one.
+        let error = run_with_model("section", &["close"], &Model::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+
+        // The line the editor computed is queued as the line a user could have typed.
+        let close = ContourClose::Line {
+            start: DVec2::new(0.1, 0.0),
+            end: DVec2::ZERO,
+        };
+        let outcome = run_closing(close).unwrap();
+        assert_eq!(outcome.lines, ["section line (100, 0) -> (0, 0) added"]);
+        let effect = only_effect(outcome);
+        assert_eq!(
+            effect,
+            Effect::SectionClose {
+                start: DVec2::new(0.1, 0.0),
+                end: DVec2::ZERO
+            }
+        );
+
+        // A closed contour adds nothing, and says so.
+        let outcome = run_closing(ContourClose::AlreadyClosed).unwrap();
+        assert_eq!(outcome.lines, ["the contour is already closed"]);
+        assert!(outcome.effects.is_empty());
+        let outcome = run_closing(ContourClose::Nothing).unwrap();
+        assert_eq!(outcome.lines, ["nothing to close"]);
+        assert!(outcome.effects.is_empty());
+
+        // `finish` needs an open draft, then asks the editor to read and mesh it.
+        let error = run_with_model("section", &["finish"], &Model::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+        let outcome = run_in_custom_section("section", &["finish"], &Model::default()).unwrap();
+        assert!(outcome.lines.is_empty());
+        assert_eq!(only_effect(outcome), Effect::FinishSection);
+        assert!(run_in_custom_section("section", &["finish", "now"], &Model::default()).is_err());
+        assert!(run_with_model("section", &["close", "now"], &Model::default()).is_err());
+    }
+
+    /// Runs `section close` against a snapshot that knows what closing would add.
+    fn run_closing(close: ContourClose) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let context = CommandContext {
+            section: SectionSnapshot {
+                open: true,
+                ..SectionSnapshot::default()
+            },
+            section_close: Some(close),
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find("section").expect("command is registered");
+        (spec.run)(&context, &["close".to_owned()])
+    }
+
+    #[test]
+    fn a_group_is_bound_to_a_section_and_a_section_in_use_cannot_go() {
+        let model = model_with_a_section();
+        let outcome = run_with_model("model", &["group", "section", "1", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["group 1 section 1"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateGroup { before, after } = edit else {
+            panic!("`model group section` did not update the group: {edit:?}");
+        };
+        assert_eq!(before.section, None);
+        assert_eq!(after.section, Some(SectionId::new(1)));
+
+        // A group made of the section is not a change; `none` clears it.
+        let mut bound = model.clone();
+        let before = bound
+            .group(GroupId::new(1))
+            .expect("the default group")
+            .clone();
+        bound
+            .apply(&ModelEdit::UpdateGroup {
+                before: before.clone(),
+                after: before.with_section(Some(SectionId::new(1))),
+            })
+            .expect("the section exists");
+        let outcome = run_with_model("model", &["group", "section", "1", "1"], &bound).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["group 1 section 1"]);
+        let outcome = run_with_model("model", &["group", "section", "1", "none"], &bound).unwrap();
+        assert_eq!(outcome.lines, ["group 1 section none"]);
+
+        // A section a group is made of cannot go, and an unknown one is refused.
+        let error = run_with_model("section", &["delete", "1"], &bound).unwrap_err();
+        assert!(error.to_string().contains("no group uses"), "{error}");
+        let error = run_with_model("model", &["group", "section", "1", "9"], &model).unwrap_err();
+        assert!(error.to_string().contains("section"), "{error}");
     }
 }

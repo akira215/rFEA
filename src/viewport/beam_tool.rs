@@ -414,9 +414,12 @@ struct Aim {
 /// always uses the point the pointer aims at, so a click next to a node creates a node there -
 /// which is what the modes mean.
 ///
-/// **While an axis is locked nothing is captured**: the locked axis owns its coordinate, so a
-/// captured point would promise an end the member cannot land on. The lock wins, and the aim
-/// comes from the pointer's ray constrained to what is still free.
+/// The precedence is **typed coordinate > object snap > ortho mode > free plane**. A **locked
+/// field** owns its coordinate for good, so a captured point would promise an end the member
+/// cannot land on and nothing is captured while one is locked. The **ortho mode** only says which
+/// line the pointer runs along when nothing is under it, so a node, a middle or a point along a
+/// member *does* take the far end from it (`AimConstraint::lets_object_snaps`) - reaching an
+/// object is what the user pointed at.
 #[allow(clippy::too_many_arguments)]
 fn point_under_pointer(
     windows: &Query<&Window, With<PrimaryWindow>>,
@@ -436,7 +439,7 @@ fn point_under_pointer(
     let viewport = view.viewport()?;
     let size = Vec2::new(viewport.width(), viewport.height());
     let local = pointer - Vec2::new(viewport.min.x, viewport.min.y);
-    if constraint.is_free()
+    if constraint.lets_object_snaps()
         && snap.node
         && let Ok(pose) = poses.single()
         && let Some(id) = snap_node(
@@ -457,7 +460,7 @@ fn point_under_pointer(
             beam: None,
         });
     }
-    if constraint.is_free()
+    if constraint.lets_object_snaps()
         && snap.middle
         && let Ok(pose) = poses.single()
         && let Some((_, middle)) =
@@ -472,7 +475,7 @@ fn point_under_pointer(
     }
     // The beam snapping captures a point **along** a member within the same radius: the crosshair
     // slides on the member instead of the ground, and the block asks the distance from its start.
-    if constraint.is_free()
+    if constraint.lets_object_snaps()
         && snap.beam
         && let Ok(pose) = poses.single()
         && let Some(beam) = snap_beam(model, pose, size, projection, local, snap.node_radius())

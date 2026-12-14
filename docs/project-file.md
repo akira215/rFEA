@@ -7,13 +7,12 @@ to preserve. See [`commands.md`](commands.md#file) for the command forms.
 
 ## What the document holds
 
-- the **geometry**: every group, node and beam, with the ids the model attributed;
+- the **geometry**: every section, group, node and beam, with the ids the model attributed;
 - the **current group** - the group a member created next joins;
 - the **project units** (length, angle, force);
 - the **project-level fields of the ground grid** (visibility, cell size, subdivision);
-- the **reserved sections** of the features that will consume the model:
-  `[sections]`, `[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and
-  `[results]`.
+- the **reserved sections** of the features that will consume the model: `[materials]`,
+  `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and `[results]`.
 
 It never holds **view state** (camera, projection, colours, panels, selection) and never a
 **user setting** (fonts, colours, console, tiles): those live in `current.toml` (see
@@ -41,10 +40,27 @@ subdivision = 10        # minor cells between two major lines
 [model]
 current-group = 1
 
+[[sections]]
+id = 1
+name = "Pipe 20"
+shape = "pipe"          # the profile family the section was built from
+[sections.definition]   # its dimensions, in SI metres
+d = 0.02
+t = 0.002
+[[sections.contours]]   # the outline it is measured from (see below)
+[[sections.contours.edges]]
+from = [0.01, 0.0]
+to = [-0.01, 0.0]
+[sections.contours.edges.arc]
+center = [0.0, 0.0]
+radius = 0.01
+ccw = true
+
 [[groups]]
 id = 1
 name = "Default"
 color = [250, 250, 250]
+section = 1             # optional: the section its members are made of
 
 [[nodes]]
 id = 1
@@ -60,7 +76,6 @@ group = 1               # group id - its colour paints the member
 orientation = 0.0       # radians about the member axis, from the horizontal
 
 # --- reserved for the features that will consume the model ---
-[sections]
 [materials]
 [supports]
 [loads]
@@ -79,9 +94,32 @@ orientation = 0.0       # radians about the member axis, from the horizontal
   lacks `[units]` or `[grid]` leaves those session values untouched, and missing geometry
   arrays are empty.
 
+## Sections
+
+A `[[sections]]` entry is a beam profile the model measured once and carries with the document
+(see [`sections.md`](sections.md) for the catalogue and the formulas):
+
+- `id`, `name` - the id the model attributed and the unique name;
+- `shape` - the parametric family it was built from (`round`, `pipe` or `rect`);
+- `[sections.definition]` - the dimensions the family was built with, in **SI metres** (the
+  Section dialog and `section add` take **millimetres**; the file keeps the model's SI), keyed as
+  the command line spells them (`d = 0.02`, `h = 0.2`, …);
+- `[[sections.contours]]` - the outline itself: closed loops of `[[sections.contours.edges]]`, each
+  an edge from `from` to `to` (arrays of two metres) that runs on the `[sections.contours.edges.arc]`
+  circle (`center`, `radius`, `ccw`) when it is curved. The first loop is the counter-clockwise
+  outline and the following ones are clockwise holes.
+
+The **outline is authoritative**: the section is measured from it when the document opens, and the
+`shape` + `definition` are the recipe that lets the dialog edit the profile again. A record that
+gives only the recipe is rebuilt from it. The measured values (area, `Iy`, `Iz`, `J`, `ky`, `kz`)
+are **not stored** - they are derived, so a file can never carry a stale one.
+
+`section = N` in a `[[groups]]` entry makes that group's members be made of section `N`; it is
+optional, and a group without one has no profile (`- None -` in the group table).
+
 ## Reserved sections
 
-`[sections]`, `[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and
+`[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and
 `[results]` are **not interpreted by this build**. They are read as opaque TOML and written
 back unchanged when the project is saved again, so a document written by a build that fills
 them keeps its content here. When the corresponding feature lands, it defines the records
@@ -109,6 +147,9 @@ The whole document is validated against the model's own rules (`Model::from_part
 anything is applied:
 
 - at least one group, with unique ids, unique non-empty names;
+- section and group names unique and non-empty, section ids unique and greater than zero, every
+  group naming a section the document holds, and every section record describing a profile this
+  build reads (a known `shape`, its dimensions, and a closed outline that encloses an area);
 - node and beam ids unique and greater than zero, coordinates and orientations finite;
 - a beam whose two ends are nodes the document holds, in a group it holds, and not on itself;
 - a `current-group` the document does not hold falls back to the lowest group id;

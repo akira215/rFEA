@@ -35,10 +35,10 @@ use crate::app::settings::{
 };
 use crate::command::{
     CommandRequest, group_add_command, group_color_command, group_current_command,
-    group_delete_command, group_rename_command, group_select_command,
+    group_delete_command, group_rename_command, group_section_command, group_select_command,
 };
 use crate::i18n::{Language, Translations};
-use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, Model};
+use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, Model, SectionId};
 
 use super::gizmo::context_menu_style;
 
@@ -74,6 +74,15 @@ const NAME_MAX: f32 = 320.0;
 
 /// Width of the colour column - the swatch of a row, the swatch of the `+` row - in egui points.
 const COLOR_WIDTH: f32 = 44.0;
+
+/// Width the section column starts with, in egui points.
+const SECTION_WIDTH: f32 = 130.0;
+
+/// Narrowest the section column can be dragged to, in egui points.
+const SECTION_MIN: f32 = 70.0;
+
+/// Widest the section column can be dragged to, in egui points.
+const SECTION_MAX: f32 = 260.0;
 
 /// Width of the (read-only) members column, in egui points.
 const COUNT_WIDTH: f32 = 52.0;
@@ -151,6 +160,14 @@ impl Default for AddDraft {
 /// The colour of a group as egui paints it - shared with the group cell of the beam table.
 pub(super) fn colour_of(color: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(color[0], color[1], color[2])
+}
+
+/// The name of `section` as the group cell shows it, or the `- None -` word when it has none.
+fn section_name(model: &Model, section: Option<SectionId>, none: &str) -> String {
+    section
+        .and_then(|id| model.section(id))
+        .map(|section| section.name.clone())
+        .unwrap_or_else(|| none.to_owned())
 }
 
 /// Transient widget state of the panel: the rows an edit is in flight for, the name and the colour
@@ -420,7 +437,8 @@ fn draw_group_table(
     response.response.rect
 }
 
-/// The columns of the sheet: the id, the name, the colour, the member count and the action.
+/// The columns of the sheet: the id, the name, the colour, the section, the member count and the
+/// action.
 ///
 /// Nothing is a `remainder`: a column that shares "what is left" cannot be sized against the
 /// infinitely wide content ui of the scroll area the sheet pans in, and a `clip`ped fixed range
@@ -433,13 +451,17 @@ fn columns() -> [Column; COLUMNS] {
             .range(NAME_MIN..=NAME_MAX)
             .clip(true),
         Column::exact(COLOR_WIDTH).resizable(false),
+        Column::initial(SECTION_WIDTH)
+            .resizable(true)
+            .range(SECTION_MIN..=SECTION_MAX)
+            .clip(true),
         Column::exact(COUNT_WIDTH).resizable(false),
         Column::exact(ACTION_WIDTH).resizable(false),
     ]
 }
 
-/// Number of columns: the id, the name, the colour, the member count and the action.
-const COLUMNS: usize = 5;
+/// Number of columns: the id, the name, the colour, the section, the member count and the action.
+const COLUMNS: usize = 6;
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
@@ -545,6 +567,7 @@ fn header_cells(row: &mut TableRow<'_, '_>, t: &Translations) {
         "#",
         t.group_table_name,
         t.group_table_color,
+        t.group_table_section,
         t.group_table_beams,
         "",
     ] {
@@ -656,6 +679,37 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
         context.commands.push(group_color_command(id, colour));
     }
 
+    // The section the group's members are made of. Picking one is one
+    // `model group section` line, and `- None -` clears it; a section shared with another
+    // group is the same record, so a rename or a profile change reaches both.
+    let current = group.section;
+    let mut bound = None;
+    let (_, cell) = row.col(|ui| {
+        egui::ComboBox::from_id_salt(("rfea_group_section", id.get()))
+            .selected_text(section_name(context.model, current, context.t.section_none))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current.is_none(), context.t.section_none)
+                    .clicked()
+                {
+                    bound = Some(None);
+                }
+                for section in context.model.sections() {
+                    if ui
+                        .selectable_label(current == Some(section.id), &section.name)
+                        .clicked()
+                    {
+                        bound = Some(Some(section.id));
+                    }
+                }
+            });
+    });
+    hovered |= cell.hovered();
+    if let Some(section) = bound {
+        context.commands.push(group_section_command(id, section));
+    }
+
     // The members of the group: a read-out of the model, never a control.
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
@@ -756,6 +810,9 @@ fn add_row(
             egui::widgets::color_picker::Alpha::Opaque,
         );
     });
+    // A group that does not exist yet has no section: the column stays empty until one is
+    // picked for it.
+    row.col(|_ui| {});
     // A group that does not exist yet has no members: the column stays empty until it does.
     row.col(|_ui| {});
     row.col(|ui| {

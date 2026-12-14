@@ -29,10 +29,15 @@ use crate::app::settings::{
     BeamTool, FontSettings, GuiColors, MenuSettings, NodeTool, SNAP_RADIUS_MAX, SNAP_RADIUS_MIN,
     SnapSettings, UnitSettings,
 };
-use crate::command::{CommandRequest, group_current_command, snap_node_radius_command};
+use crate::command::{
+    CommandRequest, SectionTool, group_current_command, snap_node_radius_command,
+};
 use crate::i18n::{Language, Translations};
 use crate::model::Model;
 use crate::viewport::{MoveTool, Selection};
+
+use super::section_view::SectionView;
+use super::tiles::PaneSlot;
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_status_bar_root";
@@ -308,6 +313,8 @@ pub(crate) struct StatusBarData<'w> {
     beam_tool: Res<'w, BeamTool>,
     /// The graphical move, which the left edge reports while it is in flight.
     move_tool: Res<'w, MoveTool>,
+    /// The section editor: which tool is in its hand, and whether it is the view in front.
+    section: Res<'w, SectionView>,
     /// What is selected, which the left edge counts.
     selection: Res<'w, Selection>,
     /// The display units of the project, printed on the right edge.
@@ -343,13 +350,23 @@ pub(crate) fn status_bar(
     let was_open = popup.is_open();
     let picker_was_open = picker.is_open();
 
+    // The view in front owns the read-out: the section editor names its own tool while it is the
+    // one the user works in.
+    let section = SectionFront {
+        active: matches!(data.section.pane, PaneSlot::At(_)),
+        tool: data.section.armed(),
+    };
+    // A move in flight - in either view - names itself.
+    let moving = data.move_tool.is_grab() || data.section.moving();
+
     let (lines, bar) = draw_status_bar(
         &ctx,
         status_height(*fonts),
         *data.snap,
         *data.tool,
         *data.beam_tool,
-        data.move_tool.is_grab(),
+        section,
+        moving,
         data.selection.node_count(),
         data.selection.beam_count(),
         *data.units,
@@ -380,13 +397,24 @@ pub(crate) fn status_bar(
 ///
 /// Every editing tool contributes its own line here, so the strip always answers "what
 /// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*). Only one
-/// of them is ever in hand, so the flags never disagree.
-fn active_tool_text(
+/// of them is ever in hand, so the flags never disagree. The **view in front** owns the line: the
+/// section editor's node and line tools and its selection mode read in the same words as the 3D
+/// ones, so the strip cannot disagree with the canvas either.
+fn tool_readout(
     tool: NodeTool,
     beam_tool: BeamTool,
+    section: SectionFront,
     moving: bool,
     t: &Translations,
 ) -> &'static str {
+    if section.active {
+        return match section.tool {
+            Some(SectionTool::Node) => t.status_creating_node,
+            Some(_) => t.status_creating_line,
+            None if moving => t.status_moving,
+            None => t.status_select,
+        };
+    }
     if tool.armed {
         t.status_creating_node
     } else if beam_tool.armed {
@@ -396,6 +424,26 @@ fn active_tool_text(
     } else {
         t.status_select
     }
+}
+
+/// The 3D read-out of the tool in hand, with no section editor in front - the tests' entry point.
+#[cfg(test)]
+fn active_tool_text(
+    tool: NodeTool,
+    beam_tool: BeamTool,
+    moving: bool,
+    t: &Translations,
+) -> &'static str {
+    tool_readout(tool, beam_tool, SectionFront::default(), moving, t)
+}
+
+/// What the status bar says about the section editor when it is the view in front.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SectionFront {
+    /// Whether the section editor is the view in front.
+    pub(crate) active: bool,
+    /// The creation tool in its hand, `None` in its selection mode.
+    pub(crate) tool: Option<SectionTool>,
 }
 
 /// The read-out of the selection: how many objects are selected, or `None` while none
@@ -445,6 +493,7 @@ fn draw_status_bar(
     snap: SnapSettings,
     tool: NodeTool,
     beam_tool: BeamTool,
+    section: SectionFront,
     moving: bool,
     nodes: usize,
     beams: usize,
@@ -500,7 +549,7 @@ fn draw_status_bar(
                     // Read-outs, not selectable text: dragging them must not take the
                     // pointer from the camera.
                     ui.add(
-                        egui::Label::new(active_tool_text(tool, beam_tool, moving, t))
+                        egui::Label::new(tool_readout(tool, beam_tool, section, moving, t))
                             .selectable(false),
                     );
                     // How many objects are selected, quieter than the tool in hand, and
@@ -989,6 +1038,7 @@ mod tests {
                 snap,
                 tool,
                 BeamTool::default(),
+                SectionFront::default(),
                 false,
                 selected,
                 0,
@@ -1921,6 +1971,59 @@ mod tests {
             active_tool_text(NodeTool::default(), BeamTool::default(), true, t),
             "Moving"
         );
+    }
+
+    #[test]
+    fn the_section_editor_names_its_own_tool() {
+        let en = Language::English.translations();
+        let front = |tool| SectionFront { active: true, tool };
+        let none = NodeTool::default();
+        let empty = BeamTool::default();
+        // The tool in the editor's hand, then its selection mode; a move in flight names itself.
+        assert_eq!(
+            tool_readout(none, empty, front(Some(SectionTool::Node)), false, en),
+            "Creating Node"
+        );
+        assert_eq!(
+            tool_readout(none, empty, front(Some(SectionTool::Line)), false, en),
+            "Creating Line"
+        );
+        assert_eq!(tool_readout(none, empty, front(None), false, en), "Select");
+        assert_eq!(tool_readout(none, empty, front(None), true, en), "Moving");
+        // Behind the 3D view it says nothing about the editor, and the 3D tools read as always.
+        assert_eq!(
+            tool_readout(none, empty, SectionFront::default(), false, en),
+            "Select"
+        );
+        assert_eq!(
+            tool_readout(
+                NodeTool {
+                    armed: true,
+                    ..NodeTool::default()
+                },
+                empty,
+                SectionFront::default(),
+                false,
+                en
+            ),
+            "Creating Node"
+        );
+        // Every language tells the four states apart.
+        for language in Language::ALL {
+            let t = language.translations();
+            let states = [
+                tool_readout(none, empty, front(Some(SectionTool::Node)), false, t),
+                tool_readout(none, empty, front(Some(SectionTool::Line)), false, t),
+                tool_readout(none, empty, front(None), true, t),
+                tool_readout(none, empty, front(None), false, t),
+            ];
+            for (index, state) in states.iter().enumerate() {
+                assert!(!state.is_empty(), "{language:?}");
+                for other in &states[index + 1..] {
+                    assert_ne!(state, other, "{language:?}");
+                }
+            }
+        }
     }
 
     #[test]

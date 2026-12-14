@@ -17,16 +17,21 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
                            PropertiesLayout / PropertiesTab = the properties panel: whether it is
-                           shown, which of its three sheets (`nodes`, `beams`, `groups`) is the open
-                           tab, and
-                           its width - one pane whose body is the node table, the beam table or the
-                           group table,
+                           shown, which of its four sheets (`nodes`, `beams`, `groups`, `sections`)
+                           is the open tab, and
+                           its width - one pane whose body is the node table, the beam table, the
+                           group table or the section table,
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
                            (size, colour, hover/selection emphasis, the length of a selected
                            beam's local-gizmo axes, the size of the mid handle that marks a
                            captured member middle, and the
                            transparency each tool's ghost is previewed with - `nodes ghost opacity`,
                            `beams ghost opacity`),
+                           SectionDisplay = how the section editor draws its draft: the point
+                           marker (mm, a world size, red by default), the line (points of screen,
+                           the near-white 1.6 pt the editor has always drawn with) and the ring
+                           around a point fewer than two lines meet (extra diameter in points,
+                           8 by default, thin and red) - `[section-editor]`, `sections point|line|ring …`,
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
@@ -51,7 +56,9 @@ src/app/input.rs           UiPointerCapture: the panels' hit test the camera hon
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
-                           helpers, COMMAND_REFERENCE; `ImportDrawing`/`ExportDrawing` read or
+                           helpers, COMMAND_REFERENCE; `SectionMethod` = the five ways a section
+                           can be described (the `Sections` sheet's menu), each a `section …`
+                           line; `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
                            `OpenProject`/`SaveProject` read or write the `.rfea` project document
@@ -69,8 +76,13 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            for the bare forms; `ProjectDialogMode` / `OpenProjectDialog` do the
                            same for `file open` and the save forms without a file; `SettingsDialogMode` /
                            `OpenSettingsDialog` do the same for `settings load|save as`
-src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams and
-                           groups - `model node add` / `model beam add` cut the member a created node
+src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams,
+                           groups and the `section` verb - `section add parametric <shape> <name>
+                           <dim>=<value>… [group <id>]` builds the profile, measures it and binds the
+                           group in one batch, `section list|properties|rename|delete` and
+                           `section dialog` (Effect::OpenSectionDialog), and `model group section
+                           <group> <section|none>` (the group record carries the section id) -
+                           `model node add` / `model beam add` cut the member a created node
                            lands inside, `model beam split <id> <distance>` cuts one at a distance from
                            its start - the middle snapping is that same cut at half the length -
                            `split_edits` / `split_member` - `model node move by <dx> <dy> <dz>` and the
@@ -98,17 +110,61 @@ src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), Comman
 src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
                            command printed + the ModelEdit that made it); `clear` empties both
                            when a project document replaces the model
-src/model/mod.rs           Model resource (groups, nodes and beams by id + the three next-id counters),
-                           apply/invert of a ModelEdit (with Batch), ModelError, ModelPlugin - the
+src/model/mod.rs           Model resource (sections, groups, nodes and beams by id + the four
+                           next-id counters), apply/invert of a ModelEdit (with Batch),
+                           ModelError, ModelPlugin - the
                            model always holds at least one group (the **current** one is the group a
                            new beam joins; `default_group` is the lowest id, the one it falls back to)
                            and every beam names one the model holds; `current_group` /
                            `set_current_group` = the pick, project state the history never records;
-                           `from_parts` is the one door a whole project document is built through
-                           (the same rules `apply` enforces, counters = max id + 1)
-src/model/group.rs         GroupId and Group (id + unique user-defined name + colour as [u8; 3]),
+                           `from_document` is the one door a whole project document is built through
+                           (the same rules `apply` enforces, counters = max id + 1, every group's
+                           section present) and `from_parts` the section-less form the model tests use
+src/model/group.rs         GroupId and Group (id + unique user-defined name + colour as [u8; 3]
+                           + the optional section its members are made of),
                            DEFAULT_GROUP_NAME / DEFAULT_GROUP_COLOR (250/250/250) - the records that
-                           paint the members
+                           paint the members and name their profile
+src/model/section/mod.rs   SectionId and Section (id, unique name, the parametric family it was
+                           built from, its dimensions, the outline and the values measured from
+                           it), SectionError - the profiles of the model
+src/model/section/contour.rs  the section geometry: Edge (straight or on a circular Arc), the
+                           closed Loop/Outline builders and Contours, whose moments are integrated
+                           in closed form (Green's theorem over line and arc edges, the trig powers
+                           expanded through complex exponentials): the exact area, centroid and
+                           Iy/Iz/Iyz, plus `polylines` for the dialog preview and
+                           `Loop::polyline(chord)` (a sagitta-bounded sampler for the analysis),
+                           `Loop::signed_area`/`is_ccw`/`reversed` (a hole and an outline of the
+                           same shape)
+src/model/section/properties.rs  SectionProperties (area, Iy, Iz, Iyz, J, ky, kz, centroid,
+                           Method) measured from the contours, and the cm²/cm⁴ read-out
+src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect), the dimensions
+                           each takes (name + default), the outline each builds, and the torsion
+                           constant and shear factors the outline alone cannot answer
+src/model/section/draft.rs SectionDraft (the name + the editor's **points** and the **lines that
+                           run between them**: `push_point`/`push_line` resolve every end to a
+                           point of the draft, reusing one within a nanometre, so a line always
+                           starts and ends at a point; `line_points`, `degrees`/`degree` (the
+                           open-point read-out), `nearest_endpoint`/`nearest_middle`/
+                           `nearest_segment` for the locks, `closing_line` -> `ContourClose` for
+                           `section close`, and `loops`/`finish` -> `Finish { regions, mesh }` for
+                           `section finish`, `DraftError` naming what is not a closed contour,
+                           including a point no line uses) - transient, not a model record, not
+                           on the undo history
+src/model/section/region.rs  the inside of a set of closed loops: Regions/Region (an outline
+                           wound counter-clockwise and its holes clockwise), decided by
+                           **containment** (even-odd nesting depth, so a hole is found whichever
+                           way it was drawn and an island inside a hole is a second part),
+                           `area`/`holes`/`contains`, RegionError (empty, crossing, touching)
+src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles, one RegionInfo per
+                           part), `of(&Regions, chord)` - holes bridged into their outline by a
+                           segment that touches nothing, then the shared ear clipper - `area`,
+                           `summary` -> MeshSummary (`finished: 1 outline, 1 hole, … triangles,
+                           A … cm2`), `contains` and `boundary_edges` (the stress phase's φ = 0
+                           outline); MESH_CHORD is the arc sampling tolerance
+src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
+                           polygon with copies of a point clips), the strict self-intersection
+                           check, and the geometry predicates `cross`/`point_in_triangle`/
+                           `segments_intersect`/`on_segment`/`self_intersects`/`tolerance`
 src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
 src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, its group, and its
                            orientation: a rotation about its own axis in radians, measured from the
@@ -117,10 +173,12 @@ src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, its gr
                            merge re-hangs), `is_on_segment` / ON_BEAM_TOLERANCE (the inside a node
                            created there cuts apart) and `crossing` / CROSSING_SINE (the point two
                            members meet at, interior to both, within that same tolerance)
-src/model/edit.rs          ModelEdit (node and beam Add/Remove/Update, group Add/Remove/Update + the
+src/model/edit.rs          ModelEdit (node, beam, group and section Add/Remove/Update + the
                            all-or-nothing Batch) and its exact inverse
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
-                           zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within)
+                           zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within),
+                           plus SECTION_UNIT - the dimensions of a section profile are always
+                           millimetres, whatever the project length unit is
 src/io/mod.rs              CAD exchange: CadFormat (DXF/DWG, by extension or command token),
                            DrawingVersion (2018…R14, the DXF/DWG file version each maps to),
                            CadError, the $INSUNITS metres table and the reverse code a project
@@ -141,13 +199,16 @@ src/io/export.rs           `file export`: the model as a drawing - one layer per
                            dwg reads `document.version`), so `file export … R14` down-saves
 src/io/project.rs          the **project document** `file open|save` (`*.rfea`, TOML): the versioned
                            ProjectFile schema (version = 1, [units], [grid], [model] current-group,
-                           [[groups]]/[[nodes]]/[[beams]]), the reserved sections ([sections],
-                           [materials], [supports], [loads], [load-combos], [joints], [results]) kept
-                           as opaque toml::Value tables and written back verbatim, ProjectError, the
-                           atomic `read`/`write` over `persist::write_text`, the `Model::from_parts`
-                           load door, and the ProjectState resource (`path`, `reserved`, `dirty` and
-                           `pending` + PendingProjectAction - what the "Unsaved changes" prompt holds
-                           back) + ProjectPlugin
+                           the typed [[sections]] array with its contour/edge/arc records,
+                           [[groups]]/[[nodes]]/[[beams]] and a group's optional section), the
+                           reserved sections ([materials], [supports], [loads], [load-combos],
+                           [joints], [results]) kept as opaque toml::Value tables and written back
+                           verbatim, the lenient `sections` reader (an old empty `[sections]` table
+                           is "no section"), ProjectError, the atomic `read`/`write` over
+                           `persist::write_text`, the `Model::from_document` load door, and the
+                           ProjectState resource (`path`, `reserved`, `dirty` and `pending` +
+                           PendingProjectAction - what the "Unsaved changes" prompt holds back) +
+                           ProjectPlugin
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
@@ -158,7 +219,8 @@ src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, cap
 src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/tab_rounding, body/body_frame,
                            section/section_frame (titled group on the top-level surface),
                            intermediate (recessed well inside a section) and collapsible (a frame of a
-                           tool pane: disclosure arrow, whole-row header, same top-level surface)
+                           tool pane: disclosure arrow, whole-row header, same top-level surface, and an
+                           `enabled` flag that dims the title, refuses the click and disables the body)
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
                            - the File menu shows the project document name (`Untitled` until the
                            session is attached to one) and holds New, Open…/Save/Save as…, an Open
@@ -166,13 +228,16 @@ src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/He
                            `file open "<path>"`, each name-only item; `No recent project` while
                            empty), Import… and an Export… submenu of the two formats and their
                            seven releases, above the two settings-file items
-src/ui/tiles.rs            the tiled workspace: Pane, TilesState (the `egui_tiles` Tree + the saved
+src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSidedock, Properties,
+                           SectionEditor), TilesState (the `egui_tiles` Tree + the saved
                            TilesFile + the queued LayoutRequests), PaneSlot (`Unmanaged`/`Hidden`/`At`), the
-                           TilesBehavior (titles, tab/separator colours, the tab cursor - an arrow over a
+                           TilesBehavior (titles - the editor's is the draft's name via
+                           `editor_title` - tab/separator colours, the tab cursor - an arrow over a
                            tab, the grab one only over the empty bar - and tab drags), tiles_panel (lays
                            the tree out between the two fixed strips, publishes the pane slots and the
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
-                           pane is the render camera's viewport)
+                           pane is the render camera's viewport); the 3D view and the section editor
+                           are one tab group, the editor hidden until a draft opens
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
                            edge (`Select` / `Creating Node` / `Creating Beam` / `Moving`,
                            active_tool_text), the selection count beside it (`3 nodes`, `2 beams`,
@@ -239,26 +304,80 @@ src/ui/beam_table.rs       the `Beams` sheet of the properties panel: the same s
                            row is one of them; it carries no body title either
 src/ui/group_table.rs      the `Groups` sheet of the properties panel: id, an editable name
                            (`model group rename`), the colour swatch (`model group color`, one command
-                           per pick), the read-only **member count**, delete, and a `+` row that creates
-                           a group from a typed name and a picked colour (`model group add` - the
-                           command appends a number to a taken name); the **id cell picks** the current
-                           group (`model group current <id>`, the row of which is the chosen line);
-                           a right click on a row opens its menu - `Select all objects` queues
-                           `select group <id>` (every member of the group) - and the menu's open
-                           flag feeds `Modals` so `Esc` closes it, not the selection; and
-                           `colour_of` is shared with the group cell of the beam table
+                           per pick), the **section combo** (`model group section`, with `- None -`
+                           for a group that has none), the read-only **member count**, delete, and a
+                           `+` row that creates a group from a typed name and a picked colour
+                           (`model group add` - the command appends a number to a taken name); the
+                           **id cell picks** the current group (`model group current <id>`, the row
+                           of which is the chosen line); a right click on a row opens its menu -
+                           `Select all objects` queues `select group <id>` (every member of the
+                           group) - and the menu's open flag feeds `Modals` so `Esc` closes it, not
+                           the selection; and `colour_of` is shared with the group cell of the beam
+                           table
+src/ui/section_table.rs    the `Sections` sheet of the properties panel: id, an editable name
+                           (`section rename`), the profile family, the read-only measured values in
+                           cm²/cm⁴ (A, Iy, Iz, J, ky, kz), delete, and a `+` row whose button opens
+                           the **section-method menu** (`SectionMethod::ALL`: Parametric / Variable /
+                           Library / User library / Custom, each queuing its `section …` line); the
+                           same draft/commit idiom as the group sheet, and the menu's open flag
+                           feeds `Modals` so `Esc` closes it
+src/ui/section_dialog.rs   the **Section** dialog (`section dialog`): shape combo, name, group
+                           combo, the family's dimension fields in millimetres (always - a profile
+                           is described in mm), a live
+                           outline preview and the measured values; `OK` queues one
+                           `section add parametric … [group <id>]` line
+src/ui/section_name_dialog.rs  the **Custom section** name dialog (`section custom`): one name field
+                           (empty on open, `OK` disabled while blank) and `OK`/`Cancel`;
+                           `OK` queues `section custom "<name>"`, the command that makes the name
+                           unique and opens the editor
+src/ui/section_view.rs     the custom-section editor: SectionView (visible, the pane rect, the one
+                           draft, View2d focus/zoom/roll, the tool in hand - `tool_kind:
+                           Option<SectionTool>`, `None` being the selection mode - the LineTool,
+                           the picked `SectionSelection`, the hover `SectionPick`, the
+                           `SectionBand` (pressed/rectangle/lasso) and the `SectionMove` in
+                           flight, the gizmo hover and the
+                           RollFlight), the Y-Z canvas (background theme, 10 mm/100 mm grid in the
+                           grid colours, Y green and Z blue axes, the draft drawn by `paint_draft`
+                           in the user's `SectionDisplay` - every line, every point's marker, and
+                           the thin ring of every point that fewer than two lines meet - the
+                           preview and the rings of captured points) and its gestures -
+                           pan/zoom/in-plane turn through the 3D `view_drag` chords; a two-axis
+                           orientation gizmo at `gizmo corner`/`gizmo size`
+                           (`gizmo::paint_gizmo`/`DrawnAxis::on_plane`) whose click glides the
+                           plane until `±Z`/`±Y` points up (`RollFlight`, `roll_for`) and whose
+                           drag turns it; the crosshair with the `Y`/`Z` fields in mm
+                           (`tool_cursor`'s `field_row`/`paint_crosshair`/`stroke_of`), `,`/`Tab`
+                           field locks, `Enter`/click places, lines chain; the 3D locks -
+                           `snap ortho` (one `+Y`/`-Z` distance field on an axis through the first
+                           point), `snap middle` and `snap beam` (the `From start` distance field on
+                           a captured line), `snap node` (the nearest point of the draft) and
+                           `snap grid`; every line is one `section line …` command, `Esc` drops the
+                           line in hand (`cancel_line` via `escape_tool`); the right-click menu
+                           (`section_menu`, the gizmo's context-menu style) offers `Close contour`
+                           -> `section close` and `Finish section` -> `section finish`, and its
+                           open flag gates the pointer and `Esc` (`menu_open`); `finish()` stores
+                           the `SectionMesh` of the last finish and `paint_mesh` fills the material
+                           under the draft until the next edit
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
-                           (`Nodes`, `Beams`, `Groups` - chrome tab colours, a click queues
-                           `properties tab …`) and properties_panel (draws the strip, publishes the
-                           body, captures the pointer)
+                           (`Nodes`, `Beams`, `Groups`, `Sections` - chrome tab colours, a click
+                           queues `properties tab …`) and properties_panel (draws the strip,
+                           publishes the body, captures the pointer)
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
-                           pane, widget-owned), FrameIcon (the two mode icons of the `Nodes` and
-                           `Beams` frames; the table icons queue `properties tab nodes|beams` and are
-                           lit while that sheet is the open one) with their marker/member size and
-                           colour swatches, clear_of (the band the console, the properties panel and
-                           the gizmo stay clear of)
+                           pane, widget-owned), SectionFrame/SectionFrames (the `sections` pane's
+                           `Geometry`/`Tessellation` frames, same), FrameIcon (the two mode icons of
+                           the `Nodes` and `Beams` frames; the table icons queue `properties tab
+                           nodes|beams` and are lit while that sheet is the open one) with their
+                           marker/member size and colour swatches, `sections_frame` (the `Sections`
+                           tab: `New Custom` queues `section custom` -> the name dialog, the five
+                           `section_tool_icon` buttons of `Geometry` queue `section tool
+                           node|line|construction|circle|radius`, and its `Style` group -
+                           `section_style_group` - edits `SectionDisplay`: the point, line and
+                           open-point ring rows queue `sections point|line|ring …`), PaneModes (the
+                           SystemParam that
+                           keeps the pane inside Bevy's 16-parameter limit), clear_of (the band the
+                           console, the properties panel and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/move_block.rs       the move block: the crosshair on the point the clicked node would take and
@@ -309,8 +428,13 @@ src/ui/shortcuts_dialog.rs `Help ▸ Keyboard Shortcuts…` dialog: one row per 
                            key press into a widget-owned draft; OK queues one `shortcut set` /
                            `shortcut reset` per changed row (changed_commands)
 src/ui/help.rs             Command Reference modal (draws COMMAND_REFERENCE)
-src/ui/gizmo.rs            orientation gizmo overlay + context-menu style; PanelBands::view_area (the
-                           band the 3D view keeps, shared with the selection overlay)
+src/ui/gizmo.rs            orientation gizmo overlay + context-menu style; `DrawnAxis` (one axis
+                           and the screen offset of its positive end), `paint_gizmo` (the balls,
+                           spokes and disc - the one painter of the 3D overlay and of the section
+                           editor's plane), `gizmo_hit`, `gizmo_rect` (`gizmo corner`/`size`),
+                           `camera_axes` (the world axes the 3D camera projects) and
+                           `DrawnAxis::on_plane` (the section plane's Y/Z); PanelBands::view_area
+                           (the band the 3D view keeps, shared with the selection overlay)
 src/ui/fonts.rs            apply_font_size: derives egui text styles from FontSettings
 src/shortcut/mod.rs        ShortcutPlugin: the per-keystroke system (the chord the keyboard stands on
                            -> the typed action -> its `&'static` command lines queued as
@@ -331,7 +455,11 @@ src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), the 
                            that paints the window behind the tiled workspace, the EguiHost `Camera2d`
                            that owns the egui context (rendered after the 3D view), plugin chain,
                            camera system order
-src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture;
+src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture,
+                           `view_drag`/`ViewDrag` (the one chord table every view asks - the 3D
+                           camera and the section editor's 2D canvas); `ViewAxis` and its
+                           `opposite`/`label`/`direction`, `ViewTransition` (the flight a
+                           `view axis` line starts);
                            project/project_radius (world -> screen points, from the pose itself)
 src/viewport/background.rs BackgroundPlugin: fullscreen-triangle gradient
 src/viewport/grid.rs       GridPlugin: infinite ground grid (GridUniform, GridMaterial)
@@ -349,9 +477,10 @@ src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press
                            member, origin, the
                            point the pointer gives, the picked ortho axis, the `MoveCapture` - a node or
                            a member's middle - and the mode, plus `fresh` for the press that started it),
-                           `aim_move` (ortho axis -> node/middle capture -> the horizontal plane through
-                           the grabbed point, with the moved set and their members excluded from the
-                           captures), the `MoveMode`/`Kind`/`Live` vocabulary the block reads, the
+                           `aim_move` (node/middle capture -> the ortho axis -> the horizontal plane
+                           through the grabbed point, the axis picked every frame so a capture that
+                           ends leaves the move on it, with the moved set and their members excluded
+                           from the captures), the `MoveMode`/`Kind`/`Live` vocabulary the block reads, the
                            ghost (a translucent marker per moved node - the selected ones and both ends
                            of every selected beam, `Selection::moved_nodes` - and a member per attached
                            or picked beam, in the colour of **its group**, spawned on its place,
@@ -369,8 +498,9 @@ src/viewport/node_tool.rs  NodeToolPlugin: the node tool - ground-plane picking,
                            plane, a vertical plane, a vertical line, the point, or one world axis through
                            a member's first end - the ortho lock) and `aim_point`, which cuts the
                            pointer's ray with it; `AxisDirection` (the six axis directions the ortho lock
-                           picks: `+X`/`-X`/… , unit vector, label, offset, `towards` - the pick itself)
-                           and `pick_axis`, which projects the three axes at the first end and takes the
+                           picks: `+X`/`-X`/… , unit vector, label, offset, `towards` - the pick itself,
+                           over any list of axes, so the section editor picks its two) and `pick_axis`,
+                           which projects the three axes at the first end and takes the
                            line the pointer runs along, **in screen space** - plus the aim it publishes
                            in `NodeTool::cursor` (ground_point, snap_point and scale_of are shared with the
                            beam tool). It creates nothing: the creation crosshair queues the
@@ -411,9 +541,11 @@ src/viewport/selection_window.rs  SelectionWindowPlugin: the selection window a 
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
-Planned, no files yet: materials, sections, supports, loads and joints (the rest of `model/` -
-their **reserved tables** already travel in the project document), `solver/` assembly + solve +
-post-processing (`[results]` is reserved the same way) and the `plugin/` script/module host.
+Planned, no files yet: materials, supports, loads and joints (the rest of `model/` - their
+**reserved tables** already travel in the project document), the rest of the section catalogue
+(the remaining parametric families, variable sections, the library, the 2D editor and the
+drawing import - see `docs/sections.md`), `solver/` assembly + solve + post-processing
+(`[results]` is reserved the same way) and the `plugin/` script/module host.
 `file new` is not implemented: a session starts with the empty model and `file open` replaces
 it; `docs/project-file.md` documents the document format.
 
@@ -434,6 +566,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Projection`,
   `ViewAxis`, `Console`, `Sidebar`, `OpenUiSettingsDialog`, `OpenUnitsDialog`, `OpenHelpDialog`,
   `OpenShortcutsDialog`, `Shortcuts(ShortcutBindings)`,
+  `OpenSectionDialog`,
   `FocusConsole`,
   `ClearLog`, `ResetCamera`, `SaveSettings`, `SaveSettingsAs(Option<PathBuf>)`,
   `LoadSettings(Option<PathBuf>)`, `OpenProject(Option<PathBuf>)`,
@@ -529,7 +662,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `bevy_egui::input::EguiWantsInput::wants_pointer_input()` (covers the resize band, which
   straddles the panel edge). New panels must publish their rect the same way; the modals do it
   through `capture_modal_pointer` (`src/ui/mod.rs`), which captures while any dialog is open, so
-  the camera also ignores the frame a dialog appears.
+  the camera also ignores the frame a dialog appears. **A tile separator is the one band that lies
+  *inside* the 3D pane's rectangle** (its grab band straddles the pane edge), so `tiles_panel`
+  claims the pointer whenever `TilesBehavior::resize_stroke` reports a separator hovered or dragged
+  (`pointer_is_captured`) - without that case a press on the tool sidedock's edge armed the
+  selection window and the dock was resized under a lasso.
 - **Domain model is the single source of truth** (`src/model/`): the model lives in one resource
   (`Model`); the render scene is *derived* from it (`src/viewport/nodes.rs`, `run_if(resource_changed
   ::<Model>)`). Never treat ECS transforms as authoritative geometry - rebuild the derived scene on
@@ -626,11 +763,17 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     rule working on the ground point can never do (that plane turns vertical pointer motion into
     depth). `aim_point` then keeps the point of that axis nearest the ray, grid-snaps only the free
     ground coordinate, and clamps the end to the side the label names. `ToolCursor::ortho_point` places
-    `origin + unit · value`, so the field, the label and the aiming agree by construction. The node
-    tool, a member's first end and the `snap node` magnet never see the lock: `Ortho` is not `is_free`,
-    so nothing captures a node the member could not land on, an axis aiming at the camera is drawn as
-    a dot and is therefore unpickable (a plan view offers no `Z`), and a pick of nothing keeps the axis
-    it had instead of blinking the label out.
+    `origin + unit · value`, so the field, the label and the aiming agree by construction. **An object
+    snap wins over the lock** (`AimConstraint::lets_object_snaps`): a node, a middle or a point along a
+    member under the pointer takes the far end - reaching an object is what the user pointed at - so
+    `beam_tool::point_under_pointer` captures while the constraint is `Ground` **or** `Ortho`; a **typed
+    field** (`Plane`/`Line`/`Point`) still owns its coordinate and nothing captures then. The block
+    follows the same precedence: `ToolCursor::captured` (a node or middle held by the tool in hand,
+    published by `hand`) suspends `ortho_entry`, so the three coordinates of the captured point are
+    shown - and a click or `Enter` places it - while `ortho_origin`/`constraint` stay `Ortho` (the axis
+    is back the moment the pointer leaves the object, with no frame of ground aim in between). An axis
+    aiming at the camera is drawn as a dot and is therefore unpickable (a plan view offers no `Z`), and
+    a pick of nothing keeps the axis it had instead of blinking the label out.
   - **the magnet is the pointer, not only the mark**: `magnetize_cursor` (same file, last in the
     `preview_beam` chain and after `preview_node`) projects the capture back on screen - the node
     `BeamTool::snap` holds, or the middle either tool holds (`captured_point`: node first, then
@@ -652,7 +795,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     `HANDLE_STROKE` (1.5 pt) line - thinner than a highlight - as large as `beams middle size` says,
     `16` pt by default - and the magnet carries
     the pointer onto it. A node captured by the
-    node wins over a middle, and nothing captures while an axis is locked (`is_free`). The cut itself
+    node wins over a middle, and a **typed coordinate** keeps both off (`lets_object_snaps`: the ortho
+    mode does not - an object snap wins over it). The cut itself
     is the command's, not the tool's: `model node add` and a free end of `model beam add`
     (`split_edits` in `src/command/builtin.rs`) replace every member the new node lands **inside**
     (`Beam::is_on_segment`, strictly between the ends, within `ON_BEAM_TOLERANCE` = 1 µm) by its two
@@ -699,10 +843,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     its own travels exactly as if its ends had been picked, and a member grabbed by its middle moves as
     a whole.
     `aim_move` turns the pointer into the point that grabbed point would take in one of three
-    geometries, in the same precedence the creation tools give their captures: the ortho lock's axis
-    (`pick_axis`, so a move can be a height), then a `snap node` / `snap middle` capture within the
-    snap radius (the moved set and the members it carries are excluded, they move too), then the
-    horizontal plane through
+    geometries, in the same precedence the creation tools give their captures: a `snap node` /
+    `snap middle` capture within the snap radius first (the moved set and the members it carries are
+    excluded, they move too), then the ortho lock's axis (`pick_axis`, so a move can be a height -
+    the mode never hides an object under the pointer), then the horizontal plane through
     the node - never a `z` change - grid-snapped while `snap grid` is on. **A member grab marks its
     middle** with the **node snapping's ring** (`MoveTool::handle_point` -> `draw_snap` in
     `selection_overlay`): the band a hover paints, in `nodes hover color` at `nodes hover diameter`,
@@ -761,6 +905,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `OrbitCamera` directly (a gesture, like the console resize) and publishes `UiPointerCapture`.
   Blender 5.x look: spokes run from the hub to the ball's near edge, painted *under* their ball by the
   `paint_order` tie-break, with **no dark underlay and no rim** - asserted by a headless paint test.
+  **One painter, two views**: `painter` is `paint_gizmo(ui, rect, &[DrawnAxis], hovered, disc)` and
+  the hit test is `gizmo_hit`; the 3D overlay hands it `camera_axes` (the three world axes), the
+  section editor `DrawnAxis::on_plane` (its Y/Z plane turned by the roll), so the two gizmos cannot
+  look or behave differently. `gizmo_rect` is the one `gizmo corner`/`gizmo size` placement rule.
+  A click on the section gizmo starts a `RollFlight` (smoothstep over the 3D `FLIGHT_DURATION`),
+  so the plane glides onto the axis instead of jumping, exactly like the camera.
 - **Contextual menus are commands too**: right-clicking the gizmo opens a `Response::context_menu`
   popup whose items only queue the command the user could have typed (`view projection …`).
   **A popup is drawn from `Context::global_style()`, not from the style of the widget that owns the
@@ -1048,6 +1198,21 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   both controls stacks the swatch under the field instead of clipping it - `horizontal_wrapped` cannot do
   that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
   `Helpers` and `Settings` frames are still empty.
+  **The `sections` pane has its own two frames** (`SectionFrame`/`SectionFrames`, the same
+  widget-owned transient): `Geometry` and `Tessellation`. `Geometry` is a row of five icon-only tool
+  buttons in `SectionTool::ALL` order - node, line, construction, circle, radius - each drawn by
+  `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its translated name as
+  hover text and its click queueing `section tool <name> toggle`; the icon of the tool in the
+  editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
+  down is the canvas' selection mode. `Tessellation` is empty until its mesh controls
+  land. Both frames are **usable only while the section editor is the view in front**
+  (`matches!(SectionView::pane, PaneSlot::At(_))`, published by `tiles_panel` before the panel
+  draws): `chrome::collapsible` takes an `enabled` flag that dims the title
+  (`DISABLED_FRACTION`), refuses the header click and hands the body a **disabled** `Ui`, so
+  `section_tool_icon` reads `Ui::is_enabled()` and paints no fill - on the 3D view the pane keeps
+  its shape and the tools simply do not act. The pane reads its four modes (node tool, beam tool,
+  properties sheet, section view) through `PaneModes`, a `SystemParam`, so the system stays inside
+  Bevy's sixteen-parameter limit.
 - **The node table is a sheet of the properties panel** (`src/ui/node_table.rs`, `PropertiesLayout`,
   `properties tab nodes`): a
   pane of the tiled workspace (left band by default) on the dialog surface, its sheet an `egui_extras`
@@ -1237,9 +1402,66 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Esc` cancels it in `escape_tool`, and arming a tool cancels it in the system. The overlay draws the
   translucent fill under the highlights, the previews with `Emphasis/Line::Preview` (the **hover**
   look, so only validation turns a candidate into a selection), and a dashed perimeter above them
-  (`Shape::dashed_line_many`); the lasso fill is **ear-clipped**, because egui only fills convex
-  paths. `SelectionWindowDisplay` (`[selection-window]`: `crossing-color`, `window-color`,
-  `fill-opacity`) is a user setting changed by `select window …`.
+  (`Shape::dashed_line_many`); the lasso fill is **ear-clipped** by `model::triangulate` - one
+  clipper, shared with the section mesh - because egui only fills convex paths; a path that crosses
+  itself falls back to a fan from its first vertex. `SelectionWindowDisplay` (`[selection-window]`:
+  `crossing-color`, `window-color`, `fill-opacity`) is a user setting changed by `select window …`.
+
+- **The section editor's geometry is points and the lines between them** (`SectionDraft`,
+  `SectionDisplay`): every line resolves its two ends to **points of the draft**, a point the draft
+  already holds within a nanometre is reused, and a point no line uses is still a point of the
+  draft - so a line always starts and ends at a point and two lines that meet share one. The degree
+  of a point (`degrees`) is what the canvas reads: a point that **fewer than two lines meet** is
+  drawn with a thin ring in `SectionDisplay::ring_color`, `ring_diameter` points **beyond** its
+  marker, and the ring is gone as soon as a second line joins the point - it marks what the geometry
+  still lacks, and `section finish` refuses a lone point (`DraftError::LoosePoint`) so no ring is
+  left when the material is meshed. The point marker is a **world** size (`point_size`, millimetres,
+  scaled by the zoom), the line and the ring are **screen** sizes (`line_width`, `ring_diameter`, in
+  points), all six values are user settings (`[section-editor]` in `current.toml`, `sections point|
+  line|ring …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues their lines.
+- **The section editor works like the 3D view** (`src/ui/section_view.rs`, `src/command`):
+  one creation tool in the hand (`tool_kind: Option<SectionTool>`; a fresh draft opens with the
+  line tool, `section tool <name> [on|off|toggle]` puts one down or arms the other) and **no tool =
+  the selection mode**, where the canvas picks, boxes and moves. The node tool places one point per
+  click (`section point`, its `Y`/`Z` block reading `snap node`/`snap grid` only, with a ghost
+  marker at `NodeDisplay::ghost_opacity()`); the line tool keeps its chain. The selection mode is
+  the 2D twin of `select`: `pick_draft` gives the point or line under the pointer (a point wins),
+  `paint_picks` draws the pick in the `NodeDisplay`/`BeamDisplay` hover/selection colours, a click
+  queues `section select point|line <id>` (`Shift` toggles), an empty-canvas click arms a
+  `SectionBand::Rectangle` (leftwards crossing, rightwards enclosing - the `SelectionWindowDisplay`
+  colours and fill) and a travelling press a `SectionBand::Lasso`, both committed as one
+  `section select …` line built by `band_command` from `covered` - which reuses
+  `viewport::selection_window`'s `point_in_rect`/`segment_meets_rect`/`point_in_polygon`/
+  `segment_meets_polygon`, now `pub(crate)`. The line tool's captures follow the 3D precedence -
+  **typed field > object snap > ortho mode > free plane**: `LineTool::capture` stops only at a
+  locked field (`is_free`), never at the ortho lock, and `ortho_origin` answers `None` while
+  `LineTool::captured` (an end, a middle or an edge held), so the aim, the block and the placed
+  point are the captured object; `aim_move` tests the captures before `modes.ortho`. A press on a
+  **picked** object starts a `SectionMove`:
+  `aim_move` reads the snaps in the 3D order (`snap ortho` owns the point, then a point, then a
+  line's middle, then the free plane rounded by `snap grid`), excluding the moved geometry; the
+  block asks `Dist`/`θ` (free), `ΔY`/`ΔZ` (captured) or one axis `Dist` (ortho), the geometry is
+  previewed at the ghost transparency, and the release/`Enter` queues one `section move by <dy>
+  <dz>`. `SectionSelection` names **indices into the draft** and `moved` adds both ends of every
+  picked line; the command line spells them 1-based (`section_select_command`). Nothing of it is
+  undoable: the draft is transient. `Esc` cancels a move or a box (`SectionView::cancel_gesture`,
+  no command) and otherwise queues the front view's `section tool … off` (`escape_tool`).
+- **The status bar names the tool of the view in front** (`tool_readout`, `SectionFront`): the
+  section editor's node/line tools and its selection mode read `Creating Node`/`Creating Line`/
+  `Select`, a move `Moving`, in the same words as the 3D ones; behind the 3D view the editor says
+  nothing. The `Geometry` icons read the armed tool (`PaneData::section_tool`) and queue its
+  `section tool <name> toggle`.
+- **A section's inside is decided by containment, and its mesh is derived**
+  (`model::section::region`, `model::section::mesh`, `model::triangulate`): the loops of a drawn
+  contour nest by the **even-odd
+  depth** of one of their own corners, so a hole is found whichever way it was drawn and an island
+  inside a hole is a second solid part; the stored loops are normalised (outlines counter-clockwise,
+  holes clockwise) for the closing-form property integrals. Holes are cut by **bridges** - a segment
+  that touches neither the outline nor another hole, spliced with copies of its two ends - and the
+  merged ring is ear-clipped. `SectionMesh` is never stored: `SectionDraft::finish` derives it from
+  the draft (`Finish { regions, mesh }`), the canvas paints it until the next edit, and
+  `boundary_edges` (single-use edges minus the coincident bridge pairs) is the boundary the stress
+  phase will impose `φ = 0` on.
 
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
