@@ -28,8 +28,8 @@ use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
     GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
-    NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SidebarLayout,
-    SidebarTab, SnapSettings, TilesFile, UnitSettings,
+    NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    SelectionWindowDisplay, SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
@@ -352,6 +352,8 @@ pub(crate) enum Effect {
     Beams(BeamDisplay),
     /// Replace how the crosshair of an armed creation tool is drawn.
     Cursor(CursorDisplay),
+    /// Replace how the selection window - the rubber band of the 3D view - is drawn.
+    SelectionWindow(SelectionWindowDisplay),
     /// Replace the chord every keyboard shortcut is bound to.
     Shortcuts(ShortcutBindings),
     /// Change the model; the change is recorded on the undo history under `label`.
@@ -767,6 +769,37 @@ pub(crate) fn selection_command(selection: &Selection) -> String {
     line
 }
 
+/// The commands that restore how the selection window is drawn: its crossing colour, its
+/// enclosing-window colour, then the transparency of its fill.
+///
+/// Like every other canonical line, these are the very commands the console accepts and the
+/// lines the log records, so a replayed log reproduces the box.
+pub(crate) fn selection_window_commands(display: SelectionWindowDisplay) -> [String; 3] {
+    let display = display.clamped();
+    [
+        selection_window_crossing_color_command(display.crossing_color()),
+        selection_window_window_color_command(display.window_color()),
+        selection_window_fill_command(display.fill_opacity()),
+    ]
+}
+
+/// The command that paints the **crossing** selection window - the pointer moving left, and
+/// the lasso - with `color`.
+pub(crate) fn selection_window_crossing_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("select window crossing color {}", format_color(color))
+}
+
+/// The command that paints the **enclosing** selection window - the pointer moving right -
+/// with `color`.
+pub(crate) fn selection_window_window_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("select window window color {}", format_color(color))
+}
+
+/// The command that sets the transparency of the fill inside the selection window's outline.
+pub(crate) fn selection_window_fill_command(opacity: f32) -> String {
+    format!("select window fill opacity {opacity:.2}")
+}
+
 /// The command that sets the thickness the beams are drawn with, in centimetres.
 pub(crate) fn beam_size_command(size: f32) -> String {
     format!("beams size {}", tenths(size))
@@ -822,6 +855,14 @@ pub(crate) fn group_delete_command(id: GroupId) -> String {
 /// The command that makes `group` the group a newly created member joins.
 pub(crate) fn group_current_command(group: GroupId) -> String {
     format!("model group current {group}")
+}
+
+/// The command that selects every member of `group` in the 3D view.
+///
+/// A group holds members - the beams the group's colour paints - so the line is `select group
+/// <id>`: the verb is what expands the group to those members, exactly as a typed line would.
+pub(crate) fn group_select_command(group: GroupId) -> String {
+    format!("select group {group}")
 }
 
 /// The command that puts beam `id` in group `group`.
@@ -1144,6 +1185,8 @@ pub(crate) struct CommandTargets<'w> {
     beams: ResMut<'w, BeamDisplay>,
     /// How the crosshair of an armed creation tool is drawn.
     cursor: ResMut<'w, CursorDisplay>,
+    /// How the selection window is drawn: both mode colours and the fill transparency.
+    selection_window: ResMut<'w, SelectionWindowDisplay>,
     /// Which key runs which action.
     shortcuts: ResMut<'w, ShortcutBindings>,
     /// The file that records the shortcuts, written with the change.
@@ -1254,6 +1297,7 @@ pub(crate) fn dispatch_commands(
             beam_tool: *targets.beam_tool,
             beams: *targets.beams,
             cursor: *targets.cursor,
+            selection_window: *targets.selection_window,
             shortcuts: *targets.shortcuts,
             units: *targets.units,
             projection: *targets.projection,
@@ -1312,6 +1356,7 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::Beams(next) => *targets.beams = next.clamped(),
                 Effect::Cursor(next) => *targets.cursor = next.clamped(),
+                Effect::SelectionWindow(next) => *targets.selection_window = next.clamped(),
                 Effect::Shortcuts(next) => {
                     *targets.shortcuts = next;
                     // The user file is the record of the mapping, so it is written with
@@ -2163,6 +2208,7 @@ mod tests {
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
+            selection_window: SelectionWindowDisplay::default(),
             shortcuts: ShortcutBindings::defaults(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
@@ -2641,6 +2687,39 @@ mod tests {
             let (_, effects) = run_line(&registry, &line, &context);
             let [Effect::Cursor(next)] = effects.as_slice() else {
                 panic!("`{line}` does not restore the creation crosshair");
+            };
+            replay = *next;
+        }
+        assert_eq!(replay, expected);
+    }
+
+    #[test]
+    fn selection_window_commands_reproduce_its_two_colours_and_its_fill() {
+        assert_eq!(
+            selection_window_commands(SelectionWindowDisplay::default()),
+            [
+                "select window crossing color #90EE90",
+                "select window window color #ADD8E6",
+                "select window fill opacity 0.20",
+            ]
+        );
+
+        // Replaying the three lines rebuilds the same box from the defaults.
+        let registry = CommandRegistry::default();
+        let expected = SelectionWindowDisplay {
+            crossing_color: bevy_egui::egui::Color32::from_rgb(0x00, 0xFF, 0x00),
+            window_color: bevy_egui::egui::Color32::from_rgb(0x10, 0x20, 0x30),
+            fill_opacity: 0.35,
+        };
+        let mut replay = SelectionWindowDisplay::default();
+        for line in selection_window_commands(expected) {
+            let context = CommandContext {
+                selection_window: replay,
+                ..context(&registry)
+            };
+            let (_, effects) = run_line(&registry, &line, &context);
+            let [Effect::SelectionWindow(next)] = effects.as_slice() else {
+                panic!("`{line}` does not restore the selection window");
             };
             replay = *next;
         }

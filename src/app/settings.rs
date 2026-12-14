@@ -1454,6 +1454,129 @@ pub(crate) fn clamp_node_size(size: f32) -> f32 {
     }
 }
 
+/// Smallest opacity the fill of a selection window may be drawn with.
+pub(crate) const SELECTION_WINDOW_OPACITY_MIN: f32 = 0.0;
+
+/// Largest opacity the fill of a selection window may be drawn with.
+pub(crate) const SELECTION_WINDOW_OPACITY_MAX: f32 = 1.0;
+
+/// Opacity the fill of a selection window starts with.
+///
+/// A fifth: the fill tells the user which surface the rectangle covers without hiding the
+/// geometry and the live highlights inside it, which is what the box is about.
+pub(crate) const SELECTION_WINDOW_FILL_OPACITY_DEFAULT: f32 = 0.2;
+
+/// Colour the selection window is outlined - and filled - with while the pointer moves
+/// **left** of the point the click landed on.
+///
+/// A light green: that direction is the **crossing** selection, which takes every object
+/// with any part inside the box.
+pub(crate) const SELECTION_WINDOW_CROSSING_COLOR_DEFAULT: Color32 =
+    Color32::from_rgb(0x90, 0xEE, 0x90);
+
+/// Colour the selection window is outlined - and filled - with while the pointer moves
+/// **right** of the point the click landed on.
+///
+/// A light blue: that direction is the **enclosing** selection, which takes only the
+/// objects wholly inside the box.
+pub(crate) const SELECTION_WINDOW_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xAD, 0xD8, 0xE6);
+
+/// How the selection window - the rubber band a click on the empty view starts - is drawn.
+///
+/// The two colours name the direction the pointer takes from the point the click landed on:
+/// `crossing_color` while it moves **left** (light green, every object with any part inside),
+/// `window_color` while it moves **right** (light blue, only the objects wholly inside). The
+/// free-form lasso a press-and-drag draws is a crossing selection too, so it takes
+/// `crossing_color`. `fill_opacity` is the transparency of the surface inside the dashed
+/// outline, which is otherwise the same colour.
+///
+/// All three values are display preferences, not project state: they are stored per user in
+/// the `[selection-window]` table of the settings file, and `select window crossing color
+/// #00FF00` means exactly what the same line on the console means.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct SelectionWindowDisplay {
+    /// Colour of the crossing window - the pointer moving left - and of the lasso.
+    #[serde(with = "hex_color", default = "selection_crossing_color_default")]
+    pub(crate) crossing_color: Color32,
+    /// Colour of the enclosing window - the pointer moving right.
+    #[serde(with = "hex_color", default = "selection_window_color_default")]
+    pub(crate) window_color: Color32,
+    /// Transparency of the fill inside the outline, kept inside
+    /// [`SELECTION_WINDOW_OPACITY_MIN`]..=[`SELECTION_WINDOW_OPACITY_MAX`].
+    pub(crate) fill_opacity: f32,
+}
+
+/// The crossing colour a settings file without a `crossing-color` key is drawn with.
+fn selection_crossing_color_default() -> Color32 {
+    SELECTION_WINDOW_CROSSING_COLOR_DEFAULT
+}
+
+/// The enclosing-window colour a settings file without a `window-color` key is drawn with.
+fn selection_window_color_default() -> Color32 {
+    SELECTION_WINDOW_COLOR_DEFAULT
+}
+
+impl SelectionWindowDisplay {
+    /// Every value floored and capped into its allowed range, the colours unchanged.
+    ///
+    /// A hand-edited settings file can hold any number (even a TOML `nan`), so the opacity
+    /// is clamped whenever it is read, set or applied.
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            crossing_color: self.crossing_color,
+            window_color: self.window_color,
+            fill_opacity: clamp_selection_window_opacity(self.fill_opacity),
+        }
+    }
+
+    /// Colour of the crossing window - the pointer moving left - and of the lasso.
+    pub(crate) fn crossing_color(self) -> Color32 {
+        self.crossing_color
+    }
+
+    /// Colour of the enclosing window - the pointer moving right.
+    pub(crate) fn window_color(self) -> Color32 {
+        self.window_color
+    }
+
+    /// Transparency of the fill inside the outline, inside the allowed range.
+    pub(crate) fn fill_opacity(self) -> f32 {
+        self.clamped().fill_opacity
+    }
+
+    /// The alpha the fill is painted with, from [`Self::fill_opacity`].
+    pub(crate) fn fill_alpha(self) -> u8 {
+        alpha_of(self.fill_opacity())
+    }
+}
+
+impl Default for SelectionWindowDisplay {
+    /// The design default: a light green crossing box and a light blue enclosing one, each
+    /// filled with its own colour at a fifth of its opacity.
+    fn default() -> Self {
+        Self {
+            crossing_color: SELECTION_WINDOW_CROSSING_COLOR_DEFAULT,
+            window_color: SELECTION_WINDOW_COLOR_DEFAULT,
+            fill_opacity: SELECTION_WINDOW_FILL_OPACITY_DEFAULT,
+        }
+    }
+}
+
+/// `opacity` floored and capped into
+/// [`SELECTION_WINDOW_OPACITY_MIN`]..=[`SELECTION_WINDOW_OPACITY_MAX`].
+///
+/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
+/// [`SELECTION_WINDOW_FILL_OPACITY_DEFAULT`] instead of poisoning the whole setting. `0`
+/// draws no fill at all, which leaves the dashed outline on its own.
+pub(crate) fn clamp_selection_window_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(SELECTION_WINDOW_OPACITY_MIN, SELECTION_WINDOW_OPACITY_MAX)
+    } else {
+        SELECTION_WINDOW_FILL_OPACITY_DEFAULT
+    }
+}
+
 /// Smallest diameter a beam may be drawn with, in centimetres.
 pub(crate) const BEAM_SIZE_MIN: f32 = 0.0;
 
@@ -3400,6 +3523,67 @@ mod tests {
         assert_eq!(display.text_color().a(), 255);
         assert_eq!(display.field_color().a(), 255);
         assert_eq!(display.locked_color().a(), 255);
+    }
+
+    #[test]
+    fn the_selection_window_defaults_to_green_and_blue_at_a_fifth_opacity() {
+        let default = SelectionWindowDisplay::default();
+        assert_eq!(
+            default.crossing_color(),
+            SELECTION_WINDOW_CROSSING_COLOR_DEFAULT
+        );
+        assert_eq!(default.window_color(), SELECTION_WINDOW_COLOR_DEFAULT);
+        // The pointer moving left is the crossing selection: light green.
+        assert_eq!(
+            default.crossing_color(),
+            Color32::from_rgb(0x90, 0xEE, 0x90)
+        );
+        // ... and moving right is the enclosing one: light blue.
+        assert_eq!(default.window_color(), Color32::from_rgb(0xAD, 0xD8, 0xE6));
+        assert_eq!(
+            default.fill_opacity(),
+            SELECTION_WINDOW_FILL_OPACITY_DEFAULT
+        );
+        assert_eq!(default.fill_alpha(), 51);
+
+        // Out-of-range and non-finite transparencies are pulled back into the range.
+        let translucent = |opacity: f32| SelectionWindowDisplay {
+            fill_opacity: opacity,
+            ..default
+        };
+        assert_eq!(
+            translucent(-1.0).fill_opacity(),
+            SELECTION_WINDOW_OPACITY_MIN
+        );
+        assert_eq!(
+            translucent(5.0).fill_opacity(),
+            SELECTION_WINDOW_OPACITY_MAX
+        );
+        assert_eq!(
+            translucent(f32::NAN).fill_opacity(),
+            SELECTION_WINDOW_FILL_OPACITY_DEFAULT
+        );
+        // A colour is never touched by the opacity clamp.
+        let painted = SelectionWindowDisplay {
+            crossing_color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            fill_opacity: 10_000.0,
+            ..default
+        };
+        assert_eq!(
+            painted.clamped().crossing_color(),
+            Color32::from_rgb(0x00, 0xFF, 0x00)
+        );
+    }
+
+    #[test]
+    fn a_settings_table_without_the_selection_window_keys_keeps_the_default_colours() {
+        // A file written before the selection window existed: the colours must not come back
+        // transparent, or the box would be drawn invisible.
+        let display: SelectionWindowDisplay =
+            toml::from_str("").expect("the defaults cover every key");
+        assert_eq!(display, SelectionWindowDisplay::default());
+        assert_eq!(display.crossing_color().a(), 255);
+        assert_eq!(display.window_color().a(), 255);
     }
 
     #[test]

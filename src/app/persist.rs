@@ -73,8 +73,8 @@ use crate::command::{CommandLog, LogKind, LogLine};
 
 use super::settings::{
     BeamDisplay, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridLook, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, PropertiesLayout, SidebarLayout,
-    TilesFile,
+    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, PropertiesLayout,
+    SelectionWindowDisplay, SidebarLayout, TilesFile,
 };
 use crate::i18n::Language;
 use crate::ui::tiles::TilesState;
@@ -600,6 +600,9 @@ pub(crate) struct SettingsFile {
     /// How the crosshair of an armed creation tool is drawn: its span and colour, and
     /// the size and colour of the tool's name and coordinate fields.
     cursor: CursorDisplay,
+    /// How the selection window is drawn: the crossing and enclosing colours and the
+    /// transparency of its fill.
+    selection_window: SelectionWindowDisplay,
     /// Size of the UI text.
     fonts: FontSettings,
     /// Language the user-interface chrome is drawn in.
@@ -640,6 +643,7 @@ impl Default for SettingsFile {
             nodes: NodeDisplay::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
+            selection_window: SelectionWindowDisplay::default(),
             fonts: FontSettings::default(),
             language: Language::default(),
             navigation: NavigationStyle::default(),
@@ -701,6 +705,11 @@ impl SettingsFile {
     /// How the crosshair of an armed creation tool is drawn.
     pub(crate) fn cursor(&self) -> CursorDisplay {
         self.cursor
+    }
+
+    /// How the selection window is drawn.
+    pub(crate) fn selection_window(&self) -> SelectionWindowDisplay {
+        self.selection_window
     }
 
     /// Size of the UI text.
@@ -950,6 +959,15 @@ impl ConfigStore {
         let cursor = cursor.clamped();
         if self.file.cursor != cursor {
             self.file.cursor = cursor;
+            self.dirty = true;
+        }
+    }
+
+    /// Replaces how the selection window is drawn, marking the file dirty when it differs.
+    pub(crate) fn set_selection_window(&mut self, selection_window: SelectionWindowDisplay) {
+        let selection_window = selection_window.clamped();
+        if self.file.selection_window != selection_window {
+            self.file.selection_window = selection_window;
             self.dirty = true;
         }
     }
@@ -1444,6 +1462,8 @@ struct PersistedSettings<'w> {
     beams: Res<'w, BeamDisplay>,
     /// How the creation crosshair is drawn.
     cursor: Res<'w, CursorDisplay>,
+    /// How the selection window is drawn.
+    selection_window: Res<'w, SelectionWindowDisplay>,
     /// Menu and console font sizes.
     fonts: Res<'w, FontSettings>,
     /// Interface language.
@@ -1495,6 +1515,9 @@ fn capture_settings(
     }
     if settings.cursor.is_changed() {
         store.set_cursor(*settings.cursor);
+    }
+    if settings.selection_window.is_changed() {
+        store.set_selection_window(*settings.selection_window);
     }
     if settings.fonts.is_changed() {
         store.set_fonts(*settings.fonts);
@@ -1765,6 +1788,13 @@ mod tests {
                 locked_color: Color32::from_rgb(0x44, 0x55, 0x66),
                 opacity: 0.4,
             },
+            // ... and the selection window: both mode colours and the fill transparency, so
+            // the round trip proves all three persist.
+            selection_window: SelectionWindowDisplay {
+                crossing_color: Color32::from_rgb(0x11, 0xFF, 0x11),
+                window_color: Color32::from_rgb(0x22, 0x33, 0xFF),
+                fill_opacity: 0.45,
+            },
             fonts: FontSettings {
                 menu: 22.0,
                 console: 16.0,
@@ -1959,6 +1989,10 @@ mod tests {
             "selection_color = \"#778899\"",
             "snap_size = 18.0",
             "ghost_opacity = 0.2",
+            "[selection-window]",
+            "crossing-color = \"#11FF11\"",
+            "window-color = \"#2233FF\"",
+            "fill-opacity = 0.45",
             "[properties]",
             "width = 380.0",
             "tab = \"beams\"",
@@ -2384,6 +2418,34 @@ mod tests {
         assert_eq!(status, LoadStatus::Loaded);
         assert_eq!(parsed.nodes().ghost_opacity(), 0.2);
         assert_eq!(parsed.beams().ghost_opacity(), 0.3);
+    }
+
+    #[test]
+    fn the_selection_window_colours_are_persistent_data() {
+        let dir = TempDir::new("selection-window");
+        let now = Instant::now();
+        let mut store = ConfigStore::open(Some(dir.current()), now);
+        store.set_selection_window(SelectionWindowDisplay {
+            crossing_color: Color32::from_rgb(0x00, 0x80, 0x00),
+            fill_opacity: 0.6,
+            ..SelectionWindowDisplay::default()
+        });
+        assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
+
+        // A later start reads them back: the two colours and the fill are user settings,
+        // not view state that lives only in memory.
+        let (parsed, status) = read_settings(&dir.current());
+        assert_eq!(status, LoadStatus::Loaded);
+        assert_eq!(
+            parsed.selection_window().crossing_color(),
+            Color32::from_rgb(0x00, 0x80, 0x00)
+        );
+        assert_eq!(parsed.selection_window().fill_opacity(), 0.6);
+        // ... and the window colour nobody touched kept its default.
+        assert_eq!(
+            parsed.selection_window().window_color(),
+            SelectionWindowDisplay::default().window_color()
+        );
     }
 
     #[test]

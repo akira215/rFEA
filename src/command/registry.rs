@@ -9,7 +9,7 @@ use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
     GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
-    SidebarLayout, SnapSettings, UnitSettings,
+    SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
 use crate::model::Model;
@@ -124,6 +124,8 @@ pub(crate) struct CommandContext<'a> {
     /// How the crosshair of an armed creation tool is drawn: its span and colour, and
     /// the size and colour of the tool name and its coordinate fields.
     pub(crate) cursor: CursorDisplay,
+    /// How the selection window is drawn: both mode colours and the fill transparency.
+    pub(crate) selection_window: SelectionWindowDisplay,
     /// Which key each keyboard shortcut is bound to.
     pub(crate) shortcuts: ShortcutBindings,
     /// Display units of the project (length, angle, force).

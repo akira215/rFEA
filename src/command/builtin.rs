@@ -21,12 +21,12 @@ use crate::app::settings::{
     FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
     GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
     MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile, UnitSettings,
-    clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size, clamp_beam_snap_size,
-    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
-    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
-    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_properties_width,
-    clamp_sidebar_width, clamp_snap_radius,
+    SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile,
+    UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
+    clamp_beam_snap_size, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
+    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
+    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
+    clamp_properties_width, clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
@@ -81,8 +81,10 @@ const CURSOR_USAGE: &str = "cursor [size <points> | color <#rrggbb> | \
                             locked [color <#rrggbb>] | reset]";
 
 /// Usage line of the `select` command.
-const SELECT_USAGE: &str =
-    "select [node <id>...] [beam <id>...] [add|remove|toggle] | select clear";
+const SELECT_USAGE: &str = "select [node <id>...] [beam <id>...] [group <id>...] [add|remove|toggle] | \
+                            select clear | \
+                            select window [crossing|window [color <#rrggbb>] | \
+                            fill [opacity <0…1>]]";
 
 /// Usage line of the `delete` command.
 const DELETE_USAGE: &str = "delete";
@@ -308,7 +310,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "select",
             usage: SELECT_USAGE,
-            summary: "Print or change the nodes and beams selected in the 3D view.",
+            summary: "Print or change the nodes and beams selected in the 3D view, or how the \
+                      selection window is drawn.",
             scope: Scope::View,
             run: select,
         },
@@ -1256,6 +1259,22 @@ fn parse_ghost_opacity(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// Parses the transparency of the selection window's fill, clamped into the allowed range
+/// and rounded to a hundredth - the resolution the canonical line prints.
+fn parse_selection_window_opacity(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "an opacity from 0 to 1",
+    };
+    match text.parse::<f32>() {
+        Ok(opacity) if opacity.is_finite() => {
+            let opacity = clamp_selection_window_opacity(opacity);
+            Ok((opacity * 100.0).round() / 100.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Which of the two highlight rings a `nodes hover …` / `nodes selection …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ring {
@@ -1361,6 +1380,11 @@ fn select(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
             .effect(Effect::Selection(cleared)));
     }
 
+    // `select window …` is about how the rubber band is drawn, not about what is selected.
+    if target == "window" {
+        return select_window(context, &args[1..]);
+    }
+
     // The mode, if any, is the last word.
     let (rest, mode) = match args.split_last() {
         Some((last, rest)) if SELECT_MODES.contains(&last.as_str()) => (rest, Some(last.as_str())),
@@ -1415,6 +1439,77 @@ fn select(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
         .effect(Effect::Selection(selected)))
 }
 
+/// `select window [crossing|window [color <#rrggbb>] | fill [opacity <0…1>]]`: prints or
+/// changes how the selection window - the rubber band a click on the empty view starts - is
+/// drawn.
+///
+/// The two colours name the direction the pointer takes from the point the click landed on:
+/// `crossing` while it moves **left** (light green, every object with any part inside the box,
+/// and the lasso) and `window` while it moves **right** (light blue, only the objects wholly
+/// inside). `fill` is the transparency of the surface inside the dashed outline, which is
+/// otherwise the same colour. Like every display preference these are **view** state stored per
+/// user in `[selection-window]` of the settings file - nothing here is undoable, and a form
+/// with no attribute prints the canonical line(s) instead of changing anything.
+fn select_window(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let mut display: SelectionWindowDisplay = context.selection_window.clamped();
+    let Some(target) = args.first().map(String::as_str) else {
+        // Naming the window without an attribute prints its three canonical lines.
+        let mut outcome = CommandOutcome::default();
+        for command in super::selection_window_commands(display) {
+            outcome = outcome.line(command);
+        }
+        return Ok(outcome);
+    };
+    let rest = &args[1..];
+
+    let line = match target {
+        "crossing" | "window" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                // Naming one of the two modes only asks for its colour.
+                return Ok(CommandOutcome::text(if target == "crossing" {
+                    super::selection_window_crossing_color_command(display.crossing_color())
+                } else {
+                    super::selection_window_window_color_command(display.window_color())
+                }));
+            };
+            let [value] = value else {
+                return Err(usage(SELECT_USAGE));
+            };
+            if attribute != "color" {
+                return Err(usage(SELECT_USAGE));
+            }
+            let color = parse_color(value)?;
+            if target == "crossing" {
+                display.crossing_color = color;
+                super::selection_window_crossing_color_command(display.crossing_color())
+            } else {
+                display.window_color = color;
+                super::selection_window_window_color_command(display.window_color())
+            }
+        }
+        "fill" => {
+            let Some((attribute, value)) = rest.split_first() else {
+                return Ok(CommandOutcome::text(super::selection_window_fill_command(
+                    display.fill_opacity(),
+                )));
+            };
+            let [value] = value else {
+                return Err(usage(SELECT_USAGE));
+            };
+            if attribute != "opacity" {
+                return Err(usage(SELECT_USAGE));
+            }
+            display.fill_opacity = parse_selection_window_opacity(value)?;
+            super::selection_window_fill_command(display.fill_opacity())
+        }
+        _ => return Err(usage(SELECT_USAGE)),
+    };
+    Ok(CommandOutcome::text(line).effect(Effect::SelectionWindow(display)))
+}
+
 /// What a `select` line names: its two id groups and the kind of its **last group**.
 struct NamedSelection {
     /// The nodes the line names, in the order it names them.
@@ -1428,9 +1523,11 @@ struct NamedSelection {
 /// The node and beam ids a `select` line names, in the order the line names them, and the
 /// kind of the **last group** it named.
 ///
-/// The line is a run of groups - `node 1 2` and `beam 3` - because a selection can hold
-/// both kinds at once, which is what the status bar reports as `multiple items`. The last
-/// group is the last thing the user picked, so it is what the open sheet follows.
+/// The line is a run of groups - `node 1 2`, `beam 3` and `group 4` - because a selection can
+/// hold both kinds at once, which is what the status bar reports as `multiple items`. A group
+/// stands for its **members**: a node is not grouped, so `group <id>` expands to the beams the
+/// group holds. The last group is the last thing the user picked, so it is what the open sheet
+/// follows.
 fn parse_selection_groups(
     context: &CommandContext<'_>,
     args: &[String],
@@ -1439,6 +1536,9 @@ fn parse_selection_groups(
     let mut beams = Vec::new();
     let mut target: Option<&str> = None;
     let mut focus = None;
+    // Whether the line named at least one object: `select group 4` on an empty group is a valid
+    // line that names no object, while a line with no id at all is a usage error.
+    let mut named = false;
     for arg in args {
         match arg.as_str() {
             "node" => {
@@ -1451,17 +1551,41 @@ fn parse_selection_groups(
                 focus = Some(Focus::Beam);
                 continue;
             }
+            "group" => {
+                target = Some("group");
+                // A group stands for its members, but naming it is not a pick of one kind: the
+                // focus is left alone, so selecting a group keeps the Groups sheet open and
+                // several groups can be picked in a row from it.
+                continue;
+            }
             _ => {}
         }
         match target {
-            Some("node") => nodes.push(existing_node(context, arg)?.id),
-            Some("beam") => beams.push(existing_beam(context, arg)?.id),
-            // An id belongs to a group: the `node` or `beam` word in front of it is part
-            // of the syntax, so a bare number is a usage error rather than a guess.
+            Some("node") => {
+                nodes.push(existing_node(context, arg)?.id);
+                named = true;
+            }
+            Some("beam") => {
+                beams.push(existing_beam(context, arg)?.id);
+                named = true;
+            }
+            Some("group") => {
+                let group = existing_group(context, arg)?.id;
+                beams.extend(
+                    context
+                        .model
+                        .beams()
+                        .filter(|beam| beam.group == group)
+                        .map(|beam| beam.id),
+                );
+                named = true;
+            }
+            // An id belongs to a group: the `node`, `beam` or `group` word in front of it is
+            // part of the syntax, so a bare number is a usage error rather than a guess.
             _ => return Err(usage(SELECT_USAGE)),
         }
     }
-    if nodes.is_empty() && beams.is_empty() {
+    if !named {
         return Err(usage(SELECT_USAGE));
     }
     Ok(NamedSelection {
@@ -3876,6 +4000,7 @@ mod tests {
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
             cursor: CursorDisplay::default(),
+            selection_window: SelectionWindowDisplay::default(),
             shortcuts: ShortcutBindings::defaults(),
             units: UnitSettings::default(),
             projection: ViewProjection::default(),
@@ -7271,6 +7396,157 @@ mod tests {
             selection_of(run_select_beams(&["clear"], &model, reading).unwrap()).focus(),
             Focus::Beam
         );
+    }
+
+    /// A model with a beam in the default group, one in `Walls` (group `2`) and an empty group
+    /// `3`, all on the same two nodes.
+    fn model_with_grouped_beams() -> Model {
+        let mut model = model_with_a_beam();
+        for (id, name) in [(2, "Walls"), (3, "Empty")] {
+            model
+                .apply(&ModelEdit::AddGroup(Group::new(
+                    GroupId::new(id),
+                    name.to_owned(),
+                    [0x10, 0x20, 0x30],
+                )))
+                .expect("the id is free");
+        }
+        model
+            .apply(&ModelEdit::AddBeam(
+                Beam::between(BeamId::new(2), NodeId::new(1), NodeId::new(2))
+                    .with_group(GroupId::new(2)),
+            ))
+            .expect("both ends exist");
+        model
+    }
+
+    #[test]
+    fn select_group_names_every_member_of_the_group() {
+        let model = model_with_grouped_beams();
+
+        // `group <id>` stands for the beams the group holds, and prints the canonical line.
+        let walls = run_select(&["group", "2"], &model, Selection::default()).unwrap();
+        assert_eq!(walls.lines, ["select beam 2"]);
+        // Naming a group leaves the sheet focus alone: the Groups sheet stays open, so several
+        // groups can be picked in a row from it.
+        let mut previous = selected_beams(&[1]);
+        previous.set_focus(Focus::Node);
+        let walls = run_select(&["group", "2"], &model, previous).unwrap();
+        assert_eq!(selection_of(walls).focus(), Focus::Node);
+        assert_eq!(
+            run_select(&["group", "1"], &model, Selection::default())
+                .unwrap()
+                .lines,
+            ["select beam 1"]
+        );
+
+        // The modes work on the expansion like on any named object.
+        assert_eq!(
+            run_select(&["group", "2", "add"], &model, selected_beams(&[1]))
+                .unwrap()
+                .lines,
+            ["select beam 1 2"]
+        );
+        assert_eq!(
+            run_select(&["group", "2", "toggle"], &model, selected_beams(&[1, 2]))
+                .unwrap()
+                .lines,
+            ["select beam 1"]
+        );
+
+        // An empty group names no object: it replaces with an empty selection ...
+        let empty = run_select(&["group", "3"], &model, selected_beams(&[1])).unwrap();
+        assert_eq!(empty.lines, ["select clear"]);
+        assert!(selection_of(empty).is_empty());
+
+        // ... while an unknown group and a group word without an id are refused.
+        let unknown = run_select(&["group", "9"], &model, Selection::default()).unwrap_err();
+        assert!(
+            unknown.to_string().contains("the id of an existing group"),
+            "{unknown}"
+        );
+        assert!(run_select(&["group"], &model, Selection::default()).is_err());
+    }
+
+    #[test]
+    fn select_window_prints_and_sets_its_two_colours_and_its_fill() {
+        // The bare form prints the three canonical lines.
+        assert_eq!(
+            run("select", &["window"]).unwrap().lines,
+            [
+                "select window crossing color #90EE90",
+                "select window window color #ADD8E6",
+                "select window fill opacity 0.20",
+            ]
+        );
+        // Naming one mode alone only asks for its colour.
+        assert_eq!(
+            run("select", &["window", "crossing"]).unwrap().lines,
+            ["select window crossing color #90EE90"]
+        );
+        assert_eq!(
+            run("select", &["window", "window"]).unwrap().lines,
+            ["select window window color #ADD8E6"]
+        );
+        assert_eq!(
+            run("select", &["window", "fill"]).unwrap().lines,
+            ["select window fill opacity 0.20"]
+        );
+
+        // Every setting form prints the line it stored, and returns one display effect.
+        let crossing = run("select", &["window", "crossing", "color", "00FF00"]).unwrap();
+        assert_eq!(crossing.lines, ["select window crossing color #00FF00"]);
+        let Effect::SelectionWindow(display) = only_effect(crossing) else {
+            panic!("a window form must send a selection window effect");
+        };
+        assert_eq!(
+            display.crossing_color(),
+            Color32::from_rgb(0x00, 0xFF, 0x00)
+        );
+
+        let enclosing = run("select", &["window", "window", "color", "#102030"]).unwrap();
+        assert_eq!(enclosing.lines, ["select window window color #102030"]);
+        let Effect::SelectionWindow(display) = only_effect(enclosing) else {
+            panic!("a window form must send a selection window effect");
+        };
+        assert_eq!(display.window_color(), Color32::from_rgb(0x10, 0x20, 0x30));
+
+        let fill = run("select", &["window", "fill", "opacity", "0.4"]).unwrap();
+        assert_eq!(fill.lines, ["select window fill opacity 0.40"]);
+        let Effect::SelectionWindow(display) = only_effect(fill) else {
+            panic!("a window form must send a selection window effect");
+        };
+        assert_eq!(display.fill_opacity(), 0.4);
+    }
+
+    #[test]
+    fn select_window_clamps_the_fill_and_rejects_bad_arguments() {
+        // Out-of-range transparencies are echoed clamped, so the line reproduces the value.
+        assert_eq!(
+            run("select", &["window", "fill", "opacity", "9"])
+                .unwrap()
+                .lines,
+            ["select window fill opacity 1.00"]
+        );
+        assert_eq!(
+            run("select", &["window", "fill", "opacity", "-1"])
+                .unwrap()
+                .lines,
+            ["select window fill opacity 0.00"]
+        );
+
+        for args in [
+            vec!["window", "crossing", "color"],
+            vec!["window", "crossing", "colour", "00FF00"],
+            vec!["window", "crossing", "color", "00FF00", "extra"],
+            vec!["window", "window", "color", "grey"],
+            vec!["window", "fill", "colour", "00FF00"],
+            vec!["window", "fill", "opacity", "dark"],
+            vec!["window", "fill", "opacity", "0.5", "extra"],
+            vec!["window", "nonsense"],
+        ] {
+            assert!(run("select", &args).is_err(), "accepted {args:?}");
+        }
     }
 
     #[test]

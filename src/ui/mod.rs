@@ -1,4 +1,4 @@
-﻿//! egui layer: the application bar, the docked tool bar, the docked console, the
+//! egui layer: the application bar, the docked tool bar, the docked console, the
 //! orientation gizmo and the dialogs they open.
 //!
 //! Every system here is a thin layout pass over plain resources - no simulation
@@ -17,7 +17,7 @@ use bevy_egui::{EguiInput, EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{BeamTool, NodeTool};
 use crate::command::CommandRequest;
-use crate::viewport::{MoveTool, Selection};
+use crate::viewport::{MoveTool, Selection, SelectionWindow};
 
 mod app_bar;
 pub(crate) mod beam_orientation_dialog;
@@ -234,7 +234,8 @@ const SELECTION_CLEAR: &str = "select clear";
 /// the tool's own `… off` line, so the console records it like any other action and
 /// nothing writes the tool state behind the command bus. A **live move** is the one gesture with
 /// nothing to queue: it never changed the model, so `Esc` only drops the grab and the selection it
-/// was moving stays picked. The shortcut is inert while the UI owns the keyboard - a dialog, a
+/// was moving stays picked. A **selection window** is the same kind of gesture: it never changed
+/// the selection, so `Esc` drops it and queues nothing either. The shortcut is inert while the UI owns the keyboard - a dialog, a
 /// popup or a focused text field - where `Esc` already means "close" or "release"; that is what
 /// stops it from disarming a tool on the way out of a dialog.
 #[allow(clippy::too_many_arguments)]
@@ -246,6 +247,7 @@ fn escape_tool(
     beam_tool: Res<BeamTool>,
     selection: Res<Selection>,
     mut move_tool: ResMut<MoveTool>,
+    mut window: ResMut<SelectionWindow>,
     mut requests: MessageWriter<CommandRequest>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
@@ -257,6 +259,10 @@ fn escape_tool(
     // The move in flight goes first: it is a gesture, not an armed tool, and the selection it was
     // about must survive the escape. Nothing bridges: the geometry it hid comes back at once.
     if move_tool.cancel() {
+        return;
+    }
+    // ... and a selection window too: dropping the rubber band changes no selection.
+    if window.cancel() {
         return;
     }
 
@@ -294,6 +300,8 @@ pub(crate) struct Modals<'w> {
     popup: Res<'w, SnapPopup>,
     /// The list of the model's groups the status bar opens.
     groups: Res<'w, GroupPicker>,
+    /// The group sheet, only for the open state of its row context menu.
+    group_table: Res<'w, GroupTablePanel>,
 }
 
 impl Modals<'_> {
@@ -311,12 +319,16 @@ impl Modals<'_> {
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
     /// keyboard shortcut means nothing.
     ///
-    /// The context menu, the snap popup and the list of the groups answer `Esc` themselves, so
-    /// they own the key for the same reason a dialog does.
+    /// The context menu, the snap popup, the group picker and the group sheet's row menu answer
+    /// `Esc` themselves, so they own the key for the same reason a dialog does.
     pub(crate) fn ui_owns_keyboard(&self, egui_wants: &EguiWantsInput) -> bool {
         ui_owns_keyboard(
             egui_wants,
-            self.any_open() || self.menu.is_open() || self.popup.is_open() || self.groups.is_open(),
+            self.any_open()
+                || self.menu.is_open()
+                || self.popup.is_open()
+                || self.groups.is_open()
+                || self.group_table.menu_open(),
         )
     }
 }
@@ -426,6 +438,7 @@ mod tests {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
+            .init_resource::<GroupTablePanel>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -454,7 +467,9 @@ mod tests {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
+            .init_resource::<GroupTablePanel>()
             .init_resource::<Selection>()
+            .init_resource::<SelectionWindow>()
             .init_resource::<MoveTool>()
             .insert_resource(tool)
             .insert_resource(beam_tool)
@@ -650,6 +665,26 @@ mod tests {
     }
 
     #[test]
+    fn a_selection_window_escapes_without_queueing() {
+        let mut app = escape_app(NodeTool::default(), BeamTool::default());
+        *app.world_mut().resource_mut::<SelectionWindow>() =
+            SelectionWindow::armed(bevy::math::Vec2::ZERO);
+        let mut selection = Selection::default();
+        selection.replace(
+            [crate::model::NodeId::new(1)].into_iter().collect(),
+            Default::default(),
+        );
+        *app.world_mut().resource_mut::<Selection>() = selection;
+
+        // A box is a gesture, like a live move: dropping it changes nothing, so `Esc` queues
+        // nothing and the selection it was about survives.
+        press_escape(&mut app);
+        assert!(queued(&mut app).is_empty(), "a box queues no command");
+        assert!(!app.world().resource::<SelectionWindow>().is_active());
+        assert!(!app.world().resource::<Selection>().is_empty());
+    }
+
+    #[test]
     fn tab_is_a_block_key_only_while_a_block_can_take_it() {
         // A creation tool armed, or a move in flight, hands `Tab` to the block ...
         assert!(keeps_tab(true, false, false));
@@ -701,6 +736,7 @@ mod tests {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
+            .init_resource::<GroupTablePanel>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app
             .world_mut()

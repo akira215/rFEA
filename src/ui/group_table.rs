@@ -30,15 +30,17 @@ use super::status_bar::status_height;
 use super::tiles::PaneSlot;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    FontSettings, GuiColors, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN, PropertiesLayout,
-    PropertiesTab, SidebarLayout, clamp_properties_width,
+    FontSettings, GuiColors, MenuSettings, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN,
+    PropertiesLayout, PropertiesTab, SidebarLayout, clamp_properties_width,
 };
 use crate::command::{
     CommandRequest, group_add_command, group_color_command, group_current_command,
-    group_delete_command, group_rename_command,
+    group_delete_command, group_rename_command, group_select_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, Model};
+
+use super::gizmo::context_menu_style;
 
 /// Id of the root ui the panel is built in.
 const ROOT_UI_ID: &str = "rfea_group_table_root";
@@ -162,6 +164,19 @@ pub(crate) struct GroupTablePanel {
     /// The group whose row the pointer was over in the last pass, so the row can light its band
     /// *before* its cells exist.
     hovered_row: Option<GroupId>,
+    /// Whether the row context menu is open, mirrored from egui so `Esc` closes that menu
+    /// instead of clearing the selection (`Modals`).
+    menu_open: bool,
+}
+
+impl GroupTablePanel {
+    /// Whether the group row context menu is on screen.
+    ///
+    /// The menu itself lives in egui's popup memory; this mirror is what `escape_tool` reads,
+    /// so `Esc` gives the key to the menu instead of acting on the viewport.
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu_open
+    }
 }
 
 /// What the table draws from: the model, the rows in flight, the `+` row and the commands a
@@ -180,6 +195,10 @@ struct TableData<'a> {
     t: &'a Translations,
     /// The chrome colours.
     colors: GuiColors,
+    /// The contextual-menu look the row menu is drawn with.
+    menu: MenuSettings,
+    /// Where this pass records that the row context menu is open.
+    menu_open: &'a mut bool,
     /// Lines a control queued during this pass.
     commands: &'a mut Vec<String>,
 }
@@ -224,6 +243,7 @@ pub(crate) fn group_table_panel(
     mut layout: ResMut<PropertiesLayout>,
     mut properties: ResMut<PropertiesPanel>,
     model: Res<Model>,
+    menu: Res<MenuSettings>,
     sidebar_layout: Res<SidebarLayout>,
     sidebar: Res<SidebarPanel>,
     mut panel: ResMut<GroupTablePanel>,
@@ -231,6 +251,9 @@ pub(crate) fn group_table_panel(
     mut redraw: MessageWriter<RequestRedraw>,
     mut capture: ResMut<UiPointerCapture>,
 ) {
+    // The menu mirror is rebuilt from this pass: a panel that is not drawn cannot keep a menu
+    // open, and `Esc` must never be swallowed by a menu that is gone.
+    panel.menu_open = false;
     // The sheet is one tab of the properties panel: it draws while that tab is open, and a body
     // drawn on its own (no tree) is always open.
     let tiled = properties.sheet.is_tiled();
@@ -277,10 +300,12 @@ pub(crate) fn group_table_panel(
     }
 
     let mut commands = Vec::new();
+    let mut menu_open = false;
     let GroupTablePanel {
         drafts,
         add,
         hovered_row,
+        ..
     } = &mut *panel;
     let mut data = TableData {
         model: &model,
@@ -289,9 +314,12 @@ pub(crate) fn group_table_panel(
         drafts,
         t,
         colors: *colors,
+        menu: *menu,
+        menu_open: &mut menu_open,
         commands: &mut commands,
     };
     let rect = draw_group_table(&ctx, *layout, apply_width, strip, tiled, &mut data);
+    panel.menu_open = menu_open;
 
     // One commit is one command, so the log and the undo history record the edit once.
     for line in commands {
@@ -425,6 +453,10 @@ struct RowContext<'a> {
     next_hovered: &'a mut Option<GroupId>,
     /// Whether a pointer button is down: a colour reaches the model once the pick ends.
     pointer_down: bool,
+    /// The contextual-menu look the row menu is drawn with.
+    menu: MenuSettings,
+    /// Where this pass records that the row context menu is open.
+    menu_open: &'a mut bool,
     /// Lines a control queued during this pass.
     commands: &'a mut Vec<String>,
     /// Translated chrome.
@@ -481,6 +513,8 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
         hovered,
         next_hovered: &mut *data.hovered_row,
         pointer_down,
+        menu: data.menu,
+        menu_open: &mut *data.menu_open,
         commands,
         t,
     };
@@ -539,6 +573,7 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
     row.set_hovered(context.hovered == Some(id));
 
     let mut hovered = false;
+    let mut id_response = None;
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
             let label = egui::Label::new(id.to_string())
@@ -549,7 +584,7 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
             if response.clicked() {
                 context.commands.push(group_current_command(id));
             }
-            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            id_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
         });
     });
 
@@ -638,9 +673,44 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
     });
     hovered |= delete_response.hovered();
 
+    // A right click on the row - its band or its id - opens the group menu, whose one action is
+    // selecting every member of the group. `row.response()` is only valid once a cell exists, so
+    // it is taken here, at the end of the row.
+    if let Some(response) = id_response {
+        group_menu(&response, id, context);
+    }
+    group_menu(&row.response(), id, context);
+
     // Report the row the pointer is over now: its band is painted on the next pass.
     if hovered {
         *context.next_hovered = Some(id);
+    }
+}
+
+/// The context menu of a group row: selecting every member of the group.
+///
+/// It is drawn with the same contextual-menu look as the 3D view's menu (`MenuSettings`), and its
+/// one item queues the line the user could have typed - `select group <id>`, which the verb
+/// expands to the group's members - so the menu and the console mean the same thing.
+fn group_menu(response: &egui::Response, id: GroupId, context: &mut RowContext<'_>) {
+    let style = context_menu_style(&response.ctx.global_style(), context.menu);
+    let label = context.t.group_select_all;
+    // The same frame the 3D view's menu wears: the user's contextual-menu look, no shadow.
+    let popup = egui::Popup::context_menu(response)
+        .style(style.clone())
+        .frame(egui::Frame::menu(&style));
+    // Mirror the open state for `Modals`, so `Esc` closes this menu instead of acting on the
+    // viewport; the menu itself handles the key and the click outside it.
+    let was_open = popup.is_open();
+    let commands = &mut *context.commands;
+    popup.show(|ui| {
+        if ui.button(label).clicked() {
+            commands.push(group_select_command(id));
+            ui.close();
+        }
+    });
+    if was_open {
+        *context.menu_open = true;
     }
 }
 
@@ -800,6 +870,22 @@ mod tests {
             group_current_command(GroupId::new(2)),
             "model group current 2"
         );
+    }
+
+    #[test]
+    fn the_row_menu_selects_the_whole_group() {
+        // The one item of the row menu is bound to the command, which expands the group to its
+        // members: the menu and a typed line are one action.
+        assert_eq!(group_select_command(GroupId::new(2)), "select group 2");
+        // It is named in every language, like every other menu item.
+        for language in Language::ALL {
+            assert!(
+                !language.translations().group_select_all.is_empty(),
+                "the group menu is unnamed in {language:?}"
+            );
+        }
+        // A fresh sheet has no menu open, so `Esc` is the viewport's from the start.
+        assert!(!GroupTablePanel::default().menu_open());
     }
 
     #[test]

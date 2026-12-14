@@ -12,6 +12,14 @@
 //! the move captured, and on the **middle of the member in hand**, which rides on the ghost), the
 //! mid handle's triangle, and the snap handle's hourglass.
 //!
+//! The **selection window** is drawn here too, because it belongs over the 3D view like the rest:
+//! its translucent fill under the highlights, the objects it currently covers in the **hover**
+//! highlight (the look of what the pointer is about to pick, without ids), and its dashed perimeter
+//! above them; only the validating click, which applies the real selection, turns them into the
+//! selected look. The rectangle takes the crossing colour when the pointer went left of the anchor
+//! and the enclosing one when it went right; the lasso always uses the crossing colour, and its
+//! surface is triangulated so a concave path fills only what it encloses.
+//!
 //! It is an egui overlay on the background layer, like the orientation gizmo, and for the
 //! same reasons: the text is crisp at any DPI without loading a font asset, nothing has to
 //! be added to the scene, a ring cannot z-fight with the marker it surrounds, and the
@@ -27,10 +35,13 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
 use super::gizmo::{PanelBands, frame_color};
-use crate::app::settings::{BeamDisplay, BeamTool, FontSettings, NodeDisplay, NodeTool};
+use crate::app::settings::{
+    BeamDisplay, BeamTool, FontSettings, NodeDisplay, NodeTool, SelectionWindowDisplay,
+};
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 use crate::viewport::{
-    MoveCapture, MoveTool, OrbitCamera, Selection, ViewProjection, world, world_of,
+    Band, MoveCapture, MoveTool, OrbitCamera, SelectMode, Selection, SelectionWindow,
+    ViewProjection, world, world_of,
 };
 
 /// Id of the egui layer the overlay paints in.
@@ -93,13 +104,19 @@ enum Emphasis {
     Hovered,
     /// The user selected the node.
     Selected,
+    /// The selection window currently covers the node.
+    ///
+    /// It takes the **hover** look - the state of an object the user is about to pick - so the
+    /// picture the box paints is the promise of a pick; only the validating click, which applies
+    /// the real selection, turns it into the selected look.
+    Preview,
 }
 
 impl Emphasis {
     /// Extra diameter of the ring this state is drawn with, in points.
     fn diameter(self, display: NodeDisplay) -> f32 {
         match self {
-            Self::Hovered => display.hover_diameter(),
+            Self::Hovered | Self::Preview => display.hover_diameter(),
             Self::Selected => display.selection_diameter(),
         }
     }
@@ -107,7 +124,7 @@ impl Emphasis {
     /// Colour of the ring - and, for a selected node, of its id.
     fn color(self, display: NodeDisplay) -> egui::Color32 {
         match self {
-            Self::Hovered => display.hover_color(),
+            Self::Hovered | Self::Preview => display.hover_color(),
             Self::Selected => display.selection_color(),
         }
     }
@@ -120,13 +137,17 @@ enum Line {
     Hovered,
     /// The user selected the beam.
     Selected,
+    /// The selection window currently covers the beam.
+    ///
+    /// The sibling of [`Emphasis::Preview`]: the **hover** look until the box is validated.
+    Preview,
 }
 
 impl Line {
     /// Extra width added to the beam's own on-screen width, in points.
     fn extra_width(self, display: BeamDisplay) -> f32 {
         match self {
-            Self::Hovered => display.hover_width(),
+            Self::Hovered | Self::Preview => display.hover_width(),
             Self::Selected => display.selection_width(),
         }
     }
@@ -134,7 +155,7 @@ impl Line {
     /// Colour of the line - and, for a selected beam, of its id.
     fn color(self, display: BeamDisplay) -> egui::Color32 {
         match self {
-            Self::Hovered => display.hover_color(),
+            Self::Hovered | Self::Preview => display.hover_color(),
             Self::Selected => display.selection_color(),
         }
     }
@@ -279,6 +300,8 @@ pub(crate) fn selection_overlay(
     tool: Res<BeamTool>,
     node_tool: Res<NodeTool>,
     move_tool: Res<MoveTool>,
+    window: Res<SelectionWindow>,
+    window_look: Res<SelectionWindowDisplay>,
     cameras: Query<&OrbitCamera>,
 ) {
     // The three captures of the creation tools: the node the beam tool snapped to, the middle of
@@ -300,6 +323,7 @@ pub(crate) fn selection_overlay(
         && selection.hovered_node().is_none()
         && selection.hovered_beam().is_none()
         && !drawing
+        && !window.is_active()
     {
         return;
     }
@@ -329,6 +353,13 @@ pub(crate) fn selection_overlay(
             egui::Id::new(LAYER_ID),
         ))
         .with_clip_rect(area);
+
+    // The selection window is drawn **under** the highlights: its translucent fill first, so the
+    // rings and lines of what it covers stay fully readable, then its dashed outline above them.
+    let band = window.band();
+    if let Some(band) = band {
+        draw_band_fill(&painter, band, *window_look, look);
+    }
 
     // While a node of the selection is being moved, its markers and members are drawn **only** as
     // ghosts (the move's preview stands in their place, `crate::viewport::move_tool`), so the
@@ -374,6 +405,30 @@ pub(crate) fn selection_overlay(
                 draw_local_gizmo(&painter, gizmo, look);
             }
         }
+
+        // What the selection window currently covers: the **hover** highlight without the ids,
+        // so the preview reads as "this is what the box would pick" - only the validating click,
+        // which applies the real selection, turns them into the selected look. Objects already
+        // selected keep their own highlight.
+        for id in window.preview_beams() {
+            if !selection.contains_beam(*id)
+                && let Some(beam) = model.beam(*id)
+            {
+                draw_beam(&painter, beam, Line::Preview, &model, camera, look);
+            }
+        }
+        for id in window.preview_nodes() {
+            if !selection.contains_node(*id)
+                && let Some(node) = model.node(*id)
+            {
+                draw(&painter, node, Emphasis::Preview, camera, look);
+            }
+        }
+    }
+
+    // The dashed outline sits above the highlights so the surface the box covers always reads.
+    if let Some(band) = band {
+        draw_band_outline(&painter, band, *window_look, look);
     }
 
     // The **middle of the member in hand**: a member is grabbed where no node stands, so the move
@@ -442,6 +497,208 @@ fn draw_beam(
     if line == Line::Selected {
         paint_span_tag(painter, span, width, line.color(look.beams), look);
     }
+}
+
+/// Stroke width of the selection window's dashed outline, in points.
+const BAND_STROKE: f32 = 1.0;
+
+/// Length of one dash of the selection window's outline, in points.
+const BAND_DASH: f32 = 5.0;
+
+/// Gap between two dashes of the selection window's outline, in points.
+const BAND_GAP: f32 = 4.0;
+
+/// The outline and the fill colour of a band.
+///
+/// A rectangle selects **crossing** when the pointer went left (light green) and **enclosing**
+/// when it went right (light blue); the lasso is a crossing selection too. The fill is the
+/// outline colour at the transparency the user chose, so the two always match.
+fn band_colors(band: Band<'_>, display: SelectionWindowDisplay) -> (egui::Color32, egui::Color32) {
+    let color = match band {
+        Band::Rectangle {
+            mode: SelectMode::Window,
+            ..
+        } => display.window_color(),
+        Band::Rectangle {
+            mode: SelectMode::Crossing,
+            ..
+        }
+        | Band::Lasso { .. } => display.crossing_color(),
+    };
+    let fill = egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        display.fill_alpha(),
+    );
+    (color, fill)
+}
+
+/// The rectangle of a band, in points from the top-left of the window.
+fn band_rect(anchor: Vec2, current: Vec2, look: Look) -> egui::Rect {
+    egui::Rect::from_two_pos(look.screen.at(anchor), look.screen.at(current))
+}
+
+/// Paints the translucent surface inside the band.
+fn draw_band_fill(
+    painter: &egui::Painter,
+    band: Band<'_>,
+    display: SelectionWindowDisplay,
+    look: Look,
+) {
+    let (_, fill) = band_colors(band, display);
+    if fill.a() == 0 {
+        return;
+    }
+    match band {
+        Band::Rectangle {
+            anchor, current, ..
+        } => {
+            painter.rect_filled(band_rect(anchor, current, look), 0.0, fill);
+        }
+        Band::Lasso { points } => {
+            let path: Vec<egui::Pos2> = points.iter().map(|point| look.screen.at(*point)).collect();
+            let mesh = filled_polygon(&path, fill);
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::from(mesh));
+            }
+        }
+    }
+}
+
+/// Paints the dashed perimeter of the band.
+fn draw_band_outline(
+    painter: &egui::Painter,
+    band: Band<'_>,
+    display: SelectionWindowDisplay,
+    look: Look,
+) {
+    let (color, _) = band_colors(band, display);
+    let stroke = egui::Stroke::new(BAND_STROKE, color);
+    let mut shapes = Vec::new();
+    match band {
+        Band::Rectangle {
+            anchor, current, ..
+        } => {
+            let rect = band_rect(anchor, current, look);
+            let corners = [
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ];
+            for index in 0..corners.len() {
+                egui::Shape::dashed_line_many(
+                    &[corners[index], corners[(index + 1) % corners.len()]],
+                    stroke,
+                    BAND_DASH,
+                    BAND_GAP,
+                    &mut shapes,
+                );
+            }
+        }
+        Band::Lasso { points } => {
+            let Some(first) = points.first() else {
+                return;
+            };
+            let mut path: Vec<egui::Pos2> =
+                points.iter().map(|point| look.screen.at(*point)).collect();
+            // The lasso is a closed surface: its outline returns to where it started.
+            path.push(look.screen.at(*first));
+            egui::Shape::dashed_line_many(&path, stroke, BAND_DASH, BAND_GAP, &mut shapes);
+        }
+    }
+    painter.extend(shapes);
+}
+
+/// A filled mesh for the closed polygon `points`, empty for fewer than three.
+///
+/// egui can only fill a **convex** path, so the lasso - which may double back and is rarely
+/// convex - is triangulated first. Ear clipping keeps the surface inside the outline, which a
+/// fan from the first vertex would not.
+fn filled_polygon(points: &[egui::Pos2], color: egui::Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    if points.len() < 3 {
+        return mesh;
+    }
+    for point in points {
+        mesh.colored_vertex(*point, color);
+    }
+    for [a, b, c] in ear_clip(points) {
+        mesh.add_triangle(a, b, c);
+    }
+    mesh
+}
+
+/// Ear-clipping triangulation of the simple polygon `points`, as index triples.
+fn ear_clip(points: &[egui::Pos2]) -> Vec<[u32; 3]> {
+    let mut triangles = Vec::new();
+    if points.len() < 3 {
+        return triangles;
+    }
+    let mut ring: Vec<usize> = (0..points.len()).collect();
+    if signed_area(points) < 0.0 {
+        ring.reverse();
+    }
+    let mut guard = 0;
+    while ring.len() > 3 && guard <= points.len() * points.len() {
+        guard += 1;
+        let mut ear = None;
+        for index in 0..ring.len() {
+            let previous = ring[(index + ring.len() - 1) % ring.len()];
+            let current = ring[index];
+            let next = ring[(index + 1) % ring.len()];
+            let (a, b, c) = (points[previous], points[current], points[next]);
+            if cross(a, b, c) <= 0.0 {
+                continue;
+            }
+            let contains = ring.iter().any(|&other| {
+                other != previous
+                    && other != current
+                    && other != next
+                    && point_in_triangle(points[other], a, b, c)
+            });
+            if !contains {
+                triangles.push([previous as u32, current as u32, next as u32]);
+                ear = Some(index);
+                break;
+            }
+        }
+        let Some(index) = ear else {
+            break;
+        };
+        ring.remove(index);
+    }
+    if ring.len() > 3 {
+        // A lasso that crosses itself has no ear to clip: fill a fan instead of nothing.
+        for index in 1..ring.len() - 1 {
+            triangles.push([ring[0] as u32, ring[index] as u32, ring[index + 1] as u32]);
+        }
+    } else if ring.len() == 3 {
+        triangles.push([ring[0] as u32, ring[1] as u32, ring[2] as u32]);
+    }
+    triangles
+}
+
+/// Twice the signed area of the polygon `points`; its sign is the winding.
+fn signed_area(points: &[egui::Pos2]) -> f32 {
+    let mut area = 0.0;
+    let mut previous = points.len() - 1;
+    for current in 0..points.len() {
+        area += points[previous].x * points[current].y - points[current].x * points[previous].y;
+        previous = current;
+    }
+    0.5 * area
+}
+
+/// Twice the signed area of the triangle `a`, `b`, `c`; positive when the turn is left.
+fn cross(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+/// Whether `point` is inside the positively wound triangle `a`, `b`, `c`.
+fn point_in_triangle(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
+    cross(a, b, point) >= 0.0 && cross(b, c, point) >= 0.0 && cross(c, a, point) >= 0.0
 }
 
 /// The local gizmo of `beam`, or `None` when its start node is behind the camera or its
@@ -1328,6 +1585,44 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_takes_the_hover_look_until_the_selection_is_validated() {
+        let model = model_with_a_beam();
+        let camera = OrbitCamera::default_pose();
+        let look = look();
+        let beam = model.beam(BeamId::new(1)).expect("the beam exists");
+        let hovered =
+            painted(|painter| draw_beam(painter, beam, Line::Hovered, &model, &camera, look));
+
+        // The box previews what it would pick with the **hover** look: the same colour and the
+        // same extra width as the object under the pointer, and no id.
+        let preview =
+            painted(|painter| draw_beam(painter, beam, Line::Preview, &model, &camera, look));
+        let drawn = segments(&preview);
+        assert_eq!(drawn.len(), 1);
+        assert_eq!(drawn[0].1.color, look.beams.hover_color());
+        assert_ne!(drawn[0].1.color, look.beams.selection_color());
+        assert_eq!(drawn[0].1.width, segments(&hovered)[0].1.width);
+        assert!(texts(&preview).is_empty(), "a preview is not a selection");
+
+        // The selected look - colour, wider line, id - only comes with the validated selection.
+        let selected =
+            painted(|painter| draw_beam(painter, beam, Line::Selected, &model, &camera, look));
+        let drawn = segments(&selected);
+        assert_eq!(drawn[0].1.color, look.beams.selection_color());
+        assert_eq!(texts(&selected).len(), 1, "a selected beam carries its id");
+
+        // The same rule for a node's ring: the hover band in the hover colour, no id.
+        let node = model.node(NodeId::new(1)).expect("the node exists");
+        let preview = painted(|painter| draw(painter, node, Emphasis::Preview, &camera, look));
+        let ring = preview.iter().find_map(|shape| match shape {
+            egui::Shape::Circle(circle) if !circle.stroke.is_empty() => Some(circle.stroke.color),
+            _ => None,
+        });
+        assert_eq!(ring, Some(look.nodes.hover_color()));
+        assert!(texts(&preview).is_empty(), "a preview is not a selection");
+    }
+
+    #[test]
     fn the_x_axis_lies_on_the_member_it_describes() {
         // A perspective view turned away from the axes, with the member **off the focus**:
         // that is where a gizmo built by dotting the direction against the camera basis left
@@ -1474,5 +1769,50 @@ mod tests {
             assert!((wing.length() - LOCAL_ARROW).abs() < 1e-3, "{wing:?}");
             assert!(wing.x < 0.0, "a wing does not point back: {wing:?}");
         }
+    }
+
+    /// The area covered by `triangles` of `points`.
+    fn triangle_area(points: &[egui::Pos2], triangles: &[[u32; 3]]) -> f32 {
+        triangles
+            .iter()
+            .map(|[a, b, c]| {
+                let (a, b, c) = (
+                    points[*a as usize],
+                    points[*b as usize],
+                    points[*c as usize],
+                );
+                0.5 * ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_lasso_is_triangulated_inside_its_outline() {
+        let square = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(10.0, 0.0),
+            egui::pos2(10.0, 10.0),
+            egui::pos2(0.0, 10.0),
+        ];
+        let triangles = ear_clip(&square);
+        assert_eq!(triangles.len(), 2);
+        assert!((triangle_area(&square, &triangles) - 100.0).abs() < 1e-3);
+
+        // An L-shape is concave: the fill must be exactly its own area, which a fan from the
+        // first vertex would overshoot.
+        let l_shape = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(10.0, 0.0),
+            egui::pos2(10.0, 4.0),
+            egui::pos2(4.0, 4.0),
+            egui::pos2(4.0, 10.0),
+            egui::pos2(0.0, 10.0),
+        ];
+        let triangles = ear_clip(&l_shape);
+        assert_eq!(triangles.len(), 4);
+        assert!((triangle_area(&l_shape, &triangles) - 64.0).abs() < 1e-3);
+
+        // A point or a line encloses no surface.
+        assert!(ear_clip(&square[..2]).is_empty());
     }
 }

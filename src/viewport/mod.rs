@@ -14,6 +14,7 @@ mod node_tool;
 mod nodes;
 pub(crate) mod orbit;
 mod selection;
+mod selection_window;
 
 use bevy::camera::ClearColorConfig;
 use bevy::color::Color;
@@ -31,12 +32,14 @@ use node_tool::NodeToolPlugin;
 use nodes::NodeMarkersPlugin;
 use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera, sync_camera};
 use selection::NodeSelectPlugin;
+use selection_window::SelectionWindowPlugin;
 
 pub(crate) use beam_tool::current_member_colour;
 pub(crate) use move_tool::{Kind, Live, MoveCapture, MoveMode, MoveTool};
 pub(crate) use node_tool::{AimConstraint, AxisDirection, pick_axis};
 pub(crate) use orbit::{OrbitCamera, ViewAxis, ViewProjection, ViewTransition};
 pub(crate) use selection::{Focus, Selection, world, world_of};
+pub(crate) use selection_window::{Band, SelectMode, SelectionWindow};
 
 /// Registers the viewport background, the ground grid, the scene derived from the
 /// model, the modelling tools, its lighting and the camera controls.
@@ -53,6 +56,7 @@ impl Plugin for ViewportPlugin {
             BeamToolPlugin,
             MoveToolPlugin,
             NodeSelectPlugin,
+            SelectionWindowPlugin,
         ))
         .init_resource::<ViewProjection>()
         .init_resource::<ViewTransition>()

@@ -103,6 +103,9 @@ impl Plugin for AppShellPlugin {
         // How the crosshair of an armed creation tool is drawn: its span and colour,
         // and the size and colour of the tool's name and coordinate fields.
         let cursor = store.settings().cursor();
+        // How the selection window is drawn: the crossing and enclosing colours and the
+        // transparency of its fill.
+        let selection_window = store.settings().selection_window();
         let fonts = store.settings().fonts();
         let language = store.settings().language();
         let navigation = store.settings().navigation();
@@ -142,6 +145,8 @@ impl Plugin for AppShellPlugin {
             // How the crosshair of an armed creation tool is drawn, with the size and
             // colour of the tool's name and its three coordinate fields.
             .insert_resource(cursor)
+            // The two colours of the selection window and the transparency of its fill.
+            .insert_resource(selection_window)
             // The UI text size the egui layer derives its styles from.
             .insert_resource(fonts)
             // Language the UI chrome is drawn in; commands stay English.

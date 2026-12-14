@@ -212,6 +212,7 @@ properties_tab_groups = "Groups"
 group_table_name = "name"
 group_table_color = "color"
 group_table_beams = "beams"
+group_select_all = "Select all objects"
 
 menu_node_delete = "Delete"
 menu_node_move = "Move…"

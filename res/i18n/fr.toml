@@ -207,6 +207,7 @@ properties_tab_groups = "Groupes"
 group_table_name = "nom"
 group_table_color = "couleur"
 group_table_beams = "poutres"
+group_select_all = "Sélectionner tous les objets"
 
 menu_node_delete = "Supprimer"
 menu_node_move = "Déplacer…"

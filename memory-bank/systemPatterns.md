@@ -243,6 +243,9 @@ src/ui/group_table.rs      the `Groups` sheet of the properties panel: id, an ed
                            a group from a typed name and a picked colour (`model group add` - the
                            command appends a number to a taken name); the **id cell picks** the current
                            group (`model group current <id>`, the row of which is the chosen line);
+                           a right click on a row opens its menu - `Select all objects` queues
+                           `select group <id>` (every member of the group) - and the menu's open
+                           flag feeds `Modals` so `Esc` closes it, not the selection; and
                            `colour_of` is shared with the group cell of the beam table
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
@@ -384,7 +387,8 @@ src/viewport/beam_tool.rs  BeamToolPlugin: the beam tool - the end under the poi
                            creates nothing: the crosshair queues `model beam add`
 src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no tool armed") -
                            screen-space node and beam picking, the latched hover, the
-                           `select node|beam`/`select clear` lines a click queues - a click on a node
+                           `select node|beam` lines a click queues (a click on the **empty view**
+                           arms `selection_window` instead) - a click on a node
                            **of the selection** starts the graphical move instead (`MoveTool::grab`),
                            and one on a selected **member** grabs it by its middle
                            (`MoveTool::grab_beam`) - the `snap_node` picker of the beam tool,
@@ -396,6 +400,14 @@ src/viewport/selection.rs  NodeSelectPlugin: the select tool (the mode of "no to
                            open sheet follows, and `moved_nodes` - the selected nodes plus both ends
                            of every selected member, the one set the gesture, the ghost and
                            `model node move by` all translate)
+src/viewport/selection_window.rs  SelectionWindowPlugin: the selection window a press on the empty view
+                           draws - click-then-move arms a dashed rectangle that follows the pointer
+                           (moving left = crossing/green, any part inside; right = enclosing/blue,
+                           wholly inside), press-and-drag draws a green lasso; the preview ids are
+                           recomputed in screen space and highlighted live, the validating click (or
+                           the release) queues the canonical `select …` line (`… add` with `Shift`,
+                           `select clear` for an empty box), `Esc` or an armed tool cancels it; the
+                           colours and fill live in `SelectionWindowDisplay` (`[selection-window]`)
 build.rs                   $OUT_DIR/translations.rs from res/i18n/*.toml + Windows exe resources
 ```
 
@@ -1146,7 +1158,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `.clinerules/40-command-first.md` -> *allowed direct writes*): `Selection` holds the two `selected`
   sets (`nodes`, `beams`) and the two hovered ids, and they have different owners. The sets are
   application state - the overlay draws them, the console records them - so only the command bus
-  writes them, through `select [node <id>…] [beam <id>…] [add|remove|toggle] | clear` and
+  writes them, through `select [node <id>…] [beam <id>…] [group <id>…] [add|remove|toggle] | clear` and
   `Effect::Selection(Selection)`; the dispatcher also **prunes** both after every model change, undo
   and redo, so no id outlives its object. The hovers are pointer transients written by
   `select_tool` every frame, like a widget's hover flag: they are **latched** while
@@ -1154,10 +1166,18 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   highlight the user just made is what the panel is about. A tool in hand owns the viewport (the
   select tool is exactly the mode of "no tool armed"), and a held button is a drag, not a hover. The
   tool owns no behaviour: a click queues the line the user could have typed (`select node <id>`,
-  `select beam <id>`, `Shift`+click the `toggle` form, empty view `select clear`), a **node wins over
-  the beam it belongs to**, and a press/release pair further apart than `CLICK_TOLERANCE` is the
-  camera's. Beams are picked in screen space too: the distance from the pointer to the projected
+  `select beam <id>`, `Shift`+click the `toggle` form, while a click on the empty view arms the
+  selection window instead - see below), a **node wins over the beam it belongs to**, and a press/release
+  pair further apart than `CLICK_TOLERANCE` is the camera's when it started on an object. Beams are picked in screen space too: the distance from the pointer to the projected
   segment, within the on-screen width of the member.
+- **`select group <id>` and the group table's row menu**: the `select` verb expands a group to its
+  **members** - the beams whose `group` is that id; a node is not grouped - so `select group 2`
+  prints `select beam …` and `add`/`remove`/`toggle` apply to that expansion like to any named
+  object. The group sheet binds it: a right click on a row opens a `Popup::context_menu` whose one
+  item (`Select all objects`) queues `select group <id>`. The popup wears the 3D view's menu look
+  (`context_menu_style` + `Frame::menu`), and `GroupTablePanel::menu_open` mirrors its open state
+  into `Modals`, so `Esc` closes that menu instead of clearing the selection.
+
 - **Picking a node is screen-space** (`select_tool`, no `bevy_picking` and no ray against a sphere): every
   node is projected with `OrbitCamera::project` / `project_radius`, and the node nearest the pointer wins
   among those whose marker covers it - or `PICK_RADIUS` (8 pt) for a marker smaller than that, so a
@@ -1200,6 +1220,27 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   hovered beam gets no gizmo. It is drawn **after** the node rings so a selected start node never
   covers it. This replaced the old orientation "tick", which drew the same reference axis across
   the member's middle.
+- **The selection window is a gesture that queues one `select` line** (`src/viewport/selection_window.rs`,
+  `docs/commands.md` -> `select`): a left press on the **empty** view starts it (the same picker the
+  click uses decides "empty"; a tool in hand, a move, a panel under the pointer and a `Ctrl`/`Alt`
+  chord keep it out). A press released in place arms a **rectangle** anchored at the click; the pointer
+  updates it every frame and the direction from the anchor picks the mode - pointer **left** =
+  **crossing** (light green, any part inside), pointer **right** = **enclosing** (light blue, only
+  wholly inside) - and the next left click validates it. A press that travels past `CLICK_TOLERANCE`
+  becomes a free-form **lasso** (crossing, light green) that the release validates. While it runs
+  `select_tool` stands down (it folds `SelectionWindow::is_active()` into its "something owns the
+  viewport" guard), so the validating click cannot also select the object under it. The preview ids are
+  rebuilt in screen space every frame (projected node centre / beam segment) and only *painted*: the
+  real `Selection` changes when the validating click queues the canonical `select node … beam …` line
+  (`… add` with `Shift`; `select clear` for an empty box, nothing at all without something to clear or
+  under `Shift`). `SelectionWindow` is the whole state (gesture, reused lasso buffer, preview ids);
+  `Esc` cancels it in `escape_tool`, and arming a tool cancels it in the system. The overlay draws the
+  translucent fill under the highlights, the previews with `Emphasis/Line::Preview` (the **hover**
+  look, so only validation turns a candidate into a selection), and a dashed perimeter above them
+  (`Shape::dashed_line_many`); the lasso fill is **ear-clipped**, because egui only fills convex
+  paths. `SelectionWindowDisplay` (`[selection-window]`: `crossing-color`, `window-color`,
+  `fill-opacity`) is a user setting changed by `select window …`.
+
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid
   and gradient modes in a single draw call.

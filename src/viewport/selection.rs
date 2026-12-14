@@ -19,6 +19,11 @@
 //! several nodes the one nearest the camera wins, which is the one the user can see. No
 //! picking pass and no ray against a mesh: a 2.5 cm marker is a couple of points wide,
 //! which a mesh raycast cannot hit reliably.
+//!
+//! A click on the **empty** view is not a selection of its own: it arms the selection
+//! window ([`super::selection_window`]), which draws the box and queues the canonical
+//! `select …` line its validating click produces. While that gesture runs, this tool stands
+//! down exactly as it does for an armed creation tool.
 
 use std::collections::BTreeSet;
 
@@ -36,13 +41,16 @@ use crate::model::{Beam, BeamId, Model, Node, NodeId};
 
 use super::move_tool::MoveTool;
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
+use super::selection_window::SelectionWindow;
 
 /// How far the pointer may travel between press and release and still count as a
 /// click, in logical points.
 ///
-/// A drag belongs to the camera, so it never selects - not even in a navigation style
-/// that orbits with the left button.
-const CLICK_TOLERANCE: f32 = 4.0;
+/// A press that travels further than this on the empty view is the start of a
+/// selection **lasso** (see [`super::selection_window`]); a press that starts on an
+/// object belongs to the camera, so a drag there never selects - not even in a
+/// navigation style that orbits with the left button.
+pub(super) const CLICK_TOLERANCE: f32 = 4.0;
 
 /// Smallest radius a marker or a beam can be hit with, in points.
 ///
@@ -223,14 +231,19 @@ impl Plugin for NodeSelectPlugin {
 
 /// What the pointer is on: a node, or the beam under it when it covers no node.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Pick {
+pub(super) struct Pick {
     /// The node the pointer covers, if any.
-    node: Option<NodeId>,
+    pub(super) node: Option<NodeId>,
     /// The beam the pointer covers, while no node is under it.
-    beam: Option<BeamId>,
+    pub(super) beam: Option<BeamId>,
 }
 
 impl Pick {
+    /// Whether the pointer covers nothing of the model.
+    pub(super) fn is_empty(self) -> bool {
+        self.node.is_none() && self.beam.is_none()
+    }
+
     /// The line a click on this queues, or `None` when the pointer is on nothing.
     ///
     /// A node always wins over a beam: a member is attached to its nodes, so the nodes
@@ -261,13 +274,13 @@ impl Pick {
 #[derive(SystemParam)]
 pub(super) struct PickContext<'w> {
     /// The rectangle the 3D view takes this frame.
-    view: Res<'w, TilesView>,
+    pub(super) view: Res<'w, TilesView>,
     /// How large the node markers are drawn.
-    nodes: Res<'w, NodeDisplay>,
+    pub(super) nodes: Res<'w, NodeDisplay>,
     /// How thick the beams are drawn.
-    beams: Res<'w, BeamDisplay>,
+    pub(super) beams: Res<'w, BeamDisplay>,
     /// The projection in use.
-    projection: Res<'w, ViewProjection>,
+    pub(super) projection: Res<'w, ViewProjection>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,14 +298,16 @@ pub(super) fn select_tool(
     mut selection: ResMut<Selection>,
     mut move_tool: ResMut<MoveTool>,
     mut press: Local<Option<Vec2>>,
+    window_state: Res<SelectionWindow>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     // A tool in hand owns the viewport: the select tool is exactly the mode of "no tool
     // armed", whichever tool that is - and a move in flight is one of them, because it aims the
-    // pointer itself. Nothing is picked, nothing is highlighted and no click selects while it runs;
-    // the block validates the click that ends it.
-    let armed = tool.armed || beam_tool.armed || move_tool.is_grab();
+    // pointer itself, as is a selection window that is being armed or dragged. Nothing is picked,
+    // nothing is highlighted and no click selects while one of them runs; each gesture validates
+    // the click that ends it.
+    let armed = tool.armed || beam_tool.armed || move_tool.is_grab() || window_state.is_active();
     let Ok(window) = windows.single() else {
         return;
     };
@@ -425,9 +440,9 @@ pub(super) fn select_tool(
     .selection_line(shift)
     {
         Some(line) => line,
-        // A click on the empty view clears the selection, and logs nothing while there
-        // is nothing to clear.
-        None if !selection.is_empty() => "select clear".to_owned(),
+        // A click on the empty view is not a selection any more: it arms the selection
+        // window (`super::selection_window`), which draws the rubber band and commits the
+        // objects the box covers on the next click.
         None => return,
     };
     requests.write(CommandRequest::new(line));
@@ -766,7 +781,7 @@ fn pick_beam(
 }
 
 /// What the pointer is on: the node it covers, or failing that the beam under it.
-fn pick(
+pub(super) fn pick(
     model: &Model,
     nodes: NodeDisplay,
     beams: BeamDisplay,

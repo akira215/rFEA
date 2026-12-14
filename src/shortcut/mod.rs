@@ -89,6 +89,7 @@ mod tests {
 
     use super::*;
     use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
+    use crate::ui::group_table::GroupTablePanel;
     use crate::ui::help::HelpDialog;
     use crate::ui::move_nodes_dialog::MoveNodesDialog;
     use crate::ui::selection_menu::SelectionMenu;
@@ -113,6 +114,7 @@ mod tests {
             .init_resource::<SelectionMenu>()
             .init_resource::<SnapPopup>()
             .init_resource::<GroupPicker>()
+            .init_resource::<GroupTablePanel>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()
             .add_systems(Update, apply_shortcuts);
