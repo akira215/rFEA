@@ -14,21 +14,22 @@ use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
-    BeamHighlight, CommandError, Effect, ExportRequest, OpenSectionEditor, ProjectSaveMode,
-    ProjectSaveRequest, SectionTool,
+    BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod,
+    OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, SectionTool,
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
     FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
     GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
     MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SectionDisplay, SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings,
-    TilesFile, UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
-    clamp_beam_snap_size, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
-    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
-    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
-    clamp_properties_width, clamp_section_line_width, clamp_section_point_size,
-    clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
+    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SectionDisplay, SelectionWindowDisplay,
+    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile, UnitSettings,
+    clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size, clamp_beam_snap_size,
+    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
+    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_properties_width,
+    clamp_section_line_width, clamp_section_point_size, clamp_selection_window_opacity,
+    clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
@@ -36,7 +37,7 @@ use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
     Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, Group, GroupId, Model, ModelEdit,
-    Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape,
+    Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape, circumcircle,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -100,7 +101,8 @@ const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 /// Usage line of the `sections` command.
 const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrggbb>] | \
                               line [width <points> | color <#rrggbb>] | \
-                              ring [diameter <points> | color <#rrggbb>]]";
+                              ring [diameter <points> | color <#rrggbb>] | \
+                              fill [color <#rrggbb> | opacity <0…1>]]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -159,8 +161,15 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
 /// Usage line of the `section` command.
 const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable | library | user | \
                              custom [<name>] | line <y1> <z1> <y2> <z2> | point <y> <z> | \
-                             close | finish | tool <node|line|construction|circle|radius> \
-                             [on|off|toggle] | select [point <id>…] [line <id>…] \
+                             circle center <y> <z> <radius> | \
+                             circle diameter <y1> <z1> <y2> <z2> | \
+                             circle 3points <y1> <z1> <y2> <z2> <y3> <z3> | \
+                             fillet <line1> <line2> <radius> | \
+                             chamfer <line1> <line2> <distance> | \
+                             close | finish | \
+                             tool <point|line|construction|circle|fillet|select> \
+                             [<method> | on|off|toggle] | axes [on|off|toggle] | \
+                             select [point <id>…] [line <id>…] \
                              [add|remove|toggle] | select clear | move by <dy> <dz> | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
                              rename <id> <name> | delete <id>]";
@@ -187,14 +196,6 @@ const SECTION_USER_NOT_YET: &str = "the user section library is not available ye
 /// What `section tool construction` answers while there are no construction lines yet.
 const SECTION_CONSTRUCTION_NOT_YET: &str = "construction lines are not available yet - they will guide the outline without \
      being part of it (see docs/sections.md)";
-
-/// What `section tool circle` answers while there is no circle tool yet.
-const SECTION_CIRCLE_NOT_YET: &str = "the circle tool is not available yet - it will draw a circular edge of the \
-     outline (see docs/sections.md)";
-
-/// What `section tool radius` answers while there is no radius tool yet.
-const SECTION_RADIUS_NOT_YET: &str = "the radius tool is not available yet - it will set the radius of the circle \
-     under the pointer (see docs/sections.md)";
 
 /// Usage line of the `file` command.
 const FILE_USAGE: &str = "file [new | open [<file>] | save [<file>] | save as [<file>] | \
@@ -366,7 +367,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "delete",
             usage: DELETE_USAGE,
-            summary: "Delete every object selected in the 3D view.",
+            summary: "Delete every object selected in the view in front: the 3D selection, or - in \
+                      the section editor - the picked points and lines of the draft.",
             scope: Scope::Model,
             run: delete_selection,
         },
@@ -1044,16 +1046,17 @@ fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> Co
         ))
 }
 
-/// `sections [point [size <mm> | color <#rrggbb>]] …`: prints or changes how the section editor
-/// draws the draft.
+/// `sections [point [size <mm> | color <#rrggbb>] | … | fill [color <#rrggbb> | opacity <0…1>]]`:
+/// prints or changes how the section editor draws the draft.
 ///
-/// The draft is **points and the lines between them**, so the editor has three things of its own
+/// The draft is **points and the lines between them**, so the editor has four things of its own
 /// to paint: the marker of every point (its diameter in millimetres and its colour), every line
-/// (its thickness in points and its colour), and the thin ring around a point that fewer than two
-/// lines meet - the mark of an open point, which disappears as the geometry is built. None of the
-/// six values belongs to the model: they are display preferences stored per user in the
-/// `[section-editor]` table, and the fields of the `Geometry` frame queue the very lines a user
-/// could type.
+/// (its thickness in points and its colour), the thin ring around a point that fewer than two
+/// lines meet - the mark of an open point, which disappears as the geometry is built - and the
+/// highlight of a **closed** contour, the material its loops enclose filled with a colour at a
+/// transparency. None of the eight values belongs to the model: they are display preferences
+/// stored per user in the `[section-editor]` table, and the fields of the `Geometry` frame queue
+/// the very lines a user could type.
 fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.section_display.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1064,10 +1067,11 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         "point" => Drawn::Point,
         "line" => Drawn::Line,
         "ring" => Drawn::Ring,
+        "fill" => Drawn::Fill,
         _ => return Err(usage(SECTIONS_USAGE)),
     };
     let Some((attribute, value)) = rest.split_first() else {
-        // Naming one of the three without an attribute only asks for its pair.
+        // Naming one of the four without an attribute only asks for its pair.
         return Ok(describe_drawn(display, drawn));
     };
     let [value] = value else {
@@ -1077,7 +1081,7 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     Ok(CommandOutcome::text(line).effect(Effect::SectionDisplay(display)))
 }
 
-/// Which of the three things the section editor draws a `sections …` form edits.
+/// Which of the four things the section editor draws a `sections …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drawn {
     /// The marker of a draft point.
@@ -1086,6 +1090,8 @@ enum Drawn {
     Line,
     /// The ring around a point that is still open.
     Ring,
+    /// The highlight of the material a closed contour encloses.
+    Fill,
 }
 
 impl Drawn {
@@ -1095,6 +1101,7 @@ impl Drawn {
             Self::Point => super::section_point_commands(display),
             Self::Line => super::section_line_commands(display),
             Self::Ring => super::section_ring_commands(display),
+            Self::Fill => super::section_fill_commands(display),
         }
     }
 
@@ -1131,6 +1138,14 @@ impl Drawn {
                 display.ring_color = parse_color(value)?;
                 super::section_ring_color_command(display.ring_color())
             }
+            (Self::Fill, "color") => {
+                display.fill_color = parse_color(value)?;
+                super::section_fill_color_command(display.fill_color())
+            }
+            (Self::Fill, "opacity") => {
+                display.fill_opacity = parse_section_fill_opacity(value)?;
+                super::section_fill_opacity_command(display.fill_opacity())
+            }
             _ => return Err(usage(SECTIONS_USAGE)),
         };
         Ok(line)
@@ -1146,7 +1161,7 @@ fn describe_section_display(display: SectionDisplay) -> CommandOutcome {
     outcome
 }
 
-/// Prints one of the three things the editor draws as the two commands that set it again.
+/// Prints one of the four things the editor draws as the two commands that set it again.
 fn describe_drawn(display: SectionDisplay, drawn: Drawn) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     for command in drawn.commands(display) {
@@ -1427,6 +1442,22 @@ fn parse_ghost_opacity(text: &str) -> Result<f32, CommandError> {
     match text.parse::<f32>() {
         Ok(opacity) if opacity.is_finite() => {
             let opacity = opacity.clamp(GHOST_OPACITY_MIN, GHOST_OPACITY_MAX);
+            Ok((opacity * 100.0).round() / 100.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses the transparency of the closed-contour highlight, clamped into its range and rounded to
+/// a hundredth - the resolution the `Opacity:` field of the `Geometry` frame offers.
+fn parse_section_fill_opacity(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "an opacity from 0 to 1",
+    };
+    match text.parse::<f32>() {
+        Ok(opacity) if opacity.is_finite() => {
+            let opacity = opacity.clamp(SECTION_FILL_OPACITY_MIN, SECTION_FILL_OPACITY_MAX);
             Ok((opacity * 100.0).round() / 100.0)
         }
         _ => Err(invalid()),
@@ -1838,14 +1869,16 @@ fn parse_section_line_width(text: &str) -> Result<f32, CommandError> {
     }
 }
 
-/// `delete`: deletes every object selected in the 3D view.
+/// `delete`: deletes every object selected in the **view in front**.
 ///
-/// One object per change - `undo` then steps through the selection object by object, like
-/// the context menu's `Delete` - and the **beams go first**: deleting a node takes the beams
-/// attached to it, so a beam deleted after its node would name a beam the model no longer
-/// holds. The beams this command deletes itself are left out of a node's batch for the same
-/// reason, and the rest of a node's cascade travels with it, so `undo` puts the node back
-/// with the members it carried.
+/// In the **custom-section editor** (when its pane is the view in front) the pick is the draft's
+/// points and lines, and the editor's own removal runs (`Effect::SectionRemove`) - a picked point
+/// takes the lines through it and the circles centred on it. In the 3D view it is one object per
+/// change - `undo` then steps through the selection object by object, like the context menu's
+/// `Delete` - and the **beams go first**: deleting a node takes the beams attached to it, so a
+/// beam deleted after its node would name a beam the model no longer holds. The beams this command
+/// deletes itself are left out of a node's batch for the same reason, and the rest of a node's
+/// cascade travels with it, so `undo` puts the node back with the members it carried.
 ///
 /// The objects are named by the **selection**, which is view state: this verb changes the
 /// model through the selection but records nothing about it.
@@ -1854,6 +1887,9 @@ fn delete_selection(
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
     no_more_args(args, DELETE_USAGE)?;
+    if context.section.front {
+        return delete_section_selection(context);
+    }
     let selection = &context.selection;
     if selection.is_empty() {
         // Pressing the key with nothing in hand is not an error - it just says so.
@@ -1899,6 +1935,32 @@ fn delete_selection(
     }
 
     Ok(outcome)
+}
+
+/// `delete` in the custom-section editor: removes the points and lines picked in its draft.
+///
+/// The pick is `SectionSnapshot::selection` - indices into the draft, which the draft's own
+/// removal renumbers, so the editor clears the pick with the effect. Nothing picked is not an
+/// error: the line says so, exactly like the 3D view's `delete` with an empty selection.
+fn delete_section_selection(context: &CommandContext<'_>) -> Result<CommandOutcome, CommandError> {
+    let selection = &context.section.selection;
+    if selection.is_empty() {
+        return Ok(CommandOutcome::text(NO_SECTION_SELECTED));
+    }
+    let points = selection.points().clone();
+    let lines = selection.lines().clone();
+    let text = match (points.len(), lines.len()) {
+        (1, 0) => "1 point removed".to_owned(),
+        (count, 0) => format!("{count} points removed"),
+        (0, 1) => "1 line removed".to_owned(),
+        (0, count) => format!("{count} lines removed"),
+        (points, lines) => format!(
+            "{points} {} and {lines} {} removed",
+            if points == 1 { "point" } else { "points" },
+            if lines == 1 { "line" } else { "lines" }
+        ),
+    };
+    Ok(CommandOutcome::text(text).effect(Effect::SectionRemove { points, lines }))
 }
 
 /// `colors [set …|reset]`: prints or changes the GUI and console colors.
@@ -2843,46 +2905,58 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "custom" => custom_section(context, rest),
         "line" => add_section_line(context, rest),
         "point" => add_section_point(context, rest),
+        "circle" => add_section_circle(context, rest),
+        "fillet" => round_section_corner(context, rest, FilletMethod::Fillet),
+        "chamfer" => round_section_corner(context, rest, FilletMethod::Chamfer),
         "close" => close_section(context, rest),
         "finish" => finish_section(context, rest),
         "tool" => section_tool(context, rest),
+        "axes" => section_axes(context, rest),
         "select" => section_select(context, rest),
         "move" => move_section(context, rest),
         _ => Err(usage(SECTION_USAGE)),
     }
 }
 
-/// `section tool <node|line|construction|circle|radius> [on|off|toggle]`: the drawing tool in hand.
+/// `section tool <point|line|construction|circle|fillet|select> […]`: the drawing tool in hand.
 ///
 /// The `Geometry` frame of the `Sections` pane queues the `toggle` form of these lines, and `Esc`
 /// queues `… off` - the console records the escape like any other action. Naming a tool without an
-/// action prints its state, like `model node tool`. Only `node` and `line` can be armed; the other
-/// three answer what they will draw until their phase lands, like the section methods without a
-/// tool. Arming one tool puts the other down: one creation tool is ever in the hand, and `None`
-/// (every tool down) is the editor's **selection mode**.
+/// action prints its state, like `model node tool`. `select` is the editor's **selection mode**:
+/// `section tool select` puts the creation tool down, and the frame's cursor icon queues that line.
+/// `circle` carries a **method** - `center` (centre then radius), `diameter` (two opposite points)
+/// or `3points` (three points on the circle) - and `fillet` carries its **corner** - `fillet` (an
+/// arc) or `chamfer` (a straight cut): a method word arms the tool with it (the icon's menu queues
+/// those lines), `on`/`toggle` arm it with the method it already holds, `off` puts it down, and
+/// naming it without an action prints its state. `construction` answers what it will draw until
+/// its phase lands. Arming one tool puts the other down: one creation tool is ever in the hand, and
+/// `None` (every tool down) is the selection mode.
 fn section_tool(
     context: &CommandContext<'_>,
     args: &[String],
 ) -> Result<CommandOutcome, CommandError> {
-    let [name, action @ ..] = args else {
+    let [name, rest @ ..] = args else {
         return Err(usage(SECTION_USAGE));
     };
+    if name == "select" {
+        return section_tool_select(context, rest);
+    }
     let tool = SectionTool::from_name(name).ok_or_else(|| CommandError::InvalidValue {
         value: name.clone(),
-        expected: "`node`, `line`, `construction`, `circle` or `radius`",
+        expected: "`point`, `line`, `construction`, `circle`, `fillet` or `select`",
     })?;
-    // The three tools without a phase yet answer what they will draw, with the reference.
-    let not_yet = match tool {
-        SectionTool::Construction => Some(SECTION_CONSTRUCTION_NOT_YET),
-        SectionTool::Circle => Some(SECTION_CIRCLE_NOT_YET),
-        SectionTool::Radius => Some(SECTION_RADIUS_NOT_YET),
-        SectionTool::Node | SectionTool::Line => None,
-    };
-    if let Some(message) = not_yet {
-        return Err(CommandError::Unavailable(message));
+    // The tool without a phase yet answers what it will draw, with the reference.
+    if let SectionTool::Construction = tool {
+        return Err(CommandError::Unavailable(SECTION_CONSTRUCTION_NOT_YET));
+    }
+    if tool == SectionTool::Circle {
+        return section_circle_tool(context, rest);
+    }
+    if tool == SectionTool::Fillet {
+        return section_fillet_tool(context, rest);
     }
     let armed = context.section.tool == Some(tool);
-    let next = match action {
+    let next = match rest {
         // Naming the tool without an action only asks for its state.
         [] => armed,
         [action] => match action.as_str() {
@@ -2900,6 +2974,278 @@ fn section_tool(
         return Ok(CommandOutcome::text(line));
     }
     Ok(CommandOutcome::text(line).effect(Effect::SectionTool(state)))
+}
+
+/// `section tool select`: puts the creation tool in hand down - the editor's selection mode.
+///
+/// The first icon of the `Geometry` frame (the arrow cursor) queues this line. `on` is accepted
+/// and means the same thing; the mode has nothing to turn off, so no other action is a form.
+/// `point` is the first creation tool (`section tool point`), never `node`: a node is the 3D
+/// view's word, a point is the draft's.
+fn section_tool_select(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        [] => {}
+        [action] if action == "on" => {}
+        _ => return Err(usage(SECTION_USAGE)),
+    }
+    let line = "section tool select";
+    if context.section.tool.is_none() {
+        // Selection mode already: the line still reports the state it found.
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line).effect(Effect::SectionTool(None)))
+}
+
+/// `section tool circle [center|diameter|3points | on|off|toggle]`: the circle tool and its method.
+///
+/// A method word arms the tool with that method and never toggles it off - picking a method in the
+/// `Circle` icon's menu always arms the tool. `on` and `toggle` keep the method the tool holds,
+/// `off` puts it down, and the bare form prints `section tool circle <method>` (or
+/// `section tool circle off` while the tool is down). The method is set through its own effect, so
+/// the editor drops the points in hand when it changes.
+fn section_circle_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let armed = context.section.tool == Some(SectionTool::Circle);
+    let current = context.section.circle_method;
+    let (method, next) = match args {
+        // Naming the tool without an action only asks for its state.
+        [] => (current, armed),
+        [action] => match CircleMethod::from_name(action) {
+            Some(method) => (method, true),
+            None => match action.as_str() {
+                "on" => (current, true),
+                "off" => (current, false),
+                "toggle" => (current, !armed),
+                _ => return Err(usage(SECTION_USAGE)),
+            },
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let state = next.then_some(SectionTool::Circle);
+    let line = super::section_circle_tool_command(method, next);
+    let mut outcome = CommandOutcome::text(line);
+    if method != current {
+        outcome = outcome.effect(Effect::SectionCircleMethod(method));
+    }
+    if state != context.section.tool {
+        outcome = outcome.effect(Effect::SectionTool(state));
+    }
+    Ok(outcome)
+}
+
+/// `section tool fillet [fillet|chamfer | on|off|toggle]`: the fillet tool and the corner it makes.
+///
+/// A corner word arms the tool with it and never toggles it off - picking `Fillet` or `Chamfer` in
+/// the `Fillet` icon's menu always arms the tool. `on` and `toggle` keep the corner the tool holds,
+/// `off` puts it down, and the bare form prints `section tool fillet <corner>` (or
+/// `section tool fillet off` while the tool is down). The corner is set through its own effect, so
+/// the editor drops the lines in hand when it changes; arming the tool with two lines of one
+/// corner already selected takes them as the corner and starts at the size.
+fn section_fillet_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let armed = context.section.tool == Some(SectionTool::Fillet);
+    let current = context.section.fillet_method;
+    let (method, next) = match args {
+        // Naming the tool without an action only asks for its state.
+        [] => (current, armed),
+        [action] => match FilletMethod::from_name(action) {
+            Some(method) => (method, true),
+            None => match action.as_str() {
+                "on" => (current, true),
+                "off" => (current, false),
+                "toggle" => (current, !armed),
+                _ => return Err(usage(SECTION_USAGE)),
+            },
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let state = next.then_some(SectionTool::Fillet);
+    let line = super::section_fillet_tool_command(method, next);
+    let mut outcome = CommandOutcome::text(line);
+    if method != current {
+        outcome = outcome.effect(Effect::SectionFilletMethod(method));
+    }
+    if state != context.section.tool {
+        outcome = outcome.effect(Effect::SectionTool(state));
+    }
+    Ok(outcome)
+}
+
+/// `section fillet <line1> <line2> <radius>` | `section chamfer <line1> <line2> <distance>`:
+/// rounds a corner of the open custom-section draft off.
+///
+/// The line ids are **1-based** like every id of a `section` line, and the size is in
+/// **millimetres**: the radius of the fillet - an arc tangent to both lines - or the distance of
+/// the chamfer, measured from the corner along both lines. The two lines have to share a point of
+/// the draft (the corner), both be straight, and the size has to fit between the corner and the
+/// far ends of both; the geometry's own answer - no common point, a size too large, a collinear
+/// pair - is printed by the dispatcher when the draft refuses the corner. The line prints the
+/// canonical command (`section fillet 1 2 10 added`). The canvas queues the same line when its
+/// fillet or chamfer gesture validates.
+fn round_section_corner(
+    context: &CommandContext<'_>,
+    args: &[String],
+    method: FilletMethod,
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let [first, second, size] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let first = draft_id(first, context.section.lines, "a line id the draft holds")?;
+    let second = draft_id(second, context.section.lines, "a line id the draft holds")?;
+    if first == second {
+        return Err(CommandError::InvalidValue {
+            value: format!("{} {}", first + 1, second + 1),
+            expected: "two different lines of the draft",
+        });
+    }
+    let size = parse_length(SECTION_UNIT, size).ok_or_else(|| CommandError::InvalidValue {
+        value: size.clone(),
+        expected: "a radius or distance in millimetres",
+    })?;
+    if !size.is_finite() || size <= 0.0 {
+        return Err(CommandError::InvalidValue {
+            value: format_length(SECTION_UNIT, size),
+            expected: "a radius or distance greater than zero",
+        });
+    }
+    let line = format!(
+        "section {} {} {} {} added",
+        method.name(),
+        first + 1,
+        second + 1,
+        format_length(SECTION_UNIT, size)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionFillet {
+        method,
+        first,
+        second,
+        size,
+    }))
+}
+
+/// `section circle center <y> <z> <radius> | diameter <y1> <z1> <y2> <z2> |
+/// 3points <y1> <z1> <y2> <z2> <y3> <z3>`: adds one circle to the custom-section draft.
+///
+/// The three methods the circle tool walks the user through, as lines: the centre and radius in
+/// millimetres, two points that are the ends of a diameter, or three points the circle runs
+/// through. Whatever the method, the draft receives the **centre point** (placed or reused like
+/// any other point, so it snaps under `snap node` and moves the circle with it) and the circle as
+/// an arc loop of its own. A radius that is not positive, two identical diameter ends and three
+/// points on one line are refused here, so the canvas and the console fail the same way.
+fn add_section_circle(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let Some(method) = args.first().map(String::as_str) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let rest = &args[1..];
+    let (center, radius) = match method {
+        "center" => {
+            let [y, z, radius] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let center = section_plane_point(y, z)?;
+            let radius =
+                parse_length(SECTION_UNIT, radius).ok_or_else(|| CommandError::InvalidValue {
+                    value: radius.clone(),
+                    expected: "a radius in millimetres",
+                })?;
+            if !radius.is_finite() || radius <= 0.0 {
+                return Err(CommandError::InvalidValue {
+                    value: radius.to_string(),
+                    expected: "a radius greater than zero",
+                });
+            }
+            (center, radius)
+        }
+        "diameter" => {
+            let [y1, z1, y2, z2] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let first = section_plane_point(y1, z1)?;
+            let second = section_plane_point(y2, z2)?;
+            let distance = first.distance(second);
+            if distance.is_nan() || distance <= 1e-12 {
+                return Err(CommandError::InvalidValue {
+                    value: format!("{y1} {z1} {y2} {z2}"),
+                    expected: "two different points",
+                });
+            }
+            ((first + second) * 0.5, distance * 0.5)
+        }
+        "3points" => {
+            let [y1, z1, y2, z2, y3, z3] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let first = section_plane_point(y1, z1)?;
+            let second = section_plane_point(y2, z2)?;
+            let third = section_plane_point(y3, z3)?;
+            let Some((center, radius)) = circumcircle(first, second, third) else {
+                return Err(CommandError::InvalidValue {
+                    value: format!("{y1} {z1} {y2} {z2} {y3} {z3}"),
+                    expected: "three points that are not on one line",
+                });
+            };
+            (center, radius)
+        }
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let line = format!(
+        "section circle ({}, {}) R {} added",
+        format_length(SECTION_UNIT, center.x),
+        format_length(SECTION_UNIT, center.y),
+        format_length(SECTION_UNIT, radius)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionCircle { center, radius }))
+}
+
+/// `section axes [on|off|toggle]`: shows or hides the section axes gizmo of the custom-section
+/// editor.
+///
+/// The gizmo stands at the centroid of the closed contour, its two arrows along the principal
+/// axes of the section - the properties the `Section Properties` frame lists. It is a read-out
+/// of the draft, so any edit puts it away (`section line`, `section point`, `section move by`);
+/// this line arms it again. Naming it without an action prints its state, like `section tool`.
+/// The `Section Properties` frame's button queues the `toggle` form.
+fn section_axes(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let shown = context.section.axes;
+    let next = match args {
+        // Naming the gizmo without an action only asks for its state.
+        [] => shown,
+        [action] => match action.as_str() {
+            "on" => true,
+            "off" => false,
+            "toggle" => !shown,
+            _ => return Err(usage(SECTION_USAGE)),
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let line = super::section_axes_command(next);
+    if next == shown {
+        // Nothing changes: the line still reports the state it found.
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line).effect(Effect::SectionAxes(next)))
 }
 
 /// A section method that has no tool yet: the arguments are checked like any other command's,
@@ -6186,11 +6532,13 @@ mod tests {
                 "sections line color #FAFAFA",
                 "sections ring diameter 8",
                 "sections ring color #E15555",
+                "sections fill color #4CF050",
+                "sections fill opacity 0.40",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
 
-        // Naming one of the three only asks for its pair.
+        // Naming one of the four only asks for its pair.
         assert_eq!(
             run("sections", &["point"]).unwrap().lines,
             ["sections point size 2", "sections point color #E15555"]
@@ -6202,6 +6550,10 @@ mod tests {
         assert_eq!(
             run("sections", &["ring"]).unwrap().lines,
             ["sections ring diameter 8", "sections ring color #E15555"]
+        );
+        assert_eq!(
+            run("sections", &["fill"]).unwrap().lines,
+            ["sections fill color #4CF050", "sections fill opacity 0.40"]
         );
 
         // A value reaches the display and is echoed as the command that set it.
@@ -6249,6 +6601,24 @@ mod tests {
             sections_of(run("sections", &["ring", "color", "#010203"]).unwrap()).ring_color(),
             Color32::from_rgb(0x01, 0x02, 0x03)
         );
+        // The fill highlight's colour and transparency take the same parsing and rounding.
+        let filled = run("sections", &["fill", "color", "#AABBCC"]).unwrap();
+        assert_eq!(filled.lines, ["sections fill color #AABBCC"]);
+        assert_eq!(
+            sections_of(filled).fill_color(),
+            Color32::from_rgb(0xAA, 0xBB, 0xCC)
+        );
+        let opacified = run("sections", &["fill", "opacity", "0.456"]).unwrap();
+        assert_eq!(opacified.lines, ["sections fill opacity 0.46"]);
+        assert_eq!(sections_of(opacified).fill_opacity(), 0.46);
+        assert_eq!(
+            sections_of(run("sections", &["fill", "opacity", "9"]).unwrap()).fill_opacity(),
+            SECTION_FILL_OPACITY_MAX
+        );
+        assert_eq!(
+            sections_of(run("sections", &["fill", "opacity", "-1"]).unwrap()).fill_opacity(),
+            SECTION_FILL_OPACITY_MIN
+        );
 
         // A missing, malformed or foreign attribute, an unknown part and a trailing argument are
         // all the usage line - the reference stays the single answer.
@@ -6259,6 +6629,9 @@ mod tests {
             vec!["line", "size", "2"],
             vec!["ring", "width", "2"],
             vec!["ring", "diameter", "8", "extra"],
+            vec!["fill", "size", "2"],
+            vec!["fill", "opacity", "opaque"],
+            vec!["fill", "color"],
             vec!["nope"],
         ] {
             assert!(run("sections", &args).is_err(), "{args:?}");
@@ -9355,8 +9728,8 @@ mod tests {
             tool: Some(SectionTool::Line),
             ..open.clone()
         };
-        let node_armed = SectionSnapshot {
-            tool: Some(SectionTool::Node),
+        let point_armed = SectionSnapshot {
+            tool: Some(SectionTool::Point),
             ..open.clone()
         };
 
@@ -9365,60 +9738,228 @@ mod tests {
         assert!(outcome.effects.is_empty(), "naming a tool changes nothing");
         assert_eq!(outcome.lines, ["section tool line on"]);
         assert_eq!(
-            run_in_section("section", &["tool", "node"], open.clone(), &model)
+            run_in_section("section", &["tool", "point"], open.clone(), &model)
                 .unwrap()
                 .lines,
-            ["section tool node off"]
+            ["section tool point off"]
         );
 
         // `on` arms the tool - the effect carries one tool at a time, so arming one puts the
         // other down (`SectionView::set_tool` does it).
         let outcome =
-            run_in_section("section", &["tool", "node", "on"], open.clone(), &model).unwrap();
-        assert_eq!(outcome.lines, ["section tool node on"]);
+            run_in_section("section", &["tool", "point", "on"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool point on"]);
         assert_eq!(
             only_effect(outcome),
-            Effect::SectionTool(Some(SectionTool::Node))
+            Effect::SectionTool(Some(SectionTool::Point))
         );
 
         // `off` is what `Esc` queues: every tool down is the editor's selection mode.
         let outcome = run_in_section(
             "section",
-            &["tool", "node", "off"],
-            node_armed.clone(),
+            &["tool", "point", "off"],
+            point_armed.clone(),
             &model,
         )
         .unwrap();
-        assert_eq!(outcome.lines, ["section tool node off"]);
+        assert_eq!(outcome.lines, ["section tool point off"]);
         assert_eq!(only_effect(outcome), Effect::SectionTool(None));
 
         // `toggle` flips the tool it names.
-        let outcome =
-            run_in_section("section", &["tool", "node", "toggle"], open.clone(), &model).unwrap();
+        let outcome = run_in_section(
+            "section",
+            &["tool", "point", "toggle"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
         assert_eq!(
             only_effect(outcome),
-            Effect::SectionTool(Some(SectionTool::Node))
+            Effect::SectionTool(Some(SectionTool::Point))
         );
-        let outcome =
-            run_in_section("section", &["tool", "node", "toggle"], node_armed, &model).unwrap();
+        let outcome = run_in_section(
+            "section",
+            &["tool", "point", "toggle"],
+            point_armed.clone(),
+            &model,
+        )
+        .unwrap();
         assert_eq!(only_effect(outcome), Effect::SectionTool(None));
 
-        // The three tools without a phase yet answer what they will draw, with the reference -
-        // whatever action the line carries.
-        for (tool, needle) in [
-            ("construction", "construction lines"),
-            ("circle", "circle tool"),
-            ("radius", "radius tool"),
+        // The tool without a phase yet answers what it will draw, with the reference - whatever
+        // action the line carries.
+        for args in [
+            vec!["tool", "construction"],
+            vec!["tool", "construction", "on"],
         ] {
-            for args in [vec!["tool", tool], vec!["tool", tool, "on"]] {
-                let error = run_in_section("section", &args, open.clone(), &model).unwrap_err();
-                assert!(error.to_string().contains(needle), "{tool}: {error}");
-                assert!(
-                    error.to_string().contains("docs/sections.md"),
-                    "{tool}: {error}"
-                );
-            }
+            let error = run_in_section("section", &args, open.clone(), &model).unwrap_err();
+            assert!(
+                error.to_string().contains("construction lines"),
+                "construction: {error}"
+            );
+            assert!(
+                error.to_string().contains("docs/sections.md"),
+                "construction: {error}"
+            );
         }
+
+        // `select` is the editor's selection mode: it puts the tool in hand down, and from
+        // selection mode it changes nothing.
+        let outcome = run_in_section("section", &["tool", "select"], point_armed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool select"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+        let outcome = run_in_section("section", &["tool", "select"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty(), "selection mode already");
+        assert_eq!(outcome.lines, ["section tool select"]);
+        assert!(
+            run_in_section("section", &["tool", "select", "off"], open.clone(), &model).is_err()
+        );
+
+        // `circle` carries a method: naming one arms it, `toggle`/`off` put it down and the bare
+        // form prints the method it holds.
+        let outcome = run_in_section(
+            "section",
+            &["tool", "circle", "diameter"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool circle diameter"]);
+        assert_eq!(
+            outcome.effects,
+            [
+                Effect::SectionCircleMethod(CircleMethod::Diameter),
+                Effect::SectionTool(Some(SectionTool::Circle)),
+            ]
+        );
+        let circle_armed = SectionSnapshot {
+            tool: Some(SectionTool::Circle),
+            circle_method: CircleMethod::Diameter,
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["tool", "circle"], circle_armed.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool circle diameter"]);
+        let outcome = run_in_section("section", &["tool", "circle"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool circle off"]);
+        let outcome = run_in_section(
+            "section",
+            &["tool", "circle", "3points"],
+            circle_armed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool circle 3points"]);
+        assert_eq!(
+            outcome.effects,
+            [Effect::SectionCircleMethod(CircleMethod::ThreePoints)]
+        );
+        let outcome =
+            run_in_section("section", &["tool", "circle", "off"], circle_armed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool circle off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+        let outcome = run_in_section(
+            "section",
+            &["tool", "circle", "toggle"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool circle center"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Circle))
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["tool", "circle", "diameter", "on"],
+                open.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section("section", &["tool", "circle", "arc"], open.clone(), &model).is_err()
+        );
+
+        // `fillet` carries its corner the same way: `fillet` or `chamfer` arms it, `toggle`/`off`
+        // put it down and the bare form prints the corner it holds.
+        let outcome = run_in_section(
+            "section",
+            &["tool", "fillet", "chamfer"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool fillet chamfer"]);
+        assert_eq!(
+            outcome.effects,
+            [
+                Effect::SectionFilletMethod(FilletMethod::Chamfer),
+                Effect::SectionTool(Some(SectionTool::Fillet)),
+            ]
+        );
+        let fillet_armed = SectionSnapshot {
+            tool: Some(SectionTool::Fillet),
+            fillet_method: FilletMethod::Chamfer,
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["tool", "fillet"], fillet_armed.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool fillet chamfer"]);
+        let outcome = run_in_section("section", &["tool", "fillet"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool fillet off"]);
+        let outcome = run_in_section(
+            "section",
+            &["tool", "fillet", "fillet"],
+            fillet_armed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool fillet fillet"]);
+        assert_eq!(
+            outcome.effects,
+            [Effect::SectionFilletMethod(FilletMethod::Fillet)]
+        );
+        let outcome =
+            run_in_section("section", &["tool", "fillet", "off"], fillet_armed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool fillet off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+        let outcome = run_in_section(
+            "section",
+            &["tool", "fillet", "toggle"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool fillet fillet"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Fillet))
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["tool", "fillet", "chamfer", "on"],
+                open.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["tool", "fillet", "bevel"],
+                open.clone(),
+                &model
+            )
+            .is_err()
+        );
 
         // A tool is named, not described: a missing or unknown name, an unknown action and a
         // trailing argument are the usage line.
@@ -9427,11 +9968,10 @@ mod tests {
         assert!(run_in_section("section", &["tool", "line", "up"], open.clone(), &model).is_err());
         assert!(run_in_section("section", &["tool", "line", "on", "x"], open, &model).is_err());
 
-        // Every icon of the `Geometry` frame is one of these tools, in the order it draws them,
-        // and only the two the editor implements can be armed.
+        // Every icon of the `Geometry` frame is one of these tools, in the order it draws them.
         assert_eq!(
             SectionTool::ALL.map(SectionTool::name),
-            ["node", "line", "construction", "circle", "radius"]
+            ["point", "line", "construction", "circle", "fillet"]
         );
         for tool in SectionTool::ALL {
             let name = tool.name();
@@ -9439,6 +9979,339 @@ mod tests {
             assert_eq!(tool.toggle_command(), format!("section tool {name} toggle"));
             assert_eq!(tool.off_command(), format!("section tool {name} off"));
         }
+        // Every circle method has a menu line and a name that parses back.
+        assert_eq!(
+            CircleMethod::ALL.map(CircleMethod::name),
+            ["center", "diameter", "3points"]
+        );
+        for method in CircleMethod::ALL {
+            assert_eq!(CircleMethod::from_name(method.name()), Some(method));
+            assert_eq!(
+                method.command(),
+                format!("section tool circle {}", method.name())
+            );
+        }
+        // ... and every corner of the fillet tool does too.
+        assert_eq!(
+            FilletMethod::ALL.map(FilletMethod::name),
+            ["fillet", "chamfer"]
+        );
+        for method in FilletMethod::ALL {
+            assert_eq!(FilletMethod::from_name(method.name()), Some(method));
+            assert_eq!(
+                method.command(),
+                format!("section tool fillet {}", method.name())
+            );
+        }
+    }
+
+    #[test]
+    fn section_fillet_and_chamfer_take_two_lines_and_a_size() {
+        let model = Model::default();
+        let edges = SectionSnapshot {
+            open: true,
+            lines: 3,
+            ..SectionSnapshot::default()
+        };
+        // A fillet is the radius in millimetres; the effect carries the metres the draft stores.
+        let outcome = run_in_section(
+            "section",
+            &["fillet", "1", "2", "10"],
+            edges.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section fillet 1 2 10 added"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionFillet {
+                method: FilletMethod::Fillet,
+                first: 0,
+                second: 1,
+                size: 0.01,
+            }
+        );
+        // A chamfer is the distance from the corner; its line names its own verb.
+        let outcome = run_in_section(
+            "section",
+            &["chamfer", "2", "3", "7.5"],
+            edges.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section chamfer 2 3 7.5 added"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionFillet {
+                method: FilletMethod::Chamfer,
+                first: 1,
+                second: 2,
+                size: 0.0075,
+            }
+        );
+        // The two lines are ids the draft holds and have to be two different ones; the size is a
+        // positive length in millimetres; without a draft the two lines answer how to open one.
+        assert!(run_in_section("section", &["fillet", "1", "2"], edges.clone(), &model).is_err());
+        assert!(run_in_section("section", &["fillet"], edges.clone(), &model).is_err());
+        assert!(
+            run_in_section(
+                "section",
+                &["fillet", "0", "2", "10"],
+                edges.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["fillet", "1", "4", "10"],
+                edges.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["fillet", "1", "2", "ten"],
+                edges.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section("section", &["fillet", "1", "2", "0"], edges.clone(), &model).is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["chamfer", "1", "1", "5"],
+                edges.clone(),
+                &model
+            )
+            .is_err()
+        );
+        let closed = run_in_section(
+            "section",
+            &["fillet", "1", "2", "10"],
+            SectionSnapshot::default(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(closed.to_string().contains("section custom"), "{closed}");
+    }
+
+    #[test]
+    fn section_circle_builds_the_three_methods() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        // Centre and radius: the point and the radius in millimetres.
+        let outcome = run_in_section(
+            "section",
+            &["circle", "center", "10", "20", "5"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section circle (10, 20) R 5 added"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionCircle {
+                center: DVec2::new(0.01, 0.02),
+                radius: 0.005,
+            }
+        );
+        // Diameter: the centre is the midpoint, the radius half the distance.
+        let outcome = run_in_section(
+            "section",
+            &["circle", "diameter", "0", "0", "100", "0"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section circle (50, 0) R 50 added"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionCircle {
+                center: DVec2::new(0.05, 0.0),
+                radius: 0.05,
+            }
+        );
+        // Three points: the circumcircle of a right triangle has its centre on the hypotenuse.
+        let outcome = run_in_section(
+            "section",
+            &["circle", "3points", "0", "0", "100", "0", "0", "100"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section circle (50, 50) R 70.710678 added"]);
+        match only_effect(outcome) {
+            Effect::SectionCircle { center, radius } => {
+                assert!((center - DVec2::new(0.05, 0.05)).abs().max_element() < 1e-12);
+                assert!((radius - 0.05 * 2.0_f64.sqrt()).abs() < 1e-12);
+            }
+            other => panic!("unexpected effect {other:?}"),
+        }
+
+        // Degenerate geometry is refused: no radius, no diameter and no circle through collinear
+        // points.
+        for args in [
+            vec!["circle", "center", "0", "0", "0"],
+            vec!["circle", "center", "0", "0", "-5"],
+            vec!["circle", "diameter", "0", "0", "0", "0"],
+            vec!["circle", "3points", "0", "0", "50", "0", "100", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Missing, extra and non-numeric arguments are errors too.
+        for args in [
+            vec!["circle"],
+            vec!["circle", "center", "0", "0"],
+            vec!["circle", "center", "0", "0", "5", "x"],
+            vec!["circle", "center", "a", "0", "5"],
+            vec!["circle", "diameter", "0", "0", "1", "1", "x"],
+            vec!["circle", "3points", "0", "0", "1", "0", "0", "1", "x"],
+            vec!["circle", "arc", "0", "0", "5"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Without a draft the line answers with the way to start one.
+        let error =
+            run_with_model("section", &["circle", "center", "0", "0", "5"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn delete_in_the_section_editor_removes_the_picked_objects() {
+        let model = Model::default();
+        let mut selection = SectionSelection::default();
+        selection.replace(BTreeSet::from([0, 2]), BTreeSet::from([1]));
+        let front = SectionSnapshot {
+            open: true,
+            front: true,
+            ..SectionSnapshot::default()
+        };
+        let picked = SectionSnapshot {
+            selection,
+            ..front.clone()
+        };
+
+        // With the section editor in front, `delete` removes the draft's pick and says what went.
+        let outcome = run_in_section("delete", &[], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["2 points and 1 line removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::from([0, 2]),
+                lines: BTreeSet::from([1]),
+            }
+        );
+        // One kind alone is named alone.
+        let mut only_line = SectionSelection::default();
+        only_line.replace(BTreeSet::new(), BTreeSet::from([1]));
+        let outcome = run_in_section(
+            "delete",
+            &[],
+            SectionSnapshot {
+                selection: only_line,
+                ..front.clone()
+            },
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["1 line removed"]);
+        let mut only_points = SectionSelection::default();
+        only_points.replace(BTreeSet::from([0, 1, 2]), BTreeSet::new());
+        let outcome = run_in_section(
+            "delete",
+            &[],
+            SectionSnapshot {
+                selection: only_points,
+                ..front.clone()
+            },
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["3 points removed"]);
+
+        // Nothing picked in the section editor is not an error: the line says so and changes
+        // nothing.
+        let outcome = run_in_section("delete", &[], front, &model).unwrap();
+        assert_eq!(outcome.lines, [NO_SECTION_SELECTED]);
+        assert!(outcome.effects.is_empty());
+
+        // With the 3D view in front the same line leaves the draft pick alone and deletes the 3D
+        // selection instead - which is empty here.
+        let behind = SectionSnapshot {
+            front: false,
+            ..picked
+        };
+        let outcome = run_in_section("delete", &[], behind, &model).unwrap();
+        assert_eq!(outcome.lines, [NO_SELECTION_TO_DELETE]);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn section_axes_shows_and_hides_the_section_gizmo() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let on = SectionSnapshot {
+            axes: true,
+            ..open.clone()
+        };
+
+        // Naming the gizmo prints its state and changes nothing.
+        let outcome = run_in_section("section", &["axes"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section axes off"]);
+        let outcome = run_in_section("section", &["axes"], on.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section axes on"]);
+
+        // `on`, `off` and `toggle` flip it; a state it already holds changes nothing.
+        let outcome = run_in_section("section", &["axes", "on"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section axes on"]);
+        assert_eq!(only_effect(outcome), Effect::SectionAxes(true));
+        let outcome = run_in_section("section", &["axes", "on"], on.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section axes on"]);
+        let outcome = run_in_section("section", &["axes", "off"], on.clone(), &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionAxes(false));
+        let outcome = run_in_section("section", &["axes", "off"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section axes off"]);
+        let outcome = run_in_section("section", &["axes", "toggle"], open.clone(), &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionAxes(true));
+        let outcome = run_in_section("section", &["axes", "toggle"], on, &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionAxes(false));
+
+        // Without a draft there is nothing to draw axes on; an unknown action and a trailing
+        // argument are the usage line.
+        let error = run_with_model("section", &["axes"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+        assert!(run_with_model("section", &["axes", "on"], &model).is_err());
+        assert!(run_in_section("section", &["axes", "up"], open.clone(), &model).is_err());
+        assert!(run_in_section("section", &["axes", "on", "x"], open, &model).is_err());
     }
 
     #[test]

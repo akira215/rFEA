@@ -117,6 +117,28 @@ pub(crate) fn format_number(value: f64) -> String {
     }
 }
 
+/// Formats `value` rounded to **two decimals**, with a `,` every three digits of the integer
+/// part, e.g. `1,234.57`.
+///
+/// What the `Section Properties` frame reads: a fixed two-decimal read-out so a column of numbers
+/// lines up, and a thousand separator so a moment in `mm4` stays countable. A value that is not a
+/// finite number reads `0.00`, and a value that rounds to zero never prints a minus sign.
+pub(crate) fn format_grouped(value: f64) -> String {
+    let value = if value.is_finite() { value } else { 0.0 };
+    let rounded = (value * 1e2).round() / 1e2;
+    let text = format!("{:.2}", rounded.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, "00"));
+    let mut grouped = String::new();
+    for (index, digit) in whole.chars().enumerate() {
+        if index > 0 && (whole.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let sign = if rounded < 0.0 { "-" } else { "" };
+    format!("{sign}{grouped}.{fraction}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +192,26 @@ mod tests {
         // A value the formatter cannot show stays readable instead of printing `NaN`.
         assert_eq!(format_number(f64::NAN), "0");
         assert_eq!(format_number(f64::INFINITY), "0");
+    }
+
+    #[test]
+    fn a_grouped_number_keeps_two_decimals_and_a_thousand_separator() {
+        assert_eq!(format_grouped(0.0), "0.00");
+        assert_eq!(format_grouped(-0.0), "0.00");
+        assert_eq!(format_grouped(5.0), "5.00");
+        assert_eq!(format_grouped(1.234), "1.23");
+        assert_eq!(format_grouped(1.236), "1.24");
+        assert_eq!(format_grouped(999.0), "999.00");
+        // Rounding can carry into the next thousand - and the carry is grouped too.
+        assert_eq!(format_grouped(999.999), "1,000.00");
+        assert_eq!(format_grouped(1234.5678), "1,234.57");
+        assert_eq!(format_grouped(-1234.5678), "-1,234.57");
+        assert_eq!(format_grouped(1234567.891), "1,234,567.89");
+        assert_eq!(format_grouped(1234567890.0), "1,234,567,890.00");
+        // A value that rounds to zero does not print a minus sign, and no NaN leaks out.
+        assert_eq!(format_grouped(-0.004), "0.00");
+        assert_eq!(format_grouped(f64::NAN), "0.00");
+        assert_eq!(format_grouped(f64::INFINITY), "0.00");
     }
 
     #[test]

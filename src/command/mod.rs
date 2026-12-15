@@ -440,8 +440,39 @@ pub(crate) enum Effect {
         /// The offset, in the section plane (SI metres).
         by: DVec2,
     },
+    /// Remove the picked points and lines from the draft (`delete` in the section editor).
+    SectionRemove {
+        /// The picked points, as indices into the draft.
+        points: BTreeSet<usize>,
+        /// The picked lines, as indices into the draft's lines.
+        lines: BTreeSet<usize>,
+    },
     /// Arm one creation tool of the section editor, or put it down (`None` = selection mode).
     SectionTool(Option<SectionTool>),
+    /// Choose the construction method of the section editor's circle tool (`section tool circle …`).
+    SectionCircleMethod(CircleMethod),
+    /// Choose the corner the section editor's fillet tool makes (`section tool fillet …`).
+    SectionFilletMethod(FilletMethod),
+    /// Append one **circle** to the custom-section draft (`section circle …`).
+    SectionCircle {
+        /// The centre of the circle, in the section plane (SI metres).
+        center: DVec2,
+        /// The radius of the circle, in metres.
+        radius: f64,
+    },
+    /// Round one corner of the custom-section draft (`section fillet` / `section chamfer`).
+    SectionFillet {
+        /// Which corner the gesture makes - an arc (a fillet) or a straight cut (a chamfer).
+        method: FilletMethod,
+        /// The first line of the corner, as an index into the draft's lines.
+        first: usize,
+        /// The second line of the corner, as an index into the draft's lines.
+        second: usize,
+        /// The radius (fillet) or the distance (chamfer), in the section plane (SI metres).
+        size: f64,
+    },
+    /// Show or hide the section axes gizmo of the custom-section editor (`section axes`).
+    SectionAxes(bool),
     /// Read the drawn contour: its inside, its holes and the mesh of its material.
     FinishSection,
     /// Open the `Command Reference` dialog.
@@ -802,6 +833,20 @@ pub(crate) fn section_ring_color_command(color: bevy_egui::egui::Color32) -> Str
     )
 }
 
+/// The command that paints the highlight of a closed contour with `color`.
+pub(crate) fn section_fill_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections fill color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that sets the transparency the highlight of a closed contour is filled with, in
+/// hundredths - the resolution the `Opacity:` field of the frame offers.
+pub(crate) fn section_fill_opacity_command(opacity: f32) -> String {
+    format!("sections fill opacity {opacity:.2}")
+}
+
 /// The commands that would restore the point marker of the section editor: its size, then its
 /// colour.
 pub(crate) fn section_point_commands(display: SectionDisplay) -> [String; 2] {
@@ -829,15 +874,25 @@ pub(crate) fn section_ring_commands(display: SectionDisplay) -> [String; 2] {
     ]
 }
 
-/// The commands that would restore `display`: the point marker, the line, then the ring of an
-/// open point.
+/// The commands that would restore the highlight of a closed contour: its colour, then its
+/// transparency.
+pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 2] {
+    [
+        section_fill_color_command(display.fill_color()),
+        section_fill_opacity_command(display.fill_opacity()),
+    ]
+}
+
+/// The commands that would restore `display`: the point marker, the line, the ring of an open
+/// point, then the highlight of a closed contour.
 ///
 /// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
 /// exact commands that reproduce what the section editor draws.
-pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 6] {
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 8] {
     let [point_size, point_color] = section_point_commands(display);
     let [line_width, line_color] = section_line_commands(display);
     let [ring_diameter, ring_color] = section_ring_commands(display);
+    let [fill_color, fill_opacity] = section_fill_commands(display);
     [
         point_size,
         point_color,
@@ -845,6 +900,8 @@ pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 6] {
         line_color,
         ring_diameter,
         ring_color,
+        fill_color,
+        fill_opacity,
     ]
 }
 
@@ -1102,6 +1159,12 @@ pub(crate) fn section_tool_command(tool: SectionTool, armed: bool) -> String {
     format!("section tool {} {state}", tool.name())
 }
 
+/// The line that shows or hides the section axes gizmo; `shown` is the state it prints.
+pub(crate) fn section_axes_command(shown: bool) -> String {
+    let state = if shown { "on" } else { "off" };
+    format!("section axes {state}")
+}
+
 /// The five ways a section can be described - the menu the `Sections` sheet's `+` row opens.
 ///
 /// Every method is a command line (`section dialog`, `section variable`, …), so the menu and the
@@ -1153,41 +1216,44 @@ impl SectionMethod {
 /// The five drawing tools of the section editor - the icons of the `Geometry` frame.
 ///
 /// Every tool is a command line (`section tool <name>`), so the `Geometry` frame and the console
-/// mean the same thing: a click queues the line the user could have typed. The line tool *is* the
-/// editor's own gesture and answers so; the other four answer with what they will draw
-/// (`CommandError::Unavailable`, which the console prints) until their phase lands.
+/// mean the same thing: a click queues the line the user could have typed. `point`, `line`,
+/// `circle` and `fillet` are the tools the canvas draws with; `construction` answers with what it
+/// will draw (`CommandError::Unavailable`, which the console prints) until its phase lands.
+///
+/// The first tool is **`point`**, never `node`: a node belongs to the 3D view's model, while the
+/// section editor places **points** of its draft (`section point <y> <z>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SectionTool {
-    /// Places a point on the grid.
-    Node,
+    /// Places a point of the draft (`section point`).
+    Point,
     /// Draws an edge of the outline.
     Line,
     /// Draws an edge that guides the outline without being part of it.
     Construction,
     /// Draws a circular edge.
     Circle,
-    /// Sets the radius of a circle.
-    Radius,
+    /// Rounds a corner of the outline off - an arc (fillet) or a straight cut (chamfer).
+    Fillet,
 }
 
 impl SectionTool {
     /// Every tool, in the order the `Geometry` frame draws them.
     pub(crate) const ALL: [Self; 5] = [
-        Self::Node,
+        Self::Point,
         Self::Line,
         Self::Construction,
         Self::Circle,
-        Self::Radius,
+        Self::Fillet,
     ];
 
     /// The `section tool` argument that names this tool.
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Node => "node",
+            Self::Point => "point",
             Self::Line => "line",
             Self::Construction => "construction",
             Self::Circle => "circle",
-            Self::Radius => "radius",
+            Self::Fillet => "fillet",
         }
     }
 
@@ -1208,6 +1274,176 @@ impl SectionTool {
     pub(crate) fn off_command(self) -> String {
         format!("section tool {} off", self.name())
     }
+}
+
+/// The three ways the circle tool builds a circle - the menu the `Circle` icon opens.
+///
+/// Every method is a command line (`section tool circle center`, `… diameter`, `… 3points`), so
+/// the menu and the console mean the same thing: a click queues the line the user could have
+/// typed. Whichever method is armed, the canvas walks the user through the points it needs and
+/// the finished circle leaves as one `section circle …` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CircleMethod {
+    /// The centre, then the radius - typed in the `Radius` field or clicked on the view.
+    #[default]
+    CenterRadius,
+    /// Two points the circle runs through, opposite each other: they are its diameter.
+    Diameter,
+    /// Three points the circle runs through.
+    ThreePoints,
+}
+
+impl CircleMethod {
+    /// Every method, in the order the `Circle` icon's menu lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::CenterRadius, Self::Diameter, Self::ThreePoints];
+
+    /// The `section tool circle` argument that names this method.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::CenterRadius => "center",
+            Self::Diameter => "diameter",
+            Self::ThreePoints => "3points",
+        }
+    }
+
+    /// The method `text` names, or `None` when it names no method.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == text)
+    }
+
+    /// The line that arms the circle tool with this method - the `Circle` icon's menu items.
+    pub(crate) fn command(self) -> String {
+        format!("section tool circle {}", self.name())
+    }
+}
+
+/// The line that arms the circle tool with `method`, or puts it down when `armed` is false.
+pub(crate) fn section_circle_tool_command(method: CircleMethod, armed: bool) -> String {
+    if armed {
+        format!("section tool circle {}", method.name())
+    } else {
+        "section tool circle off".to_owned()
+    }
+}
+
+/// The two corners the fillet tool rounds off - the menu the `Fillet` icon opens.
+///
+/// Every corner is a command line (`section tool fillet fillet`, `section tool fillet chamfer`),
+/// so the menu and the console mean the same thing: a click queues the line the user could have
+/// typed. Whichever corner is armed, the canvas walks the user through the two lines and the size,
+/// and the finished corner leaves as one `section fillet …` or `section chamfer …` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FilletMethod {
+    /// An arc tangent to both lines (`section fillet <l1> <l2> <radius>`).
+    #[default]
+    Fillet,
+    /// A straight cut between two points the same distance from the corner
+    /// (`section chamfer <l1> <l2> <distance>`).
+    Chamfer,
+}
+
+impl FilletMethod {
+    /// Every corner, in the order the `Fillet` icon's menu lists them.
+    pub(crate) const ALL: [Self; 2] = [Self::Fillet, Self::Chamfer];
+
+    /// The `section tool fillet` argument that names this corner - and the verb of the corner's
+    /// own command line (`section fillet …`, `section chamfer …`).
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Fillet => "fillet",
+            Self::Chamfer => "chamfer",
+        }
+    }
+
+    /// The corner `text` names, or `None` when it names no corner.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == text)
+    }
+
+    /// The line that arms the fillet tool with this corner - the `Fillet` icon's menu items.
+    pub(crate) fn command(self) -> String {
+        format!("section tool fillet {}", self.name())
+    }
+}
+
+/// The line that arms the fillet tool with `method`, or puts it down when `armed` is false.
+pub(crate) fn section_fillet_tool_command(method: FilletMethod, armed: bool) -> String {
+    if armed {
+        format!("section tool fillet {}", method.name())
+    } else {
+        "section tool fillet off".to_owned()
+    }
+}
+
+/// The `section fillet <line1> <line2> <radius>` or `section chamfer <line1> <line2> <distance>`
+/// line of one corner, in the millimetres the section view works in.
+///
+/// The line ids are **1-based**, like every id of a `section` line (`section select line 1`), and
+/// the size is the radius (fillet) or the distance (chamfer) from the corner.
+pub(crate) fn section_fillet_command(
+    method: FilletMethod,
+    first: usize,
+    second: usize,
+    size: f64,
+) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section {} {} {} {}",
+        method.name(),
+        first + 1,
+        second + 1,
+        mm(size)
+    )
+}
+
+/// The `section circle center <y> <z> <radius>` line of one circle, in the millimetres the
+/// section view works in.
+pub(crate) fn section_circle_center_command(center: DVec2, radius: f64) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section circle center {} {} {}",
+        mm(center.x),
+        mm(center.y),
+        mm(radius)
+    )
+}
+
+/// The `section circle diameter <y1> <z1> <y2> <z2>` line of one circle, in millimetres.
+pub(crate) fn section_circle_diameter_command(first: DVec2, second: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section circle diameter {} {} {} {}",
+        mm(first.x),
+        mm(first.y),
+        mm(second.x),
+        mm(second.y)
+    )
+}
+
+/// The `section circle 3points <y1> <z1> <y2> <z2> <y3> <z3>` line of one circle, in millimetres.
+pub(crate) fn section_circle_points_command(points: [DVec2; 3]) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section circle 3points {} {} {} {} {} {}",
+        mm(points[0].x),
+        mm(points[0].y),
+        mm(points[1].x),
+        mm(points[1].y),
+        mm(points[2].x),
+        mm(points[2].y)
+    )
 }
 
 /// The command that puts beam `id` in group `group`.
@@ -1663,7 +1899,11 @@ pub(crate) fn dispatch_commands(
                 lines: targets.section_view.line_count(),
                 selection: targets.section_view.selection().clone(),
                 moved: targets.section_view.moved_points(),
+                front: targets.section_view.is_front(),
                 tool: targets.section_view.armed(),
+                circle_method: targets.section_view.circle_method(),
+                fillet_method: targets.section_view.fillet_method(),
+                axes: targets.section_view.axes_shown(),
             },
             section_close: targets.section_view.closing_line(),
             settings: SettingsPaths {
@@ -1931,8 +2171,45 @@ pub(crate) fn dispatch_commands(
                     targets.section_view.move_points(&points, by);
                     redraw.write(RequestRedraw);
                 }
+                Effect::SectionRemove { points, lines } => {
+                    targets.section_view.remove(&points, &lines);
+                    redraw.write(RequestRedraw);
+                }
                 Effect::SectionTool(tool) => {
                     targets.section_view.set_tool(tool);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionCircleMethod(method) => {
+                    targets.section_view.set_circle_method(method);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionFilletMethod(method) => {
+                    targets.section_view.set_fillet_method(method);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionCircle { center, radius } => {
+                    targets.section_view.push_circle(center, radius);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionFillet {
+                    method,
+                    first,
+                    second,
+                    size,
+                } => {
+                    // The geometry is the draft's call: a corner it cannot take (no common point,
+                    // a radius too large, a collinear pair) is refused here, and the console says
+                    // why - the same reason the canvas shows on the status bar.
+                    if let Err(error) = targets
+                        .section_view
+                        .round_corner(first, second, size, method)
+                    {
+                        lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionAxes(on) => {
+                    targets.section_view.set_axes(on);
                     redraw.write(RequestRedraw);
                 }
                 Effect::FinishSection => {

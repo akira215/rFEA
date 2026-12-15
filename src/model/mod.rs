@@ -37,8 +37,10 @@ pub(crate) use edit::ModelEdit;
 pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
 pub(crate) use node::{Node, NodeId};
 pub(crate) use section::{
-    ContourClose, Contours, Dimensions, DraftError, Edge, Loop, MeshSummary, Section, SectionDraft,
-    SectionId, SectionMesh, SectionProperties, Shape,
+    ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap, Dimensions, DraftArc,
+    DraftError, DraftLine, Edge, Loop, MeshSummary, Section, SectionDraft, SectionId,
+    SectionMeasurements, SectionMesh, SectionProperties, SectionReport, Shape, arc_points,
+    arc_steps, circumcircle,
 };
 
 /// The structure being edited.

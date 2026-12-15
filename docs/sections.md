@@ -54,16 +54,68 @@ opens the same name dialog, so the editor is one click away from where sections 
   like the 3D crosshair. **Every line starts and ends at a point of the draft**: placing the second
   point of a line creates it between two points, a point the draft already holds is reused (two
   lines drawn onto the same place share one point, rather than a pair of values a nanometre apart),
-  and the placed line continues from its end, so an outline is a chain of clicks. `Esc` puts the
+  and the placed line continues from its end, so an outline is a chain of clicks. The line in hand
+  is drawn as a **ghost** - the draft line's width and colour at the `Beams ▸ Ghost` transparency
+  (`beams ghost opacity`), like the 3D beam tool's ghost member - so the edge being edited reads
+  apart from the lines already placed until it is validated. `Esc` puts the
   tool down - the console records `section tool line off` - and the line in hand goes with it; the
   drawn ones stay.
-- **The node tool** (`section tool node on`) places **one point per click**, on the same crosshair
+- **The point tool** (`section tool point on`) places **one point per click**, on the same crosshair
   and the same `Y`/`Z` block, and queues `section point <y> <z>` for each: the line and the typed
-  coordinate are one action. It reads `snap node` and `snap grid` only - the middle, beam and ortho
-  locks describe an edge, and a point has none - and every point starts a fresh block, so the two
+  coordinate are one action. It reads the same locks as the line tool's ends - `snap node`,
+  `snap middle` (the middle of a drawn line), `snap beam` (a point along a drawn line or a circle's
+  circumference, `From start` for a typed distance) and `snap grid`, the 3D point tool's own set;
+  `snap ortho` runs its axis through the line's first point (or the circle's centre), so it
+  applies to the edge tools, not to a lone point - and every point starts a fresh block, so the two
   fields of each are read (or locked) for that point alone. A point placed where the draft already
   holds one reuses it, which is what makes the command idempotent; the point is ringed as open
   until two lines meet it.
+- **The circle tool** (`section tool circle <method>`) draws a circle in one of three ways, picked
+  from the context menu of the circle icon in the `Geometry` frame:
+  - **`Center + Radius`** (`section tool circle center`): the **centre** is entered first, by the
+    same mechanisms as a node-tool point (`Y`/`Z` block, `snap node`, `snap grid`). The block then
+    turns into the single **`Radius`** field: type the radius and press `Enter`, or click on the
+    view with the crosshair - the radius point is aimed with **every snapping lock** (`snap node`,
+    `snap middle`, `snap beam` along a line or a circle, `snap ortho` about the centre, `snap
+    grid`) - and the circle is centred on the centre and **crosses the second selected point**.
+  - **`Diameter`** (`section tool circle diameter`): two points, as for any other point; they are
+    the two ends of a diameter.
+  - **`3 points`** (`section tool circle 3points`): three points, as for any other point; the
+    circle passes through all three.
+  While a circle is being drawn a **ghost circle** follows the crosshair live (the centre and its
+  distance, the first diameter end and its mirror, or the circle through two points and the
+  crosshair - none while the three points are on one line), and the points already picked are
+  marked at the ghost transparency. The **last validated step** completes the circle as one
+  `section circle …` line (`center`, `diameter`, `3points` in millimetres); a zero radius, two
+  identical diameter ends and three points on one line are refused by the command, so the click
+  and the typed line fail the same way. The validated circle becomes a **point** at its centre and
+  a **circle** around it: the centre snaps under `snap node` with the same ring highlight as every
+  other point, is picked and moved like one (moving it carries the circle), and the circle is a
+  closed loop of its own - the fill highlight, the `Section Properties` numbers and `section
+  finish` all take it in, and a circle inside a closed loop is a hole. `Esc` queues `section tool
+  circle off` and drops the circle in hand.
+- **The fillet tool** (`section tool fillet <fillet|chamfer>`, the `Fillet` icon's menu) rounds a
+  corner of the outline off - with an **arc** tangent to both lines (`Fillet`) or with a **straight
+  cut** between two points equidistant from it (`Chamfer`). The crosshair turns on and the block
+  beside it asks `Select 1st line`: click one line of the corner under the crosshair. The block
+  then asks `Select 2nd line`; a second line that shares no point with the first raises a warning
+  on the status bar (`The two lines have no common point`) and the gesture waits for another pick,
+  while one that meets the first - a line of the draft always ends at a **point**, and a corner is
+  the point two lines share - turns the block into one **`Radius`** (fillet) or **`Distance`**
+  (chamfer) field, reading the **distance from the corner to the crosshair** live. As the pointer
+  moves, the corner the gesture would make is drawn as a **ghost**: the two adjacent lines cut back
+  to their tangent points and the arc (or the straight cut) joining them. `Enter`, a click, or
+  `,`/`Tab` after a typed size validates it: the two lines end at the tangent points, the new arc
+  or straight edge joins them, the **old corner point is deleted** (when no other line or circle
+  uses it) and the corner leaves as one `section fillet <line1> <line2> <radius>` or `section
+  chamfer <line1> <line2> <distance>` line; the gesture then starts over for the next corner. A
+  corner the geometry cannot make - a radius or distance too large for the two lines, a collinear
+  pair, an edge that is already an arc - raises its warning on the status bar and leaves the corner
+  in hand (`Esc` puts the tool down, `section tool fillet off`). Arming the tool while **two lines
+  that share a point** are selected takes them as the corner and opens directly at the size step.
+  A fillet edge is a true arc of the draft - it snaps, is picked and moves on its curve, and the
+  contour, fill and `Section Properties` read it exactly; moving **one** end of an arc edge
+  straightens that edge into its chord, while moving both ends carries the arc along.
 - **With every tool down the canvas is in its selection mode** - the editor's select tool, the 2D
   twin of the 3D view's:
   - The pointer highlights the **point** under it, or the **line** when no point wins, in the
@@ -79,28 +131,43 @@ opens the same name dialog, so the editor is one click away from where sections 
     crossing selection, exactly like the 3D lasso.
   - An empty box clears the pick (`section select clear`), and `Esc` drops an armed box or a
     running gesture without a command - neither ever changed the draft.
-  - A **drag of a picked point or line** moves it: what travels is the picked points **and both
-    ends of every picked line**, so a line picked on its own moves as if its two points had been
-    picked. The block reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
+  - **`Delete`** removes the picked objects (`delete`, the `delete-selection` shortcut - the
+    command acts on the view in front): a picked point takes the lines through it and the circles
+    centred on it, the survivors are renumbered, the fill follows the edit and the pick is
+    cleared. Nothing picked prints `nothing is selected in the section draft - click a point or a
+    line first` and changes nothing.
+  - **Moving a picked point or line** works like the 3D view's move: a **click** on a picked
+    object (a press and its release, or the press of a drag) grabs it - the press itself starts
+    the move - and the pointer then carries it **with the button up** (or still held, if the move
+    was started by a drag). A **second click** lands it: one `section move by <dy> <dz>` is queued
+    (its press, not a release, ends the move; `Enter` and the last `,` land it too), and `Esc`
+    cancels the whole gesture. What travels is the picked points **and both ends of every picked
+    line**, so a line picked on its own moves as if its two points had been picked. The block
+    reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
     `snap middle` capture gives the target, and one `Dist` along the `snap ortho` axis. The free
     plane is the only plane the editor has, so a move never asks for a height, and `snap grid`
     rounds the pointer onto the 10 mm lattice. The moved geometry is previewed as a ghost at the
-    `Nodes ▸ Ghost` transparency, the release (or `Enter`) queues **one** `section move by <dy>
-    <dz>`, and `Esc` cancels the whole gesture.
-- **Points are first-class**: the draft is the list of its **points** and the **lines** that run
-  between them, so a point no line uses is still a point of the draft - it is drawn, and the next
-  line can start or end on it. A point that **fewer than two lines** meet is not part of the
-  outline yet, so it wears a thin **ring**: the mark of an open point (the end of a chain, or a
-  point drawn on its own). The ring is a read-out, never a record - the line that joins the point
-  drops it on the next frame, so what is ringed is exactly what the geometry still lacks.
+    `Nodes ▸ Ghost` transparency, the status bar reads `Moving` while the move is in hand, and the
+    original geometry stays drawn under the ghost.
+- **Points are first-class**: the draft is the list of its **points**, the **lines** that run
+  between them and the **circles** centred on them, so a point no line uses is still a point of the
+  draft - it is drawn, and the next line can start or end on it, or a circle can be centred on it.
+  A point that **fewer than two lines** meet is not part of the outline yet, so it wears a thin
+  **ring**: the mark of an open point (the end of a chain, or a point drawn on its own). A circle's
+  centre is the exception - it is a point of the draft, never a vertex of the contour - so a centre
+  no line uses is drawn without a ring. The ring is a read-out, never a record - the line that
+  joins the point drops it on the next frame, so what is ringed is exactly what the geometry still
+  lacks.
 - **The locks** are the 3D snapping modes, with the same meaning:
   - `snap ortho` confines the far end to one axis through the line's first point - the axis the
     pointer runs along on screen (`+Y`, `-Y`, `+Z`, `-Z`) - and the block turns into **one
     distance field** labelled with that direction; an object snap under the pointer wins over it (see
     the precedence below).
   - `snap middle` captures the middle of a line already drawn, and `snap beam` captures a point
-    **along** a line; the block then reads **`From start`**, the distance from the line's start,
-    and a typed distance places the point on the line (outside it is refused).
+    **along** a line - or **along the circumference of a circle**; the block then reads **`From
+    start`**, the distance from the line's start - and, for a circle, the arc length from its `+Y`
+    point, counter-clockwise - and a typed distance places the point on the curve (outside it is
+    refused). A circle's **centre** is captured by `snap node`, like any other point of the draft.
   - `snap node` captures the nearest **point of the draft** (so two lines meet exactly) and
     `snap grid` rounds the coordinates the pointer is free to move onto the 10 mm lattice.
   A captured point wears a small ring in the crosshair colour. A **locked field** owns its
@@ -125,34 +192,68 @@ opens the same name dialog, so the editor is one click away from where sections 
     model reads them: outlines counter-clockwise, holes clockwise.
   - **The material is triangulated**: holes are bridged into their outline by a segment that
     touches nothing, and the resulting polygon is ear-clipped. Arcs are sampled by a chord
-    tolerance (0.05 mm), so a section of straight edges - one drawn here - is meshed exactly.
-  - The console reports what was found (`finished: 1 outline, 1 hole, 8 triangles, A 96 cm2`) and
-    the canvas fills the material with a faint overlay until the next edit. An open chain, a point
-    no line uses, a junction, a crossing or a hole touching its outline is refused with the reason.
+    tolerance (0.05 mm), so a section of straight edges - one drawn here, or a circle - is meshed
+    exactly for the straight edges and to that tolerance for the arcs.
+  - The console reports what was found (`finished: 1 outline, 1 hole, 8 triangles, A 96 cm2`). An
+    open chain, a point no line uses, a junction, a crossing or a hole touching its outline is
+    refused with the reason. The material of a closed contour is already **highlighted** on the
+    canvas - filled under the outline with the user's fill colour and transparency the moment a
+    loop closes, holes cut out, and following every edit - so the highlight is the live read-out
+    of what is closed, before and after `finish`.
   - The mesh is **derived, never stored**: it is what the stress computation of a section will run
     on (the torsion constant and the stresses of a custom outline come from it), and saving the
     finished contour as a section arrives with that step.
 - **Every object is one command**: the line tool queues `section line <y1> <z1> <y2> <z2>`
-  (millimetres) and the node tool `section point <y> <z>`, the lines a user can type, and the ends
-  of a line resolve to points of the draft; a selection, a box, a lasso and a move are
-  `section select …` and `section move by …`, so the pointer and the console are one action
-  throughout. The draft is transient - it is not a model record and not on the undo history - and
+  (millimetres), the point tool `section point <y> <z>`, the circle tool `section circle center
+  …` / `diameter …` / `3points …` when its last step validates and the fillet tool `section
+  fillet <line1> <line2> <radius>` / `section chamfer <line1> <line2> <distance>` when its size
+  validates, the lines a user can type, and the ends of a line resolve to points of the draft; a
+  selection, a box, a lasso and a move are `section select …` and `section move by …`, so the
+  pointer and the console are one action throughout. The draft is transient - it is not a model record and not on the undo history - and
   saving it into a section (`model section save`) arrives in a later phase.
-- **The pane of the tool sidedock's `Sections` tab** carries the editor's two frames beside its `New
-  Custom` button: `Geometry`, whose five icon-only buttons (their names on hover) put one drawing
-  tool in hand - create node, line, construction line, circle, radius - and `Tessellation`, the
-  room the mesh controls will fill. Every button queues the `toggle` form of its line -
-  `section tool <node|line|construction|circle|radius> toggle` - so a click and a typed line are
+- **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
+  `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
+  hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
+  hand), then create point, line, construction line, circle, fillet - `Tessellation`, the room the
+  mesh controls will fill, and `Section Properties`, the read-out below. Every creation-tool
+  button queues the `toggle` form of its line -
+  `section tool <point|line|construction|circle|fillet> toggle` - so a click and a typed line are
   one action; the icon of the tool in the editor's hand reads as lit, and a second click puts it
-  down, which is how the canvas reaches its selection mode. `node` and `line` are the two tools the
-  canvas draws with today; the other three answer what they will draw, with this document, until
-  their phase lands. Both frames are **disabled while the 3D view is the one in front**, because
-  their tools act on the section view.
+  down, which is how the canvas reaches its selection mode. The **circle** icon opens the menu of
+  its three construction methods instead (`Center + Radius`, `Diameter`, `3 points`), each queueing
+  its `section tool circle <method>` line, and the **fillet** icon (an `L` corner with a rounded
+  turn) the menu of the two corners it makes (`Fillet`, `Chamfer`), queueing `section tool fillet
+  fillet` and `section tool fillet chamfer`. `point`, `line`, `circle` and `fillet` are the tools
+  the canvas draws with today; `construction` answers what it will draw, with this document,
+  until its phase lands. The frames are **disabled while the 3D view is the one in front**,
+  because their tools act on the section view.
+- **`Section Properties` reads the closed contour of the draft**: the numbers appear as soon as a
+  loop closes and follow every edit, with `Perimeter`, `Area`, the centroid (`CoG y`, `CoG z` in
+  mm), the centroidal second-moment matrix (`Iy`, `Iyz`, `Iz`), the **principal** moments (`Iu`,
+  `Iv`, with `Iu >= Iv`), the radii of gyration (`rGu`, `rGv`), the angle `α` (deg) of the `u` axis
+  from `+Y` towards `+Z` and the elastic section moduli (`Wel.u`, `Wel.v`). The numbers are
+  **tabulated in two columns**: each pair (`Perimeter`/`Area`, `CoG y`/`CoG z`, `Iy`/`Iz`,
+  `Iyz`/`α`, `Iu`/`Iv`, `rGu`/`rGv`, `Wel.u`/`Wel.v`) is one line, labels flush left on each
+  column's edge and numbers flush right on each column's edge, so both columns line up whatever
+  the numbers are; a pane too narrow for two columns stacks the pairs into one column, and one
+  narrower than a cell puts the number under its label. Every number is a
+  **read-only** label, rounded to two decimals with a `,` thousand separator; the unit family -
+  `mm`/`mm2`/`mm3`/`mm4` or `cm`/`cm2`/`cm3`/`cm4` - follows the size of the section (a 50 mm
+  extent switches to centimetres), while the centroid stays in millimetres. A chain that is still
+  **open** is left out of the numbers - a closed loop with a dangling line is still measured - and
+  raises a warning line in the frame, so the numbers never silently include a contour that is not
+  closed yet. The frame's **axes button** queues `section axes toggle`: the canvas draws a local
+  gizmo at the centroid along the principal axes (`u` in the gizmo's red, `v` in its green, a
+  fixed screen size), each axis lettered `u`/`v` just past its arrow tip in its own colour, and
+  any edit of the draft puts it away, because the axes it draws no longer describe the section.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
-  width|color` and `sections ring diameter|color`, queued by the `Style` group of `Geometry` and
+  width|color`, `sections ring diameter|color` and `sections fill color|opacity`, queued by the
+  `Style` group of `Geometry` and
   stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red, the line the
-  near-white 1.6 pt the editor has always drawn with, and the ring of an open point 8 pt beyond the
-  marker in red. A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
+  near-white 1.6 pt the editor has always drawn with, the ring of an open point 8 pt beyond the
+  marker in red, and the highlight of a closed contour the bright green `#4CF050` (RGB 76 240 80) at
+  `0.40` transparency.
+  A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
   ring are screen sizes (points), so the ring keeps its weight at any zoom.
 
 ## Geometry

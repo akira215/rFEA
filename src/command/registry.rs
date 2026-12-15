@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 
-use super::{CommandError, Effect, SectionTool};
+use super::{CircleMethod, CommandError, Effect, FilletMethod, SectionTool};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
@@ -104,8 +104,17 @@ pub(crate) struct SectionSnapshot {
     /// The points a move of that selection translates: the picked points and both ends of every
     /// picked line.
     pub(crate) moved: Vec<usize>,
+    /// Whether the section editor is the view in front - the pane the canvas owns, whose pick
+    /// `delete` removes.
+    pub(crate) front: bool,
     /// The creation tool in hand, `None` in selection mode.
     pub(crate) tool: Option<SectionTool>,
+    /// The construction method the circle tool holds.
+    pub(crate) circle_method: CircleMethod,
+    /// The corner the fillet tool holds.
+    pub(crate) fillet_method: FilletMethod,
+    /// Whether the section axes gizmo is shown (`section axes on`).
+    pub(crate) axes: bool,
 }
 
 /// Read-only view of the application state a command may inspect while it runs.

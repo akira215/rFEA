@@ -17,6 +17,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::gizmo::context_menu_style;
 use super::section_view::SectionView;
 use super::status_bar::status_height;
 use super::tiles::PaneSlot;
@@ -25,22 +26,26 @@ use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX, BEAM_MIDDLE_SIZE_MIN,
     BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_SNAP_SIZE_MAX, BEAM_SNAP_SIZE_MIN, BEAM_WIDTH_MAX,
     BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
-    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, NODE_SIZE_MAX, NODE_SIZE_MIN,
-    NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SECTION_LINE_WIDTH_MAX,
+    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX,
+    NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_LINE_WIDTH_MAX,
     SECTION_LINE_WIDTH_MIN, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SIDEBAR_MAX_FRACTION,
     SIDEBAR_WIDTH_MIN, SectionDisplay, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CommandRequest, SectionMethod, SectionTool, beam_ghost_opacity_command,
-    beam_gizmo_size_command, beam_highlight_color_command, beam_middle_size_command,
-    beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
-    node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
-    node_selection_color_command, node_selection_diameter_command, node_size_command,
+    BeamHighlight, CircleMethod, CommandRequest, FilletMethod, SectionMethod, SectionTool,
+    beam_ghost_opacity_command, beam_gizmo_size_command, beam_highlight_color_command,
+    beam_middle_size_command, beam_size_command, beam_snap_size_command, beam_width_command,
+    node_color_command, node_ghost_opacity_command, node_hover_color_command,
+    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
+    node_size_command, section_fill_color_command, section_fill_opacity_command,
     section_line_color_command, section_line_width_command, section_point_color_command,
     section_point_size_command, section_ring_color_command, section_ring_diameter_command,
     sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
+use crate::model::SectionReport;
+use crate::model::units::format_grouped;
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_sidebar_root";
@@ -92,9 +97,6 @@ const FRAMES_TOP_GAP: f32 = 6.0;
 /// None: the frames are one flush column, kept apart by their own 1 pt border instead of
 /// by a gutter.
 const FRAME_GAP: f32 = 0.0;
-
-/// Id of the scroll area that holds the frames of the `geometry` pane.
-const FRAMES_AREA_ID: &str = "rfea_sidebar_geometry_frames";
 
 /// Side of one icon button of a tool-pane frame, in egui points.
 const FRAME_ICON_BUTTON: f32 = 22.0;
@@ -154,6 +156,23 @@ const WIDEST_SECTION_SIZE: &str = "20.0 mm";
 
 /// The widest thickness a section line field ever shows, with its unit.
 const WIDEST_SECTION_WIDTH: &str = "8.0 pt";
+
+/// The line the `Section Properties` frame's axes button queues.
+const SECTION_AXES_COMMAND: &str = "section axes toggle";
+
+/// The line the cursor icon of the `Geometry` frame queues: the editor's selection mode.
+const SECTION_SELECT_COMMAND: &str = "section tool select";
+
+/// Minimum space between a `Section Properties` label and its number inside one cell, in egui
+/// points.
+const PROPERTY_LABEL_GAP: f32 = 8.0;
+
+/// Space between the two columns of the `Section Properties` table, in egui points.
+const PROPERTY_COLUMN_GAP: f32 = 16.0;
+
+/// Space between the label line and the number line of a `Section Properties` cell that had to
+/// stack (a pane narrower than one cell), in egui points.
+const PROPERTY_LINE_GAP: f32 = 1.0;
 
 /// Corner radius of an icon button of a frame, in egui points.
 const FRAME_ICON_ROUNDING: u8 = 4;
@@ -247,17 +266,20 @@ pub(crate) enum SectionFrame {
     Geometry = 0,
     /// The mesh the finished outline is triangulated into.
     Tessellation = 1,
+    /// What the closed contour of the draft measures: the read-only numbers and the axes button.
+    Properties = 2,
 }
 
 impl SectionFrame {
     /// Every frame, in the order the pane stacks them.
-    pub(crate) const ALL: [Self; 2] = [Self::Geometry, Self::Tessellation];
+    pub(crate) const ALL: [Self; 3] = [Self::Geometry, Self::Tessellation, Self::Properties];
 
     /// The translated title of the frame.
     fn label(self, t: &Translations) -> &'static str {
         match self {
             Self::Geometry => t.section_frame_geometry,
             Self::Tessellation => t.section_frame_tessellation,
+            Self::Properties => t.section_frame_properties,
         }
     }
 }
@@ -436,6 +458,10 @@ struct SectionStyleDrafts {
     ring_diameter: Option<f32>,
     /// Colour of the ring around an open point.
     ring_color: Option<egui::Color32>,
+    /// Colour the highlight of a closed contour is filled with.
+    fill_color: Option<egui::Color32>,
+    /// Transparency of the highlight of a closed contour.
+    fill_opacity: Option<f32>,
 }
 
 /// Transient widget state of the bar: the width a command asked for, the rectangle
@@ -518,6 +544,8 @@ pub(crate) struct PaneModes<'w> {
     /// How the section editor draws the draft: its points, its lines and the ring of an open
     /// point - the values the `Style` group of the `Geometry` frame edits.
     display: Res<'w, SectionDisplay>,
+    /// The contextual-menu look the circle icon's method menu is drawn with.
+    menu: Res<'w, MenuSettings>,
 }
 
 /// Draws the tool bar: the icon strip and the content pane of the highlighted tab.
@@ -696,6 +724,9 @@ pub(crate) fn sidebar_panel(
                                 section_frames,
                                 section_active,
                                 section_tool: modes.section.armed(),
+                                section_report: modes.section.report(),
+                                section_axes: modes.section.axes_shown(),
+                                menu: *modes.menu,
                                 tool: *modes.tool,
                                 beam_tool: *modes.beam_tool,
                                 properties: *modes.properties,
@@ -837,6 +868,12 @@ struct PaneData<'a> {
     section_active: bool,
     /// The creation tool in the section editor's hand, `None` in its selection mode.
     section_tool: Option<SectionTool>,
+    /// What the section draft measures right now, `None` while no draft is open.
+    section_report: Option<SectionReport>,
+    /// Whether the section axes gizmo is shown (`section axes on`).
+    section_axes: bool,
+    /// The contextual-menu look the circle icon's method menu is drawn with.
+    menu: MenuSettings,
     /// Whether the node tool is armed.
     tool: NodeTool,
     /// Whether the beam tool is armed.
@@ -883,6 +920,11 @@ enum PaneToggle {
 /// placeholder prose: the chrome names the control and nothing else
 /// (`.clinerules/20-bevy.md`). The `geometry` and `sections` tabs are the ones with controls
 /// today: their panes are columns of collapsible frames.
+///
+/// Everything under the title scrolls when it is taller than the pane: a vertical slider shows
+/// at the pane's edge (only when the content really overflows) and the content also follows the
+/// mouse wheel, so no tab ever clips its last control away. The offset is per tab, so switching
+/// tabs comes back where the user left off.
 fn tab_content(
     ui: &mut egui::Ui,
     tab: SidebarTab,
@@ -896,19 +938,23 @@ fn tab_content(
             .color(chrome::foregrounds(pane.colors.background_dialog).strong),
     ));
 
-    match tab {
-        SidebarTab::Geometry => geometry_frames(ui, pane).map(PaneToggle::Geometry),
-        SidebarTab::Sections => sections_frame(ui, pane).map(PaneToggle::Section),
-        _ => None,
-    }
+    egui::ScrollArea::vertical()
+        .id_salt(("rfea_sidebar_pane_scroll", tab.name()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| match tab {
+            SidebarTab::Geometry => geometry_frames(ui, pane).map(PaneToggle::Geometry),
+            SidebarTab::Sections => sections_frame(ui, pane).map(PaneToggle::Section),
+            _ => None,
+        })
+        .inner
 }
 
-/// Draws the `sections` pane: the `New Custom` button and the two frames of the editor.
+/// Draws the `sections` pane: the `New Custom` button and the frames of the editor.
 ///
 /// The button opens the custom-section name dialog by queueing the `section custom` line - the
 /// very line the `Custom` item of the `Sections` sheet's method menu queues, so a click here and
 /// a typed line are the same action. The editor the dialog opens lives in its own tab beside the
-/// 3D view, not in this pane, so both frames below the button act on it and are disabled while
+/// 3D view, not in this pane, so the frames below the button act on it and are disabled while
 /// the 3D view is the one in front.
 fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionFrame> {
     ui.add_space(FRAME_FIELD_GAP);
@@ -928,17 +974,243 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
     for frame in SectionFrame::ALL {
         let open = frames.is_open(frame);
         let title = frame.label(pane.t);
-        if chrome::collapsible(ui, colors, active, open, title, |body| {
-            if frame == SectionFrame::Geometry {
+        if chrome::collapsible(ui, colors, active, open, title, |body| match frame {
+            SectionFrame::Geometry => {
                 section_tools_row(body, pane);
                 section_style_group(body, pane);
             }
+            SectionFrame::Tessellation => {}
+            SectionFrame::Properties => section_properties_group(body, pane),
         }) {
             toggled = Some(frame);
         }
         ui.add_space(FRAME_GAP);
     }
     toggled
+}
+
+/// Draws the `Section Properties` frame: the read-only numbers the closed contour of the draft
+/// measures, the warning while an unclosed contour is being edited, and the button that shows the
+/// section axes.
+///
+/// Every number is a `Label` - a read-out of the draft, never an input - rounded to two decimals
+/// with a `,` thousand separator ([`format_grouped`]), in millimetres or centimetres by the size
+/// of the section. The axes button queues `section axes toggle`, the line the console understands
+/// and reads lit while the gizmo is shown.
+fn section_properties_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let t = pane.t;
+    let report = pane.section_report;
+    if report.is_some_and(|report| report.open) {
+        let color = chrome::warning(pane.colors.background_top);
+        ui.add(egui::Label::new(
+            egui::RichText::new(t.section_properties_warning).color(color),
+        ));
+        ui.add_space(FRAME_FIELD_GAP);
+    }
+
+    let measurements = report.and_then(|report| report.measurements);
+    if let Some(measurements) = measurements {
+        let units = measurements.units();
+        let (length, area) = (units.length_unit(), units.area_unit());
+        let (third, fourth) = (units.cubic_unit(), units.fourth_unit());
+        let centroid = measurements.centroid_mm();
+        let value = |number: f64, unit: &str| format!("{} {unit}", format_grouped(number));
+        // The centroidal `Y`/`Z` matrix and, beside it, the principal values it resolves to: `Iu`
+        // is the larger one (`Iu >= Iv`), about the `u` axis the axes gizmo draws.
+        let rows: [(String, String); 14] = [
+            (
+                t.section_properties_perimeter.to_owned(),
+                value(measurements.perimeter(units), length),
+            ),
+            (
+                t.section_properties_area.to_owned(),
+                value(measurements.area(units), area),
+            ),
+            (
+                format!("{} y", t.section_properties_cog),
+                value(centroid.x, "mm"),
+            ),
+            (
+                format!("{} z", t.section_properties_cog),
+                value(centroid.y, "mm"),
+            ),
+            ("Iy".to_owned(), value(measurements.iy(units), fourth)),
+            ("Iz".to_owned(), value(measurements.iz(units), fourth)),
+            ("Iyz".to_owned(), value(measurements.iyz(units), fourth)),
+            ("α".to_owned(), value(measurements.angle_degrees(), "deg")),
+            ("Iu".to_owned(), value(measurements.iu(units), fourth)),
+            ("Iv".to_owned(), value(measurements.iv(units), fourth)),
+            ("rGu".to_owned(), value(measurements.rgu(units), length)),
+            ("rGv".to_owned(), value(measurements.rgv(units), length)),
+            ("Wel.u".to_owned(), value(measurements.wel_u(units), third)),
+            ("Wel.v".to_owned(), value(measurements.wel_v(units), third)),
+        ];
+        // The numbers are tabulated: each pair of `rows` is one table line in two columns -
+        // labels flush left, numbers flush right, both columns lined up vertically - or two
+        // lines in one column when the pane is too narrow for both (`property_table`).
+        let table = property_table(ui, &rows);
+        property_rows(ui, &rows, table);
+        ui.add_space(FRAME_FIELD_GAP);
+    }
+
+    // The button is inert while there is no closed contour to anchor the axes on, and while the
+    // frame itself cannot act (the 3D view is in front). An explicit foreground keeps the
+    // lettering out of the drag-edge colour a hovered control would otherwise take - the same
+    // reason the `New Custom` button carries one.
+    let enabled = ui.is_enabled() && measurements.is_some();
+    let foregrounds = chrome::foregrounds(pane.colors.background_top);
+    let color = if enabled {
+        foregrounds.strong
+    } else {
+        foregrounds.idle.gamma_multiply(FRAME_GLYPH_DISABLED)
+    };
+    let label = egui::RichText::new(t.section_properties_axes).color(color);
+    if ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(label).selected(pane.section_axes),
+        )
+        .clicked()
+    {
+        pane.commands.push(SECTION_AXES_COMMAND.to_owned());
+    }
+}
+
+/// How the `Section Properties` numbers are tabulated in the pane they are drawn into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PropertyTable {
+    /// Two columns of label/number cells side by side - every label of a column sits on the
+    /// column's left edge and every number on its right edge, so the columns line up vertically.
+    Pairs {
+        /// Width of one label/number cell, in egui points.
+        cell: f32,
+        /// Gap between the two columns, in egui points.
+        gap: f32,
+    },
+    /// One column, label and number on the same line - the pane is too narrow for two cells.
+    Rows {
+        /// Width of one label/number cell, in egui points.
+        cell: f32,
+    },
+    /// One column with the number right-aligned under its label - the pane is narrower than one
+    /// cell even at its minimum width.
+    Stacked,
+}
+
+/// Measures `rows` for the pane `ui` gives.
+///
+/// One cell is as wide as the widest label plus the widest number, so every column lines up
+/// whatever the numbers are; two columns are used only when both fit with a clear gap between
+/// them, and a single column only when one cell fits at all.
+fn property_table(ui: &egui::Ui, rows: &[(String, String)]) -> PropertyTable {
+    let label = rows
+        .iter()
+        .map(|(label, _)| label_width(ui, label))
+        .fold(0.0_f32, f32::max);
+    let value = rows
+        .iter()
+        .map(|(_, value)| label_width(ui, value))
+        .fold(0.0_f32, f32::max);
+    let cell = label + PROPERTY_LABEL_GAP + value;
+    let available = ui.available_width();
+    if available >= 2.0 * cell + PROPERTY_COLUMN_GAP {
+        PropertyTable::Pairs {
+            cell,
+            gap: PROPERTY_COLUMN_GAP,
+        }
+    } else if available >= cell {
+        PropertyTable::Rows { cell }
+    } else {
+        PropertyTable::Stacked
+    }
+}
+
+/// Draws `rows` the way `table` decided: each pair of rows is one line of the two-column table,
+/// or two lines of the single-column one.
+fn property_rows(ui: &mut egui::Ui, rows: &[(String, String)], table: PropertyTable) {
+    for pair in rows.chunks(2) {
+        let first = (pair[0].0.as_str(), pair[0].1.as_str());
+        let second = pair
+            .get(1)
+            .map(|(label, value)| (label.as_str(), value.as_str()));
+        match table {
+            PropertyTable::Pairs { cell, gap } => {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    property_cell(ui, cell, first.0, first.1);
+                    if let Some(second) = second {
+                        ui.add_space(gap);
+                        property_cell(ui, cell, second.0, second.1);
+                    }
+                });
+            }
+            PropertyTable::Rows { cell } => {
+                for (label, value) in [Some(first), second].into_iter().flatten() {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        property_cell(ui, cell, label, value);
+                    });
+                }
+            }
+            PropertyTable::Stacked => {
+                for (label, value) in [Some(first), second].into_iter().flatten() {
+                    property_stacked(ui, label, value);
+                }
+            }
+        }
+    }
+}
+
+/// Draws one label/number cell of the `Section Properties` table, `width` points wide: the label
+/// flush left, the read-only number flush right, so the numbers of a column end on one line.
+fn property_cell(ui: &mut egui::Ui, width: f32, label: &str, value: &str) {
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let painter = ui.painter();
+    painter.text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font.clone(),
+        color,
+    );
+    painter.text(
+        rect.right_center(),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        font,
+        color,
+    );
+}
+
+/// Draws a cell that had to stack: the label on its own line, the number right-aligned on the
+/// line below.
+fn property_stacked(ui: &mut egui::Ui, label: &str, value: &str) {
+    let line = ui.text_style_height(&egui::TextStyle::Body);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, 2.0 * line + PROPERTY_LINE_GAP),
+        egui::Sense::hover(),
+    );
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let painter = ui.painter();
+    painter.text(
+        rect.left_top(),
+        egui::Align2::LEFT_TOP,
+        label,
+        font.clone(),
+        color,
+    );
+    painter.text(
+        rect.right_bottom(),
+        egui::Align2::RIGHT_BOTTOM,
+        value,
+        font,
+        color,
+    );
 }
 
 /// Draws the row of drawing tools of the `Geometry` frame and queues the tool clicked.
@@ -952,26 +1224,40 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
     let colors = pane.colors;
     let t = pane.t;
     let armed = pane.section_tool;
+    let menu = pane.menu;
+    let commands = &mut *pane.commands;
     let mut clicked = None;
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        // Selection mode first: the cursor icon is lit while no creation tool is in hand, and a
+        // click queues `section tool select`.
+        let select_on = ui.is_enabled() && armed.is_none();
+        if section_select_icon(ui, select_on, t, colors) {
+            commands.push(SECTION_SELECT_COMMAND.to_owned());
+        }
         for tool in SectionTool::ALL {
             // Each icon is a read-out of the tool in the editor's hand, and a click flips it:
-            // `section tool <name> toggle`.
+            // `section tool <name> toggle` - the circle opens its method menu instead, and so
+            // does the fillet, whose menu picks the corner it makes.
             let on = ui.is_enabled() && armed == Some(tool);
-            if section_tool_icon(ui, tool, on, t, colors) {
+            if tool == SectionTool::Circle {
+                section_circle_icon(ui, on, t, colors, menu, commands);
+            } else if tool == SectionTool::Fillet {
+                section_fillet_icon(ui, on, t, colors, menu, commands);
+            } else if section_tool_icon(ui, tool, on, t, colors) {
                 clicked = Some(tool);
             }
         }
     });
     if let Some(tool) = clicked {
-        pane.commands.push(tool.toggle_command());
+        commands.push(tool.toggle_command());
     }
     row.response.rect
 }
 
-/// Draws the `Style` group of the `Geometry` frame: the point marker, the drawn line and the ring
-/// around an open point, each with its size and its colour.
+/// Draws the `Style` group of the `Geometry` frame: the point marker, the drawn line, the ring
+/// around an open point and the highlight of a closed contour, each with its size and its colour
+/// (the highlight with its transparency).
 ///
 /// A field edits its draft across the frames of a gesture and queues one `sections …` line when it
 /// ends, so a drag, a typed edit and a hand-typed line are one command and one log entry - the very
@@ -1087,6 +1373,54 @@ fn section_style_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         },
         pane.commands,
     );
+
+    // The highlight of a closed contour: the colour the material is filled with, and how
+    // transparent that fill is.
+    let fill_width = row_width(
+        ui,
+        [t.sections_frame_color, t.sections_frame_opacity],
+        [swatch_width(ui), field_width(ui, WIDEST_OPACITY)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.sections_frame_fill);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        fill_width,
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.section_style.fill_color,
+                display.fill_color(),
+                t.sections_frame_color,
+                section_fill_color_command,
+                commands,
+            );
+        },
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.section_style.fill_opacity,
+                display.fill_opacity(),
+                section_fill_opacity_control(t.sections_frame_opacity),
+                commands,
+            );
+        },
+        pane.commands,
+    );
+}
+
+/// The `Opacity:` field of the section fill row: `0 … 1`, in hundredths, with no unit.
+fn section_fill_opacity_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: "",
+        step: 0.01,
+        min: SECTION_FILL_OPACITY_MIN,
+        max: SECTION_FILL_OPACITY_MAX,
+        decimals: 2,
+        command: section_fill_opacity_command,
+    }
 }
 
 /// The `Size:` field of the section point row: millimetres, `0 … 20`.
@@ -1118,32 +1452,27 @@ fn section_line_width_control(label: &'static str) -> NumberControl<'static> {
 /// Draws the four collapsible frames of the `geometry` pane and returns the frame
 /// whose header was clicked.
 ///
-/// The frames scroll when the bar is shorter than they are. `Nodes` and `Beams` have a body;
-/// `Helpers` and `Settings` are the room their editors will fill.
+/// The pane's [`tab_content`] scrolls them when the bar is shorter than they are. `Nodes` and
+/// `Beams` have a body; `Helpers` and `Settings` are the room their editors will fill.
 fn geometry_frames(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<GeometryFrame> {
     let mut toggled = None;
     let frames = pane.frames;
     let colors = pane.colors;
-    egui::ScrollArea::vertical()
-        .id_salt(FRAMES_AREA_ID)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(FRAMES_TOP_GAP);
-            for frame in GeometryFrame::ALL {
-                let title = pane.t.geometry_frame(frame);
-                let open = frames.is_open(frame);
-                if chrome::collapsible(ui, colors, true, open, title, |body| {
-                    if frame == GeometryFrame::Nodes {
-                        nodes_frame(body, pane);
-                    } else if frame == GeometryFrame::Beams {
-                        beams_frame(body, pane);
-                    }
-                }) {
-                    toggled = Some(frame);
-                }
-                ui.add_space(FRAME_GAP);
+    ui.add_space(FRAMES_TOP_GAP);
+    for frame in GeometryFrame::ALL {
+        let title = pane.t.geometry_frame(frame);
+        let open = frames.is_open(frame);
+        if chrome::collapsible(ui, colors, true, open, title, |body| {
+            if frame == GeometryFrame::Nodes {
+                nodes_frame(body, pane);
+            } else if frame == GeometryFrame::Beams {
+                beams_frame(body, pane);
             }
-        });
+        }) {
+            toggled = Some(frame);
+        }
+        ui.add_space(FRAME_GAP);
+    }
     toggled
 }
 
@@ -1920,19 +2249,19 @@ fn paint_frame_icon(
     }
 }
 
-/// Draws one icon-only control of the `Geometry` frame of the `sections` pane and returns
-/// whether it was clicked.
+/// Draws the box, the lit/hover surface and the glyph of one icon-only control of the `Geometry`
+/// frame of the `sections` pane.
 ///
 /// Drawn like [`frame_icon`] - the raised surface while its tool is the one in hand, the
 /// top-level shade under the pointer - and dimmed while the frame is disabled, so the row reads
-/// as part of the pane on the 3D view without pretending to be usable there.
-fn section_tool_icon(
+/// as part of the pane on the 3D view without pretending to be usable there. Answers the
+/// response and whether the frame is enabled: a disabled control takes no click.
+fn section_frame_icon(
     ui: &mut egui::Ui,
-    tool: SectionTool,
     on: bool,
-    t: &Translations,
     colors: GuiColors,
-) -> bool {
+    paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> (egui::Response, bool) {
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(
         egui::Vec2::splat(FRAME_ICON_BUTTON),
@@ -1960,14 +2289,137 @@ fn section_tool_icon(
     };
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same(FRAME_ICON_ROUNDING), fill);
-
     let glyph = rect.shrink(FRAME_ICON_BUTTON * (1.0 - FRAME_GLYPH_FRACTION) * 0.5);
-    paint_section_tool_icon(ui.painter(), tool, glyph, color);
+    paint(ui.painter(), glyph, color);
+    (response, enabled)
+}
+
+/// Draws one creation-tool control of the `Geometry` frame of the `sections` pane and returns
+/// whether it was clicked.
+fn section_tool_icon(
+    ui: &mut egui::Ui,
+    tool: SectionTool,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
+        paint_section_tool_icon(painter, tool, glyph, color);
+    });
     if !enabled {
         return false;
     }
     // An icon-only control: the label is the hover text.
     response.on_hover_text(t.section_tool(tool)).clicked()
+}
+
+/// Draws the **select** cursor control of the `Geometry` frame - the first icon of the row - and
+/// returns whether it was clicked.
+///
+/// It is the editor's selection mode (`section tool select`): lit while no creation tool is in
+/// hand, and hovering it names the mode.
+fn section_select_icon(ui: &mut egui::Ui, on: bool, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, paint_select_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_tool_select).clicked()
+}
+
+/// Draws the **circle** control of the `Geometry` frame: a click opens the menu of its three
+/// construction methods, each queueing its `section tool circle <method>` line.
+///
+/// The menu is the same contextual-menu look as the canvas' own menu (the user's colours, opacity
+/// and font size), opened by the click like the `Sections` sheet's method menu.
+fn section_circle_icon(
+    ui: &mut egui::Ui,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+    menu: MenuSettings,
+    commands: &mut Vec<String>,
+) {
+    let tool = SectionTool::Circle;
+    let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
+        paint_section_tool_icon(painter, tool, glyph, color);
+    });
+    if !enabled {
+        return;
+    }
+    let response = response.on_hover_text(t.section_tool(tool));
+    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let popup = egui::Popup::menu(&response)
+        .style(style.clone())
+        .frame(egui::Frame::menu(&style));
+    let mut chosen = None;
+    popup.show(|ui| {
+        for method in CircleMethod::ALL {
+            if ui.button(t.circle_method(method)).clicked() {
+                chosen = Some(method);
+                ui.close();
+            }
+        }
+    });
+    if let Some(method) = chosen {
+        commands.push(method.command());
+    }
+}
+
+/// Draws the **fillet** control of the `Geometry` frame: a click opens the menu of the two corners
+/// it can make, each queueing its `section tool fillet <corner>` line.
+///
+/// The menu is the same contextual-menu look as the circle's method menu, opened by the click.
+fn section_fillet_icon(
+    ui: &mut egui::Ui,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+    menu: MenuSettings,
+    commands: &mut Vec<String>,
+) {
+    let tool = SectionTool::Fillet;
+    let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
+        paint_section_tool_icon(painter, tool, glyph, color);
+    });
+    if !enabled {
+        return;
+    }
+    let response = response.on_hover_text(t.section_tool(tool));
+    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let popup = egui::Popup::menu(&response)
+        .style(style.clone())
+        .frame(egui::Frame::menu(&style));
+    let mut chosen = None;
+    popup.show(|ui| {
+        for method in FilletMethod::ALL {
+            if ui.button(t.fillet_method(method)).clicked() {
+                chosen = Some(method);
+                ui.close();
+            }
+        }
+    });
+    if let Some(method) = chosen {
+        commands.push(method.command());
+    }
+}
+
+/// Paints the **select** glyph: the arrow cursor of a pointer at rest.
+fn paint_select_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    // The arrow: its tip at the top left, the tail running down into the notch.
+    let arrow = [
+        point(0.24, 0.08),
+        point(0.24, 0.84),
+        point(0.44, 0.64),
+        point(0.58, 0.94),
+        point(0.70, 0.88),
+        point(0.56, 0.58),
+        point(0.82, 0.58),
+    ];
+    for index in 0..arrow.len() {
+        painter.line_segment([arrow[index], arrow[(index + 1) % arrow.len()]], stroke);
+    }
 }
 
 /// Paints the glyph of one drawing tool of the section editor inside `glyph`, in `color`.
@@ -1984,7 +2436,7 @@ fn paint_section_tool_icon(
     let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
     let dot = glyph.width() * 0.09;
     match tool {
-        SectionTool::Node => {
+        SectionTool::Point => {
             // A point being placed: a filled dot with four ticks aiming at it.
             painter.circle_filled(point(0.50, 0.50), dot * 2.0, color);
             for (from, to) in [
@@ -2020,19 +2472,22 @@ fn paint_section_tool_icon(
             // A circle: one closed edge.
             painter.circle_stroke(glyph.center(), glyph.width() * 0.36, stroke);
         }
-        SectionTool::Radius => {
-            // A radius: a circle with the ray that measures it, from the centre out.
-            let center = glyph.center();
-            let radius = glyph.width() * 0.36;
-            painter.circle_stroke(center, radius, stroke);
-            painter.line_segment(
-                [
-                    center,
-                    egui::pos2(center.x + radius * 0.82, center.y - radius * 0.57),
-                ],
-                stroke,
-            );
-            painter.circle_filled(center, dot * 0.9, color);
+        SectionTool::Fillet => {
+            // A fillet: an upright edge and a level edge meeting at a rounded corner - the two
+            // runs stop where the quarter arc tangent to both takes over.
+            let center = point(0.64, 0.36);
+            let radius = glyph.width() * 0.40;
+            painter.line_segment([point(0.24, 0.06), point(0.24, 0.36)], stroke);
+            painter.line_segment([point(0.64, 0.76), point(0.94, 0.76)], stroke);
+            let steps = 8;
+            let mut previous = point(0.24, 0.36);
+            for step in 1..=steps {
+                let angle = std::f32::consts::PI
+                    - (std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32);
+                let at = center + egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                painter.line_segment([previous, at], stroke);
+                previous = at;
+            }
         }
     }
 }
@@ -2143,6 +2598,7 @@ fn paint_icon(painter: &egui::Painter, tab: SidebarTab, glyph: egui::Rect, color
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::math::DVec2;
 
     /// State of the headless drag simulation below.
     struct Harness {
@@ -2442,6 +2898,9 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_report: None,
+                section_axes: false,
+                menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
@@ -2492,6 +2951,9 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_report: None,
+                section_axes: false,
+                menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
@@ -2551,6 +3013,9 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_report: None,
+                section_axes: false,
+                menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
                 beam_tool: BeamTool::default(),
@@ -2885,6 +3350,9 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: false,
                     section_tool: None,
+                    section_report: None,
+                    section_axes: false,
+                    menu: MenuSettings::default(),
 
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
@@ -3065,9 +3533,19 @@ mod tests {
                 "8.0".to_owned(),
                 NODE_DIAMETER_UNIT.to_owned(),
                 t.sections_frame_color.to_owned(),
-                t.section_frame_tessellation.to_owned()
+                t.sections_frame_fill.to_owned(),
+                t.sections_frame_color.to_owned(),
+                t.sections_frame_opacity.to_owned(),
+                "0.40".to_owned(),
+                // The opacity field carries no unit suffix of its own.
+                String::new(),
+                t.section_frame_tessellation.to_owned(),
+                // The `Section Properties` frame: its title and the axes button, inert while no
+                // draft measures anything.
+                t.section_frame_properties.to_owned(),
+                t.section_properties_axes.to_owned()
             ],
-            "the `Sections` pane is its title, the `New Custom` button and its two frames"
+            "the `Sections` pane is its title, the `New Custom` button and its three frames"
         );
     }
 
@@ -3325,6 +3803,9 @@ mod tests {
                     section_frames,
                     section_active,
                     section_tool: None,
+                    section_report: None,
+                    section_axes: false,
+                    menu: MenuSettings::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
                     properties: PropertiesLayout::default(),
@@ -3378,15 +3859,433 @@ mod tests {
         let mut pane = NewCustomButton::on_the_3d_view();
         let painted = pane.frame(Vec::new());
         let t = Language::default().translations();
-        for title in [t.section_frame_geometry, t.section_frame_tessellation] {
+        for title in [
+            t.section_frame_geometry,
+            t.section_frame_tessellation,
+            t.section_frame_properties,
+        ] {
             caption_at(&painted, title);
         }
+    }
+
+    /// The `Section Properties` frame, driven headlessly with a draft's report.
+    struct SectionPropertiesPane {
+        ctx: egui::Context,
+        screen: egui::Rect,
+        /// Width the pane is given, in egui points.
+        width: f32,
+        /// What the draft measures, `None` while no draft is open.
+        report: Option<SectionReport>,
+        /// Whether the axes gizmo is shown.
+        axes: bool,
+        /// Lines the pane queued.
+        commands: Vec<String>,
+    }
+
+    impl SectionPropertiesPane {
+        /// The frame alone: `Geometry` and `Tessellation` are closed so the numbers sit at the
+        /// top of the screen, where the headless pointer can reach the button.
+        fn new(report: Option<SectionReport>) -> Self {
+            Self::at(report, 272.0, 800.0)
+        }
+
+        /// The same pane `width` x `height` points big.
+        fn at(report: Option<SectionReport>, width: f32, height: f32) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                screen: egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width + 20.0, height),
+                ),
+                width,
+                report,
+                axes: false,
+                commands: Vec::new(),
+            }
+        }
+
+        /// One frame of the `sections` tab, answering every caption it painted with where.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.frame_sized(events)
+                .into_iter()
+                .map(|(text, pos, _)| (text, pos))
+                .collect()
+        }
+
+        /// One frame of the `sections` tab, answering every caption with where it was painted
+        /// and how big it is.
+        fn frame_sized(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Pos2, egui::Vec2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            let t = Language::default().translations();
+            let mut node_style = NodeDrafts::default();
+            let mut beam_style = BeamDrafts::default();
+            let mut section_style = SectionStyleDrafts::default();
+            let mut section_frames = SectionFrames::default();
+            section_frames.toggle(SectionFrame::Geometry);
+            section_frames.toggle(SectionFrame::Tessellation);
+            let commands = &mut self.commands;
+            let report = self.report;
+            let axes = self.axes;
+            let width = self.width;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                ui.set_min_width(width);
+                ui.set_max_width(width);
+                let mut pane = PaneData {
+                    frames: GeometryFrames::default(),
+                    section_frames: &mut section_frames,
+                    section_active: true,
+                    section_tool: None,
+                    section_report: report,
+                    section_axes: axes,
+                    menu: MenuSettings::default(),
+                    tool: NodeTool::default(),
+                    beam_tool: BeamTool::default(),
+                    properties: PropertiesLayout::default(),
+                    nodes: NodeDisplay::default(),
+                    beams: BeamDisplay::default(),
+                    section_display: SectionDisplay::default(),
+                    node_style: &mut node_style,
+                    beam_style: &mut beam_style,
+                    section_style: &mut section_style,
+                    t,
+                    colors: GuiColors::default(),
+                    commands,
+                };
+                let _ = tab_content(ui, SidebarTab::Sections, FontSettings::default(), &mut pane);
+            });
+            // The delta belongs to a renderer this test does not have.
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// A draft holding the closed rectangle from `(y0, z0)` to `(y1, z1)` in metres.
+    fn closed_rectangle(low: DVec2, high: DVec2) -> SectionReport {
+        let mut draft = crate::model::SectionDraft::new("Box".to_owned());
+        let corners = [
+            DVec2::new(low.x, low.y),
+            DVec2::new(high.x, low.y),
+            DVec2::new(high.x, high.y),
+            DVec2::new(low.x, high.y),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        SectionReport::of(&draft)
+    }
+
+    #[test]
+    fn the_section_properties_frame_lists_the_closed_contour() {
+        // A 200 mm x 100 mm rectangle: cm read-outs, thousand separators, two decimals.
+        let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.2, 0.1));
+        let mut pane = SectionPropertiesPane::new(Some(report));
+        let painted = pane.frame(Vec::new());
+        let t = Language::default().translations();
+        let has = |text: &str| painted.iter().any(|(caption, _)| caption == text);
+        for caption in [
+            t.section_frame_properties,
+            t.section_properties_perimeter,
+            t.section_properties_area,
+            "Iy",
+            "Iyz",
+            "Iz",
+            "Iu",
+            "Iv",
+            "rGu",
+            "rGv",
+            "α",
+            "Wel.u",
+            "Wel.v",
+        ] {
+            assert!(has(caption), "`{caption}` is not painted: {painted:?}");
+        }
+        // 200 x 100 mm: perimeter 600 mm = 60 cm, area 200 cm2, centroid (100, 50) mm.
+        assert!(has("60.00 cm"), "{painted:?}");
+        assert!(has("200.00 cm2"), "{painted:?}");
+        assert!(has("100.00 mm"), "{painted:?}");
+        assert!(has("50.00 mm"), "{painted:?}");
+        // Iy = 20 * 10³ / 12 = 1,666.67 cm4, Iz = 10 * 20³ / 12 = 6,666.67 cm4, and the
+        // principal values are the same pair with `Iu` the larger.
+        assert!(has("1,666.67 cm4"), "{painted:?}");
+        assert!(has("6,666.67 cm4"), "{painted:?}");
+        // No warning while every contour is closed.
+        assert!(!has(t.section_properties_warning), "{painted:?}");
+    }
+
+    #[test]
+    fn the_section_properties_frame_warns_about_an_unclosed_contour() {
+        // A closed plate and a chain that is still open: the numbers are the plate's, and the
+        // warning tells the user the open chain is not in them.
+        let mut draft = crate::model::SectionDraft::new("Open".to_owned());
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.05),
+            DVec2::new(0.0, 0.05),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        draft.push_line(DVec2::new(0.2, 0.0), DVec2::new(0.25, 0.0));
+        let report = SectionReport::of(&draft);
+        assert!(report.open);
+        let mut pane = SectionPropertiesPane::new(Some(report));
+        let painted = pane.frame(Vec::new());
+        let t = Language::default().translations();
+        let has = |text: &str| painted.iter().any(|(caption, _)| caption == text);
+        assert!(has(t.section_properties_warning), "{painted:?}");
+        // The closed plate still reports: 100 x 50 mm -> 50 cm2 and 30 cm around.
+        assert!(has("50.00 cm2"), "{painted:?}");
+        assert!(has("30.00 cm"), "{painted:?}");
+    }
+
+    #[test]
+    fn the_section_axes_button_queues_its_line() {
+        let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.1));
+        let mut pane = SectionPropertiesPane::new(Some(report));
+        let painted = pane.frame(Vec::new());
+        let t = Language::default().translations();
+        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        pane.frame(vec![moved(at)]);
+        pane.frame(vec![button(at, true)]);
+        pane.frame(vec![button(at, false)]);
+        assert_eq!(pane.commands, ["section axes toggle"]);
+
+        // Without a closed contour there is nothing to draw the axes on: the button is inert.
+        let no_contour = SectionReport {
+            measurements: None,
+            open: true,
+        };
+        let mut empty = SectionPropertiesPane::new(Some(no_contour));
+        let painted = empty.frame(Vec::new());
+        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        empty.frame(vec![moved(at)]);
+        empty.frame(vec![button(at, true)]);
+        empty.frame(vec![button(at, false)]);
+        assert!(empty.commands.is_empty(), "{:?}", empty.commands);
+
+        // And with no draft open at all.
+        let mut closed = SectionPropertiesPane::new(None);
+        let painted = closed.frame(Vec::new());
+        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        closed.frame(vec![moved(at)]);
+        closed.frame(vec![button(at, true)]);
+        closed.frame(vec![button(at, false)]);
+        assert!(closed.commands.is_empty(), "{:?}", closed.commands);
+    }
+
+    #[test]
+    fn the_section_properties_numbers_are_tabulated_in_columns() {
+        let t = Language::default().translations();
+        let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.2, 0.1));
+
+        // A wide pane: every pair of numbers is one line of a two-column table - the labels sit
+        // flush left at each column's edge, the numbers flush right at each column's edge.
+        let mut wide = SectionPropertiesPane::at(Some(report), 480.0, 800.0);
+        let painted = wide.frame_sized(Vec::new());
+        let find = |text: &str| -> (f32, f32, f32) {
+            let (pos, size) = painted
+                .iter()
+                .find(|(caption, ..)| caption == text)
+                .map(|(_, pos, size)| (*pos, *size))
+                .unwrap_or_else(|| panic!("`{text}` is not painted: {painted:?}"));
+            (pos.x, pos.x + size.x, pos.y)
+        };
+
+        // Column 1 labels share one left edge; column 2 labels share another, right of the whole
+        // first column.
+        let left_labels = [
+            t.section_properties_perimeter,
+            "CoG y",
+            "Iy",
+            "Iyz",
+            "Iu",
+            "rGu",
+            "Wel.u",
+        ];
+        let right_labels = [
+            t.section_properties_area,
+            "CoG z",
+            "Iz",
+            "α",
+            "Iv",
+            "rGv",
+            "Wel.v",
+        ];
+        let left_x = find(left_labels[0]).0;
+        for label in left_labels {
+            let x = find(label).0;
+            assert!(
+                (x - left_x).abs() < 0.5,
+                "`{label}` is not flush left with the first column: {x} vs {left_x}"
+            );
+        }
+        let right_x = find(right_labels[0]).0;
+        for label in right_labels {
+            let x = find(label).0;
+            assert!(
+                (x - right_x).abs() < 0.5,
+                "`{label}` is not flush left with the second column: {x} vs {right_x}"
+            );
+        }
+        assert!(
+            right_x > left_x + 100.0,
+            "the two columns are not clearly separated: {left_x} vs {right_x}"
+        );
+
+        // The numbers of each column end on one right edge.
+        let column = |values: &[&str], label_x: f32| -> f32 {
+            let mut edge = None;
+            for value in values {
+                let (start, end, _) = find(value);
+                let expected = *edge.get_or_insert(end);
+                assert!(
+                    (end - expected).abs() < 0.5,
+                    "`{value}` does not end on its column's right edge: {end} vs {expected}"
+                );
+                assert!(start > label_x, "`{value}` starts before its label");
+            }
+            edge.unwrap_or_default()
+        };
+        let left_edge = column(
+            &["60.00 cm", "100.00 mm", "0.00 cm4", "5.77 cm", "666.67 cm3"],
+            left_x,
+        );
+        let right_edge = column(
+            &["200.00 cm2", "50.00 mm", "2.89 cm", "333.33 cm3"],
+            right_x,
+        );
+        assert!(
+            right_edge > left_edge && right_x - left_edge >= 10.0,
+            "the columns are not separated: {left_edge} vs {right_x}"
+        );
+
+        // A pair is one table line: `Perimeter` and `Area` share the row, so do `Iy` and `Iz`.
+        for (first, second) in [
+            (t.section_properties_perimeter, t.section_properties_area),
+            ("Iy", "Iz"),
+            ("Wel.u", "Wel.v"),
+        ] {
+            let first_y = find(first).2;
+            let second_y = find(second).2;
+            assert!(
+                (first_y - second_y).abs() < 1.0,
+                "`{first}` and `{second}` are not on the same table line: {first_y} vs {second_y}"
+            );
+        }
+
+        // A narrower pane keeps one column: the pair stacks, labels still flush left and the
+        // numbers still end on one right edge.
+        let mut narrow = SectionPropertiesPane::at(Some(report), 230.0, 800.0);
+        let painted = narrow.frame_sized(Vec::new());
+        let find_narrow = |text: &str| -> (f32, f32, f32) {
+            painted
+                .iter()
+                .find(|(caption, ..)| caption == text)
+                .map(|(_, pos, size)| (pos.x, pos.x + size.x, pos.y))
+                .unwrap_or_else(|| panic!("`{text}` is not painted: {painted:?}"))
+        };
+        let perimeter = find_narrow(t.section_properties_perimeter);
+        let area = find_narrow(t.section_properties_area);
+        assert!(
+            area.2 > perimeter.2 + 2.0,
+            "the second pair did not stack in a one-column pane: {perimeter:?} vs {area:?}"
+        );
+        let first = find_narrow("60.00 cm");
+        let second = find_narrow("0.00 cm4");
+        assert!(
+            (first.1 - second.1).abs() < 0.5,
+            "the single-column numbers do not share a right edge: {first:?} vs {second:?}"
+        );
+        assert!(
+            (perimeter.0 - area.0).abs() < 0.5,
+            "the labels are not flush left"
+        );
+        assert!(first.0 > perimeter.0);
+
+        // A pane narrower than one cell stacks each number under its label.
+        let mut tiny = SectionPropertiesPane::at(Some(report), 120.0, 800.0);
+        let painted = tiny.frame(Vec::new());
+        let perimeter = caption_at(&painted, t.section_properties_perimeter);
+        let perimeter_value = caption_at(&painted, "60.00 cm");
+        let area = caption_at(&painted, t.section_properties_area);
+        assert!(
+            perimeter_value.y > perimeter.y + 2.0,
+            "the number did not go under its label: {perimeter:?} vs {perimeter_value:?}"
+        );
+        assert!(
+            area.y > perimeter_value.y + 2.0,
+            "the second cell is not under the first: {area:?} vs {perimeter_value:?}"
+        );
+    }
+
+    #[test]
+    fn a_tall_tab_scrolls_with_the_mouse_wheel() {
+        // A pane shorter than its content: the wheel scrolls the frame up under the fixed title,
+        // and a wheel away from the pane changes nothing.
+        let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.2, 0.1));
+        let mut pane = SectionPropertiesPane::at(Some(report), 272.0, 220.0);
+        let t = Language::default().translations();
+        let painted = pane.frame(Vec::new());
+        let before = caption_at(&painted, t.section_properties_perimeter).y;
+
+        // The wheel while the pointer rests on the pane: the slider follows it and the numbers
+        // move up (a negative delta scrolls down the content).
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let over = egui::pos2(120.0, 120.0);
+        let mut painted = pane.frame(vec![moved(over)]);
+        for _ in 0..6 {
+            painted = pane.frame(vec![wheel.clone()]);
+        }
+        let after = caption_at(&painted, t.section_properties_perimeter).y;
+        assert!(
+            after < before - 5.0,
+            "the pane did not scroll: {before} -> {after}"
+        );
+
+        // Scrolling back up returns the row towards where it started.
+        let upward = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 6.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..12 {
+            painted = pane.frame(vec![upward.clone()]);
+        }
+        let back = caption_at(&painted, t.section_properties_perimeter).y;
+        assert!(
+            (back - before).abs() < 2.0,
+            "the pane did not scroll back to the top: {before} -> {back}"
+        );
     }
 
     /// The row of drawing tools of the `Geometry` frame, driven headlessly.
     ///
     /// The icons paint no text, so the row reports the rectangle it took and the test aims at
-    /// one button of it by the constants the row itself lays them out with.
+    /// one button of it by the constants the row itself lays them out with. The text a frame
+    /// painted is kept too, so a test can aim at an item of the circle's method menu.
     struct SectionToolRow {
         ctx: egui::Context,
         screen: egui::Rect,
@@ -3396,6 +4295,8 @@ mod tests {
         row: egui::Rect,
         /// Lines the row queued.
         commands: Vec<String>,
+        /// Every string the last frame painted, with the rectangle it took.
+        texts: Vec<(String, egui::Rect)>,
     }
 
     impl SectionToolRow {
@@ -3406,6 +4307,7 @@ mod tests {
                 enabled,
                 row: egui::Rect::NOTHING,
                 commands: Vec::new(),
+                texts: Vec::new(),
             }
         }
 
@@ -3419,12 +4321,35 @@ mod tests {
             )
         }
 
-        /// Hovers, presses and releases the `index`-th icon.
-        fn click(&mut self, index: usize) {
-            let at = self.icon_centre(index);
+        /// Hovers, presses and releases the point `at`.
+        fn click_at(&mut self, at: egui::Pos2) {
             self.frame(vec![moved(at)]);
             self.frame(vec![button(at, true)]);
             self.frame(vec![button(at, false)]);
+        }
+
+        /// Hovers, presses and releases the `index`-th icon.
+        fn click(&mut self, index: usize) {
+            self.click_at(self.icon_centre(index));
+        }
+
+        /// The centre of the rectangle the text `label` took in the last frame.
+        fn text_centre(&self, label: &str) -> Option<egui::Pos2> {
+            self.texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.center())
+        }
+
+        /// Draws frames until the text `label` is painted, answering its centre.
+        fn settle_text(&mut self, label: &str) -> Option<egui::Pos2> {
+            for _ in 0..6 {
+                self.frame(Vec::new());
+                if let Some(at) = self.text_centre(label) {
+                    return Some(at);
+                }
+            }
+            None
         }
 
         /// Draws the row once with `events` as its input.
@@ -3449,6 +4374,9 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: enabled,
                     section_tool: None,
+                    section_report: None,
+                    section_axes: false,
+                    menu: MenuSettings::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
                     properties: PropertiesLayout::default(),
@@ -3466,27 +4394,115 @@ mod tests {
                     .add_enabled_ui(enabled, |ui| section_tools_row(ui, &mut pane))
                     .inner;
             });
+            self.texts = painted_texts(&output);
             // The delta belongs to a renderer this test does not have.
             output.textures_delta.clear();
         }
+    }
+
+    /// Every string a frame painted and the rectangle it took - popups included.
+    fn painted_texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.rect.size());
+                    out.push((text.galley.text().to_owned(), rect));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
     }
 
     #[test]
     fn a_section_tool_icon_queues_its_line() {
         let mut row = SectionToolRow::new(true);
         row.frame(Vec::new());
-        // Five icons on one row, laid out in `SectionTool::ALL` order.
+        // Six icons on one row: the select cursor first, then the five creation tools in
+        // `SectionTool::ALL` order.
+        let icons = 1 + SectionTool::ALL.len();
         assert!(
-            (row.row.width() - (5.0 * FRAME_ICON_BUTTON + 4.0 * FRAME_ICON_SPACING)).abs() < 0.5,
+            (row.row.width()
+                - (icons as f32 * FRAME_ICON_BUTTON + (icons - 1) as f32 * FRAME_ICON_SPACING))
+                .abs()
+                < 0.5,
             "the row is {:?} wide",
             row.row.width()
         );
 
-        // Every icon flips the tool it stands for.
-        for (index, tool) in SectionTool::ALL.into_iter().enumerate() {
+        // The first icon is the selection mode.
+        row.commands.clear();
+        row.click(0);
+        assert_eq!(row.commands, ["section tool select"]);
+
+        // Every other icon flips the tool it stands for; the circle and the fillet open their
+        // menus instead.
+        for (offset, tool) in SectionTool::ALL.into_iter().enumerate() {
+            if matches!(tool, SectionTool::Circle | SectionTool::Fillet) {
+                continue;
+            }
             row.commands.clear();
-            row.click(index);
+            row.click(offset + 1);
             assert_eq!(row.commands, [tool.toggle_command()], "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn the_circle_icon_opens_the_menu_of_its_three_methods() {
+        let mut row = SectionToolRow::new(true);
+        row.frame(Vec::new());
+        let circle = 1 + SectionTool::ALL
+            .iter()
+            .position(|tool| *tool == SectionTool::Circle)
+            .expect("the circle is a tool");
+        let t = Language::default().translations();
+        row.click(circle);
+        for method in CircleMethod::ALL {
+            // A click on the circle icon opens the menu and queues nothing by itself; the frame
+            // after it paints the three method labels of the menu.
+            let item = row
+                .settle_text(t.circle_method(method))
+                .unwrap_or_else(|| panic!("{method:?} is not on the menu: {:?}", row.texts));
+            row.commands.clear();
+            row.click_at(item);
+            row.frame(Vec::new());
+            assert_eq!(row.commands, [method.command()], "{method:?}");
+            // The menu closed with the pick; open it again for the next method.
+            row.click(circle);
+        }
+    }
+
+    #[test]
+    fn the_fillet_icon_opens_the_menu_of_its_two_corners() {
+        let mut row = SectionToolRow::new(true);
+        row.frame(Vec::new());
+        let fillet = 1 + SectionTool::ALL
+            .iter()
+            .position(|tool| *tool == SectionTool::Fillet)
+            .expect("the fillet is a tool");
+        let t = Language::default().translations();
+        row.click(fillet);
+        for method in FilletMethod::ALL {
+            // A click on the fillet icon opens the menu and queues nothing by itself; the frame
+            // after it paints the two corner labels of the menu.
+            let item = row
+                .settle_text(t.fillet_method(method))
+                .unwrap_or_else(|| panic!("{method:?} is not on the menu: {:?}", row.texts));
+            row.commands.clear();
+            row.click_at(item);
+            row.frame(Vec::new());
+            assert_eq!(row.commands, [method.command()], "{method:?}");
+            // The menu closed with the pick; open it again for the next corner.
+            row.click(fillet);
         }
     }
 
@@ -3494,7 +4510,7 @@ mod tests {
     fn the_section_tool_icons_are_inert_outside_the_section_view() {
         let mut row = SectionToolRow::new(false);
         row.frame(Vec::new());
-        for index in 0..SectionTool::ALL.len() {
+        for index in 0..=SectionTool::ALL.len() {
             row.commands.clear();
             row.click(index);
             assert!(

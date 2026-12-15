@@ -36,7 +36,7 @@ use crate::i18n::{Language, Translations};
 use crate::model::Model;
 use crate::viewport::{MoveTool, Selection};
 
-use super::section_view::SectionView;
+use super::section_view::{SectionView, SectionWarning};
 use super::tiles::PaneSlot;
 
 /// Id of the root ui the bar is built in.
@@ -355,6 +355,7 @@ pub(crate) fn status_bar(
     let section = SectionFront {
         active: matches!(data.section.pane, PaneSlot::At(_)),
         tool: data.section.armed(),
+        warning: data.section.warning(),
     };
     // A move in flight - in either view - names itself.
     let moving = data.move_tool.is_grab() || data.section.moving();
@@ -398,7 +399,7 @@ pub(crate) fn status_bar(
 /// Every editing tool contributes its own line here, so the strip always answers "what
 /// is the next click going to do?" (`.clinerules/20-bevy.md` -> *Editing Tools*). Only one
 /// of them is ever in hand, so the flags never disagree. The **view in front** owns the line: the
-/// section editor's node and line tools and its selection mode read in the same words as the 3D
+/// section editor's point and line tools and its selection mode read in the same words as the 3D
 /// ones, so the strip cannot disagree with the canvas either.
 fn tool_readout(
     tool: NodeTool,
@@ -409,7 +410,9 @@ fn tool_readout(
 ) -> &'static str {
     if section.active {
         return match section.tool {
-            Some(SectionTool::Node) => t.status_creating_node,
+            Some(SectionTool::Point) => t.status_creating_point,
+            Some(SectionTool::Circle) => t.status_creating_circle,
+            Some(SectionTool::Fillet) => t.status_creating_fillet,
             Some(_) => t.status_creating_line,
             None if moving => t.status_moving,
             None => t.status_select,
@@ -444,6 +447,9 @@ pub(crate) struct SectionFront {
     pub(crate) active: bool,
     /// The creation tool in its hand, `None` in its selection mode.
     pub(crate) tool: Option<SectionTool>,
+    /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
+    /// tool while the editor is the view in front.
+    pub(crate) warning: Option<SectionWarning>,
 }
 
 /// The read-out of the selection: how many objects are selected, or `None` while none
@@ -552,6 +558,20 @@ fn draw_status_bar(
                         egui::Label::new(tool_readout(tool, beam_tool, section, moving, t))
                             .selectable(false),
                     );
+                    // The warning the editor raised - a fillet corner that cannot be made - beside
+                    // the tool it belongs to, and only while the editor is the view in front.
+                    if section.active
+                        && let Some(warning) = section.warning
+                    {
+                        ui.add_space(ICON_SPACING * 1.5);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t.section_warning(warning))
+                                    .color(chrome::warning(colors.background_frame)),
+                            )
+                            .selectable(false),
+                        );
+                    }
                     // How many objects are selected, quieter than the tool in hand, and
                     // absent while the selection is empty.
                     if let Some(count) = selection_text(nodes, beams, t) {
@@ -1061,6 +1081,79 @@ mod tests {
             .map(|clipped| clipped.shape)
             .collect();
         (hit, strip, shapes)
+    }
+
+    /// One headless pass of the bar with the section editor in front: its tool in hand and the
+    /// warning it raised.
+    fn pass_section(ctx: &egui::Context, front: SectionFront) -> Vec<egui::Shape> {
+        let input = egui::RawInput {
+            screen_rect: Some(SCREEN),
+            ..Default::default()
+        };
+        let t = Language::English.translations();
+        let height = status_height(FontSettings::default());
+        let mut output = ctx.run_ui(input, |ui| {
+            let _ = draw_status_bar(
+                ui.ctx(),
+                height,
+                SnapSettings::default(),
+                NodeTool::default(),
+                BeamTool::default(),
+                front,
+                false,
+                0,
+                0,
+                UnitSettings::default(),
+                &Model::default(),
+                t,
+                GuiColors::default(),
+                MenuSettings::default(),
+                &mut SnapPopup::default(),
+                &mut GroupPicker::default(),
+            );
+        });
+        // The delta belongs to a renderer this test does not have.
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    #[test]
+    fn the_section_warning_is_printed_beside_the_tool_in_front() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let front = |active| SectionFront {
+            active,
+            tool: Some(SectionTool::Fillet),
+            warning: Some(SectionWarning::NoIntersection),
+        };
+        // The warning sits beside `Creating Fillet` while the editor is the view in front, to the
+        // right of the tool it belongs to.
+        let shown = captions(&pass_section(&ctx, front(true)));
+        let tool = shown
+            .iter()
+            .find(|(text, _)| text == "Creating Fillet")
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("the fillet tool is not named: {shown:?}"));
+        let warning = shown
+            .iter()
+            .find(|(text, _)| text == t.section_warning_no_intersection)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("the warning is not printed: {shown:?}"));
+        assert!(warning.x > tool.x, "the warning sits after the tool");
+
+        // Behind the 3D view neither the editor's tool nor its warning is shown.
+        let hidden = captions(&pass_section(&ctx, front(false)));
+        assert!(
+            !hidden
+                .iter()
+                .any(|(text, _)| text == t.section_warning_no_intersection),
+            "{hidden:?}"
+        );
+        assert!(!hidden.iter().any(|(text, _)| text == "Creating Fillet"));
     }
 
     /// The text the bar painted, with the position each line starts at.
@@ -1976,17 +2069,29 @@ mod tests {
     #[test]
     fn the_section_editor_names_its_own_tool() {
         let en = Language::English.translations();
-        let front = |tool| SectionFront { active: true, tool };
+        let front = |tool| SectionFront {
+            active: true,
+            tool,
+            ..SectionFront::default()
+        };
         let none = NodeTool::default();
         let empty = BeamTool::default();
         // The tool in the editor's hand, then its selection mode; a move in flight names itself.
         assert_eq!(
-            tool_readout(none, empty, front(Some(SectionTool::Node)), false, en),
-            "Creating Node"
+            tool_readout(none, empty, front(Some(SectionTool::Point)), false, en),
+            "Creating Point"
         );
         assert_eq!(
             tool_readout(none, empty, front(Some(SectionTool::Line)), false, en),
             "Creating Line"
+        );
+        assert_eq!(
+            tool_readout(none, empty, front(Some(SectionTool::Circle)), false, en),
+            "Creating Circle"
+        );
+        assert_eq!(
+            tool_readout(none, empty, front(Some(SectionTool::Fillet)), false, en),
+            "Creating Fillet"
         );
         assert_eq!(tool_readout(none, empty, front(None), false, en), "Select");
         assert_eq!(tool_readout(none, empty, front(None), true, en), "Moving");
@@ -2012,8 +2117,9 @@ mod tests {
         for language in Language::ALL {
             let t = language.translations();
             let states = [
-                tool_readout(none, empty, front(Some(SectionTool::Node)), false, t),
+                tool_readout(none, empty, front(Some(SectionTool::Point)), false, t),
                 tool_readout(none, empty, front(Some(SectionTool::Line)), false, t),
+                tool_readout(none, empty, front(Some(SectionTool::Circle)), false, t),
                 tool_readout(none, empty, front(None), true, t),
                 tool_readout(none, empty, front(None), false, t),
             ];

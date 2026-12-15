@@ -163,6 +163,22 @@ impl Loop {
         }
     }
 
+    /// The length of the loop's boundary, in metres: the sum of its edges, arcs by their sweep.
+    ///
+    /// Exact - a circular arc contributes `radius * sweep`, never the chords that approximate it.
+    pub(crate) fn perimeter(&self) -> f64 {
+        self.edges
+            .iter()
+            .map(|edge| match edge.arc {
+                None => edge.from.distance(edge.to),
+                Some(arc) => {
+                    let (start, end) = arc.sweep(edge.from, edge.to);
+                    arc.radius * (end - start).abs()
+                }
+            })
+            .sum()
+    }
+
     /// The loop's boundary as a polyline, arcs sampled so their chord error stays under `chord`.
     ///
     /// The points are a ring: the closing edge from the last one back to the first is implicit.

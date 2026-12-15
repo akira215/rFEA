@@ -335,6 +335,19 @@ pub(crate) fn collapsible(
     clicked
 }
 
+/// The colour a warning reads in on `background`: an amber that stays legible on the surface it
+/// sits on - light on a dark surface, burnt on a light one.
+///
+/// Derived from the surface like [`foregrounds`], so a user who picks a light top-level colour
+/// keeps the warning readable instead of painted in a fixed colour.
+pub(crate) fn warning(background: Color32) -> Color32 {
+    if is_dark(background) {
+        Color32::from_rgb(0xF0, 0xB4, 0x4C)
+    } else {
+        Color32::from_rgb(0x8A, 0x4B, 0x00)
+    }
+}
+
 /// Paints the disclosure chevron of a collapsible frame: an open `>` while the frame is
 /// closed and the very same chevron a quarter turn later - an open `v` - while it is
 /// open.
@@ -392,6 +405,15 @@ mod tests {
         );
         assert!(on_light.idle.r() > on_light.strong.r());
         assert!(on_light.hovered.r() < on_light.idle.r());
+    }
+
+    #[test]
+    fn a_warning_is_light_on_a_dark_surface_and_dark_on_a_light_one() {
+        let on_dark = warning(Color32::from_rgb(0x24, 0x24, 0x24));
+        let on_light = warning(Color32::from_rgb(0xE0, 0xE0, 0xE0));
+        assert!(on_dark.r() > 0xC0 && on_dark.g() > 0x80, "{on_dark:?}");
+        assert!(on_light.r() < 0xA0 && on_light.g() < 0x80, "{on_light:?}");
+        assert_ne!(on_dark, on_light);
     }
 
     #[test]

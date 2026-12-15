@@ -1077,6 +1077,28 @@ pub(crate) fn field_row(
     });
 }
 
+/// Draws one prompt row of a block: a text the tool is asking the user for - `Select 1st line` -
+/// on the plate a field that still reads the pointer wears, with no value beside it.
+///
+/// The section editor's fillet tool asks for its two lines with it, in the block beside the
+/// crosshair the way the other tools ask for a number.
+pub(crate) fn prompt_row(ui: &mut egui::Ui, text: &str, display: CursorDisplay, colors: GuiColors) {
+    let font = egui::FontId::proportional(display.text_size());
+    egui::Frame::NONE
+        .fill(plate(colors.background_frame, display.plate_alpha()))
+        .inner_margin(egui::Margin::symmetric(PLATE_PADDING, 1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text)
+                        .font(font)
+                        .color(display.text_color()),
+                )
+                .selectable(false),
+            );
+        });
+}
+
 /// One row of the creation crosshair, its value formatted in the project length unit.
 fn row(
     ui: &mut egui::Ui,

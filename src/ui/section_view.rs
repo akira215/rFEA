@@ -32,7 +32,7 @@ use super::gizmo::{DrawnAxis, context_menu_style, gizmo_hit, gizmo_rect, paint_g
 use super::tiles::PaneSlot;
 use super::tool_cursor::{
     Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, anchor, block_size, field_row,
-    paint_crosshair, stroke_of, types,
+    paint_crosshair, prompt_row, stroke_of, types,
 };
 use crate::app::settings::AngleUnit;
 use crate::app::settings::{
@@ -41,11 +41,17 @@ use crate::app::settings::{
     SnapSettings,
 };
 use crate::command::{
-    CommandRequest, SectionTool, section_line_command, section_move_command, section_point_command,
+    CircleMethod, CommandRequest, FilletMethod, SectionTool, section_circle_center_command,
+    section_circle_diameter_command, section_circle_points_command, section_fillet_command,
+    section_line_command, section_move_command, section_point_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
-use crate::model::{ContourClose, DraftError, MeshSummary, SectionDraft, SectionMesh};
+use crate::model::{
+    ContourClose, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine,
+    MeshSummary, SectionDraft, SectionMeasurements, SectionMesh, SectionReport, arc_points,
+    arc_steps, circumcircle,
+};
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
     segment_meets_polygon, segment_meets_rect, view_drag,
@@ -77,9 +83,28 @@ const ONE_ROW: f32 = 1.0;
 /// Radius of the ring drawn on a point a snapping lock captured, in points.
 const CAPTURE_RING: f32 = 5.0;
 
-/// Fill of the material `section finish` meshed: the user's line colour, faint enough for the
-/// grid and the outline to read through it.
-const MESH_ALPHA: f32 = 0.14;
+/// Length of one axis of the section axes gizmo, in points of screen.
+///
+/// A screen size like the beam's local gizmo: the two arrows stay readable at any zoom.
+const AXES_LENGTH: f32 = 52.0;
+
+/// Length of an arrowhead barb of the section axes gizmo, in points of screen.
+const AXES_HEAD: f32 = 9.0;
+
+/// Half-angle of an arrowhead barb, in radians.
+const AXES_HEAD_ANGLE: f32 = 0.42;
+
+/// Width of the two arrows of the section axes gizmo, in points of screen.
+const AXES_WIDTH: f32 = 1.8;
+
+/// Radius of the dot at the centroid of the section axes gizmo, in points of screen.
+const AXES_DOT: f32 = 3.0;
+
+/// Side of the `u`/`v` letter beside an axis of the section axes gizmo, in points of screen.
+const AXES_LABEL_SIZE: f32 = 12.0;
+
+/// Space between an arrow tip of the section axes gizmo and its letter, in points of screen.
+const AXES_LABEL_GAP: f32 = 9.0;
 
 /// The line the canvas' `Close contour` item queues.
 const SECTION_CLOSE_COMMAND: &str = "section close";
@@ -268,40 +293,133 @@ struct Modes {
     radius: f64,
 }
 
-/// The point of a drawn edge the line tool captured, in millimetres.
+/// The snapping locks an armed drawing tool reads this frame.
 ///
-/// The 2D twin of `BeamSnap`: it holds the edge's two ends and the captured point, so the block
-/// can read the distance from the edge's start - `From start` - and a typed distance can be
-/// turned back into a point on the edge.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct LineSnap {
-    /// Where the edge starts.
-    start: DVec2,
-    /// Where it ends.
-    end: DVec2,
-    /// The captured point, on the segment.
-    point: DVec2,
+/// `snap node`, `snap middle`, `snap beam` and `snap grid` apply to **every** tool that places a
+/// point on the canvas - the point tool, the line tool and the circle tool alike: a point can be
+/// placed on a drawn point, on a line's middle or at a point along a line (or a circle's
+/// circumference), exactly as two ends of an edge can, and the 3D point tool reads the same two
+/// locks (`viewport::node_tool::preview_node`). `snap ortho` runs its axis through a point the
+/// tool already holds, so only a tool with an origin reads it: `axis_lock` is true for the line
+/// tool (its first point) and for the circle's radius step (its centre).
+fn drawing_modes(snap: &SnapSettings, radius: f64, axis_lock: bool) -> Modes {
+    Modes {
+        node: snap.node,
+        middle: snap.middle,
+        line: snap.beam,
+        ortho: snap.ortho && axis_lock,
+        grid: snap.grid,
+        radius,
+    }
 }
 
-impl LineSnap {
-    /// The length of the edge.
-    fn length(self) -> f64 {
-        self.start.distance(self.end)
+/// The curve the beam lock captured, in the **millimetres** the editor works in.
+///
+/// The draft snaps in metres, so [`SectionDraft::nearest_curve`] answers in metres and this brings
+/// the same capture - a drawn line or a circle's circumference, with its `From start` distance -
+/// into the editor's unit.
+fn captured_curve(snap: CurveSnap) -> CurveSnap {
+    match snap {
+        CurveSnap::Line { start, end, point } => CurveSnap::Line {
+            start: start * MM_PER_M,
+            end: end * MM_PER_M,
+            point: point * MM_PER_M,
+        },
+        CurveSnap::Arc {
+            start,
+            end,
+            center,
+            radius,
+            ccw,
+            point,
+            along,
+        } => CurveSnap::Arc {
+            start: start * MM_PER_M,
+            end: end * MM_PER_M,
+            center: center * MM_PER_M,
+            radius: radius * MM_PER_M,
+            ccw,
+            point: point * MM_PER_M,
+            along: along * MM_PER_M,
+        },
+        CurveSnap::Circle {
+            center,
+            radius,
+            point,
+            along,
+        } => CurveSnap::Circle {
+            center: center * MM_PER_M,
+            radius: radius * MM_PER_M,
+            point: point * MM_PER_M,
+            along: along * MM_PER_M,
+        },
     }
+}
 
-    /// The distance from the edge's start to the captured point.
-    fn distance(self) -> f64 {
-        self.start.distance(self.point)
-    }
+/// A warning the section editor raises on the status bar.
+///
+/// The fillet and chamfer gesture raises one when the corner it is after cannot be made: the two
+/// lines share no point, one is an arc, the pair is collinear, or the size does not fit. The
+/// status bar shows it beside the tool in hand until the next action of the canvas clears it; the
+/// console reports the same reasons as `! ` lines when a typed `section fillet …` is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionWarning {
+    /// The two lines picked for a fillet or chamfer share no point.
+    NoIntersection,
+    /// One of the picked lines is an arc edge, not a straight line.
+    NotStraight,
+    /// The two lines are collinear (or double back), so they make no corner.
+    NoCorner,
+    /// The radius or distance is not a positive length.
+    NotPositive,
+    /// The radius or distance is too large for the two lines.
+    TooLarge,
+}
 
-    /// The point `distance` millimetres from the start, or `None` outside the edge - which is
-    /// what keeps a typed value from inventing a point the edge does not hold.
-    fn point_at(self, distance: f64) -> Option<DVec2> {
-        let length = self.length();
-        if length <= f64::EPSILON || !(0.0..=length).contains(&distance) {
-            return None;
+impl From<CornerError> for SectionWarning {
+    /// The warning a refused corner raises: the same reason the draft gave.
+    fn from(error: CornerError) -> Self {
+        match error {
+            // `NotTwoLines` is a stale selection (a line the draft no longer holds): the gesture
+            // drops it, and the warning reads as the missing corner it amounts to.
+            CornerError::NoIntersection | CornerError::NotTwoLines => Self::NoIntersection,
+            CornerError::NotStraight => Self::NotStraight,
+            CornerError::NoCorner => Self::NoCorner,
+            CornerError::NotPositive => Self::NotPositive,
+            CornerError::TooLarge => Self::TooLarge,
         }
-        Some(self.start + (self.end - self.start) * (distance / length))
+    }
+}
+
+/// The corner a `SectionTool::Fillet` gesture makes on the draft.
+fn corner_kind(method: FilletMethod) -> CornerKind {
+    match method {
+        FilletMethod::Fillet => CornerKind::Fillet,
+        FilletMethod::Chamfer => CornerKind::Chamfer,
+    }
+}
+
+/// Types into, or erases, one field of the block.
+fn edit_field(field: &mut Axis, stroke: Stroke) {
+    match stroke {
+        Stroke::Type(character) => {
+            if let Axis::Entering(text) = field {
+                let mut typed = text.take().unwrap_or_default();
+                if types(character, &typed) {
+                    typed.push(character);
+                }
+                *text = (!typed.is_empty()).then_some(typed);
+            }
+        }
+        Stroke::Erase => {
+            if let Axis::Entering(Some(text)) = field {
+                text.pop();
+                if text.is_empty() {
+                    *field = Axis::Entering(None);
+                }
+            }
+        }
+        Stroke::Next | Stroke::Place => {}
     }
 }
 
@@ -337,6 +455,17 @@ fn parse_degrees(text: &str) -> Option<f64> {
     parse_angle(AngleUnit::Degree, text)
 }
 
+/// Whether a frame's mouse input **lands** the move in hand: a press of the primary button after
+/// the press that grabbed the object.
+///
+/// The 3D move block's rule: the press that starts the move is not the click that ends it (`fresh`
+/// is true on the grab's own press), so one click starts the move, moving the mouse carries it
+/// with the button up, and the next click lands it. A **release** never lands a move - a drag that
+/// is let go stays in hand until the click.
+fn move_lands(pressed: bool, fresh: bool) -> bool {
+    pressed && !fresh
+}
+
 /// The line in hand: its first point, the field entry and what the snapping locks captured.
 ///
 /// The 2D twin of `ToolCursor`: the same left-to-right field locks (`Y`, then `Z`), the same
@@ -355,8 +484,8 @@ struct LineTool {
     node: Option<DVec2>,
     /// The middle of a drawn edge `snap middle` captured this frame, in millimetres.
     middle: Option<DVec2>,
-    /// The point of a drawn edge `snap beam` captured this frame.
-    line: Option<LineSnap>,
+    /// The point of a drawn line or circle circumference `snap beam` captured this frame.
+    line: Option<CurveSnap>,
     /// Whether the ortho lock was on when the entry started, so a change of mode restarts it.
     ortho: bool,
 }
@@ -456,14 +585,7 @@ impl LineTool {
                     .map(|middle| middle * MM_PER_M);
             }
             if modes.line && self.node.is_none() && self.middle.is_none() {
-                self.line = draft.nearest_segment(point, radius).map(|(line, closest)| {
-                    let (start, end) = draft.line_points(line);
-                    LineSnap {
-                        start: start * MM_PER_M,
-                        end: end * MM_PER_M,
-                        point: closest * MM_PER_M,
-                    }
-                });
+                self.line = draft.nearest_curve(point, radius).map(captured_curve);
             }
         }
         if self.captured() != was {
@@ -498,7 +620,7 @@ impl LineTool {
             return middle;
         }
         if let Some(line) = self.line {
-            return line.point;
+            return line.point();
         }
         let mut point = raw;
         if let Some(value) = self.locked(0) {
@@ -590,26 +712,7 @@ impl LineTool {
 
     /// Types into, or erases, the field `index`.
     fn edit(&mut self, stroke: Stroke, index: usize) {
-        match stroke {
-            Stroke::Type(character) => {
-                if let Axis::Entering(text) = &mut self.fields[index] {
-                    let mut typed = text.take().unwrap_or_default();
-                    if types(character, &typed) {
-                        typed.push(character);
-                    }
-                    *text = (!typed.is_empty()).then_some(typed);
-                }
-            }
-            Stroke::Erase => {
-                if let Axis::Entering(Some(text)) = &mut self.fields[index] {
-                    text.pop();
-                    if text.is_empty() {
-                        self.fields[index] = Axis::Entering(None);
-                    }
-                }
-            }
-            Stroke::Next | Stroke::Place => {}
-        }
+        edit_field(&mut self.fields[index], stroke);
     }
 
     /// Puts the fields back to the start of an entry - `Y` taking the keystrokes again.
@@ -632,6 +735,306 @@ fn coordinate(point: DVec2, axis: usize) -> f64 {
     match axis {
         0 => point.x,
         _ => point.y,
+    }
+}
+
+/// The circle in hand: the construction method, the points picked so far and the `Radius` field.
+///
+/// The 2D twin of the line tool's chain: every clicked point is picked with the point block (`Y`,
+/// `Z`, `snap node`, `snap middle`, `snap beam`, `snap grid`) and kept in the tool, not the draft -
+/// the finished circle leaves
+/// as **one** `section circle …` line when its last step is validated. The centre-then-radius
+/// method has a second step whose block is the single `Radius` field: the radius is typed there or
+/// clicked on the view, the click aimed with every snapping lock (the radius point is read like a
+/// line's far end, the ortho axis running through the centre).
+#[derive(Debug, Clone, PartialEq)]
+struct CircleTool {
+    /// The construction method of the circle being drawn.
+    method: CircleMethod,
+    /// The points picked so far, in millimetres: the centre of a centre+radius circle, the two
+    /// ends of a diameter, or the first two points of a three-point circle.
+    points: Vec<DVec2>,
+    /// The `Radius` field of the centre+radius method's second step.
+    radius: Axis,
+    /// The point picking every point step shares: the `Y`/`Z` fields, the locks and the captures,
+    /// driven like the line tool's first point. Its `first` is the centre while the radius step
+    /// reads the locks, so the ortho axis runs through the centre.
+    pick: LineTool,
+}
+
+impl CircleTool {
+    /// The circle tool of `method`, with nothing picked and the `Radius` field empty.
+    fn new(method: CircleMethod) -> Self {
+        Self {
+            method,
+            points: Vec::new(),
+            radius: Axis::Entering(None),
+            pick: LineTool::default(),
+        }
+    }
+
+    /// Drops the picks and the typed radius, keeping the method: the next circle starts over.
+    fn restart(&mut self) {
+        self.points.clear();
+        self.radius = Axis::Entering(None);
+        self.pick = LineTool::default();
+    }
+
+    /// Changes the method and drops the circle in hand; the method it already holds is left alone.
+    fn set_method(&mut self, method: CircleMethod) {
+        if self.method != method {
+            self.method = method;
+            self.restart();
+        }
+    }
+
+    /// The centre of the circle in hand, while its `Radius` step is the one being taken.
+    fn radius_step(&self) -> Option<DVec2> {
+        match (self.method, self.points.as_slice()) {
+            (CircleMethod::CenterRadius, &[center]) => Some(center),
+            _ => None,
+        }
+    }
+
+    /// Whether the tool holds something `Esc` has to drop.
+    fn is_busy(&self) -> bool {
+        !self.points.is_empty() || self.radius != Axis::Entering(None) || self.pick.is_busy()
+    }
+
+    /// The ghost circle the step in hand would add at the crosshair `live` (millimetres): its
+    /// centre and radius, or `None` while no circle is defined yet.
+    ///
+    /// Every method previews the circle its next click completes: the centre and the distance to
+    /// the crosshair, the first point and its mirror across the midpoint, or the circle through
+    /// the first two points and the crosshair (none while the three are on one line).
+    fn ghost(&self, live: DVec2) -> Option<(DVec2, f64)> {
+        match (self.method, self.points.as_slice()) {
+            (CircleMethod::CenterRadius, &[center]) => {
+                let radius = center.distance(live);
+                (radius > 1e-9).then_some((center, radius))
+            }
+            (CircleMethod::Diameter, &[first]) => {
+                let radius = first.distance(live) * 0.5;
+                (radius > 1e-9).then_some(((first + live) * 0.5, radius))
+            }
+            (CircleMethod::ThreePoints, &[first, second]) => circumcircle(first, second, live),
+            _ => None,
+        }
+    }
+
+    /// The line the radius step would add from the `Radius` field, live or typed.
+    fn typed_line(&self, live: DVec2) -> Option<String> {
+        let center = self.radius_step()?;
+        let radius = self
+            .radius
+            .parsed(center.distance(live), parse_millimetres)?;
+        (radius.is_finite() && radius > 0.0).then(|| section_circle_center_command(center, radius))
+    }
+
+    /// Applies one validated step at the crosshair `live` (millimetres): picks the point the step
+    /// asks for, or finishes the circle.
+    ///
+    /// Answers the `section circle …` line when the circle is complete - the gesture then starts
+    /// over for another circle - and `None` while it is still being drawn, or when the step makes
+    /// no circle (a zero radius, a point on the point before it, three points on one line): the
+    /// picks stay, so the next click can complete it.
+    fn place(&mut self, live: DVec2) -> Option<String> {
+        if self.radius_step().is_some() {
+            let line = self.typed_line(live)?;
+            self.restart();
+            return Some(line);
+        }
+        let point = self.pick.point(live)?;
+        self.pick.restart_fields();
+        let count = self.points.len();
+        let distinct = self
+            .points
+            .iter()
+            .all(|picked| picked.distance(point) > 1e-9);
+        match (self.method, count) {
+            (CircleMethod::CenterRadius, 0) => {
+                self.points.push(point);
+                // The radius step's ortho axis runs through the centre, like the line tool's
+                // through its first point.
+                self.pick.first = Some(point);
+                self.radius = Axis::Entering(None);
+                None
+            }
+            (CircleMethod::Diameter, 0) => {
+                self.points.push(point);
+                None
+            }
+            (CircleMethod::Diameter, _) => {
+                if !distinct {
+                    return None;
+                }
+                let line = section_circle_diameter_command(self.points[0], point);
+                self.restart();
+                Some(line)
+            }
+            (CircleMethod::ThreePoints, count) if count < 2 => {
+                if !distinct {
+                    return None;
+                }
+                self.points.push(point);
+                None
+            }
+            (CircleMethod::ThreePoints, _) => {
+                if !distinct {
+                    return None;
+                }
+                let [first, second] = [self.points[0], self.points[1]];
+                circumcircle(first, second, point)?;
+                let line = section_circle_points_command([first, second, point]);
+                self.restart();
+                Some(line)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The step a `SectionTool::Fillet` gesture is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilletStage {
+    /// Waiting for the first line of the corner.
+    FirstLine,
+    /// Waiting for the second line of the corner.
+    SecondLine,
+    /// Reading the radius (a fillet) or the distance (a chamfer).
+    Size,
+}
+
+/// The fillet or chamfer in hand: the lines picked so far and the one size field.
+///
+/// The gesture is the circle tool's chain in another shape: the first two steps pick a line each
+/// under the crosshair, the third reads one length - `Radius` for a fillet, `Distance` for a
+/// chamfer - whose live value is the distance from the corner to the crosshair. The corner leaves
+/// as one `section fillet …` or `section chamfer …` line when its size is validated.
+#[derive(Debug, Clone, PartialEq)]
+struct FilletTool {
+    /// Which corner the gesture makes.
+    method: FilletMethod,
+    /// The first line picked, an index into the draft's lines.
+    first: Option<usize>,
+    /// The second line picked: both are set while the size is read.
+    second: Option<usize>,
+    /// The one field of the size step.
+    size: Axis,
+}
+
+impl FilletTool {
+    /// The fillet tool of `method`, with no line picked and the size field empty.
+    fn new(method: FilletMethod) -> Self {
+        Self {
+            method,
+            first: None,
+            second: None,
+            size: Axis::Entering(None),
+        }
+    }
+
+    /// Drops the lines picked and the typed size, keeping the method: the next corner starts over.
+    fn restart(&mut self) {
+        self.first = None;
+        self.second = None;
+        self.size = Axis::Entering(None);
+    }
+
+    /// The step the gesture is in.
+    fn stage(&self) -> FilletStage {
+        match (self.first, self.second) {
+            (None, _) => FilletStage::FirstLine,
+            (Some(_), None) => FilletStage::SecondLine,
+            (Some(_), Some(_)) => FilletStage::Size,
+        }
+    }
+
+    /// Changes the corner and drops the one in hand; the method it already holds is left alone.
+    fn set_method(&mut self, method: FilletMethod) {
+        if self.method != method {
+            self.method = method;
+            self.restart();
+        }
+    }
+
+    /// Takes the two lines of a corner that is already picked: the size step starts at once.
+    fn arm(&mut self, first: usize, second: usize) {
+        self.first = Some(first);
+        self.second = Some(second);
+        self.size = Axis::Entering(None);
+    }
+
+    /// Whether the tool holds something `Esc` has to drop.
+    fn is_busy(&self) -> bool {
+        self.first.is_some() || self.size != Axis::Entering(None)
+    }
+
+    /// Drops picks the draft no longer holds (a command replaced its lines).
+    fn prune(&mut self, draft: &SectionDraft) {
+        let count = draft.lines().len();
+        if self.first.is_some_and(|id| id >= count) {
+            self.restart();
+        } else if self.second.is_some_and(|id| id >= count) {
+            self.second = None;
+            self.size = Axis::Entering(None);
+        }
+    }
+
+    /// Takes the line `line` the user clicked under the crosshair in a picking step; answers
+    /// whether the pick advanced the gesture.
+    ///
+    /// The second line is checked against the first right here: two lines that share no point
+    /// have no corner, so the pick is refused with [`CornerError::NoIntersection`] and the gesture
+    /// stays on the second line. Clicking the first line again is not a second line and changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CornerError::NotTwoLines`] for a line the draft does not hold and
+    /// [`CornerError::NoIntersection`] for a second line that meets the first at no point.
+    fn pick(&mut self, draft: &SectionDraft, line: usize) -> Result<bool, CornerError> {
+        if line >= draft.lines().len() {
+            return Err(CornerError::NotTwoLines);
+        }
+        match self.stage() {
+            FilletStage::FirstLine => {
+                self.first = Some(line);
+                self.size = Axis::Entering(None);
+                Ok(true)
+            }
+            FilletStage::SecondLine => {
+                let Some(first) = self.first else {
+                    return Ok(false);
+                };
+                if line == first {
+                    return Ok(false);
+                }
+                if draft.shared_point(first, line).is_none() {
+                    return Err(CornerError::NoIntersection);
+                }
+                self.second = Some(line);
+                self.size = Axis::Entering(None);
+                Ok(true)
+            }
+            FilletStage::Size => Ok(false),
+        }
+    }
+
+    /// Applies one keystroke of the size field; `true` when it asks for the corner to be made.
+    ///
+    /// `Enter` validates with what was typed or with the live distance from the corner to the
+    /// crosshair, and `,`/`Tab` - the `next` stroke - validate too once something is typed: they
+    /// are `Enter`'s twins. Typing edits the field.
+    fn apply(&mut self, stroke: Stroke) -> bool {
+        match stroke {
+            Stroke::Place => true,
+            Stroke::Next => matches!(self.size, Axis::Entering(Some(_))),
+            Stroke::Type(_) | Stroke::Erase => {
+                edit_field(&mut self.size, stroke);
+                false
+            }
+        }
     }
 }
 
@@ -835,8 +1238,8 @@ impl MoveLive {
 /// The move in flight - the 2D twin of `viewport::move_tool::MoveGrab`.
 ///
 /// Everything the block needs to phrase its fields and nothing about what has been decided: the
-/// typed values live in the fields, and the displacement they describe is what the release (or
-/// `Enter`) queues as one `section move by` line.
+/// typed values live in the fields, and the displacement they describe is what the click that
+/// lands the move (or `Enter`) queues as one `section move by` line.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SectionMove {
     /// What the user clicked.
@@ -988,6 +1391,13 @@ pub(crate) struct SectionView {
     tool_kind: Option<SectionTool>,
     /// The line in hand.
     tool: LineTool,
+    /// The circle in hand and the construction method of the circle tool.
+    circle: CircleTool,
+    /// The fillet or chamfer in hand, and the corner it makes.
+    fillet: FilletTool,
+    /// The warning the fillet tool raised, which the status bar shows until the next canvas
+    /// action clears it.
+    warning: Option<SectionWarning>,
     /// The points and lines of the draft the user picked.
     selection: SectionSelection,
     /// The object under the pointer while the editor is in selection mode.
@@ -1006,9 +1416,14 @@ pub(crate) struct SectionView {
     /// Whether the canvas' right-click menu is open. It owns the keyboard while it is, so `Esc`
     /// closes it instead of dropping the line in hand.
     menu_open: bool,
-    /// The mesh the last `section finish` built, drawn over the draft; cleared by any edit, so
-    /// what the canvas shows is always the last finished state.
-    mesh: Option<SectionMesh>,
+    /// The material the **closed loops** of the draft enclose, highlighted under the outline with
+    /// the user's fill colour and transparency; refreshed on every edit, so it appears as soon as
+    /// a contour closes and follows the geometry afterwards.
+    fill: Option<SectionMesh>,
+    /// Whether the section axes gizmo is drawn (`section axes`): the two principal axes of the
+    /// closed contour at its centroid. Any edit of the draft puts it away, because the axes it
+    /// describes no longer hold.
+    axes: bool,
 }
 
 impl Default for SectionView {
@@ -1020,6 +1435,9 @@ impl Default for SectionView {
             view: View2d::default(),
             tool_kind: Some(SectionTool::Line),
             tool: LineTool::default(),
+            circle: CircleTool::new(CircleMethod::default()),
+            fillet: FilletTool::new(FilletMethod::default()),
+            warning: None,
             selection: SectionSelection::default(),
             hover: SectionPick::default(),
             band: None,
@@ -1028,7 +1446,8 @@ impl Default for SectionView {
             gizmo_hovered: None,
             flight: None,
             menu_open: false,
-            mesh: None,
+            fill: None,
+            axes: false,
         }
     }
 }
@@ -1037,6 +1456,13 @@ impl SectionView {
     /// Whether a custom section is open - the `section line` verb needs one.
     pub(crate) fn has_draft(&self) -> bool {
         self.draft.is_some()
+    }
+
+    /// Whether the section editor is the **view in front**: the tile workspace gave it a pane, so
+    /// its frames act, the canvas owns the pointer and the keys (`Esc`, `delete`), and the status
+    /// bar reads its tool.
+    pub(crate) fn is_front(&self) -> bool {
+        matches!(self.pane, PaneSlot::At(_))
     }
 
     /// The name the editor tab carries, or `None` while no draft is open.
@@ -1058,6 +1484,9 @@ impl SectionView {
         // The line tool is the editor's own gesture, so a fresh draft opens with it in hand.
         self.tool_kind = Some(SectionTool::Line);
         self.tool = LineTool::default();
+        self.circle.restart();
+        self.fillet.restart();
+        self.warning = None;
         self.selection = SectionSelection::default();
         self.hover = SectionPick::default();
         self.band = None;
@@ -1066,31 +1495,61 @@ impl SectionView {
         self.gizmo_hovered = None;
         self.flight = None;
         self.menu_open = false;
-        self.mesh = None;
+        self.fill = None;
+        self.axes = false;
         discarded
+    }
+
+    /// Re-reads the fill mesh from the closed loops of the draft.
+    ///
+    /// The canvas highlights whatever the closed loops enclose, so this runs whenever the draft
+    /// changed: the highlight appears the moment a contour closes and follows every later edit.
+    fn refresh_fill(&mut self) {
+        self.fill = self.draft.as_ref().and_then(SectionDraft::closed_material);
     }
 
     /// Appends one line to the draft, in the section plane (SI metres).
     ///
     /// Both ends resolve to points of the draft - a line always starts and ends at one - and the
-    /// line changes the outline, so the mesh of the last `section finish` no longer describes it
-    /// and is dropped.
+    /// line changes the outline, so the highlight and the axes gizmo no longer describe it.
     pub(crate) fn push_line(&mut self, start: DVec2, end: DVec2) {
-        let Some(draft) = &mut self.draft else {
-            return;
+        let changed = match &mut self.draft {
+            Some(draft) => draft.push_line(start, end).is_some(),
+            None => false,
         };
-        // Only a real line changes the outline: a zero-length one leaves the finished mesh
-        // describing the same contour it did before.
-        if draft.push_line(start, end).is_some() {
-            self.mesh = None;
+        // Only a real line changes the outline: a zero-length one leaves the contour it did
+        // before.
+        if changed {
+            self.refresh_fill();
+            // The axes gizmo describes the section as it was: an edit puts it away.
+            self.axes = false;
         }
     }
 
-    /// Drops the line in hand (the edge's first point and the typed fields); answers whether
-    /// there was anything to drop.
+    /// Appends one circle to the draft, in the section plane (SI metres).
+    ///
+    /// The circle's centre becomes a point of the draft (reused when one is already there), so it
+    /// snaps, is picked and moves like any other point; like a line, a circle changes the outline,
+    /// so the highlight follows it and the axes gizmo goes.
+    pub(crate) fn push_circle(&mut self, center: DVec2, radius: f64) {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.push_circle(center, radius).is_some(),
+            None => false,
+        };
+        if changed {
+            self.refresh_fill();
+            // The axes gizmo describes the section as it was: an edit puts it away.
+            self.axes = false;
+        }
+    }
+
+    /// Drops the line, circle or fillet corner in hand (the picks, the typed fields); answers
+    /// whether there was anything to drop.
     pub(crate) fn cancel_line(&mut self) -> bool {
-        let busy = self.tool.is_busy();
+        let busy = self.tool.is_busy() || self.circle.is_busy() || self.fillet.is_busy();
         self.tool = LineTool::default();
+        self.circle.restart();
+        self.fillet.restart();
         busy
     }
 
@@ -1099,16 +1558,110 @@ impl SectionView {
         self.tool_kind
     }
 
+    /// The construction method of the circle tool (`section tool circle …`).
+    pub(crate) fn circle_method(&self) -> CircleMethod {
+        self.circle.method
+    }
+
+    /// Chooses the circle tool's construction method, dropping any circle in hand when it changes.
+    pub(crate) fn set_circle_method(&mut self, method: CircleMethod) {
+        if self.circle.method != method {
+            self.circle.set_method(method);
+            // The crosshair belongs to the gesture that was dropped: it stands where the pointer
+            // is next, never where the old circle left it.
+            self.cursor = None;
+        }
+    }
+
+    /// The corner the fillet tool makes (`section tool fillet …`).
+    pub(crate) fn fillet_method(&self) -> FilletMethod {
+        self.fillet.method
+    }
+
+    /// Chooses the fillet tool's corner, dropping any corner in hand when it changes; a corner
+    /// already picked by the selection is taken again as the step in hand.
+    pub(crate) fn set_fillet_method(&mut self, method: FilletMethod) {
+        if self.fillet.method != method {
+            self.fillet.set_method(method);
+            self.cursor = None;
+            self.warning = None;
+            if self.tool_kind == Some(SectionTool::Fillet) {
+                self.seed_fillet();
+            }
+        }
+    }
+
+    /// Takes the two lines of the selection as the corner of the fillet tool in hand when they
+    /// share a point: pressing `Fillet` or `Chamfer` on a picked corner goes straight to the size.
+    fn seed_fillet(&mut self) {
+        self.fillet.restart();
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let picked: Vec<usize> = self.selection.lines().iter().copied().collect();
+        let [first, second] = picked.as_slice() else {
+            return;
+        };
+        if draft.shared_point(*first, *second).is_some() {
+            self.fillet.arm(*first, *second);
+        }
+    }
+
+    /// The warning the section editor raised for the status bar, if any.
+    pub(crate) fn warning(&self) -> Option<SectionWarning> {
+        self.warning
+    }
+
+    /// Rounds the corner the lines `first` and `second` make apart with `size` metres - a fillet
+    /// arc or a chamfer's straight cut - and deletes the old corner point (`section fillet …`,
+    /// `section chamfer …`).
+    ///
+    /// The edit belongs to the draft, so its answer is the draft's: the selection, the hover and
+    /// the fillet gesture are dropped (the corner point's id is gone and the survivors are
+    /// renumbered), and the fill and axes follow the outline.
+    ///
+    /// # Errors
+    ///
+    /// [`CornerError`] when the two lines cannot make that corner; the draft is untouched then.
+    pub(crate) fn round_corner(
+        &mut self,
+        first: usize,
+        second: usize,
+        size: f64,
+        method: FilletMethod,
+    ) -> Result<(), CornerError> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Ok(());
+        };
+        draft.round_corner(first, second, size, corner_kind(method))?;
+        self.selection = SectionSelection::default();
+        self.hover = SectionPick::default();
+        self.fillet.restart();
+        self.warning = None;
+        self.refresh_fill();
+        self.axes = false;
+        Ok(())
+    }
+
     /// Puts `tool` in the hand, or puts the tool down when it is `None` (`section tool … off`).
     ///
     /// The point or line in hand belongs to the tool that had it, so a change of tool drops it -
     /// exactly what arming one 3D tool does to the other. The selection is untouched: putting the
-    /// line tool down is how the user gets to it.
+    /// line tool down is how the user gets to it. Arming the fillet tool on two selected lines
+    /// that share a point takes them as its corner and starts at the size.
     pub(crate) fn set_tool(&mut self, tool: Option<SectionTool>) {
-        if self.tool_kind != tool {
+        let changed = self.tool_kind != tool;
+        if changed {
             self.cancel_line();
+            // The crosshair belongs to the tool that held it: a new tool - or no tool at all -
+            // stands where the pointer is, never where the old one was left.
+            self.cursor = None;
+            self.warning = None;
         }
         self.tool_kind = tool;
+        if changed && tool == Some(SectionTool::Fillet) {
+            self.seed_fillet();
+        }
     }
 
     /// The points and lines of the draft the user picked.
@@ -1142,26 +1695,52 @@ impl SectionView {
     /// Places one **point** of the draft, in the section plane (SI metres).
     ///
     /// A point the draft already holds is reused, so the command is idempotent. The draft is an
-    /// outline the user is building, so the mesh of the last `section finish` no longer describes
-    /// it and is dropped - a loose point alone makes `section finish` refuse the contour.
+    /// outline the user is building, so a point that changed it refreshes the highlight - a loose
+    /// point alone makes `section finish` refuse the contour.
     pub(crate) fn push_point(&mut self, at: DVec2) {
-        let Some(draft) = &mut self.draft else {
-            return;
+        let changed = match &mut self.draft {
+            Some(draft) => {
+                let before = draft.points().len();
+                draft.push_point(at);
+                draft.points().len() != before
+            }
+            None => false,
         };
-        let before = draft.points().len();
-        draft.push_point(at);
-        if draft.points().len() != before {
-            self.mesh = None;
+        if changed {
+            self.refresh_fill();
+            self.axes = false;
         }
     }
 
     /// Translates `points` of the draft by `by`, in the section plane (SI metres).
     pub(crate) fn move_points(&mut self, points: &[usize], by: DVec2) {
-        let Some(draft) = &mut self.draft else {
-            return;
+        let changed = match &mut self.draft {
+            Some(draft) => draft.move_points(points, by),
+            None => false,
         };
-        if draft.move_points(points, by) {
-            self.mesh = None;
+        if changed {
+            self.refresh_fill();
+            self.axes = false;
+        }
+    }
+
+    /// Removes the points `points` and the lines `lines` (draft indices) from the draft (`delete`
+    /// while the editor is in front).
+    ///
+    /// A removed point takes the lines through it and the circles centred on it (the draft has no
+    /// line without its ends); the survivors are renumbered, so the pick is cleared - what was
+    /// picked no longer names the same objects. The fill and the axes gizmo describe the draft as
+    /// it was, so they follow the edit: the fill is refreshed and the gizmo put away.
+    pub(crate) fn remove(&mut self, points: &BTreeSet<usize>, lines: &BTreeSet<usize>) {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.remove(points, lines),
+            None => false,
+        };
+        if changed {
+            self.selection = SectionSelection::default();
+            self.hover = SectionPick::default();
+            self.refresh_fill();
+            self.axes = false;
         }
     }
 
@@ -1210,9 +1789,9 @@ impl SectionView {
 
     /// Reads the draft: its closed loops, the inside of the section and the mesh of its material.
     ///
-    /// The mesh is kept for the canvas to draw, and the console's read-out is returned for the
-    /// dispatcher to print. Nothing about the draft or the model changes: `finish` is a read, and
-    /// its result is derived state like the properties.
+    /// The console's read-out is returned for the dispatcher to print; the canvas already
+    /// highlights the closed loops through [`Self::fill`]. Nothing about the draft or the model
+    /// changes: `finish` is a read, and its result is derived state like the properties.
     ///
     /// # Errors
     ///
@@ -1222,14 +1801,31 @@ impl SectionView {
             return Err(DraftError::Nothing);
         };
         let finish = draft.finish()?;
-        let summary = finish.summary();
-        self.mesh = Some(finish.mesh);
-        Ok(summary)
+        Ok(finish.summary())
     }
 
     /// Whether the canvas' right-click menu is open; it owns the keyboard while it is.
     pub(crate) fn menu_open(&self) -> bool {
         self.menu_open
+    }
+
+    /// Whether the section axes gizmo is drawn (`section axes`).
+    pub(crate) fn axes_shown(&self) -> bool {
+        self.axes
+    }
+
+    /// Shows or hides the section axes gizmo (`section axes`).
+    pub(crate) fn set_axes(&mut self, on: bool) {
+        self.axes = on;
+    }
+
+    /// What the draft measures right now: the properties of its closed loops and whether an
+    /// unclosed contour is being edited.
+    ///
+    /// A pure read of the draft, so the `Section Properties` frame and the canvas can never
+    /// disagree about what the section is worth.
+    pub(crate) fn report(&self) -> Option<SectionReport> {
+        self.draft.as_ref().map(SectionReport::of)
     }
 
     /// The draft, for the tests.
@@ -1321,31 +1917,43 @@ fn pick_draft(
     if pick.point.is_some() {
         return pick;
     }
+    pick.line = pick_line(draft, view, centre, pointer);
+    pick
+}
+
+/// The line of the draft under a screen point, at the 3D view's own pick radius.
+///
+/// The edge's own geometry is measured - the segment of a straight line, the arc of a fillet - so
+/// a fillet edge is picked on the curve the user sees and never on its chord.
+fn pick_line(
+    draft: &SectionDraft,
+    view: &View2d,
+    centre: egui::Pos2,
+    pointer: egui::Pos2,
+) -> Option<usize> {
+    let mut pick = None;
     let mut best = PICK_RADIUS;
     for (id, line) in draft.lines().iter().enumerate() {
-        let (start, end) = draft.line_points(*line);
-        let distance = distance_to_segment(
-            pointer,
-            view.screen(start * MM_PER_M, centre),
-            view.screen(end * MM_PER_M, centre),
-        );
+        let distance = edge_distance_points(draft, view, centre, *line, pointer);
         if distance <= best {
             best = distance;
-            pick.line = Some(id);
+            pick = Some(id);
         }
     }
     pick
 }
 
-/// How far `point` is from the segment from `a` to `b`, in points.
-fn distance_to_segment(point: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
-    let along = b - a;
-    let length_squared = along.length_sq();
-    if length_squared <= f32::EPSILON {
-        return point.distance(a);
-    }
-    let t = ((point - a).dot(along) / length_squared).clamp(0.0, 1.0);
-    point.distance(a + along * t)
+/// How far `pointer` is from the edge `line` of the draft, in points.
+fn edge_distance_points(
+    draft: &SectionDraft,
+    view: &View2d,
+    centre: egui::Pos2,
+    line: DraftLine,
+    pointer: egui::Pos2,
+) -> f32 {
+    let at = view.section(pointer, centre) / MM_PER_M;
+    let (_, distance) = draft.edge_closest(line, at);
+    (distance * MM_PER_M) as f32 * view.zoom()
 }
 
 /// The nearest draft point within `within` metres that is not in `moved`.
@@ -1536,10 +2144,7 @@ fn aim_move(
             .iter()
             .enumerate()
             .filter(|(id, _)| !attached.contains(id))
-            .map(|(_, line)| {
-                let (start, end) = draft.line_points(*line);
-                (start + end) * 0.5
-            })
+            .map(|(_, line)| draft.line_middle(*line))
             .map(|middle| (middle, middle.distance(point)))
             .filter(|(_, distance)| *distance <= reach)
             .min_by(|(_, left), (_, right)| left.total_cmp(right))
@@ -1669,6 +2274,9 @@ pub(crate) fn section_view(
         view,
         tool_kind,
         tool,
+        circle,
+        fillet,
+        warning,
         selection: picked,
         hover,
         band,
@@ -1677,17 +2285,20 @@ pub(crate) fn section_view(
         gizmo_hovered,
         flight,
         menu_open,
-        mesh,
+        fill,
+        axes,
         ..
     } = &mut *section;
     let Some(draft) = draft.as_ref() else {
         return;
     };
-    // What the pointer does this frame: a creation tool places points or lines, and no tool is
-    // the editor's **selection mode**.
+    // What the pointer does this frame: a creation tool places points, lines or circles, and no
+    // tool is the editor's **selection mode**.
     let armed = *tool_kind;
     let line_mode = armed == Some(SectionTool::Line);
-    let node_mode = armed == Some(SectionTool::Node);
+    let point_mode = armed == Some(SectionTool::Point);
+    let circle_mode = armed == Some(SectionTool::Circle);
+    let fillet_mode = armed == Some(SectionTool::Fillet);
     // The menu opened last frame owns the pointer this frame: the click that dismisses it must
     // not also place a point, pan the view or start a drag.
     let menu_was_open = *menu_open;
@@ -1727,62 +2338,87 @@ pub(crate) fn section_view(
 
     // The point the crosshair stands on: the pointer's, through the snapping locks and the field
     // locks. The pointer is read in the pane and never on the gizmo, which owns its own square.
-    // The middle, beam and ortho locks belong to the line tool - a point placed inside a line has
-    // no meaning in a draft of points and lines - so the node tool reads only `snap node` and
-    // `snap grid`.
-    let modes = Modes {
-        node: scene.snap.node,
-        middle: line_mode && scene.snap.middle,
-        line: line_mode && scene.snap.beam,
-        ortho: line_mode && scene.snap.ortho,
-        grid: scene.snap.grid,
-        radius: (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
-    };
-    if armed.is_some() {
-        tool.hand(modes);
+    // The locks are `drawing_modes`' - every tool that places a point snaps to drawn points, to
+    // lines and to their middles; only the tools that hold an origin read `snap ortho`: the line
+    // tool (its first point) and the circle's radius step (its centre).
+    let axis_lock = line_mode || (circle_mode && circle.radius_step().is_some());
+    let modes = drawing_modes(
+        &scene.snap,
+        (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
+        axis_lock,
+    );
+    if fillet_mode {
+        // The fillet in hand reads the pointer itself: the crosshair stands on it in every step -
+        // the two line picks are made under it and the size step reads the distance from the
+        // corner to it - and nothing snaps.
+        if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
+            *cursor = Some(view.section(position, centre));
+        }
+    } else if armed.is_some() {
+        // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
+        // tool otherwise.
+        let gesture = if circle_mode {
+            &mut circle.pick
+        } else {
+            &mut *tool
+        };
+        gesture.hand(modes);
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
             // The ortho axis is the pointer's answer, read on the screen before the keys - so this
             // frame's label and this frame's `Enter` agree, exactly like the 3D crosshair.
-            if let Some(first) = tool.first.filter(|_| modes.ortho) {
+            if let Some(first) = gesture.first.filter(|_| modes.ortho) {
                 let origin = view.screen(first, centre);
                 let offset = Vec2::new(position.x - origin.x, position.y - origin.y);
                 if let Some(direction) = pick_section_axis(offset, view) {
-                    tool.direction = direction;
+                    gesture.direction = direction;
                 }
             }
             let raw = view.section(position, centre);
-            tool.capture(draft, raw, modes);
-            *cursor = Some(tool.aim(raw, modes));
+            gesture.capture(draft, raw, modes);
+            *cursor = Some(gesture.aim(raw, modes));
         }
     }
 
-    // The typed fields and the mouse place the point: one `section line …` line per edge or one
-    // `section point …` line per point, the very lines a user can type. The keys are the block's
-    // while the pointer is on the canvas or an entry is open, and are left alone while a dialog
-    // owns the keyboard.
+    // The typed fields and the mouse place the point or finish the circle: one `section line …`
+    // line per edge, one `section point …` line per point and one `section circle …` line per
+    // circle, the very lines a user can type. The keys are the block's while the pointer is on
+    // the canvas or an entry is open, and are left alone while a dialog owns the keyboard.
     let mut placed = None;
     let mut placed_point = None;
+    let mut placed_circle = None;
     if armed.is_some()
+        && !fillet_mode
         && let Some(live) = *cursor
         && !owns_keyboard
-        && ((over && !on_gizmo && !menu_was_open) || tool.is_busy())
+        && ((over && !on_gizmo && !menu_was_open) || tool.is_busy() || circle.is_busy())
     {
         let mut validate = false;
         for key in scene.keys.get_just_pressed() {
             if let Some(stroke) = stroke_of(*key) {
-                validate |= tool.apply(stroke, live);
+                match armed {
+                    Some(SectionTool::Circle) if circle.radius_step().is_some() => match stroke {
+                        // The one `Radius` field takes the keystrokes; `Enter` or a click adds
+                        // the circle with the typed radius, or with the crosshair's distance.
+                        Stroke::Place => validate = true,
+                        Stroke::Type(_) | Stroke::Erase => edit_field(&mut circle.radius, stroke),
+                        Stroke::Next => {}
+                    },
+                    Some(SectionTool::Circle) => validate |= circle.pick.apply(stroke, live),
+                    _ => validate |= tool.apply(stroke, live),
+                }
             }
         }
         if response.clicked() && !on_gizmo && !menu_was_open {
             validate = true;
         }
         if validate {
-            // What each tool places is its own gesture: the node tool places one point and keeps
-            // its fields (a locked coordinate stays locked), the line tool chains an edge.
-            if node_mode {
-                placed_point = tool.point(live);
-            } else {
-                placed = tool.point(live);
+            // What each tool places is its own gesture: the point tool places one point and keeps
+            // its fields (a locked coordinate stays locked), the line tool chains an edge, the
+            // circle tool picks its next point or completes the circle.
+            match armed {
+                Some(SectionTool::Circle) => placed_circle = circle.place(live),
+                _ if point_mode => placed_point = tool.point(live),
+                _ => placed = tool.point(live),
             }
         }
     }
@@ -1807,13 +2443,101 @@ pub(crate) fn section_view(
         tool.restart_fields();
         redraw.write(RequestRedraw);
     }
+    if let Some(line) = placed_circle {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+
+    // The fillet and chamfer gesture: a step in hand is either the two lines of a corner (each a
+    // click on the line under the crosshair) or the size the corner takes (`Radius` for a fillet,
+    // `Distance` for a chamfer, live as the distance from the corner to the crosshair). The
+    // finished corner is one `section fillet …` / `section chamfer …` line; a step the geometry
+    // cannot take raises its warning on the status bar and leaves the gesture where it is.
+    let mut placed_fillet = None;
+    let mut fillet_hover = None;
+    if fillet_mode
+        && !owns_keyboard
+        && let Some(live) = *cursor
+        && (over || fillet.is_busy())
+    {
+        fillet.prune(draft);
+        let here = pointer.filter(|_| over && !on_gizmo && !menu_was_open);
+        let clicking = response.clicked() && !on_gizmo && !menu_was_open;
+        match fillet.stage() {
+            FilletStage::FirstLine | FilletStage::SecondLine => {
+                fillet_hover = here.and_then(|at| pick_line(draft, view, centre, at));
+                if clicking
+                    && let Some(at) = here
+                    && let Some(line) = pick_line(draft, view, centre, at)
+                {
+                    match fillet.pick(draft, line) {
+                        Ok(true) => {
+                            *warning = None;
+                            redraw.write(RequestRedraw);
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            *warning = Some(SectionWarning::from(error));
+                            redraw.write(RequestRedraw);
+                        }
+                    }
+                }
+            }
+            FilletStage::Size => {
+                let mut validate = false;
+                for key in scene.keys.get_just_pressed() {
+                    if let Some(stroke) = stroke_of(*key) {
+                        validate |= fillet.apply(stroke);
+                    }
+                }
+                if clicking {
+                    validate = true;
+                }
+                if validate
+                    && let (Some(first), Some(second)) = (fillet.first, fillet.second)
+                    && let Some(point) = draft.shared_point(first, second)
+                {
+                    let distance = live.distance(draft.points()[point] * MM_PER_M);
+                    if let Some(size) = fillet.size.parsed(distance, parse_millimetres) {
+                        // The geometry decides before anything is queued: a corner the draft
+                        // cannot take is refused here, with its warning on the status bar.
+                        match draft.corner(
+                            first,
+                            second,
+                            size / MM_PER_M,
+                            corner_kind(fillet.method),
+                        ) {
+                            Ok(_) => {
+                                placed_fillet = Some(section_fillet_command(
+                                    fillet.method,
+                                    first,
+                                    second,
+                                    size,
+                                ));
+                                fillet.restart();
+                                *warning = None;
+                            }
+                            Err(error) => *warning = Some(SectionWarning::from(error)),
+                        }
+                        redraw.write(RequestRedraw);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(line) = placed_fillet {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
 
     // ---- the selection mode ------------------------------------------------------------
     //
     // With no creation tool in hand the canvas is the editor's select tool: a click names a point
-    // or a line, a press on the empty canvas draws the rectangle or the lasso, and a press on a
-    // picked object drags it. Every gesture ends as the `section select …` / `section move by …`
-    // line the user could have typed, so the pointer and the console mean the same thing.
+    // or a line, a press on the empty canvas draws the rectangle or the lasso, and a click on a
+    // picked object starts the **move** - the pointer then carries it with the button up, and the
+    // next click lands it (the 3D view's own move gesture). Every gesture ends as the
+    // `section select …` / `section move by …` line the user could have typed, so the pointer and
+    // the console mean the same thing.
     if armed.is_some() {
         // A tool owns the canvas: the highlight and the select gestures go.
         let had_band = band.take().is_some();
@@ -1825,6 +2549,9 @@ pub(crate) fn section_view(
             redraw.write(RequestRedraw);
         }
     } else {
+        // The crosshair and its fields belong to a creation tool: in the selection mode the
+        // pointer picks and drags, so nothing of the tool stays on the canvas.
+        *cursor = None;
         let shift =
             scene.keys.pressed(KeyCode::ShiftLeft) || scene.keys.pressed(KeyCode::ShiftRight);
         // `Ctrl` and `Alt` are the navigation styles' chords (`Alt` + left drag orbits in Maya),
@@ -1868,17 +2595,23 @@ pub(crate) fn section_view(
                         }
                     }
                 }
-                // The press that started the grab is this very frame's: it must not end it too.
-                if released && !running.fresh {
+                // The move ends on a **click** of the button that grabbed the object - its press,
+                // not its release, exactly like the 3D move block: the press that started the grab
+                // is not the click that ends it (`fresh` is consumed on the frame the grab
+                // appears), so one click starts the move, the pointer then carries it with the
+                // button up (or still held), and the next click lands it. `Enter` and the last `,`
+                // land it too, `Esc` cancels it.
+                if move_lands(pressed, running.fresh) {
                     apply = true;
                 }
                 running.fresh = false;
                 if apply {
-                    if let Some(delta) = running.delta(&live) {
-                        let by = delta / MM_PER_M;
-                        if by != DVec2::ZERO {
-                            requests.write(CommandRequest::new(section_move_command(by)));
-                        }
+                    // `section_move_command` takes the offset in **millimetres**, the unit the
+                    // block reads and the command line prints: the delta is already in it.
+                    if let Some(delta) = running.delta(&live)
+                        && delta != DVec2::ZERO
+                    {
+                        requests.write(CommandRequest::new(section_move_command(delta)));
                     }
                     *grab = None;
                 }
@@ -1974,8 +2707,9 @@ pub(crate) fn section_view(
                     && let Some(at) = here
                 {
                     let pick = pick_draft(draft, view, centre, at);
-                    // A press on a **picked** object grabs it - a click starts the move too, so a
-                    // drag carries it on the way to wherever the pointer goes.
+                    // A press on a **picked** object grabs it: the click starts the move, and the
+                    // pointer carries it with the button up until the next click lands it. A drag
+                    // grabs it on the same press and gets there the same way.
                     let pivot = match pick {
                         SectionPick {
                             point: Some(id), ..
@@ -2032,12 +2766,66 @@ pub(crate) fn section_view(
     let painter = ui.painter().with_clip_rect(rect);
     paint_background(&painter, rect, scene.colors.background);
     paint_grid(&painter, rect, view, &scene.grid);
-    // The material of the last finished section, under the draft: `section finish` reads the
-    // outline, it never replaces what is being edited.
-    if let Some(mesh) = mesh.as_ref() {
-        paint_mesh(&painter, view, centre, mesh, *scene.display);
+    // The highlight of the closed contour, under the outline: the material the closed loops
+    // enclose, in the user's fill colour and transparency.
+    if let Some(fill) = fill.as_ref() {
+        paint_fill(&painter, view, centre, fill, *scene.display);
     }
     paint_draft(&painter, view, centre, draft, *scene.display);
+    if fillet_mode {
+        // The corner in hand: the lines of the corner wear the 3D view's own pick colours, the one
+        // under the crosshair the hover pair, and the corner the gesture would make is drawn as a
+        // ghost - the two lines cut back to the tangent points and the arc or the straight cut.
+        paint_picks(
+            &painter,
+            view,
+            centre,
+            draft,
+            std::iter::empty(),
+            fillet.first.into_iter().chain(fillet.second),
+            *scene.nodes,
+            *scene.beams,
+            *scene.display,
+            false,
+        );
+        if let Some(line) = fillet_hover {
+            paint_picks(
+                &painter,
+                view,
+                centre,
+                draft,
+                std::iter::empty(),
+                Some(line).into_iter(),
+                *scene.nodes,
+                *scene.beams,
+                *scene.display,
+                true,
+            );
+        }
+        if let (Some(first), Some(second), Some(live)) = (fillet.first, fillet.second, *cursor)
+            && let Some(point) = draft.shared_point(first, second)
+            && let Some(size) = fillet.size.parsed(
+                live.distance(draft.points()[point] * MM_PER_M),
+                parse_millimetres,
+            )
+            && let Ok(corner) =
+                draft.corner(first, second, size / MM_PER_M, corner_kind(fillet.method))
+        {
+            paint_corner_ghost(
+                &painter,
+                view,
+                centre,
+                draft,
+                &corner,
+                line_ghost_stroke(*scene.display, *scene.beams),
+            );
+        }
+    }
+    // The section axes gizmo, when the user asked for it (`section axes`): it describes the
+    // closed contour as it was measured, so no edit has touched the draft since it was armed.
+    if *axes && let Some(measurements) = SectionReport::of(draft).measurements {
+        paint_principal_axes(&painter, view, centre, &measurements, *scene.display);
+    }
     if armed.is_none() {
         // The 3D view's own emphasis, in its own colours: a picked point wears the selection ring
         // and a picked line the selection colour, a hovered one the hover pair.
@@ -2099,37 +2887,92 @@ pub(crate) fn section_view(
             paint_move_fields(&ctx, rect, running, &live, at, *scene.cursor, *scene.colors);
         }
     }
-    if let (Some(first), Some(live)) = (tool.first, *cursor) {
-        // The line in hand ends where the crosshair stands: on the axis the ortho lock picked, on
-        // the captured line, or on the free point. It is drawn like the line it will become.
-        painter.line_segment(
-            [view.screen(first, centre), view.screen(live, centre)],
-            egui::Stroke::new(scene.display.line_width(), scene.display.line_color()),
-        );
-    }
-    // The points the snapping locks captured wear a ring, so the user sees why the crosshair
-    // jumped - the 2D answer to the ring, the triangle and the hourglass of the 3D overlay.
-    for captured in [tool.node, tool.middle].into_iter().flatten() {
-        paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
-    }
-    if let Some(line) = tool.line {
-        paint_capture(&painter, view.screen(line.point, centre), *scene.cursor);
-    }
-    if let Some(live) = *cursor {
-        let at = view.screen(live, centre);
-        paint_crosshair(&painter, at, *scene.cursor);
-        paint_fields(
-            &ctx,
-            rect,
-            at,
-            tool,
-            live,
-            FieldStyle {
-                display: *scene.cursor,
-                colors: *scene.colors,
-                from_start: scene.language.translations().cursor_from_start,
-            },
-        );
+    // The crosshair, its fields and the capture rings belong to the creation tool in hand: with
+    // no tool armed the canvas is in its selection mode and nothing of them is painted.
+    if armed.is_some() {
+        // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
+        // tool otherwise.
+        let gesture = if circle_mode { &circle.pick } else { &*tool };
+        if let (Some(first), Some(live)) = (tool.first, *cursor) {
+            // The line in hand ends where the crosshair stands: on the axis the ortho lock picked,
+            // on the captured line, or on the free point. It is drawn as the **ghost** of the line
+            // it will become - the draft line's own width and colour at the `beams ghost opacity`
+            // the 3D beam tool previews its member with, while the line itself appears on release.
+            painter.line_segment(
+                [view.screen(first, centre), view.screen(live, centre)],
+                line_ghost_stroke(*scene.display, *scene.beams),
+            );
+        }
+        if circle_mode {
+            // The ghost circle follows the crosshair - the circle the next validated step would
+            // add - at the ghost transparency, with the points it is built on marked.
+            if let Some((center, radius)) = cursor.as_ref().and_then(|live| circle.ghost(*live)) {
+                paint_circle_ghost(
+                    &painter,
+                    view,
+                    centre,
+                    center,
+                    radius,
+                    *scene.display,
+                    scene.beams.ghost_opacity(),
+                );
+            }
+            let marker = scene.display.point_size() * 0.5 * view.zoom();
+            if marker > 0.0 {
+                let alpha = scene.nodes.ghost_opacity();
+                for point in &circle.points {
+                    painter.circle_filled(
+                        view.screen(*point, centre),
+                        marker,
+                        scene.display.point_color().gamma_multiply(alpha),
+                    );
+                }
+            }
+        }
+        // The points the snapping locks captured wear a ring, so the user sees why the crosshair
+        // jumped - the 2D answer to the ring, the triangle and the hourglass of the 3D overlay.
+        for captured in [gesture.node, gesture.middle].into_iter().flatten() {
+            paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
+        }
+        if let Some(line) = gesture.line {
+            paint_capture(&painter, view.screen(line.point(), centre), *scene.cursor);
+        }
+        if let Some(live) = *cursor {
+            let at = view.screen(live, centre);
+            paint_crosshair(&painter, at, *scene.cursor);
+            let fields = if circle_mode {
+                Fields::Circle(&*circle)
+            } else if fillet_mode {
+                // The live size of the corner: the distance from the corner point to the crosshair,
+                // in millimetres - what the `Radius` or `Distance` field reads until one is typed.
+                let distance = match (fillet.first, fillet.second) {
+                    (Some(first), Some(second)) => draft
+                        .shared_point(first, second)
+                        .map(|point| live.distance(draft.points()[point] * MM_PER_M)),
+                    _ => None,
+                };
+                Fields::Fillet(&*fillet, distance)
+            } else {
+                Fields::Line(&*tool)
+            };
+            let t = scene.language.translations();
+            paint_fields(
+                &ctx,
+                rect,
+                at,
+                fields,
+                live,
+                FieldStyle {
+                    display: *scene.cursor,
+                    colors: *scene.colors,
+                    from_start: t.cursor_from_start,
+                    radius: t.cursor_radius,
+                    distance: t.cursor_distance,
+                    select_first: t.cursor_select_first_line,
+                    select_second: t.cursor_select_second_line,
+                },
+            );
+        }
     }
 
     // The gizmo of the plane: the same balls, spokes and hit test as the 3D orientation gizmo,
@@ -2276,33 +3119,92 @@ fn paint_capture(painter: &egui::Painter, at: egui::Pos2, display: CursorDisplay
     painter.circle_stroke(at, CAPTURE_RING, egui::Stroke::new(1.4, display.color()));
 }
 
-/// Fills the material of the last finished section: translucent triangles over the grid, so the
-/// outline, its holes and the islands inside them read at a glance.
-fn paint_mesh(
+/// Highlights the material the closed loops of the draft enclose: translucent triangles over the
+/// grid, in the user's fill colour at the user's fill transparency, so the outline, its holes and
+/// the islands inside them read at a glance.
+fn paint_fill(
     painter: &egui::Painter,
     view: &View2d,
     centre: egui::Pos2,
-    mesh: &SectionMesh,
+    fill: &SectionMesh,
     display: SectionDisplay,
 ) {
     let mut triangles = egui::Mesh::default();
-    let fill = display.line_color().gamma_multiply(MESH_ALPHA);
-    for vertex in &mesh.vertices {
-        triangles.colored_vertex(view.screen(*vertex * MM_PER_M, centre), fill);
+    let color = display.fill_color().gamma_multiply(display.fill_opacity());
+    for vertex in &fill.vertices {
+        triangles.colored_vertex(view.screen(*vertex * MM_PER_M, centre), color);
     }
-    for [a, b, c] in &mesh.triangles {
+    for [a, b, c] in &fill.triangles {
         triangles.add_triangle(*a, *b, *c);
     }
     painter.add(egui::Shape::mesh(triangles));
 }
 
-/// Paints the draft: every line, then every point, then the ring of every point that is still
-/// open - the points that fewer than two lines meet.
+/// Paints the section axes gizmo: two arrows from the centroid of the closed contour, along the
+/// principal axes of the section - `u` (the strong axis, `Iu >= Iv`) in the gizmo's red and `v`
+/// in its green, each lettered with its name in its own colour. Both are a fixed **screen**
+/// length, like the beam's local gizmo, so they read at any zoom.
+fn paint_principal_axes(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    measurements: &SectionMeasurements,
+    display: SectionDisplay,
+) {
+    let centroid = measurements.centroid_mm();
+    let origin = view.screen(centroid, centre);
+    let (sin, cos) = measurements.angle_radians().sin_cos();
+    // `u` is the axis the section bends about: its direction in the plane is `angle` from `+Y`
+    // towards `+Z`; `v` is a quarter turn from it.
+    let directions = [
+        ("u", DVec2::new(cos, sin), super::gizmo::frame_color(0)),
+        ("v", DVec2::new(-sin, cos), super::gizmo::frame_color(1)),
+    ];
+    for (letter, direction, color) in directions {
+        let along = view.screen(centroid + direction, centre) - origin;
+        if along.length() <= f32::EPSILON {
+            continue;
+        }
+        let unit = along.normalized();
+        let tip = origin + unit * AXES_LENGTH;
+        paint_axes_arrow(painter, origin, tip, color);
+        painter.text(
+            tip + unit * AXES_LABEL_GAP,
+            egui::Align2::CENTER_CENTER,
+            letter,
+            egui::FontId::proportional(AXES_LABEL_SIZE),
+            color,
+        );
+    }
+    painter.circle_filled(origin, AXES_DOT, display.line_color());
+}
+
+/// One arrow of the section axes gizmo: the shaft and its two barbs.
+fn paint_axes_arrow(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    tip: egui::Pos2,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(AXES_WIDTH, color);
+    painter.line_segment([origin, tip], stroke);
+    let back = (origin - tip).normalized() * AXES_HEAD;
+    for turn in [AXES_HEAD_ANGLE, -AXES_HEAD_ANGLE] {
+        let (sin, cos) = turn.sin_cos();
+        let side = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+        painter.line_segment([tip, tip + side], stroke);
+    }
+}
+
+/// Paints the draft: every line and circle, then every point, then the ring of every point that
+/// is still open - a free end, or a loose point no circle is centred on.
 ///
 /// A point's marker is a **world** size (millimetres, scaled by the zoom); the ring of an open
 /// point is drawn `ring_diameter` points beyond that marker, so it keeps its weight at any zoom.
 /// The ring is a read-out, never a record: joining a point gives it its second line and its ring is
-/// gone on the next frame, so what is ringed is exactly what the geometry still lacks.
+/// gone on the next frame, so what is ringed is exactly what the geometry still lacks. A circle's
+/// centre is a point of the draft but never an open end, so it is drawn like every point without
+/// a ring.
 fn paint_draft(
     painter: &egui::Painter,
     view: &View2d,
@@ -2312,32 +3214,150 @@ fn paint_draft(
 ) {
     let stroke = egui::Stroke::new(display.line_width(), display.line_color());
     for line in draft.lines() {
-        let (start, end) = draft.line_points(*line);
-        painter.line_segment(
-            [
-                view.screen(start * MM_PER_M, centre),
-                view.screen(end * MM_PER_M, centre),
-            ],
-            stroke,
-        );
+        paint_draft_edge(painter, view, centre, draft, *line, stroke);
+    }
+    for circle in draft.circles() {
+        let center = draft.circle_center(*circle);
+        let radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+        painter.circle_stroke(view.screen(center * MM_PER_M, centre), radius, stroke);
     }
 
     let marker_radius = display.point_size() * 0.5 * view.zoom();
     let ring_radius = marker_radius + display.ring_diameter() * 0.5;
     let ring = egui::Stroke::new(RING_STROKE, display.ring_color());
-    for (point, degree) in draft.points().iter().zip(draft.degrees()) {
+    for (id, (point, degree)) in draft.points().iter().zip(draft.degrees()).enumerate() {
         let at = view.screen(*point * MM_PER_M, centre);
         if marker_radius > 0.0 {
             painter.circle_filled(at, marker_radius, display.point_color());
         }
-        if degree < 2 {
+        if draft.rings_open(id, degree) {
             painter.circle_stroke(at, ring_radius, ring);
         }
     }
 }
 
-/// How the fields of the block are drawn: the crosshair's span, colours and plates, and the name
-/// of the `From start` row.
+/// Paints one edge of the draft: a straight line as the segment between its points, an arc edge
+/// (a fillet) as its sampled curve - the shape the user sees is the geometry the contour reads.
+fn paint_draft_edge(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    draft: &SectionDraft,
+    line: DraftLine,
+    stroke: egui::Stroke,
+) {
+    let (start, end) = draft.line_points(line);
+    paint_edge(painter, view, centre, start, end, line.arc, stroke);
+}
+
+/// Paints the edge from `from` to `to` (metres, in the section plane): a segment, or the arc `arc`
+/// from `from` to `to` sampled along the circle.
+fn paint_edge(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    from: DVec2,
+    to: DVec2,
+    arc: Option<DraftArc>,
+    stroke: egui::Stroke,
+) {
+    match arc {
+        None => {
+            painter.line_segment(
+                [
+                    view.screen(from * MM_PER_M, centre),
+                    view.screen(to * MM_PER_M, centre),
+                ],
+                stroke,
+            );
+        }
+        Some(arc) => {
+            // Sampled for the zoom: `arc_steps` keeps every chord within a fifth of a point of the
+            // circle, so the fillet reads as the arc it is at any zoom.
+            let screen_radius = (arc.radius * MM_PER_M) as f32 * view.zoom();
+            let steps = arc_steps(arc, from, to, screen_radius);
+            let points: Vec<egui::Pos2> = arc_points(arc, from, to, steps)
+                .into_iter()
+                .map(|point| view.screen(point * MM_PER_M, centre))
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
+        }
+    }
+}
+
+/// Paints the corner a fillet or a chamfer would make, in ghost mode: the two lines of the corner
+/// cut back to the tangent points, and the arc (a fillet) or the straight cut (a chamfer) that
+/// joins them - the shape the validated command appends.
+fn paint_corner_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    draft: &SectionDraft,
+    corner: &Corner,
+    stroke: egui::Stroke,
+) {
+    for (line, end) in corner.lines.iter().zip([corner.first, corner.second]) {
+        let Some(edge) = draft.lines().get(*line) else {
+            continue;
+        };
+        let (start, stop) = draft.line_points(*edge);
+        let far = if edge.start == corner.point {
+            stop
+        } else {
+            start
+        };
+        paint_edge(painter, view, centre, far, end, None, stroke);
+    }
+    paint_edge(
+        painter,
+        view,
+        centre,
+        corner.first,
+        corner.second,
+        corner.arc,
+        stroke,
+    );
+}
+
+/// The stroke the line being drawn is previewed with: the draft line's own width and colour at
+/// the `beams ghost opacity` the 3D beam tool previews its ghost member with.
+///
+/// The line in hand is a **ghost** - the edge as it will look, told apart from the drawn ones by
+/// its transparency until the placement turns it into a real line.
+fn line_ghost_stroke(display: SectionDisplay, beams: BeamDisplay) -> egui::Stroke {
+    egui::Stroke::new(
+        display.line_width(),
+        display.line_color().gamma_multiply(beams.ghost_opacity()),
+    )
+}
+
+/// Paints the ghost circle the circle tool is drawing, at `alpha` of the outline's colour.
+///
+/// `center` and `radius` are in millimetres, like every point of the editable draft; the outline
+/// is the draft line's own width, so the ghost reads as the circle it will become, only fainter.
+fn paint_circle_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    center: DVec2,
+    radius: f64,
+    display: SectionDisplay,
+    alpha: f32,
+) {
+    let at = view.screen(center, centre);
+    let screen_radius = radius as f32 * view.zoom();
+    if screen_radius <= 0.0 {
+        return;
+    }
+    let stroke = egui::Stroke::new(
+        display.line_width(),
+        display.line_color().gamma_multiply(alpha),
+    );
+    painter.circle_stroke(at, screen_radius, stroke);
+}
+
+/// How the fields of the block are drawn: the crosshair's span, colours and plates, and the names
+/// of the `From start`, `Radius` and `Distance` rows and of the two line prompts.
 #[derive(Debug, Clone, Copy)]
 struct FieldStyle<'a> {
     /// The span, colour, text and plate settings of the crosshair.
@@ -2346,6 +3366,28 @@ struct FieldStyle<'a> {
     colors: GuiColors,
     /// The name of the captured edge's one field, already translated (`From start`).
     from_start: &'a str,
+    /// The name of the circle tool's radius field and of the fillet tool's size, already
+    /// translated (`Radius`).
+    radius: &'a str,
+    /// The name of the chamfer tool's size field, already translated (`Distance`).
+    distance: &'a str,
+    /// The prompt of the fillet tool's first step, already translated (`Select 1st line`).
+    select_first: &'a str,
+    /// The prompt of the fillet tool's second step, already translated (`Select 2nd line`).
+    select_second: &'a str,
+}
+
+/// The gesture whose fields the block beside the crosshair shows.
+#[derive(Debug, Clone, Copy)]
+enum Fields<'a> {
+    /// The line or point tool: `Y`/`Z`, the ortho axis distance or `From start`.
+    Line(&'a LineTool),
+    /// The circle tool: `Y`/`Z` while it picks a point, or the one `Radius` field of the
+    /// centre+radius method's second step.
+    Circle(&'a CircleTool),
+    /// The fillet tool: the prompt of the line it asks for, or its one `Radius`/`Distance` field
+    /// with the live distance from the corner to the crosshair, in millimetres.
+    Fillet(&'a FilletTool, Option<f64>),
 }
 
 /// Rings the picked points and repaints the picked lines in one colour pair.
@@ -2385,12 +3427,12 @@ fn paint_picks(
         let Some(line) = draft.lines().get(id) else {
             continue;
         };
-        let (start, end) = draft.line_points(*line);
-        painter.line_segment(
-            [
-                view.screen(start * MM_PER_M, centre),
-                view.screen(end * MM_PER_M, centre),
-            ],
+        paint_draft_edge(
+            painter,
+            view,
+            centre,
+            draft,
+            *line,
             egui::Stroke::new(display.line_width() + line_extra, line_color),
         );
     }
@@ -2477,13 +3519,42 @@ fn paint_move_ghost(
         }
     };
     let line_color = display.line_color().gamma_multiply(alpha);
+    let stroke = egui::Stroke::new(display.line_width(), line_color);
     for line in draft.lines() {
         let (start, end) = draft.line_points(*line);
-        painter.line_segment(
-            [
-                view.screen(endpoint(line.start, start) * MM_PER_M, centre),
-                view.screen(endpoint(line.end, end) * MM_PER_M, centre),
-            ],
+        let carried = (moved.contains(&line.start), moved.contains(&line.end));
+        // An arc edge follows its own ends the way the move will: carried whole it keeps its
+        // arc, translated; a single end left behind straightens the edge into its chord.
+        let arc = match (line.arc, carried) {
+            (Some(arc), (true, true)) => Some(DraftArc {
+                center: arc.center + shift,
+                ..arc
+            }),
+            (Some(_), (true, false) | (false, true)) => None,
+            (arc, _) => arc,
+        };
+        paint_edge(
+            painter,
+            view,
+            centre,
+            endpoint(line.start, start),
+            endpoint(line.end, end),
+            arc,
+            stroke,
+        );
+    }
+    for circle in draft.circles() {
+        // A moved centre carries its circle along, at the ghost transparency.
+        let center = draft.circle_center(*circle)
+            + if moved.contains(&circle.center) {
+                shift
+            } else {
+                DVec2::ZERO
+            };
+        let screen_radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+        painter.circle_stroke(
+            view.screen(center * MM_PER_M, centre),
+            screen_radius,
             egui::Stroke::new(display.line_width(), line_color),
         );
     }
@@ -2577,26 +3648,39 @@ fn paint_move_fields(
         });
 }
 
-/// Paints the fields beside the crosshair: the two coordinates, or the one distance of a lock.
+/// Paints the fields beside the crosshair: the two coordinates, the one distance of a lock or
+/// the one `Radius` of the circle.
 ///
 /// This is the section editor's twin of the 3D crosshair's block: `Y` and `Z` in millimetres
 /// while nothing is locked, one field labelled `+Y`/`-Y`/`+Z`/`-Z` while `snap ortho` confines the
-/// edge, and one `From start` field while `snap beam` captured a drawn edge.
+/// edge, one `From start` field while `snap beam` captured a drawn line or circle, and one
+/// `Radius` field while the circle tool reads the radius of the centre it holds.
 fn paint_fields(
     ctx: &egui::Context,
     area: egui::Rect,
     at: egui::Pos2,
-    tool: &LineTool,
+    fields: Fields<'_>,
     live: DVec2,
     style: FieldStyle<'_>,
 ) {
     let display = style.display;
     let colors = style.colors;
-    let ortho = tool.ortho_row(live);
-    let rows = if tool.line.is_some() || ortho.is_some() {
-        ONE_ROW
-    } else {
-        FIELD_ROWS
+    // The `Radius` row of the circle's second step; every other step is the point block.
+    let radius = match fields {
+        Fields::Circle(circle) => circle.radius_step().map(|center| center.distance(live)),
+        Fields::Line(_) | Fields::Fillet(..) => None,
+    };
+    let tool = match fields {
+        Fields::Line(tool) => Some(tool),
+        Fields::Circle(circle) => Some(&circle.pick),
+        Fields::Fillet(..) => None,
+    };
+    let ortho = tool.and_then(|tool| tool.ortho_row(live));
+    // The fillet tool's block is always one row: a prompt or its size.
+    let rows = match (fields, tool) {
+        (Fields::Fillet(..), None) => ONE_ROW,
+        (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
+        _ => FIELD_ROWS,
     };
     let gap = display.half_span().max(CROSSHAIR_GAP) + BLOCK_GAP;
     let position = anchor(at, block_size(display, rows), area, gap);
@@ -2607,8 +3691,48 @@ fn paint_fields(
         .interactable(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            ui.set_width(BLOCK_WIDTH);
+            // The fillet block sizes itself to its prompt or its one field; every other block is
+            // one fixed width, so its digits never move it.
+            if !matches!(fields, Fields::Fillet(..)) {
+                ui.set_width(BLOCK_WIDTH);
+            }
             ui.spacing_mut().item_spacing.y = ROW_GAP;
+            if let Fields::Fillet(fillet, distance) = fields {
+                match fillet.stage() {
+                    // The two line steps ask for the line under the crosshair by name.
+                    FilletStage::FirstLine => prompt_row(ui, style.select_first, display, colors),
+                    FilletStage::SecondLine => prompt_row(ui, style.select_second, display, colors),
+                    // The size step reads `Radius` (a fillet) or `Distance` (a chamfer): the
+                    // distance from the corner to the crosshair while nothing is typed, and what
+                    // the user typed once something is.
+                    FilletStage::Size => {
+                        let label = match fillet.method {
+                            FilletMethod::Fillet => style.radius,
+                            FilletMethod::Chamfer => style.distance,
+                        };
+                        row(
+                            ui,
+                            label,
+                            &fillet.size,
+                            distance.unwrap_or(0.0),
+                            display,
+                            colors,
+                        );
+                    }
+                }
+                return;
+            }
+            let Some(tool) = tool else {
+                return;
+            };
+            if let Some(distance) = radius
+                && let Fields::Circle(circle) = fields
+            {
+                // One field, named `Radius`: the distance from the centre to the crosshair while
+                // nothing is typed, and what the user typed once something is.
+                row(ui, style.radius, &circle.radius, distance, display, colors);
+                return;
+            }
             match (tool.line, ortho) {
                 // One field, named `From start`: the distance from the start of the edge the
                 // line lock captured, live while the crosshair slides along it.
@@ -3067,6 +4191,39 @@ mod tests {
     }
 
     #[test]
+    fn the_point_tool_reads_the_middle_and_beam_locks() {
+        // Every drawing tool snaps to a line and to a line's middle - the point tool included:
+        // its crosshair captures the middle of a drawn edge and a point along it, exactly like
+        // the line tool's far end (the 3D point tool reads the same two locks). Only the ortho
+        // axis needs a point the tool holds, so the point tool leaves it off.
+        let snap = SnapSettings {
+            grid: true,
+            node: true,
+            middle: true,
+            beam: true,
+            ortho: true,
+            radius: 10.0,
+        };
+        let point = drawing_modes(&snap, 5.0, false);
+        assert!(point.node && point.middle && point.line && point.grid);
+        assert!(!point.ortho, "the point tool holds no axis origin");
+        assert!(drawing_modes(&snap, 5.0, true).ortho);
+
+        // With the point tool's locks a point placed beside a drawn edge lands on its middle or
+        // on the edge itself, never on the free pointer.
+        let draft = edge();
+        let mut tool = LineTool::default();
+        tool.capture(&draft, DVec2::new(50.0, 1.0), point);
+        assert_eq!(tool.middle, Some(DVec2::new(50.0, 0.0)));
+        let live = tool.aim(DVec2::new(50.0, 1.0), point);
+        assert_eq!(tool.point(live), Some(DVec2::new(50.0, 0.0)));
+        tool.capture(&draft, DVec2::new(30.0, 1.0), point);
+        assert!(tool.line.is_some());
+        let live = tool.aim(DVec2::new(30.0, 1.0), point);
+        assert_eq!(tool.point(live), Some(DVec2::new(30.0, 0.0)));
+    }
+
+    #[test]
     fn the_captures_take_the_pointer_in_the_3d_order() {
         let draft = edge();
         let mut tool = LineTool::default();
@@ -3096,7 +4253,7 @@ mod tests {
             "the captured distance: {}",
             line.distance()
         );
-        assert!((line.point - DVec2::new(30.0, 0.0)).length() < 1e-6);
+        assert!((line.point() - DVec2::new(30.0, 0.0)).length() < 1e-6);
         assert!((tool.aim(DVec2::new(30.0, 1.0), all) - DVec2::new(30.0, 0.0)).length() < 1e-6);
 
         // `snap beam` off leaves the point to the pointer.
@@ -3117,7 +4274,7 @@ mod tests {
     #[test]
     fn a_captured_edge_places_a_typed_distance_from_its_start() {
         let mut tool = LineTool {
-            line: Some(LineSnap {
+            line: Some(CurveSnap::Line {
                 start: DVec2::ZERO,
                 end: DVec2::new(100.0, 0.0),
                 point: DVec2::new(30.0, 0.0),
@@ -3183,6 +4340,315 @@ mod tests {
     }
 
     #[test]
+    fn the_centre_and_radius_method_previews_and_completes_its_circle() {
+        let mut tool = CircleTool::new(CircleMethod::CenterRadius);
+        // Before the centre is picked there is no circle to preview and no radius to type.
+        assert!(!tool.is_busy());
+        assert_eq!(tool.radius_step(), None);
+        assert_eq!(tool.ghost(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.typed_line(DVec2::new(100.0, 0.0)), None);
+
+        // The first step picks the centre - kept in the tool, not yet a command - and the ghost
+        // circle follows the crosshair: the centre and the distance to it.
+        assert_eq!(tool.place(DVec2::new(10.0, 20.0)), None);
+        assert!(tool.is_busy());
+        assert_eq!(tool.points, [DVec2::new(10.0, 20.0)]);
+        assert_eq!(tool.radius_step(), Some(DVec2::new(10.0, 20.0)));
+        let (center, radius) = tool
+            .ghost(DVec2::new(40.0, 60.0))
+            .expect("the ghost circle is defined");
+        assert_eq!(center, DVec2::new(10.0, 20.0));
+        assert!((radius - 50.0).abs() < 1e-12);
+
+        // A click on the view takes the radius from the crosshair's distance.
+        assert_eq!(
+            tool.place(DVec2::new(40.0, 60.0)),
+            Some("section circle center 10 20 50".to_owned())
+        );
+        // The circle left as one line and the tool starts over for another circle.
+        assert!(!tool.is_busy());
+        assert!(tool.points.is_empty());
+        assert_eq!(tool.ghost(DVec2::new(40.0, 60.0)), None);
+
+        // A typed radius wins over the crosshair, and zero or a non-number makes no circle: the
+        // entry stays open so the user can fix it.
+        assert_eq!(tool.place(DVec2::new(0.0, 0.0)), None);
+        tool.radius = Axis::Entering(Some("25".to_owned()));
+        assert_eq!(
+            tool.place(DVec2::new(90.0, 0.0)),
+            Some("section circle center 0 0 25".to_owned())
+        );
+        assert_eq!(tool.place(DVec2::new(0.0, 0.0)), None);
+        tool.radius = Axis::Entering(Some("0".to_owned()));
+        assert_eq!(tool.place(DVec2::new(30.0, 0.0)), None);
+        assert_eq!(tool.points.len(), 1, "the centre is still in hand");
+        tool.radius = Axis::Entering(Some("ab".to_owned()));
+        assert_eq!(tool.place(DVec2::new(30.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_diameter_method_takes_two_opposite_points() {
+        let mut tool = CircleTool::new(CircleMethod::Diameter);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        assert_eq!(tool.points, [DVec2::ZERO]);
+        // The ghost circle has the first point and the crosshair as its diameter's ends.
+        let (center, radius) = tool
+            .ghost(DVec2::new(100.0, 0.0))
+            .expect("the ghost circle is defined");
+        assert_eq!(center, DVec2::new(50.0, 0.0));
+        assert!((radius - 50.0).abs() < 1e-12);
+        // A second point on the first makes no diameter: the step stays open.
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        assert_eq!(tool.points.len(), 1);
+        assert_eq!(
+            tool.place(DVec2::new(100.0, 0.0)),
+            Some("section circle diameter 0 0 100 0".to_owned())
+        );
+        assert!(!tool.is_busy());
+        assert_eq!(tool.ghost(DVec2::new(100.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_three_point_method_previews_the_circumcircle() {
+        let mut tool = CircleTool::new(CircleMethod::ThreePoints);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        // The ghost circle runs through the two picked points and the crosshair.
+        let (center, radius) = tool
+            .ghost(DVec2::new(0.0, 100.0))
+            .expect("the ghost circle is defined");
+        assert!((center - DVec2::new(50.0, 50.0)).abs().max_element() < 1e-9);
+        assert!((radius - 50.0 * 2.0_f64.sqrt()).abs() < 1e-9);
+        // Three points on one line make no circle: no ghost, and the click adds no point.
+        assert_eq!(tool.ghost(DVec2::new(200.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::new(200.0, 0.0)), None);
+        assert_eq!(tool.points.len(), 2);
+        // The third point completes the circle.
+        assert_eq!(
+            tool.place(DVec2::new(0.0, 100.0)),
+            Some("section circle 3points 0 0 100 0 0 100".to_owned())
+        );
+        assert!(!tool.is_busy());
+    }
+
+    #[test]
+    fn the_line_in_hand_is_drawn_as_a_ghost() {
+        // The line being drawn is the draft line's colour at the beams' ghost opacity, told
+        // apart from the lines already drawn.
+        let display = SectionDisplay::default();
+        let beams = BeamDisplay::default();
+        let ghost = line_ghost_stroke(display, beams);
+        assert_eq!(ghost.width, display.line_width());
+        assert_eq!(
+            ghost.color,
+            display.line_color().gamma_multiply(beams.ghost_opacity())
+        );
+        assert_ne!(ghost.color, display.line_color());
+    }
+
+    #[test]
+    fn removing_the_pick_clears_it_and_follows_the_edit() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // A closed square: its material is highlighted and the axes describe it.
+        let chain = [
+            (DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0)),
+            (DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1)),
+            (DVec2::new(0.1, 0.1), DVec2::new(0.0, 0.1)),
+            (DVec2::new(0.0, 0.1), DVec2::ZERO),
+        ];
+        for (start, end) in chain {
+            view.push_line(start, end);
+        }
+        view.set_selection(BTreeSet::from([0]), BTreeSet::from([1]));
+        view.set_axes(true);
+
+        // Removing a picked point takes the lines through it: the closed square opens, so the
+        // fill and the axes go, and the pick is cleared because the indices were renumbered.
+        view.remove(&BTreeSet::from([0]), &BTreeSet::new());
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.points().len(), 3);
+        assert_eq!(draft.lines().len(), 2);
+        assert!(view.selection().is_empty());
+        assert!(view.fill.is_none());
+        assert!(!view.axes_shown());
+    }
+
+    #[test]
+    fn the_view_holds_the_circle_method_and_appends_the_circle_to_the_draft() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        assert_eq!(view.circle_method(), CircleMethod::CenterRadius);
+        view.set_tool(Some(SectionTool::Circle));
+        assert_eq!(view.armed(), Some(SectionTool::Circle));
+
+        // Choosing another method drops the circle in hand; choosing the one it holds keeps it.
+        view.circle.points = vec![DVec2::new(10.0, 20.0)];
+        view.set_circle_method(CircleMethod::Diameter);
+        assert_eq!(view.circle_method(), CircleMethod::Diameter);
+        assert!(view.circle.points.is_empty());
+
+        // A pushed circle becomes a point (its centre) and a circle, and it highlights the draft.
+        view.set_circle_method(CircleMethod::CenterRadius);
+        view.push_circle(DVec2::new(0.05, 0.05), 0.025);
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.circles().len(), 1);
+        assert_eq!(draft.points(), [DVec2::new(0.05, 0.05)]);
+        assert!(view.fill.is_some(), "a circle encloses material");
+        // The same circle twice changes nothing: the highlight stays the one loop's.
+        view.push_circle(DVec2::new(0.05, 0.05), 0.025);
+        assert_eq!(view.draft().expect("a draft is open").circles().len(), 1);
+
+        // The axes gizmo describes the section as it was: adding a circle puts it away.
+        view.set_axes(true);
+        view.push_circle(DVec2::new(0.2, 0.2), 0.01);
+        assert!(!view.axes_shown());
+
+        // A circle in hand is something `Esc` drops through the tool's own cancellation, like a
+        // line's first point; the method survives the cancellation.
+        view.set_circle_method(CircleMethod::ThreePoints);
+        view.circle.points = vec![DVec2::ZERO, DVec2::new(100.0, 0.0)];
+        assert!(view.cancel_line());
+        assert!(view.circle.points.is_empty());
+        assert_eq!(view.circle_method(), CircleMethod::ThreePoints);
+        assert!(!view.cancel_line());
+    }
+
+    /// A draft holding a closed right-angle corner `(0, 100) -> (0, 0) -> (100, 0) -> (0, 100)`
+    /// millimetres: lines 0 and 1 meet at the origin.
+    fn corner_draft() -> SectionDraft {
+        let mut draft = SectionDraft::new("C".to_owned());
+        let [a, corner, b] = [DVec2::new(0.0, 0.1), DVec2::ZERO, DVec2::new(0.1, 0.0)];
+        draft.push_line(a, corner);
+        draft.push_line(corner, b);
+        draft.push_line(b, a);
+        draft
+    }
+
+    #[test]
+    fn the_fillet_tool_walks_its_two_lines_and_its_size() {
+        let draft = corner_draft();
+        let mut tool = FilletTool::new(FilletMethod::Fillet);
+        assert_eq!(tool.stage(), FilletStage::FirstLine);
+        assert!(!tool.is_busy());
+
+        // The first click takes a line of the draft, and asks for the second.
+        assert_eq!(tool.pick(&draft, 0), Ok(true));
+        assert_eq!(tool.stage(), FilletStage::SecondLine);
+        assert!(tool.is_busy());
+        // The same line again is not a second line, and a line that shares no point with the
+        // first raises the no-intersection refusal and leaves the step where it is.
+        assert_eq!(tool.pick(&draft, 0), Ok(false));
+        assert_eq!(tool.stage(), FilletStage::SecondLine);
+        let mut apart = corner_draft();
+        apart.push_line(DVec2::new(0.2, 0.0), DVec2::new(0.2, 0.1));
+        assert_eq!(tool.pick(&apart, 3), Err(CornerError::NoIntersection));
+        assert_eq!(tool.stage(), FilletStage::SecondLine);
+
+        // A line that meets the first at a point takes the gesture to the size.
+        assert_eq!(tool.pick(&draft, 1), Ok(true));
+        assert_eq!(tool.stage(), FilletStage::Size);
+        // Nothing typed: `,` does nothing and `Enter` validates the live size. Typing edits the
+        // field, and `,` then validates what was typed.
+        assert!(!tool.apply(Stroke::Next));
+        assert!(!tool.apply(Stroke::Type('1')));
+        assert!(!tool.apply(Stroke::Type('2')));
+        assert_eq!(tool.size, Axis::Entering(Some("12".to_owned())));
+        assert!(tool.apply(Stroke::Next), "`,` validates a typed size");
+        tool.restart();
+        assert_eq!(tool.stage(), FilletStage::FirstLine);
+        assert_eq!(tool.method, FilletMethod::Fillet);
+        assert!(tool.apply(Stroke::Place), "`Enter` validates the live size");
+
+        // A pick the draft no longer holds is dropped, not aimed at: a second line that went
+        // back to waiting, a first one that restarts the gesture.
+        tool.pick(&draft, 0).expect("the first line");
+        tool.pick(&draft, 1).expect("the second line");
+        let mut shorter = corner_draft();
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([2]));
+        tool.prune(&shorter);
+        assert_eq!(tool.stage(), FilletStage::Size);
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([1]));
+        tool.prune(&shorter);
+        assert_eq!(tool.stage(), FilletStage::SecondLine);
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([0]));
+        tool.prune(&shorter);
+        assert_eq!(tool.stage(), FilletStage::FirstLine);
+    }
+
+    #[test]
+    fn a_selected_corner_takes_the_fillet_tool_straight_to_its_size() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.draft = Some(corner_draft());
+        // Two selected lines that meet at a point are the corner the fillet tool starts with.
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]));
+        view.set_tool(Some(SectionTool::Fillet));
+        assert_eq!(view.fillet.stage(), FilletStage::Size);
+        assert_eq!(view.fillet.first, Some(0));
+        assert_eq!(view.fillet.second, Some(1));
+
+        // Swapping the corner keeps the two lines and reads the other size.
+        view.set_fillet_method(FilletMethod::Chamfer);
+        assert_eq!(view.fillet_method(), FilletMethod::Chamfer);
+        assert_eq!(view.fillet.stage(), FilletStage::Size);
+        assert_eq!(view.fillet.method, FilletMethod::Chamfer);
+
+        // Two selected lines that share no point seed nothing: the gesture asks for its first
+        // line - and so does a selection of one line.
+        view.set_tool(None);
+        let mut apart = corner_draft();
+        apart.push_line(DVec2::new(0.2, 0.0), DVec2::new(0.2, 0.1));
+        view.draft = Some(apart);
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 3]));
+        view.set_tool(Some(SectionTool::Fillet));
+        assert_eq!(view.fillet.stage(), FilletStage::FirstLine);
+        view.set_tool(None);
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]));
+        view.set_tool(Some(SectionTool::Fillet));
+        assert_eq!(view.fillet.stage(), FilletStage::FirstLine);
+    }
+
+    #[test]
+    fn rounding_a_corner_updates_the_draft_and_clears_the_pick() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.draft = Some(corner_draft());
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]));
+        view.set_tool(Some(SectionTool::Fillet));
+        assert_eq!(view.fillet.stage(), FilletStage::Size);
+
+        // A corner the geometry refuses changes nothing and leaves the corner in hand.
+        assert_eq!(
+            view.round_corner(0, 1, 0.5, FilletMethod::Fillet),
+            Err(CornerError::TooLarge)
+        );
+        assert_eq!(view.draft().map(|draft| draft.lines().len()), Some(3));
+        assert_eq!(view.fillet.stage(), FilletStage::Size);
+        assert_eq!(view.point_count(), 3);
+
+        // The fillet lands: an arc joins the two cut-back lines, the old corner point is gone, the
+        // pick and the gesture are dropped and the closed contour is highlighted.
+        view.round_corner(0, 1, 0.02, FilletMethod::Fillet)
+            .expect("a 20 mm fillet fits");
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.lines().len(), 4);
+        assert!(draft.lines()[3].arc.is_some());
+        assert_eq!(draft.point_id(DVec2::ZERO), None);
+        assert!(view.selection().is_empty());
+        assert_eq!(view.fillet.stage(), FilletStage::FirstLine);
+        assert!(view.fill.is_some(), "the rounded contour is a closed loop");
+
+        // A chamfer is the same edit with a straight cut.
+        view.round_corner(1, 2, 0.02, FilletMethod::Chamfer)
+            .expect("a 20 mm chamfer fits");
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.lines().len(), 5);
+        assert!(draft.lines()[4].arc.is_none());
+        assert!(view.fill.is_some());
+    }
+
+    #[test]
     fn closing_the_contour_appends_the_line_and_ends_the_chain() {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
@@ -3212,18 +4678,24 @@ mod tests {
     }
 
     #[test]
-    fn finishing_reads_the_inside_and_meshes_the_material() {
+    fn finishing_reads_the_inside_and_highlights_the_closed_contour() {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         // A 100 x 100 mm square, drawn as one chain.
-        for (start, end) in [
+        let chain = [
             (DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0)),
             (DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1)),
             (DVec2::new(0.1, 0.1), DVec2::new(0.0, 0.1)),
             (DVec2::new(0.0, 0.1), DVec2::ZERO),
-        ] {
-            view.push_line(start, end);
+        ];
+        // Three lines: an open chain, so nothing is enclosed and nothing is highlighted.
+        for (start, end) in &chain[..3] {
+            view.push_line(*start, *end);
         }
+        assert!(view.fill.is_none(), "an open chain encloses nothing yet");
+        // The closing edge closes the contour: the highlight appears at once, before any finish.
+        view.push_line(chain[3].0, chain[3].1);
+        assert!(view.fill.is_some(), "a closed contour is highlighted");
         let summary = view.finish().expect("the square meshes");
         assert_eq!(
             (summary.outlines, summary.holes, summary.triangles),
@@ -3234,13 +4706,17 @@ mod tests {
             summary.text(),
             "finished: 1 outline, 0 holes, 2 triangles, A 100 cm2"
         );
-        assert!(view.mesh.is_some(), "the canvas draws what was finished");
+        assert!(view.fill.is_some(), "the canvas still highlights it");
 
-        // A zero-length line is not an edit; a real edge is, and drops the mesh.
+        // A zero-length line is not an edit; moving a corner keeps the closed contour
+        // highlighted, because the highlight follows the geometry.
         view.push_line(DVec2::ZERO, DVec2::ZERO);
-        assert!(view.mesh.is_some());
-        view.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.02, 0.05));
-        assert!(view.mesh.is_none());
+        assert!(view.fill.is_some());
+        view.move_points(&[0], DVec2::new(-0.01, 0.0));
+        assert!(view.fill.is_some());
+        // A fresh draft puts the highlight away.
+        view.open("Other".to_owned());
+        assert!(view.fill.is_none());
     }
 
     #[test]
@@ -3250,7 +4726,102 @@ mod tests {
         view.open("Bar".to_owned());
         view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
         assert_eq!(view.finish(), Err(DraftError::OpenChain));
-        assert!(view.mesh.is_none());
+        assert!(view.fill.is_none());
+    }
+
+    #[test]
+    fn the_closed_contour_is_filled_with_the_users_colour_and_transparency() {
+        // A closed square: its material is highlighted in the fill colour at the fill opacity.
+        let mut draft = SectionDraft::new("D".to_owned());
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.0, 0.1),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        let fill = draft
+            .closed_material()
+            .expect("the closed square has material");
+        let display = SectionDisplay {
+            fill_color: egui::Color32::from_rgb(0x10, 0x80, 0x40),
+            fill_opacity: 0.35,
+            ..SectionDisplay::default()
+        };
+        let expected = display.fill_color().gamma_multiply(display.fill_opacity());
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let mut painted_vertices = 0;
+        let mut colors = Vec::new();
+        for shape in painted(|ui| paint_fill(ui.painter(), &view, centre, &fill, display)) {
+            if let egui::Shape::Mesh(mesh) = shape {
+                painted_vertices += mesh.vertices.len();
+                colors.extend(mesh.vertices.iter().map(|vertex| vertex.color));
+            }
+        }
+        assert!(painted_vertices > 0, "the closed contour painted nothing");
+        assert!(
+            colors.iter().all(|color| *color == expected),
+            "the highlight is {colors:?}, not {expected:?}"
+        );
+        // An open chain has no material to highlight at all.
+        let mut open = SectionDraft::new("O".to_owned());
+        open.push_line(corners[0], corners[1]);
+        assert!(open.closed_material().is_none());
+    }
+
+    #[test]
+    fn putting_the_tool_down_clears_the_crosshair() {
+        // The crosshair and its fields belong to a creation tool: the selection mode has none, so
+        // nothing of the tool stays where the pointer left it.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.cursor = Some(DVec2::new(10.0, 20.0));
+        view.set_tool(None);
+        assert_eq!(view.cursor, None, "the selection mode keeps no crosshair");
+        // Arming a tool again starts without one until the pointer is back on the canvas.
+        view.set_tool(Some(SectionTool::Point));
+        assert_eq!(view.cursor, None);
+    }
+
+    #[test]
+    fn a_move_ends_on_the_next_click_and_never_on_a_release() {
+        // The press that starts the grab does not also end it (`fresh`), a later press - the
+        // click that lands the move - does, and a release or an idle frame never does: a drag
+        // that is let go stays in hand until the click.
+        assert!(!move_lands(true, true), "the grab's own press");
+        assert!(move_lands(true, false), "the next click lands it");
+        assert!(!move_lands(false, false));
+        assert!(!move_lands(false, true));
+    }
+
+    #[test]
+    fn the_move_gesture_queues_the_dragged_distance_in_millimetres() {
+        // The block reads millimetres and `section move by` is written in millimetres too: a drag
+        // of (+10, -5) mm is `section move by 10 -5`, not metres printed as if they were mm.
+        let draft = line_draft();
+        let mut movement = SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO);
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let pointer = DVec2::new(10.0, -5.0);
+        aim_move(
+            &mut movement,
+            view.screen(pointer, centre),
+            pointer,
+            &view,
+            centre,
+            &draft,
+            modes(),
+            &[0],
+        );
+        let live = MoveLive::of(&movement);
+        let delta = movement
+            .delta(&live)
+            .expect("the free fields read the live delta");
+        assert!((delta - pointer).length() < 1e-9, "{delta:?}");
+        assert_eq!(section_move_command(delta), "section move by 10 -5");
     }
 
     #[test]
@@ -3829,5 +5400,103 @@ mod tests {
         });
         assert!(view.cancel_gesture());
         assert!(view.band.is_none());
+    }
+
+    #[test]
+    fn the_axes_gizmo_is_armed_and_put_away_by_an_edit() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.set_axes(true);
+        assert!(view.axes_shown());
+        // Choosing a tool or a selection does not change the outline: the gizmo stays.
+        view.set_tool(None);
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new());
+        assert!(view.axes_shown());
+
+        // Every real edit of the draft puts it away - a line, a point, a move.
+        view.set_axes(true);
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        assert!(!view.axes_shown());
+        view.set_axes(true);
+        view.push_point(DVec2::new(0.0, 0.1));
+        assert!(!view.axes_shown());
+        view.set_axes(true);
+        view.move_points(&[0], DVec2::new(0.01, 0.0));
+        assert!(!view.axes_shown());
+
+        // A draft that changed nothing keeps it (the same point again), and a fresh draft starts
+        // with it put away.
+        view.set_axes(true);
+        view.push_point(DVec2::new(0.0, 0.1));
+        assert!(view.axes_shown());
+        view.open("Other".to_owned());
+        assert!(!view.axes_shown());
+    }
+
+    #[test]
+    fn the_axes_gizmo_stands_on_the_centroid_along_the_principal_axes() {
+        // A 100 x 50 mm plate: its principal axes are horizontal and vertical, so the two arrows
+        // paint from the centroid in the gizmo's fixed red and green.
+        let mut draft = SectionDraft::new("Plate".to_owned());
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.05),
+            DVec2::new(0.0, 0.05),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        let measurements = SectionReport::of(&draft)
+            .measurements
+            .expect("the plate measures");
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let mut colours = Vec::new();
+        let mut segments = 0;
+        let mut labels: Vec<(String, egui::Color32)> = Vec::new();
+        for shape in painted(|ui| {
+            paint_principal_axes(
+                ui.painter(),
+                &view,
+                centre,
+                &measurements,
+                SectionDisplay::default(),
+            );
+        }) {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. } => {
+                    segments += 1;
+                    if !colours.contains(&stroke.color) {
+                        colours.push(stroke.color);
+                    }
+                }
+                egui::Shape::Text(text) => {
+                    let color = text
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map_or(text.fallback_color, |section| section.format.color);
+                    labels.push((text.galley.text().to_owned(), color));
+                }
+                _ => {}
+            }
+        }
+        // Two arrows, each a shaft and its two barbs: three segments per axis.
+        assert_eq!(segments, 6);
+        let u = crate::ui::gizmo::frame_color(0);
+        let v = crate::ui::gizmo::frame_color(1);
+        assert!(colours.contains(&u));
+        assert!(colours.contains(&v));
+        // Each axis carries its letter beyond the arrow tip, painted in the axis' own colour.
+        assert!(
+            labels.contains(&("u".to_owned(), u)),
+            "the u label is missing or not in the axis colour: {labels:?}"
+        );
+        assert!(
+            labels.contains(&("v".to_owned(), v)),
+            "the v label is missing or not in the axis colour: {labels:?}"
+        );
     }
 }

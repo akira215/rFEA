@@ -152,12 +152,16 @@ pub(crate) fn ear_clip_ring(
         ring.reverse();
     }
     let mut triangles = Vec::with_capacity(ring.len().saturating_sub(2));
+    // The guard is scaled by the ring it started with: the ring shrinks as ears are clipped, and
+    // a limit read off the *current* length would refuse a long ring (a sampled circle is a
+    // fifty-corner polygon) before its last corners are clipped.
+    let guard_limit = 2 * ring.len() * ring.len();
     let mut guard = 0usize;
     while ring.len() > 3 {
         guard += 1;
         // A simple polygon always has an ear, so a full pass without one means the ring crosses
         // itself; the guard also bounds rings whose tiny corners all get skipped.
-        if guard > 2 * ring.len() * ring.len() {
+        if guard > guard_limit {
             return Err(TriangulateError::SelfIntersecting);
         }
         let mut clipped = false;
@@ -269,6 +273,30 @@ mod tests {
                 "the notch was covered"
             );
         }
+    }
+
+    #[test]
+    fn a_long_convex_ring_clips_all_the_way_down() {
+        // A sampled circle: fifty corners, all convex. Every corner is an ear, so the clipper
+        // must not stop when the ring it holds is down to its last few corners.
+        let count = 50;
+        let ring: Vec<DVec2> = (0..count)
+            .map(|index| {
+                let angle = index as f64 * std::f64::consts::TAU / count as f64;
+                DVec2::new(0.025 * angle.cos(), 0.025 * angle.sin())
+            })
+            .collect();
+        let triangles = ear_clip(&ring).expect("the sampled circle clips");
+        assert_eq!(triangles.len(), count - 2);
+        let area: f64 = triangles
+            .iter()
+            .map(|[a, b, c]| cross(ring[*a as usize], ring[*b as usize], ring[*c as usize]) / 2.0)
+            .sum();
+        let exact = std::f64::consts::PI * 0.025_f64.powi(2);
+        assert!(
+            (area - exact).abs() < exact * 1e-2,
+            "the triangles cover the sampled circle: {area} vs {exact}"
+        );
     }
 
     #[test]

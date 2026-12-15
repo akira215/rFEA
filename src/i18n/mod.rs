@@ -17,9 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::app::settings::{
     GizmoCorner, GradientDirection, NavigationStyle, PropertiesTab, SidebarTab,
 };
-use crate::command::{SectionMethod, SectionTool};
+use crate::command::{CircleMethod, FilletMethod, SectionMethod, SectionTool};
 use crate::model::Shape;
 use crate::shortcut::ShortcutAction;
+use crate::ui::section_view::SectionWarning;
 use crate::ui::sidebar::GeometryFrame;
 
 include!(concat!(env!("OUT_DIR"), "/translations.rs"));
@@ -210,14 +211,48 @@ impl Translations {
     /// Display name of one drawing tool of the section editor, translated.
     ///
     /// The `Geometry` frame of the `Sections` pane draws it as the hover text of the tool's
-    /// icon; the line a click queues stays English (`section tool node`, …).
+    /// icon; the line a click queues stays English (`section tool point`, …).
     pub(crate) fn section_tool(&self, tool: SectionTool) -> &'static str {
         match tool {
-            SectionTool::Node => self.section_tool_node,
+            SectionTool::Point => self.section_tool_point,
             SectionTool::Line => self.section_tool_line,
             SectionTool::Construction => self.section_tool_construction,
             SectionTool::Circle => self.section_tool_circle,
-            SectionTool::Radius => self.section_tool_radius,
+            SectionTool::Fillet => self.section_tool_fillet,
+        }
+    }
+
+    /// Display name of one construction method of the circle tool, translated.
+    ///
+    /// The `Circle` icon's menu lists them; the line a pick queues stays English
+    /// (`section tool circle center`, …).
+    pub(crate) fn circle_method(&self, method: CircleMethod) -> &'static str {
+        match method {
+            CircleMethod::CenterRadius => self.section_circle_center_radius,
+            CircleMethod::Diameter => self.section_circle_diameter,
+            CircleMethod::ThreePoints => self.section_circle_three_points,
+        }
+    }
+
+    /// Display name of one corner of the fillet tool, translated.
+    ///
+    /// The `Fillet` icon's menu lists them; the line a pick queues stays English
+    /// (`section tool fillet fillet`, `section tool fillet chamfer`).
+    pub(crate) fn fillet_method(&self, method: FilletMethod) -> &'static str {
+        match method {
+            FilletMethod::Fillet => self.section_tool_fillet,
+            FilletMethod::Chamfer => self.section_tool_chamfer,
+        }
+    }
+
+    /// The warning the section editor raises on the status bar, translated.
+    pub(crate) fn section_warning(&self, warning: SectionWarning) -> &'static str {
+        match warning {
+            SectionWarning::NoIntersection => self.section_warning_no_intersection,
+            SectionWarning::NotStraight => self.section_warning_not_straight,
+            SectionWarning::NoCorner => self.section_warning_no_corner,
+            SectionWarning::NotPositive => self.section_warning_not_positive,
+            SectionWarning::TooLarge => self.section_warning_too_large,
         }
     }
 
@@ -410,6 +445,7 @@ mod tests {
             for frame in [
                 table.section_frame_geometry,
                 table.section_frame_tessellation,
+                table.section_frame_properties,
             ] {
                 assert!(!frame.is_empty(), "{language:?} has an empty frame title");
             }
@@ -424,8 +460,8 @@ mod tests {
         assert_eq!(
             Language::French
                 .translations()
-                .section_tool(SectionTool::Radius),
-            "Rayon"
+                .section_tool(SectionTool::Fillet),
+            "Congé"
         );
     }
 

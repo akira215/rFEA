@@ -1928,6 +1928,21 @@ pub(crate) const SECTION_RING_DIAMETER_DEFAULT: f32 = 8.0;
 /// is the colour of the point marker it surrounds.
 pub(crate) const SECTION_RING_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0x55, 0x55);
 
+/// Smallest transparency the highlight of a closed contour may be filled with.
+pub(crate) const SECTION_FILL_OPACITY_MIN: f32 = 0.0;
+
+/// Largest transparency the highlight of a closed contour may be filled with.
+pub(crate) const SECTION_FILL_OPACITY_MAX: f32 = 1.0;
+
+/// Transparency the highlight of a closed contour starts with.
+pub(crate) const SECTION_FILL_OPACITY_DEFAULT: f32 = 0.40;
+
+/// Colour the highlight of a closed contour starts with.
+///
+/// A bright green (`RGB 76 240 80`), distinct from the near-white lines and the red points, so
+/// the filled material reads as the section's surface under the outline.
+pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0xF0, 0x50);
+
 /// How the custom-section editor draws the draft it is being given.
 ///
 /// The draft is **points and the lines between them**, so the editor paints two things of its
@@ -1939,7 +1954,10 @@ pub(crate) const SECTION_RING_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0
 /// `ring_color`. The ring is a read-out of the draft, never a record: connecting the point drops
 /// it, because the geometry has progressed.
 ///
-/// All six values are display preferences, not project state: they belong to the user, are stored
+/// A contour that is **closed** is highlighted: the material its loops enclose is filled with
+/// `fill_color` at `fill_opacity`, a background the outline is drawn on.
+///
+/// All eight values are display preferences, not project state: they belong to the user, are stored
 /// in the `[section-editor]` table of the settings file, and `sections point size 2` / `sections
 /// line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1963,6 +1981,12 @@ pub(crate) struct SectionDisplay {
     /// Colour of the ring around an open point.
     #[serde(with = "hex_color", default = "section_ring_color_default")]
     pub(crate) ring_color: Color32,
+    /// Colour the highlight of a closed contour is filled with.
+    #[serde(with = "hex_color", default = "section_fill_color_default")]
+    pub(crate) fill_color: Color32,
+    /// Transparency of the highlight, kept inside
+    /// [`SECTION_FILL_OPACITY_MIN`]..=[`SECTION_FILL_OPACITY_MAX`].
+    pub(crate) fill_opacity: f32,
 }
 
 /// The point colour a settings file without a `point_color` key is drawn with.
@@ -1980,6 +2004,11 @@ fn section_ring_color_default() -> Color32 {
     SECTION_RING_COLOR_DEFAULT
 }
 
+/// The fill colour a settings file without a `fill_color` key is drawn with.
+fn section_fill_color_default() -> Color32 {
+    SECTION_FILL_COLOR_DEFAULT
+}
+
 impl SectionDisplay {
     /// Every value floored and capped into its allowed range, the colours unchanged.
     pub(crate) fn clamped(self) -> Self {
@@ -1990,6 +2019,8 @@ impl SectionDisplay {
             line_color: self.line_color,
             ring_diameter: clamp_highlight_diameter(self.ring_diameter),
             ring_color: self.ring_color,
+            fill_color: self.fill_color,
+            fill_opacity: clamp_section_fill_opacity(self.fill_opacity),
         }
     }
 
@@ -2022,12 +2053,22 @@ impl SectionDisplay {
     pub(crate) fn ring_color(self) -> Color32 {
         self.ring_color
     }
+
+    /// Colour the highlight of a closed contour is filled with.
+    pub(crate) fn fill_color(self) -> Color32 {
+        self.fill_color
+    }
+
+    /// Transparency of the highlight of a closed contour, inside the allowed range.
+    pub(crate) fn fill_opacity(self) -> f32 {
+        self.clamped().fill_opacity
+    }
 }
 
 impl Default for SectionDisplay {
     /// The design default: a small red point marker - the brand red of the node markers - a
-    /// near-white line of the width the editor has always drawn, and a thin red ring 8 points
-    /// beyond a point that is still open.
+    /// near-white line of the width the editor has always drawn, a thin red ring 8 points
+    /// beyond a point that is still open, and a soft blue highlight under a closed contour.
     fn default() -> Self {
         Self {
             point_size: SECTION_POINT_SIZE_DEFAULT,
@@ -2036,6 +2077,8 @@ impl Default for SectionDisplay {
             line_color: SECTION_LINE_COLOR_DEFAULT,
             ring_diameter: SECTION_RING_DIAMETER_DEFAULT,
             ring_color: SECTION_RING_COLOR_DEFAULT,
+            fill_color: SECTION_FILL_COLOR_DEFAULT,
+            fill_opacity: SECTION_FILL_OPACITY_DEFAULT,
         }
     }
 }
@@ -2062,6 +2105,18 @@ pub(crate) fn clamp_section_line_width(width: f32) -> f32 {
         width.clamp(SECTION_LINE_WIDTH_MIN, SECTION_LINE_WIDTH_MAX)
     } else {
         SECTION_LINE_WIDTH_DEFAULT
+    }
+}
+
+/// `opacity` floored and capped into
+/// [`SECTION_FILL_OPACITY_MIN`]..=[`SECTION_FILL_OPACITY_MAX`].
+///
+/// A non-finite value falls back to [`SECTION_FILL_OPACITY_DEFAULT`].
+pub(crate) fn clamp_section_fill_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(SECTION_FILL_OPACITY_MIN, SECTION_FILL_OPACITY_MAX)
+    } else {
+        SECTION_FILL_OPACITY_DEFAULT
     }
 }
 
@@ -3612,6 +3667,10 @@ mod tests {
         assert_eq!(default.ring_diameter(), SECTION_RING_DIAMETER_DEFAULT);
         assert_eq!(default.ring_diameter(), 8.0);
         assert_eq!(default.ring_color(), Color32::from_rgb(0xE1, 0x55, 0x55));
+        assert_eq!(default.fill_color(), SECTION_FILL_COLOR_DEFAULT);
+        assert_eq!(default.fill_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
+        assert_eq!(default.fill_opacity(), SECTION_FILL_OPACITY_DEFAULT);
+        assert_eq!(default.fill_opacity(), 0.40);
 
         // Out-of-range values are pulled back in; `0` is allowed - that is how a user hides
         // the point markers or the ring without losing the geometry.
@@ -3651,6 +3710,26 @@ mod tests {
         };
         assert_eq!(green.point_size(), SECTION_POINT_SIZE_DEFAULT);
         assert_eq!(green.line_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+
+        // The closed-contour highlight's transparency follows the same rule: pulled into
+        // `0 … 1`, a non-finite value back to the default, the colour untouched.
+        let opaque = |fill_opacity: f32| SectionDisplay {
+            fill_opacity,
+            ..default
+        };
+        assert_eq!(opaque(-1.0).fill_opacity(), SECTION_FILL_OPACITY_MIN);
+        assert_eq!(opaque(9.0).fill_opacity(), SECTION_FILL_OPACITY_MAX);
+        assert_eq!(
+            opaque(f32::NAN).fill_opacity(),
+            SECTION_FILL_OPACITY_DEFAULT
+        );
+        let tinted = SectionDisplay {
+            fill_color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            fill_opacity: f32::INFINITY,
+            ..default
+        };
+        assert_eq!(tinted.fill_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
+        assert_eq!(tinted.fill_opacity(), SECTION_FILL_OPACITY_DEFAULT);
     }
 
     #[test]

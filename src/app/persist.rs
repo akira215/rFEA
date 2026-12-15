@@ -1802,8 +1802,8 @@ mod tests {
                 snap_size: 18.0,
                 ghost_opacity: 0.2,
             },
-            // ... and the section editor: the point marker, the drawn line and the ring of an
-            // open point, all six values not the default.
+            // ... and the section editor: the point marker, the drawn line, the ring of an open
+            // point and the highlight of a closed contour, all eight values not the default.
             section_editor: SectionDisplay {
                 point_size: 3.5,
                 point_color: Color32::from_rgb(0x12, 0x34, 0x56),
@@ -1811,6 +1811,8 @@ mod tests {
                 line_color: Color32::from_rgb(0x65, 0x43, 0x21),
                 ring_diameter: 12.0,
                 ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
+                fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
+                fill_opacity: 0.55,
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
             // name and of the three coordinate fields, and the two plates with their transparency.
@@ -2031,6 +2033,8 @@ mod tests {
             "line_color = \"#654321\"",
             "ring_diameter = 12.0",
             "ring_color = \"#770077\"",
+            "fill_color = \"#112233\"",
+            "fill_opacity = 0.55",
             "[selection-window]",
             "crossing-color = \"#11FF11\"",
             "window-color = \"#2233FF\"",
@@ -2451,10 +2455,12 @@ mod tests {
             line_color: Color32::from_rgb(0x65, 0x43, 0x21),
             ring_diameter: 12.0,
             ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
+            fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
+            fill_opacity: 0.55,
         });
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
 
-        // A later start reads all six back: how the section editor draws belongs to the user's
+        // A later start reads all eight back: how the section editor draws belongs to the user's
         // settings file, not to the session or to the model.
         let (parsed, status) = read_settings(&dir.current());
         assert_eq!(status, LoadStatus::Loaded);
@@ -2465,6 +2471,8 @@ mod tests {
         assert_eq!(display.line_color(), Color32::from_rgb(0x65, 0x43, 0x21));
         assert_eq!(display.ring_diameter(), 12.0);
         assert_eq!(display.ring_color(), Color32::from_rgb(0x77, 0x00, 0x77));
+        assert_eq!(display.fill_color(), Color32::from_rgb(0x11, 0x22, 0x33));
+        assert_eq!(display.fill_opacity(), 0.55);
 
         // A hand-edited file with an unreadable value is pulled back into its range instead of
         // poisoning the editor.

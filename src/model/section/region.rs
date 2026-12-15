@@ -143,7 +143,12 @@ impl Regions {
         Ok(Self { regions })
     }
 
-    /// The enclosed area, holes subtracted, in square metres.
+    /// The enclosed area, holes subtracted, in square metres - the **exact** area of the loops,
+    /// arcs included.
+    ///
+    /// The tests compare it against the section records; the mesher no longer reads it, because
+    /// its triangles cover the sampled chords, which stand off the arcs by the chord tolerance.
+    #[cfg(test)]
     pub(crate) fn area(&self) -> f64 {
         self.regions
             .iter()

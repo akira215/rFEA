@@ -29,9 +29,12 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            `beams ghost opacity`),
                            SectionDisplay = how the section editor draws its draft: the point
                            marker (mm, a world size, red by default), the line (points of screen,
-                           the near-white 1.6 pt the editor has always drawn with) and the ring
+                           the near-white 1.6 pt the editor has always drawn with), the ring
                            around a point fewer than two lines meet (extra diameter in points,
-                           8 by default, thin and red) - `[section-editor]`, `sections point|line|ring …`,
+                           8 by default, thin and red) and the fill of a closed contour (a bright
+                           green `#4CF050` = RGB 76 240 80 at `0.40` transparency) -
+                           `[section-editor]`,
+                           `sections point|line|ring|fill …`,
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
@@ -137,17 +140,52 @@ src/model/section/contour.rs  the section geometry: Edge (straight or on a circu
                            same shape)
 src/model/section/properties.rs  SectionProperties (area, Iy, Iz, Iyz, J, ky, kz, centroid,
                            Method) measured from the contours, and the cm²/cm⁴ read-out
+src/model/section/report.rs  what the custom editor reads from the draft: SectionReport (the
+                           closed loops' SectionMeasurements + `open` while a contour is
+                           unclosed), SectionUnits (mm- or cm-family by the 50 mm extent:
+                           lengths/areas/moduli/second moments), the principal axes (Iu >= Iv,
+                           angle from +Y towards +Z, rGu/rGv, Wel.u/Wel.v), the perimeter
+                           (Loop::perimeter) - a pure read, none of it stored
 src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect), the dimensions
                            each takes (name + default), the outline each builds, and the torsion
                            constant and shear factors the outline alone cannot answer
-src/model/section/draft.rs SectionDraft (the name + the editor's **points** and the **lines that
-                           run between them**: `push_point`/`push_line` resolve every end to a
-                           point of the draft, reusing one within a nanometre, so a line always
-                           starts and ends at a point; `line_points`, `degrees`/`degree` (the
-                           open-point read-out), `nearest_endpoint`/`nearest_middle`/
-                           `nearest_segment` for the locks, `closing_line` -> `ContourClose` for
-                           `section close`, and `loops`/`finish` -> `Finish { regions, mesh }` for
-                           `section finish`, `DraftError` naming what is not a closed contour,
+src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the **lines that
+                           run between them** - each an **edge** `DraftLine { start, end, arc:
+                           Option<DraftArc { center, radius, ccw }> }`, a fillet edge on its own
+                           circle - and the **circles** centred on them: `DraftCircle
+                           { center: usize, radius }`; `push_point`/`push_line`/`push_circle`
+                           resolve every end/centre to a point of the draft, reusing one within a
+                           nanometre, so a line always starts and ends at a point; `line_points`/
+                           `line_middle`/`edge_closest` (arc-aware: a fillet is picked, snapped and
+                           measured on its curve), `circle_center`, `is_circle_center`,
+                           `degrees`/`degree` (the line degrees), `is_open_point`/`rings_open` (a
+                           circle centre no line uses is never open), `nearest_endpoint`/
+                           `nearest_middle`/`nearest_curve` (lines, **arc edges** AND circumferences
+                           -> `CurveSnap { Line{..}, Arc{..}, Circle{..} }` with
+                           `point`/`distance`/`point_at`: `From start` of an arc edge is arc length
+                           from its start, of a circle arc length from its `+Y` point, CCW),
+                           `circumcircle` (shared with the command and the canvas ghost),
+                           `circle_loop` (a circle is two half-turn arcs), `arc_points`/`arc_steps`
+                           (the sampled polyline the canvas paints; steps from the on-screen radius
+                           so a chord's sagitta stays under `ARC_SAGITTA` = 0.2 pt, clamped
+                           8..=256 - the fillet reads as a round arc at any zoom),
+                           `move_points` (both ends of an arc edge
+                           carry its centre; one end straightens the edge into its chord),
+                           `closing_line` -> `ContourClose` for `section close`, and
+                           `loops`/`finish` -> `Finish { regions, mesh }` (lines' loops with
+                           `Outline::arc` for arc edges, walked forwards or reversed, + circle
+                           loops; the mesh assert compares the sampled rings' area) for
+                           `section finish`, `closed_loops` -> `ClosedLoops` (the loops that are
+                           closed already, peeling free ends and junctions away, + `open`),
+                           **the corner API**: `CornerKind { Fillet, Chamfer }`, `Corner { lines,
+                           point, first, second, arc }`, `CornerError { NotTwoLines,
+                           NoIntersection, NotStraight, NoCorner, NotPositive, TooLarge }`,
+                           `shared_point`, `corner(first, second, size, kind)` (the pure plan: the
+                           interior angle `θ`, trim `r/tan(θ/2)` for a fillet else the distance,
+                           centre on the bisector at `r/sin(θ/2)`) and `round_corner` (the two lines
+                           end at the tangent points, the arc or straight cut joins them as a new
+                           edge, the old corner point is **deleted** when nothing else uses it),
+                           `DraftError` naming what is not a closed contour,
                            including a point no line uses) - transient, not a model record, not
                            on the undo history
 src/model/section/region.rs  the inside of a set of closed loops: Regions/Region (an outline
@@ -332,15 +370,19 @@ src/ui/section_name_dialog.rs  the **Custom section** name dialog (`section cust
                            unique and opens the editor
 src/ui/section_view.rs     the custom-section editor: SectionView (visible, the pane rect, the one
                            draft, View2d focus/zoom/roll, the tool in hand - `tool_kind:
-                           Option<SectionTool>`, `None` being the selection mode - the LineTool,
-                           the picked `SectionSelection`, the hover `SectionPick`, the
+                           Option<SectionTool>`, `None` being the selection mode - the LineTool
+                           (line/node gestures), the `CircleTool` (method, points picked so far,
+                           the `Radius` field, `pick: LineTool`), the picked `SectionSelection`,
+                           the hover `SectionPick`, the
                            `SectionBand` (pressed/rectangle/lasso) and the `SectionMove` in
                            flight, the gizmo hover and the
                            RollFlight), the Y-Z canvas (background theme, 10 mm/100 mm grid in the
                            grid colours, Y green and Z blue axes, the draft drawn by `paint_draft`
                            in the user's `SectionDisplay` - every line, every point's marker, and
                            the thin ring of every point that fewer than two lines meet - the
-                           preview and the rings of captured points) and its gestures -
+                           closed-loop highlight `paint_fill`/`closed_material` in `fill_color`
+                           at `fill_opacity`, the preview and the rings of captured points) and its
+                           gestures -
                            pan/zoom/in-plane turn through the 3D `view_drag` chords; a two-axis
                            orientation gizmo at `gizmo corner`/`gizmo size`
                            (`gizmo::paint_gizmo`/`DrawnAxis::on_plane`) whose click glides the
@@ -355,9 +397,25 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            line in hand (`cancel_line` via `escape_tool`); the right-click menu
                            (`section_menu`, the gizmo's context-menu style) offers `Close contour`
                            -> `section close` and `Finish section` -> `section finish`, and its
-                           open flag gates the pointer and `Esc` (`menu_open`); `finish()` stores
-                           the `SectionMesh` of the last finish and `paint_mesh` fills the material
-                           under the draft until the next edit
+                           open flag gates the pointer and `Esc` (`menu_open`); `fill` is the
+                           material the closed loops enclose (`SectionDraft::closed_material`,
+                           refreshed by every edit) painted by `paint_fill` under the draft in the
+                           user's fill colour/opacity, and `finish()` only reports the summary;
+                           `report()` is the pure read the `Section Properties` frame uses, and
+                           `axes` (armed by `section axes`, cleared by `push_line`/`push_point`/
+                           `push_circle`/`move_points`/`open`) paints `paint_principal_axes` at the
+                           centroid along the principal axes; the **circle tool** (`CircleTool`:
+                           `center` = centre then the `Radius` field or a clicked radius aimed
+                           with every lock, `diameter` = two points, `3points` = three points;
+                           `ghost`/`typed_line`/`place` queue `section circle …` on the last step,
+                           `paint_circle_ghost` + picked-point markers follow the crosshair at the
+                           ghost opacity, `circle_method`/`set_circle_method`), the line in hand
+                           drawn by `line_ghost_stroke` at the beams' ghost opacity, and
+                           `remove`/`is_front` (`delete`, `SectionSnapshot::front`); the crosshair, its
+                           fields and the capture rings only paint with a tool in hand (`cursor`
+                           cleared in selection mode and by `set_tool`), and the move's release
+                           queues `section move by` in **mm** (the block's unit, which
+                           `section_move_command` takes)
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
                            (`Nodes`, `Beams`, `Groups`, `Sections` - chrome tab colours, a click
@@ -366,15 +424,26 @@ src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect,
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), SectionFrame/SectionFrames (the `sections` pane's
-                           `Geometry`/`Tessellation` frames, same), FrameIcon (the two mode icons of
+                           `Geometry`/`Tessellation`/`Properties` frames, same), FrameIcon (the two mode icons of
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
                            tab: `New Custom` queues `section custom` -> the name dialog, the five
                            `section_tool_icon` buttons of `Geometry` queue `section tool
-                           node|line|construction|circle|radius`, and its `Style` group -
-                           `section_style_group` - edits `SectionDisplay`: the point, line and
-                           open-point ring rows queue `sections point|line|ring …`), PaneModes (the
+                           point|line|construction|circle|fillet`, the **circle** icon opening the
+                           menu of its three methods and the **fillet** icon the menu of the two
+                           corners (`section_circle_icon`/`section_fillet_icon`, `egui::Popup::menu`),
+                           and its `Style` group -
+                           `section_style_group` - edits `SectionDisplay`: the point, line,
+                           open-point ring and closed-contour fill rows queue
+                           `sections point|line|ring|fill …`;
+                           `section_properties_group` prints the read-only measurements with
+                           `format_grouped` in tabulated label/number cells (`property_table`:
+                           two columns when they fit, one column, or stacked), the
+                           unclosed-contour warning in `chrome::warning` and the axes button
+                           queueing `section axes toggle`; `tab_content` wraps the body in one
+                           vertical `ScrollArea` per tab, slider when needed),
+                           PaneModes (the
                            SystemParam that
                            keeps the pane inside Bevy's 16-parameter limit), clear_of (the band the
                            console, the properties panel and the gizmo stay clear of)
@@ -1198,14 +1267,33 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   both controls stacks the swatch under the field instead of clipping it - `horizontal_wrapped` cannot do
   that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
   `Helpers` and `Settings` frames are still empty.
-  **The `sections` pane has its own two frames** (`SectionFrame`/`SectionFrames`, the same
-  widget-owned transient): `Geometry` and `Tessellation`. `Geometry` is a row of five icon-only tool
-  buttons in `SectionTool::ALL` order - node, line, construction, circle, radius - each drawn by
+  **The `sections` pane has its own three frames** (`SectionFrame`/`SectionFrames`, the same
+  widget-owned transient): `Geometry`, `Tessellation` and `Properties`. `Geometry` is a row of five
+  icon-only tool
+  buttons in `SectionTool::ALL` order - point, line, construction, circle, fillet - each drawn by
   `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its translated name as
-  hover text and its click queueing `section tool <name> toggle`; the icon of the tool in the
+  hover text and its click queueing `section tool <name> toggle`; the **circle** icon opens a menu
+  of its three methods instead and the **fillet** icon (an `L` corner with a rounded turn) a menu
+  of its two corners (`Fillet`, `Chamfer`), each item queueing its
+  `section tool circle|fillet <word>` line; the icon of the tool in the
   editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
   down is the canvas' selection mode. `Tessellation` is empty until its mesh controls
-  land. Both frames are **usable only while the section editor is the view in front**
+  land. `Properties` is `section_properties_group`: the closed contour's numbers from
+  `SectionView::report()` (`format_grouped` - two decimals, `,` thousands, mm- or cm-family by
+  section size) tabulated by `property_table`/`property_rows` as **label/number cells**
+  (`property_cell`: label flush left, number flush right, painted text so every column lines up
+  exactly) - `PropertyTable::Pairs { cell, gap }` (two columns, each as wide as the widest label +
+  `PROPERTY_LABEL_GAP` + the widest number, `PROPERTY_COLUMN_GAP` between them), `Rows { cell }`
+  (one column of the same cells) or `Stacked` (`property_stacked`: number under its label when the
+  pane is narrower than a cell) - the pairs being `Perimeter/Area`, `CoG y/CoG z`, `Iy/Iz`,
+  `Iyz/α`, `Iu/Iv`, `rGu/rGv`, `Wel.u/Wel.v`; the unclosed-contour warning painted in
+  `chrome::warning` (derived from the surface like `foregrounds`), and the axes button (explicit
+  foreground like `New Custom`, `Button::selected` while the gizmo is on, inert without a closed
+  contour).
+  **Every tab's body scrolls** through one vertical `ScrollArea` in `tab_content` (id salt per tab
+  name, `auto_shrink([false, false])`, egui's default `VisibleWhenNeeded` slider and mouse wheel);
+  the title stays fixed above it. The
+  frames are **usable only while the section editor is the view in front**
   (`matches!(SectionView::pane, PaneSlot::At(_))`, published by `tiles_panel` before the panel
   draws): `chrome::collapsible` takes an `enabled` flag that dims the title
   (`DISABLED_FRACTION`), refuses the header click and hands the body a **disabled** `Ui`, so
@@ -1417,14 +1505,41 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   still lacks, and `section finish` refuses a lone point (`DraftError::LoosePoint`) so no ring is
   left when the material is meshed. The point marker is a **world** size (`point_size`, millimetres,
   scaled by the zoom), the line and the ring are **screen** sizes (`line_width`, `ring_diameter`, in
-  points), all six values are user settings (`[section-editor]` in `current.toml`, `sections point|
-  line|ring …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues their lines.
+  points), all eight values are user settings (`[section-editor]` in `current.toml`, `sections point|
+  line|ring|fill …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues their
+  lines. A **closed contour is highlighted**: its material is filled under the outline with
+  `fill_color` (default `#4CF050`, RGB 76 240 80) at `fill_opacity` (default `0.40`) as soon as a
+  loop closes, refreshed by every edit.
 - **The section editor works like the 3D view** (`src/ui/section_view.rs`, `src/command`):
   one creation tool in the hand (`tool_kind: Option<SectionTool>`; a fresh draft opens with the
   line tool, `section tool <name> [on|off|toggle]` puts one down or arms the other) and **no tool =
-  the selection mode**, where the canvas picks, boxes and moves. The node tool places one point per
-  click (`section point`, its `Y`/`Z` block reading `snap node`/`snap grid` only, with a ghost
-  marker at `NodeDisplay::ghost_opacity()`); the line tool keeps its chain. The selection mode is
+  the selection mode**, where the canvas picks, boxes and moves. The **point tool** (`SectionTool::Point`,
+  `section tool point` - never "node": that word is the 3D view's) places one point per click
+  (`section point`) with a ghost marker at `NodeDisplay::ghost_opacity()`; its locks are
+  `drawing_modes(snap, radius, axis_lock)`: `snap node`, `snap middle`, `snap beam` and `snap grid`
+  for **every** tool that places a point (point, line, circle - the 3D point tool's own set),
+  `snap ortho` only where the tool holds an origin (`axis_lock`: the line's first point, the
+  circle's radius-step centre). The **fillet tool** (`SectionTool::Fillet`, `section tool fillet
+  fillet|chamfer`, `FilletTool { method: FilletMethod, first, second, size: Axis }`) is a three-step
+  gesture: the crosshair stands on the raw pointer (no snapping) and the block is one row; steps
+  `FirstLine`/`SecondLine` show a `prompt_row` (`Select 1st line` / `Select 2nd line`) and a click
+  picks the line under the crosshair through `pick_line` (arc-aware, 8 pt); a second line with no
+  `shared_point` raises `SectionWarning::NoIntersection` on the status bar (`SectionView::warning`,
+  `SectionFront::warning`) and stays on the step; step `Size` shows `Radius` (fillet) or `Distance`
+  (chamfer) with the **live distance from the corner point to the crosshair**, `Enter`/click/`,`/
+  `Tab`-after-typing validate with `SectionDraft::corner`, queue `section_fillet_command`
+  (`section fillet <l1> <l2> <r>`) and restart at step 1, while a refused corner raises its
+  `SectionWarning` and keeps the corner in hand; the ghost (`paint_corner_ghost`) draws the two
+  lines cut back and the arc/stright cut. `set_tool`/`set_fillet_method` **seed from the
+  selection**: two selected lines with a shared point open at the size step (`seed_fillet`).
+  `SectionView::round_corner` applies `Effect::SectionFillet { method, first, second, size }`
+  (`section fillet`/`section chamfer`, ids 1-based), clearing pick, hover, the gesture and the
+  warning and refreshing fill/axes; a refusal is a `! ` console line. `paint_draft_edge`/`paint_edge`
+  draw an arc edge as a sampled polyline (`arc_points`). The line tool keeps its chain, and the
+  **line in hand
+  is drawn as a ghost** (`line_ghost_stroke`: the draft line's width and colour at
+  `BeamDisplay::ghost_opacity()`, like the 3D beam tool's ghost member; the circle ghost uses the
+  same opacity, its picked-point markers `NodeDisplay::ghost_opacity()`). The selection mode is
   the 2D twin of `select`: `pick_draft` gives the point or line under the pointer (a point wins),
   `paint_picks` draws the pick in the `NodeDisplay`/`BeamDisplay` hover/selection colours, a click
   queues `section select point|line <id>` (`Shift` toggles), an empty-canvas click arms a
@@ -1436,21 +1551,46 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   **typed field > object snap > ortho mode > free plane**: `LineTool::capture` stops only at a
   locked field (`is_free`), never at the ortho lock, and `ortho_origin` answers `None` while
   `LineTool::captured` (an end, a middle or an edge held), so the aim, the block and the placed
-  point are the captured object; `aim_move` tests the captures before `modes.ortho`. A press on a
-  **picked** object starts a `SectionMove`:
+  point are the captured object; `aim_move` tests the captures before `modes.ortho`. A **click**
+  on a **picked** object starts a `SectionMove` - the press grabs it, the pointer carries it with
+  the button up, and the next **press** lands it (`move_lands(pressed, fresh)`: a release never
+  does; `Enter`/last `,` too) - the 3D move block's gesture:
   `aim_move` reads the snaps in the 3D order (`snap ortho` owns the point, then a point, then a
   line's middle, then the free plane rounded by `snap grid`), excluding the moved geometry; the
   block asks `Dist`/`θ` (free), `ΔY`/`ΔZ` (captured) or one axis `Dist` (ortho), the geometry is
-  previewed at the ghost transparency, and the release/`Enter` queues one `section move by <dy>
+  previewed at the ghost transparency, and the landing click queues one `section move by <dy>
   <dz>`. `SectionSelection` names **indices into the draft** and `moved` adds both ends of every
   picked line; the command line spells them 1-based (`section_select_command`). Nothing of it is
   undoable: the draft is transient. `Esc` cancels a move or a box (`SectionView::cancel_gesture`,
   no command) and otherwise queues the front view's `section tool … off` (`escape_tool`).
+  `Delete` queues the global `delete` (`delete-selection`), which `SectionSnapshot::front`
+  (`SectionView::is_front`, the tile gave the editor a pane) routes to the draft: it removes the
+  pick as `Effect::SectionRemove { points, lines }` → `SectionView::remove` →
+  `SectionDraft::remove` (a removed point takes the lines through it and the circles centred on
+  it; survivors renumber, the pick is cleared, the fill refreshed, the axes put away) and prints
+  `N points and M lines removed`; nothing picked prints `NO_SECTION_SELECTED`.
+- **The section properties are derived from the closed loops, never stored**
+  (`model::section::report`, `SectionDraft::closed_loops`): the draft peels its free ends (a line
+  whose point meets one line) and its junctions away, so a closed loop with a dangling line still
+  measures while a chain being drawn is left out; a short second loop (a hole) updates the numbers
+  as soon as it closes. `SectionReport { measurements, open }` is recomputed on demand
+  (`SectionView::report`, the sidebar's `PaneData::section_report`) - a pure read, no cache. Units
+  follow the section's largest extent (50 mm switches to cm), the centroid stays in mm, and
+  `format_grouped` gives two decimals with a `,` thousand separator. `section axes [on|off|toggle]`
+  (view effect `SectionAxes(bool)`, `SectionSnapshot::axes`) arms the canvas' local gizmo
+  (`paint_principal_axes`: `u` in `frame_color(0)`, `v` in `frame_color(1)`, fixed screen length
+  at the centroid, each lettered `u`/`v` `AXES_LABEL_GAP` past its tip in the axis colour);
+  every real draft edit clears `SectionView::axes`, so the gizmo never outlives
+  the outline it describes.
 - **The status bar names the tool of the view in front** (`tool_readout`, `SectionFront`): the
-  section editor's node/line tools and its selection mode read `Creating Node`/`Creating Line`/
-  `Select`, a move `Moving`, in the same words as the 3D ones; behind the 3D view the editor says
-  nothing. The `Geometry` icons read the armed tool (`PaneData::section_tool`) and queue its
-  `section tool <name> toggle`.
+  section editor's point/line/circle/fillet tools and its selection mode read `Creating Point`/
+  `Creating Line`/`Creating Circle`/`Creating Fillet`/`Select`, a move `Moving` (the 3D tools keep
+  `Creating Node`/`Creating Beam`); behind the 3D view the editor says
+  nothing. `SectionFront::warning: Option<SectionWarning>` (from `SectionView::warning`) is shown
+  right after the tool read-out in `chrome::warning(background_frame)` while the editor is in
+  front - `NoIntersection`/`NotStraight`/`NoCorner`/`NotPositive`/`TooLarge`, translated by
+  `Translations::section_warning`. The `Geometry` icons read the armed tool
+  (`PaneData::section_tool`) and queue its `section tool <name> toggle`.
 - **A section's inside is decided by containment, and its mesh is derived**
   (`model::section::region`, `model::section::mesh`, `model::triangulate`): the loops of a drawn
   contour nest by the **even-odd
@@ -1459,7 +1599,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   holes clockwise) for the closing-form property integrals. Holes are cut by **bridges** - a segment
   that touches neither the outline nor another hole, spliced with copies of its two ends - and the
   merged ring is ear-clipped. `SectionMesh` is never stored: `SectionDraft::finish` derives it from
-  the draft (`Finish { regions, mesh }`), the canvas paints it until the next edit, and
+  the draft (`Finish { regions, mesh }`), `closed_material` derives the highlight from the closed
+  loops on every edit (`paint_fill`), and
   `boundary_edges` (single-use edges minus the coincident bridge pairs) is the boundary the stress
   phase will impose `φ = 0` on.
 
