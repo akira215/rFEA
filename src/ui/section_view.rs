@@ -42,16 +42,18 @@ use crate::app::settings::{
     SnapSettings,
 };
 use crate::command::{
-    CircleMethod, CommandRequest, FilletMethod, SectionTool, section_circle_center_command,
-    section_circle_diameter_command, section_circle_points_command, section_fillet_command,
-    section_line_command, section_move_command, section_point_command,
+    CircleMethod, CommandRequest, FilletMethod, MeshMethod, SectionTool,
+    section_circle_center_command, section_circle_diameter_command, section_circle_points_command,
+    section_fillet_command, section_line_command, section_mesh_add_command,
+    section_mesh_refine_command, section_move_command, section_point_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
-    ContourClose, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine,
-    MeshSummary, SectionDraft, SectionMeasurements, SectionMesh, SectionReport, arc_points,
-    arc_steps, circumcircle,
+    ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError,
+    DraftLine, Loop, MeshSummary, Section, SectionDraft, SectionError, SectionId,
+    SectionMeasurements, SectionMesh, SectionReport, Tessellation, TessellationError,
+    TessellationSummary, arc_points, arc_steps, circumcircle,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -279,8 +281,11 @@ impl View2d {
     }
 
     /// Zooms by `lines` scroll lines, exponentially.
+    ///
+    /// Positive lines - the wheel scrolling up and away - zoom **in**, as the 3D view's own wheel
+    /// does: the scale grows, so a millimetre takes more points on screen.
     pub(crate) fn zoom_by(&mut self, lines: f32) {
-        self.zoom = (self.zoom * (-lines * ZOOM_SPEED).exp()).clamp(ZOOM_MIN, ZOOM_MAX);
+        self.zoom = (self.zoom * (lines * ZOOM_SPEED).exp()).clamp(ZOOM_MIN, ZOOM_MAX);
     }
 }
 
@@ -1657,6 +1662,13 @@ pub(crate) struct SectionView {
     /// closed contour at its centroid. Any edit of the draft puts it away, because the axes it
     /// describes no longer hold.
     axes: bool,
+    /// The tessellation of the draft, `None` until `section mesh generate` (or a density edit)
+    /// builds one. Every outline edit rebuilds it while it exists.
+    tessellation: Option<Tessellation>,
+    /// Whether the tessellation is painted under the outline (`section mesh show`).
+    mesh_shown: bool,
+    /// The construction method the mesh tool holds (`section tool mesh refine|node`).
+    mesh_method: MeshMethod,
 }
 
 impl Default for SectionView {
@@ -1682,6 +1694,9 @@ impl Default for SectionView {
             menu_open: false,
             fill: None,
             axes: false,
+            tessellation: None,
+            mesh_shown: true,
+            mesh_method: MeshMethod::Refine,
         }
     }
 }
@@ -1732,6 +1747,9 @@ impl SectionView {
         self.menu_open = false;
         self.fill = None;
         self.axes = false;
+        self.tessellation = None;
+        self.mesh_shown = true;
+        self.mesh_method = MeshMethod::Refine;
         discarded
     }
 
@@ -1741,6 +1759,30 @@ impl SectionView {
     /// changed: the highlight appears the moment a contour closes and follows every later edit.
     fn refresh_fill(&mut self) {
         self.fill = self.draft.as_ref().and_then(SectionDraft::closed_material);
+    }
+
+    /// Re-reads the fill and the tessellation after an outline edit: the fill always follows the
+    /// closed loops, and a tessellation already shown is rebuilt for the new outline with its
+    /// density edits pruned to the material. No mesh appears on its own - `section mesh generate`
+    /// builds the first one.
+    fn refresh_outline(&mut self) {
+        self.refresh_fill();
+        if self.tessellation.is_some() {
+            self.tessellation = self.mesh_from_draft().ok();
+        }
+    }
+
+    /// The tessellation of the closed loops of the draft with the settings the draft holds, or
+    /// why it could not be built. The density edits that left the material are dropped first.
+    fn mesh_from_draft(&mut self) -> Result<Tessellation, TessellationError> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Err(TessellationError::NoArea);
+        };
+        let Some(regions) = draft.closed_regions() else {
+            return Err(TessellationError::NoArea);
+        };
+        draft.tessellation_mut().prune(&regions);
+        Tessellation::of(&regions, draft.tessellation())
     }
 
     /// Appends one line to the draft, in the section plane (SI metres).
@@ -1755,7 +1797,7 @@ impl SectionView {
         // Only a real line changes the outline: a zero-length one leaves the contour it did
         // before.
         if changed {
-            self.refresh_fill();
+            self.refresh_outline();
             // The axes gizmo describes the section as it was: an edit puts it away.
             self.axes = false;
         }
@@ -1772,7 +1814,7 @@ impl SectionView {
             None => false,
         };
         if changed {
-            self.refresh_fill();
+            self.refresh_outline();
             // The axes gizmo describes the section as it was: an edit puts it away.
             self.axes = false;
         }
@@ -1873,7 +1915,7 @@ impl SectionView {
         self.hover = SectionPick::default();
         self.fillet.restart();
         self.warning = None;
-        self.refresh_fill();
+        self.refresh_outline();
         self.axes = false;
         Ok(())
     }
@@ -1965,7 +2007,7 @@ impl SectionView {
             None => false,
         };
         if changed {
-            self.refresh_fill();
+            self.refresh_outline();
             self.axes = false;
         }
     }
@@ -1977,7 +2019,7 @@ impl SectionView {
             None => false,
         };
         if changed {
-            self.refresh_fill();
+            self.refresh_outline();
             self.axes = false;
         }
     }
@@ -1998,7 +2040,7 @@ impl SectionView {
             self.selection = SectionSelection::default();
             self.hover = SectionPick::default();
             self.move_origin = None;
-            self.refresh_fill();
+            self.refresh_outline();
             self.axes = false;
         }
     }
@@ -2072,6 +2114,233 @@ impl SectionView {
         Ok(finish.summary())
     }
 
+    /// Whether the canvas paints the tessellation (`section mesh show`).
+    pub(crate) fn mesh_shown(&self) -> bool {
+        self.mesh_shown
+    }
+
+    /// Shows or hides the tessellation (`section mesh show`).
+    pub(crate) fn set_mesh_shown(&mut self, on: bool) {
+        self.mesh_shown = on;
+    }
+
+    /// The tessellation the draft holds, or `None` while no mesh was built.
+    pub(crate) fn tessellation(&self) -> Option<&Tessellation> {
+        self.tessellation.as_ref()
+    }
+
+    /// The construction method the mesh tool holds (`section tool mesh refine|node`).
+    pub(crate) fn mesh_method(&self) -> MeshMethod {
+        self.mesh_method
+    }
+
+    /// Sets the mesh tool's method (`section tool mesh refine|node`): the crosshair belongs to
+    /// the method it was aimed with, so a change clears it.
+    pub(crate) fn set_mesh_method(&mut self, method: MeshMethod) {
+        if self.mesh_method != method {
+            self.cursor = None;
+        }
+        self.mesh_method = method;
+    }
+
+    /// The global target edge length of the draft, in metres.
+    pub(crate) fn mesh_size(&self) -> f64 {
+        self.draft
+            .as_ref()
+            .map_or(crate::model::DEFAULT_MESH_SIZE, |draft| {
+                draft.tessellation().size
+            })
+    }
+
+    /// The summary of the tessellation, `None` while no mesh exists.
+    pub(crate) fn mesh_summary(&self) -> Option<TessellationSummary> {
+        self.tessellation.as_ref().map(Tessellation::summary)
+    }
+
+    /// Builds the tessellation of the closed contour of the draft (`section mesh generate`) and
+    /// answers its summary. The mesh is painted again from that moment on.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError`] when no contour is closed, the contour cannot be meshed, or the
+    /// requested density is too fine.
+    pub(crate) fn generate_mesh(&mut self) -> Result<TessellationSummary, TessellationError> {
+        let mesh = self.mesh_from_draft()?;
+        let summary = mesh.summary();
+        self.tessellation = Some(mesh);
+        self.mesh_shown = true;
+        Ok(summary)
+    }
+
+    /// Drops the tessellation (`section mesh clear`): the density settings stay, so the next
+    /// `section mesh generate` rebuilds the same mesh.
+    pub(crate) fn clear_mesh(&mut self) {
+        self.tessellation = None;
+    }
+
+    /// Sets the global target edge length (`section mesh size`), in metres. A mesh already shown
+    /// is rebuilt; answers the summary of the rebuilt mesh, or `None` while none was shown.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError`] when the rebuild fails (a mesh now too dense or the contour gone).
+    pub(crate) fn set_mesh_size(
+        &mut self,
+        size: f64,
+    ) -> Result<Option<TessellationSummary>, TessellationError> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Ok(None);
+        };
+        draft.tessellation_mut().set_size(size);
+        if self.tessellation.is_none() {
+            return Ok(None);
+        }
+        self.generate_mesh().map(Some)
+    }
+
+    /// Increases the density at the mesh node nearest `at` (`section mesh refine node`), in the
+    /// section plane (SI metres): the node stays in the mesh and the target edge length around
+    /// it shrinks. Answers the summary of the rebuilt mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError::NoNode`] while no mesh exists or no node is near `at`, and whatever
+    /// the generator refuses (a mesh now too dense).
+    pub(crate) fn refine_mesh_node(
+        &mut self,
+        at: DVec2,
+        size: Option<f64>,
+    ) -> Result<TessellationSummary, TessellationError> {
+        let tolerance = self
+            .draft
+            .as_ref()
+            .map_or(0.0, |draft| draft.tessellation().size_at(at));
+        if tolerance <= 0.0 {
+            return Err(TessellationError::NoNode);
+        }
+        let node = {
+            let Some(mesh) = self.tessellation.as_ref() else {
+                return Err(TessellationError::NoNode);
+            };
+            mesh.vertices
+                .iter()
+                .copied()
+                .min_by(|a, b| a.distance(at).total_cmp(&b.distance(at)))
+                .filter(|node| node.distance(at) <= tolerance)
+        };
+        let Some(node) = node else {
+            return Err(TessellationError::NoNode);
+        };
+        let Some(draft) = self.draft.as_mut() else {
+            return Err(TessellationError::NoNode);
+        };
+        draft.tessellation_mut().refine_node(node, size);
+        self.generate_mesh()
+    }
+
+    /// Adds a mesh node at `at` (`section mesh add node`), in the section plane (SI metres): the
+    /// point has to lie in the material of the closed contour, and becomes a forced vertex with
+    /// its own density site. Answers the summary of the rebuilt mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError::OutsideMaterial`] when the point is not in the material, and whatever
+    /// the generator refuses.
+    pub(crate) fn add_mesh_node(
+        &mut self,
+        at: DVec2,
+        size: Option<f64>,
+    ) -> Result<TessellationSummary, TessellationError> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Err(TessellationError::OutsideMaterial);
+        };
+        let Some(regions) = draft.closed_regions() else {
+            return Err(TessellationError::OutsideMaterial);
+        };
+        if !regions.contains(at) {
+            return Err(TessellationError::OutsideMaterial);
+        }
+        draft.tessellation_mut().prune(&regions);
+        draft.tessellation_mut().add_node(at, size);
+        self.generate_mesh()
+    }
+
+    /// The section the open draft describes: its closed loops as the outline and the tessellation
+    /// it holds (`section save`). The section takes `id` and `name` (already made unique in the
+    /// model by the command).
+    ///
+    /// # Errors
+    ///
+    /// [`SectionError`] when the draft is not a closed contour - an open chain, a loose point, a
+    /// junction - or when the mesh does not cover the section.
+    pub(crate) fn save_section(
+        &self,
+        id: SectionId,
+        name: String,
+    ) -> Result<Section, SectionError> {
+        let Some(draft) = self.draft.as_ref() else {
+            return Err(SectionError::Draft(DraftError::Nothing));
+        };
+        let geometry = Contours::of(draft.loops()?);
+        Section::new_custom(id, name, geometry, self.tessellation.clone())
+    }
+
+    /// Opens a section of the model in the editor (`section edit`): its outline becomes the
+    /// draft and the tessellation it carries the draft's mesh and density settings. Answers the
+    /// name of the draft it discarded, like [`Self::open`].
+    pub(crate) fn open_section(&mut self, section: &Section) -> Option<String> {
+        let discarded = self.open(section.name.clone());
+        let Some(draft) = self.draft.as_mut() else {
+            return discarded;
+        };
+        for contour in &section.geometry.loops {
+            if let Some((center, radius)) = as_circle(contour) {
+                draft.push_circle(center, radius);
+                continue;
+            }
+            for edge in &contour.edges {
+                let arc = edge.arc.map(|arc| DraftArc {
+                    center: arc.center,
+                    radius: arc.radius,
+                    ccw: arc.ccw,
+                });
+                draft.push_edge(edge.from, edge.to, arc);
+            }
+        }
+        if let Some(mesh) = &section.tessellation {
+            *draft.tessellation_mut() = mesh.settings.clone();
+            self.tessellation = Some(mesh.clone());
+        }
+        // What was loaded is edited with the pointer, so the editor opens in its selection mode.
+        self.tool_kind = None;
+        self.tool = LineTool::default();
+        discarded
+    }
+
+    /// Drops the density edit nearest `at` (`section mesh remove node`), in the section plane
+    /// (SI metres). Answers the summary of the rebuilt mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError::NoNode`] while no mesh exists or no edit is near `at`, and whatever
+    /// the generator refuses.
+    pub(crate) fn remove_mesh_node(
+        &mut self,
+        at: DVec2,
+    ) -> Result<TessellationSummary, TessellationError> {
+        if self.tessellation.is_none() {
+            return Err(TessellationError::NoNode);
+        }
+        let Some(draft) = self.draft.as_mut() else {
+            return Err(TessellationError::NoNode);
+        };
+        let tolerance = (0.5 * draft.tessellation().size_at(at)).max(crate::model::MESH_MIN_SIZE);
+        if !draft.tessellation_mut().remove_node(at, tolerance) {
+            return Err(TessellationError::NoNode);
+        }
+        self.generate_mesh()
+    }
+
     /// Whether the canvas' right-click menu is open; it owns the keyboard while it is.
     pub(crate) fn menu_open(&self) -> bool {
         self.menu_open
@@ -2101,6 +2370,22 @@ impl SectionView {
     pub(crate) fn draft(&self) -> Option<&SectionDraft> {
         self.draft.as_ref()
     }
+}
+
+/// The circle a closed loop is made of, when it is one: two half-turn arcs on the same circle
+/// running the same way round - the loop a circle of the draft becomes.
+fn as_circle(contour: &Loop) -> Option<(DVec2, f64)> {
+    let [first, second] = contour.edges.as_slice() else {
+        return None;
+    };
+    let (a, b) = (first.arc?, second.arc?);
+    if a.ccw != b.ccw || a.center.distance(b.center) > 1e-9 || (a.radius - b.radius).abs() > 1e-9 {
+        return None;
+    }
+    if first.from.distance(second.to) > 1e-9 || first.to.distance(second.from) > 1e-9 {
+        return None;
+    }
+    Some((a.center, a.radius))
 }
 
 /// The roll that puts `axis` up on screen - what clicking its gizmo ball asks for.
@@ -2573,6 +2858,9 @@ pub(crate) fn section_view(
         menu_open,
         fill,
         axes,
+        tessellation,
+        mesh_shown,
+        mesh_method,
         ..
     } = &mut *section;
     let Some(draft) = draft.as_ref() else {
@@ -2585,6 +2873,7 @@ pub(crate) fn section_view(
     let point_mode = armed == Some(SectionTool::Point);
     let circle_mode = armed == Some(SectionTool::Circle);
     let fillet_mode = armed == Some(SectionTool::Fillet);
+    let mesh_mode = armed == Some(SectionTool::Mesh);
     // The menu opened last frame owns the pointer this frame: the click that dismisses it must
     // not also place a point, pan the view or start a drag.
     let menu_was_open = *menu_open;
@@ -2633,6 +2922,8 @@ pub(crate) fn section_view(
         (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
         axis_lock,
     );
+    // The mesh node the refine tool snapped the crosshair to, for its hover ring.
+    let mut mesh_hover: Option<DVec2> = None;
     if armed.is_none() && move_origin.is_some() {
         // The move's origin pick: the crosshair aims through the snaps and the locked fields,
         // exactly like the point block of a creation tool. Clearing the selection drops it.
@@ -2652,6 +2943,36 @@ pub(crate) fn section_view(
         // corner to it - and nothing snaps.
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
             *cursor = Some(view.section(position, centre));
+        }
+    } else if mesh_mode {
+        // The mesh tools stand in the section plane: `snap grid` rounds the point, and the refine
+        // tool snaps the crosshair to the mesh node nearest the pointer, within the pick radius.
+        if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
+            let raw = view.section(position, centre);
+            let raw = if scene.snap.grid {
+                DVec2::new(grid_value(raw.x), grid_value(raw.y))
+            } else {
+                raw
+            };
+            let node = if *mesh_method == MeshMethod::Refine {
+                tessellation.as_ref().and_then(|mesh| {
+                    mesh.vertices
+                        .iter()
+                        .map(|vertex| vertex * MM_PER_M)
+                        .filter_map(|vertex| {
+                            let at = view.screen(vertex, centre);
+                            (at.distance(position) <= PICK_RADIUS).then_some((vertex, at))
+                        })
+                        .min_by(|(_, a), (_, b)| {
+                            a.distance(position).total_cmp(&b.distance(position))
+                        })
+                        .map(|(vertex, _)| vertex)
+                })
+            } else {
+                None
+            };
+            mesh_hover = node;
+            *cursor = Some(node.unwrap_or(raw));
         }
     } else if armed.is_some() {
         // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
@@ -2687,6 +3008,7 @@ pub(crate) fn section_view(
     let mut placed_circle = None;
     if armed.is_some()
         && !fillet_mode
+        && !mesh_mode
         && let Some(live) = *cursor
         && !owns_keyboard
         && ((over && !on_gizmo && !menu_was_open) || tool.is_busy() || circle.is_busy())
@@ -2744,6 +3066,23 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
     if let Some(line) = placed_circle {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+
+    // The mesh tool: a click places one `section mesh refine|add node …` line at the crosshair,
+    // which is the mesh node the refine tool snapped to or the free point the add-node tool reads.
+    if mesh_mode
+        && !owns_keyboard
+        && response.clicked()
+        && !on_gizmo
+        && !menu_was_open
+        && let Some(live) = *cursor
+    {
+        let line = match *mesh_method {
+            MeshMethod::Refine => section_mesh_refine_command(live),
+            MeshMethod::Node => section_mesh_add_command(live),
+        };
         requests.write(CommandRequest::new(line));
         redraw.write(RequestRedraw);
     }
@@ -3125,6 +3464,11 @@ pub(crate) fn section_view(
     if let Some(fill) = fill.as_ref() {
         paint_fill(&painter, view, centre, fill, *scene.display);
     }
+    // The tessellation of the draft: under the outline, over the fill highlight, at the user's
+    // `section mesh show`.
+    if *mesh_shown && let Some(mesh) = tessellation.as_ref() {
+        paint_mesh(&painter, view, centre, mesh, *scene.display);
+    }
     paint_draft(&painter, view, centre, draft, *scene.display);
     if fillet_mode {
         // The corner in hand: the lines of the corner wear the 3D view's own pick colours, the one
@@ -3302,6 +3646,10 @@ pub(crate) fn section_view(
             if let Some(line) = gesture.line {
                 paint_capture(&painter, view.screen(line.point(), centre), *scene.cursor);
             }
+        }
+        if mesh_mode && let Some(node) = mesh_hover {
+            // The mesh node the refine tool snapped the crosshair to wears the capture ring.
+            paint_capture(&painter, view.screen(node, centre), *scene.cursor);
         }
         if let Some(origin) = origin {
             // The origin pick's captures wear the same rings as a creation tool's.
@@ -3530,6 +3878,44 @@ fn paint_fill(
         triangles.add_triangle(*a, *b, *c);
     }
     painter.add(egui::Shape::mesh(triangles));
+}
+
+/// Paints the tessellation of the draft in the user's mesh colour: every triangle edge, at a
+/// weight below the outline's, and a small square marker on every mesh node the user placed or
+/// refined - the only nodes that carry one, so the mesh reads as its discretisation and the
+/// user's own nodes stay visible in it.
+fn paint_mesh(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    mesh: &Tessellation,
+    display: SectionDisplay,
+) {
+    let color = display.mesh_color();
+    let stroke = egui::Stroke::new((display.line_width() * 0.6).max(0.6), color);
+    let screen: Vec<egui::Pos2> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| view.screen(*vertex * MM_PER_M, centre))
+        .collect();
+    for &[a, b, c] in &mesh.triangles {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            painter.line_segment([screen[from as usize], screen[to as usize]], stroke);
+        }
+    }
+    // Only the nodes the user placed or refined carry a marker, a small square side ON the
+    // point; every other vertex is just the crossing of the edges around it.
+    let side = display.point_size() * view.zoom();
+    if side > 0.0 {
+        for at in &mesh.settings.fixed {
+            let at = view.screen(*at * MM_PER_M, centre);
+            painter.rect_filled(
+                egui::Rect::from_center_size(at, egui::Vec2::splat(side)),
+                egui::CornerRadius::ZERO,
+                color,
+            );
+        }
+    }
 }
 
 /// Paints the section axes gizmo: two arrows from the centroid of the closed contour, along the
@@ -4415,6 +4801,13 @@ mod tests {
         assert_eq!(zoomed.roll, before.roll);
         assert_eq!(zoomed.focus, before.focus);
         assert_ne!(zoomed.zoom, before.zoom);
+        // The wheel scrolls up to zoom in, the direction the 3D view's wheel has.
+        assert!(
+            zoomed.zoom > before.zoom,
+            "scrolling up must zoom in: {} -> {}",
+            before.zoom,
+            zoomed.zoom
+        );
 
         // The zoom stays inside its range whatever the wheel does.
         let mut wild = before;
@@ -5264,6 +5657,45 @@ mod tests {
     }
 
     #[test]
+    fn the_mesh_is_painted_in_the_mesh_colour_with_only_user_nodes_marked() {
+        // The tessellation takes the user's mesh colour - not the line or point colour - and
+        // marks only the nodes the user added or refined, as small squares.
+        let mut view = square_view();
+        view.generate_mesh().expect("the square meshes");
+        view.add_mesh_node(DVec2::new(0.03, 0.07), None)
+            .expect("the node joins");
+        let mesh = view.tessellation().expect("a mesh is held");
+        let display = SectionDisplay {
+            mesh_color: egui::Color32::from_rgb(0x12, 0x34, 0x56),
+            line_color: egui::Color32::from_rgb(0xFA, 0xFA, 0xFA),
+            point_color: egui::Color32::from_rgb(0xE1, 0x55, 0x55),
+            ..SectionDisplay::default()
+        };
+        let centre = egui::pos2(200.0, 200.0);
+        let mut segments = 0;
+        let mut markers = 0;
+        for shape in painted(|ui| {
+            paint_mesh(ui.painter(), &View2d::default(), centre, mesh, display);
+        }) {
+            match shape {
+                egui::Shape::LineSegment { stroke, .. } => {
+                    assert_eq!(stroke.color, display.mesh_color());
+                    segments += 1;
+                }
+                egui::Shape::Rect(rect) => {
+                    assert_eq!(rect.fill, display.mesh_color());
+                    markers += 1;
+                }
+                egui::Shape::Circle(_) => panic!("the mesh still marks every vertex"),
+                _ => {}
+            }
+        }
+        assert!(segments > 0, "the mesh painted no edges");
+        assert_eq!(markers, mesh.settings.fixed.len());
+        assert!(markers > 0, "the user's node carries no marker");
+    }
+
+    #[test]
     fn putting_the_tool_down_clears_the_crosshair() {
         // The crosshair and its fields belong to a creation tool: the selection mode has none, so
         // nothing of the tool stays where the pointer left it.
@@ -6075,5 +6507,148 @@ mod tests {
             labels.contains(&("v".to_owned(), v)),
             "the v label is missing or not in the axis colour: {labels:?}"
         );
+    }
+
+    /// A view holding the 100 x 100 mm square, drawn as one chain.
+    fn square_view() -> SectionView {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        for (from, to) in [
+            ((0.0, 0.0), (0.1, 0.0)),
+            ((0.1, 0.0), (0.1, 0.1)),
+            ((0.1, 0.1), (0.0, 0.1)),
+            ((0.0, 0.1), (0.0, 0.0)),
+        ] {
+            view.push_line(DVec2::new(from.0, from.1), DVec2::new(to.0, to.1));
+        }
+        view
+    }
+
+    #[test]
+    fn the_tessellation_follows_the_density_and_the_local_edits() {
+        let mut view = square_view();
+        // Nothing is meshed until the mesh is asked for.
+        assert!(view.tessellation().is_none());
+        let coarse = view.generate_mesh().expect("the square meshes");
+        assert!(coarse.nodes > 4, "{}", coarse.nodes);
+        assert!(coarse.min_angle > 20.0, "{}", coarse.min_angle);
+        assert!(view.mesh_shown());
+
+        // A finer target edge length rebuilds the mesh already shown with more nodes.
+        let fine = view
+            .set_mesh_size(0.0025)
+            .expect("the size rebuilds")
+            .expect("a mesh exists");
+        assert!(
+            fine.nodes > coarse.nodes,
+            "{} vs {}",
+            fine.nodes,
+            coarse.nodes
+        );
+        // A size change with no mesh queues no rebuild.
+        view.clear_mesh();
+        assert!(view.tessellation().is_none());
+        assert_eq!(view.set_mesh_size(0.02).expect("no mesh to rebuild"), None);
+        assert!((view.mesh_size() - 0.02).abs() < 1e-12);
+
+        // The local edits work on a mesh: refining a node densifies its neighbourhood.
+        let base = view.generate_mesh().expect("the square meshes");
+        assert_eq!(
+            view.refine_mesh_node(DVec2::new(0.5, 0.5), None),
+            Err(TessellationError::NoNode)
+        );
+        let refined = view
+            .refine_mesh_node(DVec2::new(0.05, 0.05), None)
+            .expect("the nearest node refines");
+        assert!(
+            refined.nodes > base.nodes,
+            "{} vs {}",
+            refined.nodes,
+            base.nodes
+        );
+        // Adding a node puts a vertex there; a point outside the material is refused.
+        let added = view
+            .add_mesh_node(DVec2::new(0.03, 0.07), None)
+            .expect("the node joins");
+        assert!(
+            added.nodes > refined.nodes,
+            "{} vs {}",
+            added.nodes,
+            refined.nodes
+        );
+        let at = DVec2::new(0.03, 0.07);
+        let held = view.tessellation().expect("a mesh is held");
+        assert!(
+            held.vertices.iter().any(|point| point.distance(at) < 1e-9),
+            "the added node is not a vertex"
+        );
+        assert_eq!(
+            view.add_mesh_node(DVec2::new(0.2, 0.2), None),
+            Err(TessellationError::OutsideMaterial)
+        );
+        // Removing the edit drops it again.
+        let removed = view.remove_mesh_node(at).expect("the edit is removed");
+        assert!(
+            removed.nodes < added.nodes,
+            "{} vs {}",
+            removed.nodes,
+            added.nodes
+        );
+        // Clearing keeps the settings: generating again rebuilds the same mesh.
+        view.clear_mesh();
+        let again = view.generate_mesh().expect("the square meshes again");
+        assert_eq!(again, removed);
+    }
+
+    #[test]
+    fn an_outline_edit_rebuilds_a_mesh_already_shown() {
+        let mut view = square_view();
+        view.generate_mesh().expect("the square meshes");
+        let before = view.tessellation().cloned().expect("a mesh is held");
+        // A zero-length line changes nothing and leaves the mesh as it was.
+        view.push_line(DVec2::new(0.1, 0.1), DVec2::new(0.1, 0.1));
+        assert_eq!(view.tessellation(), Some(&before));
+        // Moving a corner of the outline rebuilds the mesh for the new outline.
+        view.move_points(&[0], DVec2::new(0.01, 0.0));
+        let after = view.tessellation().expect("the mesh follows the outline");
+        assert_ne!(after.vertices, before.vertices);
+        // Opening a fresh draft drops the mesh with the outline.
+        view.open("Other".to_owned());
+        assert!(view.tessellation().is_none());
+    }
+
+    #[test]
+    fn saving_and_reopening_a_custom_section_keeps_its_outline_and_mesh() {
+        use crate::model::Shape;
+
+        let mut view = square_view();
+        let summary = view.generate_mesh().expect("the square meshes");
+        let section = view
+            .save_section(SectionId::new(3), "Bar".to_owned())
+            .expect("the draft is a section");
+        assert_eq!(section.id, SectionId::new(3));
+        assert_eq!(section.shape, Shape::Custom);
+        assert!((section.properties.area - 0.01).abs() < 1e-12);
+        // The torsion constant and shear factors of a drawn outline are pending the torsion FEM.
+        assert!(section.properties.text().ends_with("(pending)"));
+        assert_eq!(
+            section.tessellation.as_ref().map(Tessellation::summary),
+            Some(summary)
+        );
+        // The saved outline is the closed square: four edges of one loop.
+        assert_eq!(section.geometry.loops.len(), 1);
+        assert_eq!(section.geometry.loops[0].edges.len(), 4);
+
+        // Opening the section in a fresh editor restores the draft and its mesh and settings.
+        let mut reopened = SectionView::default();
+        assert_eq!(reopened.open_section(&section), None);
+        assert_eq!(reopened.title(), Some("Bar"));
+        assert_eq!(reopened.tessellation(), section.tessellation.as_ref());
+        assert_eq!(
+            reopened.armed(),
+            None,
+            "a loaded section opens in selection mode"
+        );
+        assert_eq!(reopened.line_count(), 4);
     }
 }

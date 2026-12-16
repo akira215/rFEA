@@ -18,6 +18,9 @@ use super::contour::{ContourError, Contours};
 pub(crate) enum Method {
     /// A closed-form value for the profile family - exact for the geometry it assumes.
     Exact,
+    /// Not computed yet: a drawn outline's torsion constant and shear factors come from a
+    /// torsion finite element computation on its tessellation, which lands in a later phase.
+    Pending,
 }
 
 impl Method {
@@ -25,6 +28,7 @@ impl Method {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Exact => "exact",
+            Self::Pending => "pending",
         }
     }
 }

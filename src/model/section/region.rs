@@ -33,6 +33,20 @@ pub(crate) struct Region {
     pub(crate) holes: Vec<Loop>,
 }
 
+impl Region {
+    /// Whether `point` is in the material of the part: inside its outline and outside every hole.
+    ///
+    /// The rings are sampled at the nesting tolerance [`CHORD`], the same shape the rest of the
+    /// inside tests read.
+    pub(crate) fn contains(&self, point: DVec2) -> bool {
+        inside(&self.outer.polyline(CHORD), point)
+            && !self
+                .holes
+                .iter()
+                .any(|hole| inside(&hole.polyline(CHORD), point))
+    }
+}
+
 /// Everything the inside of a set of closed loops is made of.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Regions {
@@ -165,17 +179,9 @@ impl Regions {
 
     /// Whether `point` is in the material: inside an outline and outside every hole.
     ///
-    /// The tests read it today; the stress phase will answer the same question on the sections it
-    /// solves.
-    #[cfg(test)]
+    /// The tests, the tessellation's local edits and the stress phase read it.
     pub(crate) fn contains(&self, point: DVec2) -> bool {
-        self.regions.iter().any(|region| {
-            inside(&region.outer.polyline(CHORD), point)
-                && !region
-                    .holes
-                    .iter()
-                    .any(|hole| inside(&hole.polyline(CHORD), point))
-        })
+        self.regions.iter().any(|region| region.contains(point))
     }
 }
 
@@ -189,7 +195,7 @@ fn oriented(ring: &Loop, ccw: bool) -> Loop {
 }
 
 /// Whether `point` is inside the ring `ring`, by the even-odd rule.
-fn inside(ring: &[DVec2], point: DVec2) -> bool {
+pub(crate) fn inside(ring: &[DVec2], point: DVec2) -> bool {
     let mut inside = false;
     let mut previous = ring.len() - 1;
     for (current, at) in ring.iter().enumerate() {

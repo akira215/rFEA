@@ -82,6 +82,11 @@ egui_tiles = { version = "0.17.0", default-features = false }
 # macOS uses NSOpenPanel/NSSavePanel through the `objc2` already in the tree.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
+# The constrained Delaunay triangulation and its refinement behind the section tessellation
+# (MIT OR Apache-2.0): exact predicates, constraint edges, Ruppert-style refinement with
+# outer/hole face exclusion (`src/model/section/tessellation.rs`). Only `robust` is new to the
+# tree; `std` is enough (no `serde`/`mint` features).
+spade = "2.15.1"
 thiserror = "2.0.21"
 toml = "1.2.3"
 winit = { version = "0.30", default-features = false }

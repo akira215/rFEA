@@ -191,6 +191,7 @@ impl Translations {
             Shape::Round => self.section_shape_round,
             Shape::Pipe => self.section_shape_pipe,
             Shape::Rect => self.section_shape_rect,
+            Shape::Custom => self.section_method_custom,
         }
     }
 
@@ -219,6 +220,7 @@ impl Translations {
             SectionTool::Construction => self.section_tool_construction,
             SectionTool::Circle => self.section_tool_circle,
             SectionTool::Fillet => self.section_tool_fillet,
+            SectionTool::Mesh => self.section_mesh_refine,
         }
     }
 

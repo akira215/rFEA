@@ -41,7 +41,8 @@ opens the same name dialog, so the editor is one click away from where sections 
   `UI Settings ▸ Grid`. A level whose cells are too small to read is not drawn.
 - **The view** pans, zooms and turns **in its own plane** with the same chords as the 3D camera
   (`UI Settings ▸ Navigation`): the orbit chord turns the canvas, the pan chord pans it and the
-  wheel zooms. It can never tilt out of the plane.
+  wheel zooms - scrolling up zooms in, the direction the 3D camera's wheel has. It can never tilt
+  out of the plane.
 - **The orientation gizmo** sits where `gizmo corner` and `gizmo size` put it - the same place,
   and the same balls, spokes and hover behaviour as the 3D view's (`View ▸ Gizmo` settings). It
   draws the two axes of the plane only: clicking a ball turns the plane until that axis points
@@ -213,22 +214,24 @@ opens the same name dialog, so the editor is one click away from where sections 
     canvas - filled under the outline with the user's fill colour and transparency the moment a
     loop closes, holes cut out, and following every edit - so the highlight is the live read-out
     of what is closed, before and after `finish`.
-  - The mesh is **derived, never stored**: it is what the stress computation of a section will run
-    on (the torsion constant and the stresses of a custom outline come from it), and saving the
-    finished contour as a section arrives with that step.
+  - That report's fan mesh is the **fill highlight's** triangulation; the mesh the stress
+    computation runs on is the **tessellation** of the `Tessellation` frame (see *Tessellation*
+    below), built by `section mesh generate` and saved with the section by `section save`.
 - **Every object is one command**: the line tool queues `section line <y1> <z1> <y2> <z2>`
   (millimetres), the point tool `section point <y> <z>`, the circle tool `section circle center
   …` / `diameter …` / `3points …` when its last step validates and the fillet tool `section
   fillet <line1> <line2> <radius>` / `section chamfer <line1> <line2> <distance>` when its size
   validates, the lines a user can type, and the ends of a line resolve to points of the draft; a
   selection, a box, a lasso and a move are `section select …` and `section move by …`, so the
-  pointer and the console are one action throughout. The draft is transient - it is not a model record and not on the undo history - and
-  saving it into a section (`model section save`) arrives in a later phase.
+  pointer and the console are one action throughout. The draft is transient - it is not a model
+  record and not on the undo history - until `section save` stores it as a section of the model:
+  outline and tessellation together, `shape = "custom"`, one undo entry. `section edit <id>` opens
+  a saved section back in the editor with its mesh.
 - **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
   `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
   hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
-  hand), then create point, line, construction line, circle, fillet - `Tessellation`, the room the
-  mesh controls will fill, and `Section Properties`, the read-out below. Every creation-tool
+  hand), then create point, line, construction line, circle, fillet - `Tessellation`, the mesh
+  controls below, and `Section Properties`, the read-out below. Every creation-tool
   button queues the `toggle` form of its line -
   `section tool <point|line|construction|circle|fillet> toggle` - so a click and a typed line are
   one action; the icon of the tool in the editor's hand reads as lit, and a second click puts it
@@ -260,14 +263,70 @@ opens the same name dialog, so the editor is one click away from where sections 
   fixed screen size), each axis lettered `u`/`v` just past its arrow tip in its own colour, and
   any edit of the draft puts it away, because the axes it draws no longer describe the section.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
-  width|color`, `sections ring diameter|color` and `sections fill color|opacity`, queued by the
-  `Style` group of `Geometry` and
+  width|color`, `sections ring diameter|color`, `sections fill color|opacity` and
+  `sections mesh color`, queued by the `Style` group of `Geometry` and
   stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red, the line the
   near-white 1.6 pt the editor has always drawn with, the ring of an open point 8 pt beyond the
-  marker in red, and the highlight of a closed contour the bright green `#4CF050` (RGB 76 240 80) at
-  `0.40` transparency.
+  marker in red, the highlight of a closed contour the bright green `#4CF050` (RGB 76 240 80) at
+  `0.40` transparency and the tessellation the same bright green `#4CF050`.
   A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
   ring are screen sizes (points), so the ring keeps its weight at any zoom.
+
+## Tessellation
+
+The **tessellation** is the quality mesh of the section the finite element computation runs on:
+the filled area of the closed contour - the outline minus its holes, an island inside a hole
+meshed again - discretised into well-shaped triangles and drawn under the outline on the canvas.
+It is built by `section mesh generate` (the `Generate` button of the `Tessellation` frame), or on
+the first density edit, and dropped by `section mesh clear`; `section mesh show` paints or hides
+it.
+
+- **Only the filled area is meshed.** Each solid part is meshed on its own: its outline and its
+  holes become constraint edges of a **constrained Delaunay triangulation** (the open-source
+  `spade` crate: exact predicates, constraint edges, Ruppert-style refinement with the faces
+  outside the outline and inside the holes excluded). Faces outside the material are dropped, and
+  the result is checked to cover exactly the section's area before it is kept.
+- **The mesh is unstructured.** The interior is seeded sparsely - a cell of about `1.5×` the local
+  target length, its point jittered slightly off the cell centre by a deterministic hash - and the
+  triangles are then filled by **area-driven Delaunay refinement**: a face larger than the target
+  area of its own size field takes a new point at its circumcentre (or its centroid near the
+  boundary), and the angle refinement runs after every pass. The result is a graded, gently
+  irregular Delaunay-refinement pattern (like RDM7's automatic mesh), not a lattice of regular
+  triangles; the same settings always build the same mesh.
+- **The mesh is painted in the user's mesh colour** (`sections mesh color`, the `Mesh` row of
+  `Style`, default the bright green `#4CF050`): its triangle edges, plus a small square marker on
+  each node the user added or refined - every other vertex is plain edge crossing, so the mesh
+  stays quiet under the outline.
+- **No thin triangles.** The triangulation is refined until the smallest interior angle is about
+  25° wherever the boundary allows it - an acute corner of the contour itself cannot be widened
+  without changing the geometry, so it stays as drawn. The `Tessellation` frame prints the numbers
+  the mesh holds: `Nodes`, `Triangles` and `Min angle`.
+- **Density is a single number**: the `Size:` field of the `Tessellation` frame, or
+  `section mesh size <mm>`, is the **global target edge length** in millimetres (at least `0.1`,
+  five millimetres for a fresh draft). The boundary is sampled at that spacing and the refinement
+  fills each face to the target area of that length, so a finer length gives more elements.
+  Changing it while a mesh is shown rebuilds the mesh.
+- **Local density is a size field.** `Refine` (`section mesh refine node <y> <z> [size <mm>]`)
+  increases the density at the **mesh node nearest** the click: a density site is anchored there
+  with the target edge length asked for - or half of the local length when none is given - and the
+  node is kept in the mesh, so the triangles around it get smaller. `Add Node`
+  (`section mesh add node <y> <z> [size <mm>]`) places a **new node** inside the material: a
+  forced vertex with its own density site, so placing several nodes densifies a region. The site's
+  target length grows linearly back to the global one over four of its own lengths.
+  `section mesh remove node <y> <z>` drops the edit nearest a point. A point outside the material
+  is refused, and so is a density that would need more than 20 000 nodes.
+- **The mesh follows the outline.** Every edit that changes the closed contour rebuilds a mesh
+  already shown, dropping the density edits that left the material; a mesh never appears on its own.
+  The mesh is not on the undo history while it belongs to a draft, like the draft itself.
+- **Saving and loading.** `section save [<name>]` stores the draft as a **section** of the model
+  with its outline and its tessellation together (`shape = "custom"`, one undo entry); the project
+  document writes the tessellation as `[sections.mesh]` (see
+  [`project-file.md`](project-file.md)), so a `file open` restores it, and `section edit <id>`
+  opens a saved section - outline and mesh together - back in the editor. A stored mesh is checked
+  against the section's outline on load and refused if it does not cover it. The torsion constant
+  `J` and the shear factors `ky`/`kz` of a custom section read `(pending)` until the torsion finite
+  element computation on the mesh lands; the area and the second moments are measured from the
+  outline exactly, as for every section.
 
 ## Geometry
 

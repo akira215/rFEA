@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 
-use super::{CircleMethod, CommandError, Effect, FilletMethod, SectionTool};
+use super::{CircleMethod, CommandError, Effect, FilletMethod, MeshMethod, SectionTool};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
@@ -95,6 +95,8 @@ impl SettingsPaths<'_> {
 pub(crate) struct SectionSnapshot {
     /// Whether a custom-section draft is open.
     pub(crate) open: bool,
+    /// The name the open draft was started with, `None` while no draft is open.
+    pub(crate) name: Option<String>,
     /// How many points the draft holds.
     pub(crate) points: usize,
     /// How many lines the draft holds.
@@ -115,6 +117,12 @@ pub(crate) struct SectionSnapshot {
     pub(crate) fillet_method: FilletMethod,
     /// Whether the section axes gizmo is shown (`section axes on`).
     pub(crate) axes: bool,
+    /// Whether the draft holds a tessellation (`section mesh generate`).
+    pub(crate) mesh: bool,
+    /// Whether the tessellation is painted on the canvas (`section mesh show on`).
+    pub(crate) mesh_shown: bool,
+    /// The construction method the mesh tool holds (`section tool mesh refine|node`).
+    pub(crate) mesh_method: MeshMethod,
 }
 
 /// Read-only view of the application state a command may inspect while it runs.

@@ -18,6 +18,10 @@ use super::{Beam, Group, Node, Section};
 /// [`Self::Batch`] is how one user action that touches several records stays **one**
 /// entry on the undo history - creating a beam together with the nodes its free ends
 /// need, or deleting a node together with the beams attached to it.
+// One edit lives for one user action (an undo entry or a command's effect), never in a
+// collection of thousands, so the bigger `Section` records are carried inline rather than behind
+// a box that would ripple through the whole edit and history API.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ModelEdit {
     /// A node was created.

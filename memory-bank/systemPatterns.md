@@ -31,10 +31,11 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            marker (mm, a world size, red by default), the line (points of screen,
                            the near-white 1.6 pt the editor has always drawn with), the ring
                            around a point fewer than two lines meet (extra diameter in points,
-                           8 by default, thin and red) and the fill of a closed contour (a bright
-                           green `#4CF050` = RGB 76 240 80 at `0.40` transparency) -
+                           8 by default, thin and red), the fill of a closed contour (a bright
+                           green `#4CF050` = RGB 76 240 80 at `0.40` transparency) and the mesh
+                           colour (default the same bright green) -
                            `[section-editor]`,
-                           `sections point|line|ring|fill …`,
+                           `sections point|line|ring|fill|mesh …`,
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
@@ -61,7 +62,11 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            CommandPanels, dispatch_commands (the only writer), canonical-line
                            helpers, COMMAND_REFERENCE; `SectionMethod` = the five ways a section
                            can be described (the `Sections` sheet's menu), each a `section …`
-                           line; `ImportDrawing`/`ExportDrawing` read or
+                           line; `MeshMethod { Refine, Node }` (the mesh tool's two methods,
+                           `section tool mesh …`) and the section-mesh effects
+                           (`SectionMeshSize|Generate|Clear|Show|RefineNode|AddNode|RemoveNode`,
+                           `SectionMeshMethod`, `SaveSection { name }` -> `Model::AddSection` with
+                           the mesh, `EditSection(id)`); `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
                            `OpenProject`/`SaveProject` read or write the `.rfea` project document
@@ -83,7 +88,9 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            groups and the `section` verb - `section add parametric <shape> <name>
                            <dim>=<value>… [group <id>]` builds the profile, measures it and binds the
                            group in one batch, `section list|properties|rename|delete` and
-                           `section dialog` (Effect::OpenSectionDialog), and `model group section
+                           `section dialog` (Effect::OpenSectionDialog), `section save [<name>]` /
+                           `section edit <id>`, `section mesh size|generate|clear|show|refine|add|
+                           remove node` and `section tool mesh [refine|node]`, and `model group section
                            <group> <section|none>` (the group record carries the section id) -
                            `model node add` / `model beam add` cut the member a created node
                            lands inside, `model beam split <id> <distance>` cuts one at a distance from
@@ -128,8 +135,11 @@ src/model/group.rs         GroupId and Group (id + unique user-defined name + co
                            DEFAULT_GROUP_NAME / DEFAULT_GROUP_COLOR (250/250/250) - the records that
                            paint the members and name their profile
 src/model/section/mod.rs   SectionId and Section (id, unique name, the parametric family it was
-                           built from, its dimensions, the outline and the values measured from
-                           it), SectionError - the profiles of the model
+                           built from, its dimensions, the outline, the values measured from it
+                           and `tessellation: Option<Tessellation>` - the mesh `section save`
+                           stores), SectionError (Shape/Contour/Region/Tessellation/Draft),
+                           `Section::new`/`restore`/`new_custom` (checked_tessellation: a stored
+                           mesh must cover the outline) - the profiles of the model
 src/model/section/contour.rs  the section geometry: Edge (straight or on a circular Arc), the
                            closed Loop/Outline builders and Contours, whose moments are integrated
                            in closed form (Green's theorem over line and arc edges, the trig powers
@@ -139,14 +149,18 @@ src/model/section/contour.rs  the section geometry: Edge (straight or on a circu
                            `Loop::signed_area`/`is_ccw`/`reversed` (a hole and an outline of the
                            same shape)
 src/model/section/properties.rs  SectionProperties (area, Iy, Iz, Iyz, J, ky, kz, centroid,
-                           Method) measured from the contours, and the cm²/cm⁴ read-out
+                           Method) measured from the contours, and the cm²/cm⁴ read-out;
+                           `Method { Exact, Pending }` (Pending prints `(pending)` - a custom
+                           section's J/ky/kz await the torsion FEM on its mesh)
 src/model/section/report.rs  what the custom editor reads from the draft: SectionReport (the
                            closed loops' SectionMeasurements + `open` while a contour is
                            unclosed), SectionUnits (mm- or cm-family by the 50 mm extent:
                            lengths/areas/moduli/second moments), the principal axes (Iu >= Iv,
                            angle from +Y towards +Z, rGu/rGv, Wel.u/Wel.v), the perimeter
                            (Loop::perimeter) - a pure read, none of it stored
-src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect), the dimensions
+src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect) and `Shape::Custom`
+                           (not in `ALL`, no dimensions, its stored outline is the geometry;
+                           `from_token("custom")`, torsion `(0.0, Method::Pending)`), the dimensions
                            each takes (name + default), the outline each builds, and the torsion
                            constant and shear factors the outline alone cannot answer
 src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the **lines that
@@ -172,6 +186,10 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            `move_points` (both ends of an arc edge
                            carry its centre; one end straightens the edge into its chord),
                            `closing_line` -> `ContourClose` for `section close`, and
+                           `tessellation: TessellationSettings` (global target edge length, local
+                           size sites, forced vertices; `tessellation()`/`tessellation_mut()`),
+                           `closed_regions` -> `Regions` (the source of the fill and the mesh) and
+                           `push_edge` (a line or an arc edge, for `section edit`),
                            `loops`/`finish` -> `Finish { regions, mesh }` (lines' loops with
                            `Outline::arc` for arc edges, walked forwards or reversed, + circle
                            loops; the mesh assert compares the sampled rings' area) for
@@ -192,13 +210,27 @@ src/model/section/region.rs  the inside of a set of closed loops: Regions/Region
                            wound counter-clockwise and its holes clockwise), decided by
                            **containment** (even-odd nesting depth, so a hole is found whichever
                            way it was drawn and an island inside a hole is a second part),
-                           `area`/`holes`/`contains`, RegionError (empty, crossing, touching)
+                           `area`/`holes`/`contains` (and `Region::contains`, `inside` pub(crate)),
+                           RegionError (empty, crossing, touching)
 src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles, one RegionInfo per
                            part), `of(&Regions, chord)` - holes bridged into their outline by a
                            segment that touches nothing, then the shared ear clipper - `area`,
                            `summary` -> MeshSummary (`finished: 1 outline, 1 hole, … triangles,
                            A … cm2`), `contains` and `boundary_edges` (the stress phase's φ = 0
-                           outline); MESH_CHORD is the arc sampling tolerance
+                           outline); MESH_CHORD is the arc sampling tolerance. This is the **fill
+                           highlight's** fan, not the FEA mesh
+src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { at, size, radius },
+                           TessellationSettings { size, sites, fixed } (size_at: min of the global
+                           length and every site's linear ramp; refine_node/add_node/remove_node,
+                           prune to the material), Tessellation { settings, vertices, triangles }
+                           with `of(&Regions, settings)` and `from_contours` (test door),
+                           `validate(&Regions)` (finite, in range, CCW, centroids in material, area
+                           match), `min_angle`, `summary` -> TessellationSummary, `boundary_edges`
+                           (cfg(test)); behind it `spade` (ConstrainedDelaunayTriangulation +
+                           RefinementParameters: exclude_outer_faces, angle limit 25°, area bounds):
+                           boundary sampled at the local length, adaptive seed lattice, fixed
+                           vertices forced, faces outside/holes dropped; MIN_SIZE 0.1 mm,
+                           DEFAULT_SIZE 5 mm, MAX_VERTICES 20000
 src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
                            polygon with copies of a point clips), the strict self-intersection
                            check, and the geometry predicates `cross`/`point_in_triangle`/
@@ -236,8 +268,10 @@ src/io/export.rs           `file export`: the model as a drawing - one layer per
                            document version is the requested DrawingVersion (DxfWriter::with_version,
                            dwg reads `document.version`), so `file export … R14` down-saves
 src/io/project.rs          the **project document** `file open|save` (`*.rfea`, TOML): the versioned
-                           ProjectFile schema (version = 1, [units], [grid], [model] current-group,
-                           the typed [[sections]] array with its contour/edge/arc records,
+                           ProjectFile schema (version = 2, [units], [grid], [model] current-group,
+                           the typed [[sections]] array with its contour/edge/arc records and its
+                           optional `[sections.mesh]` (MeshRecord: size, sites, fixed, vertices,
+                           triangles; a version-1 file reads without one),
                            [[groups]]/[[nodes]]/[[beams]] and a group's optional section), the
                            reserved sections ([materials], [supports], [loads], [load-combos],
                            [joints], [results]) kept as opaque toml::Value tables and written back
@@ -293,7 +327,9 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            `snap beam toggle`, StatusIcon::Ortho (the perpendicular-lines glyph)
                            `snap ortho toggle`, StatusIcon::GridSnap (the lattice with its node ringed)
                            `snap grid toggle`; StatusBarData bundles the resources it reads, because a
-                           Bevy system holds at most sixteen parameters
+                           Bevy system holds at most sixteen parameters. `SectionFront` carries
+                           the editor's tool, its mesh method (`Refining Mesh` / `Adding Mesh Node`)
+                           and its warning for `tool_readout`
 src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
                            keeps its old docked strip for the panel tests
 src/ui/selection_overlay.rs the selection overlay: a filled ring around every selected node's marker
@@ -386,7 +422,8 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            closed-loop highlight `paint_fill`/`closed_material` in `fill_color`
                            at `fill_opacity`, the preview and the rings of captured points) and its
                            gestures -
-                           pan/zoom/in-plane turn through the 3D `view_drag` chords; a two-axis
+                           pan/zoom/in-plane turn through the 3D `view_drag` chords (the wheel
+                           zooms in scrolling up, as the 3D camera does); a two-axis
                            orientation gizmo at `gizmo corner`/`gizmo size`
                            (`gizmo::paint_gizmo`/`DrawnAxis::on_plane`) whose click glides the
                            plane until `±Z`/`±Y` points up (`RollFlight`, `roll_for`) and whose
@@ -425,7 +462,20 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            fields and the capture rings only paint with a tool in hand (`cursor`
                            cleared in selection mode and by `set_tool`), and the move's release
                            queues `section move by` in **mm** (the block's unit, which
-                           `section_move_command` takes)
+                           `section_move_command` takes). Tessellation: `tessellation:
+                           Option<Tessellation>` + `mesh_shown` + `mesh_method`, `refresh_outline`
+                           rebuilds an existing mesh after every outline edit (pruning the sites
+                           that left the material), `generate_mesh`/`clear_mesh`/`set_mesh_size`/
+                           `refine_mesh_node`/`add_mesh_node`/`remove_mesh_node` (the command
+                           bodies; `spade` stays inside `tessellation.rs`), `paint_mesh` under the
+                           outline (edges in `mesh_color`, a square marker only on the user's
+                           `fixed` nodes), the mesh tool
+                           (`SectionTool::Mesh`, `MeshMethod { Refine, Node }`: grid-snapped
+                           crosshair, `Refine` snaps to the nearest mesh node and rings it, a
+                           click queues `section mesh refine|add node`), `save_section` (draft ->
+                           `Section::new_custom` with its mesh) and `open_section` (`section edit`:
+                           loops -> point/lines/arc edges, a full circle -> `push_circle`, mesh +
+                           settings restored, opens in selection mode)
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
                            (`Nodes`, `Beams`, `Groups`, `Sections` - chrome tab colours, a click
@@ -434,7 +484,12 @@ src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect,
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), SectionFrame/SectionFrames (the `sections` pane's
-                           `Geometry`/`Tessellation`/`Properties` frames, same), FrameIcon (the two mode icons of
+                           `Geometry`/`Tessellation`/`Properties` frames, same), `section_tessellation_group`
+                           (the `Tessellation` frame: `Size:` field -> `section mesh size` from
+                           `SectionStyleDrafts::mesh_size`, `Generate`/`Clear`/`Show` -> their lines,
+                           `Refine`/`Add Node` -> `section tool mesh <method> toggle` lit while
+                           armed, `Nodes`/`Triangles`/`Min angle` read-out from SectionMeshPanel),
+                           FrameIcon (the two mode icons of
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
@@ -445,8 +500,8 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            corners (`section_circle_icon`/`section_fillet_icon`, `egui::Popup::menu`),
                            and its `Style` group -
                            `section_style_group` - edits `SectionDisplay`: the point, line,
-                           open-point ring and closed-contour fill rows queue
-                           `sections point|line|ring|fill …`;
+                           open-point ring, closed-contour fill and mesh rows queue
+                           `sections point|line|ring|fill|mesh …`;
                            `section_properties_group` prints the read-only measurements with
                            `format_grouped` in tabulated label/number cells (`property_table`:
                            two columns when they fit, one column, or stacked), the
@@ -1536,11 +1591,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   still lacks, and `section finish` refuses a lone point (`DraftError::LoosePoint`) so no ring is
   left when the material is meshed. The point marker is a **world** size (`point_size`, millimetres,
   scaled by the zoom), the line and the ring are **screen** sizes (`line_width`, `ring_diameter`, in
-  points), all eight values are user settings (`[section-editor]` in `current.toml`, `sections point|
-  line|ring|fill …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues their
-  lines. A **closed contour is highlighted**: its material is filled under the outline with
+  points), all nine values are user settings (`[section-editor]` in `current.toml`, `sections point|
+  line|ring|fill|mesh …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues
+  their lines. A **closed contour is highlighted**: its material is filled under the outline with
   `fill_color` (default `#4CF050`, RGB 76 240 80) at `fill_opacity` (default `0.40`) as soon as a
-  loop closes, refreshed by every edit.
+  loop closes, refreshed by every edit. The tessellation is painted in `mesh_color` (default the
+  same green): every edge, plus a small square on each user (`fixed`) node only.
 - **The section editor works like the 3D view** (`src/ui/section_view.rs`, `src/command`):
   one creation tool in the hand (`tool_kind: Option<SectionTool>`; a fresh draft opens with the
   line tool, `section tool <name> [on|off|toggle]` puts one down or arms the other) and **no tool =
@@ -1643,6 +1699,39 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   loops on every edit (`paint_fill`), and
   `boundary_edges` (single-use edges minus the coincident bridge pairs) is the boundary the stress
   phase will impose `φ = 0` on.
+
+- **The FEA mesh is the tessellation, not the fill's ear-clip** (`src/model/section/tessellation.rs`,
+  `spade` 2.15.1 - MIT/Apache-2.0, the only new dependency, `robust` its one new transitive crate):
+  `Tessellation::of(&Regions, &TessellationSettings)` meshes each solid part into a constrained
+  Delaunay triangulation refined to a 25° minimum angle (`RefinementParameters::exclude_outer_faces`
+  drops the outside **and the holes** - only the filled area is meshed - no `keep_constraint_edges`,
+  so long boundary segments are split; `with_min_required_area` `0.001·smallest²` (tiny, so
+  refinement can fix slivers), `with_max_additional_vertices` the remaining budget and **no**
+  `with_max_allowed_area`; `refinement_complete == false` is `TooDense`, never a partial mesh). The
+  mesh is **unstructured (RDM7 look)**: the boundary is sampled at the **local** target length
+  (sagitta ≤ `MESH_CHORD` on arcs), interior seeds are **sparse** (`SEED_SPACING = 1.5`, a cell of
+  1.5·h across) and **lightly jittered** (`SEED_JITTER = 0.2`, splitmix64 hash of the cell's bits -
+  no `RandomState`, deterministic; gentle enough to read a little more regular), user `fixed`
+  vertices are forced, and `triangulate_region` loops up
+  to `MAX_REFINE_PASSES = 16`: spade `refine` (angle only) → `area_candidates` (one point per kept
+  face with `area > (√3/4)·h(centroid)²`: circumcentre when inside the material, boundary clear
+  >0.5·h and no vertex within 0.35·h, else centroid with a 0.2·h margin; candidates deduped at
+  0.25·h) → `cdt.insert` (splits a constraint only if it lands on it, which the margin avoids) →
+  repeat while anything was inserted; pass cap hit → `Invalid`; `cdt.num_vertices()` against the
+  budget → `TooDense`. Every kept triangle is checked to lie in the material (`rings_contain`) and
+  to sum to the region's exact area (`perimeter·MESH_CHORD·2` allowance, factor 4 in `validate`).
+  `spade` never leaks out of the module. The size field
+  `h(p) = min(H, site.size + (H - site.size)·clamp(d/radius, 0, 1))`,
+  `radius = 4·size`; `refine_node`/`add_node` halve the local length (or take a typed one, floor
+  `MIN_SIZE` 0.1 mm) and force the vertex; `remove_node` drops the nearest edit; `prune` drops the
+  edits outside the material after an outline edit. The mesh is **derived from the draft's closed
+  loops** while it belongs to the draft (`SectionView`, rebuilt by `refresh_outline` when it
+  exists, painted by `paint_mesh`, never auto-created), and **stored** once `section save` turns
+  the draft into a `Section` (`shape = "custom"`, `Section::new_custom`, `[sections.mesh]` in
+  `PROJECT_VERSION = 2`); `section edit <id>` rebuilds the draft from the section's loops (arc
+  edges via `push_edge`, a circle loop via `push_circle`) and restores mesh + settings. A stored
+  mesh is validated on load (`Tessellation::validate`); a custom section's `J`/`ky`/`kz` are
+  `Method::Pending` until the torsion FEM on the mesh lands.
 
 - **Fullscreen background material**: one clip-space triangle (`z = 0` = far plane in reverse-Z) with
   `cull_mode = None`, `NoFrustumCulling` and `NotShadowCaster`; four linear corner colours cover solid

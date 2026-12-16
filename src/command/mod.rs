@@ -322,6 +322,9 @@ impl CommandLog {
 /// Everything a command line can change outside the log.
 ///
 /// Effects are applied by [`dispatch_commands`], so a command can describe a
+// One effect is produced per command and consumed in the same frame; it is never stored in
+// bulk, so the command's whole edit travels inline rather than behind a box.
+#[allow(clippy::large_enum_variant)]
 /// change without knowing which subsystem owns it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Effect {
@@ -474,6 +477,42 @@ pub(crate) enum Effect {
     },
     /// Show or hide the section axes gizmo of the custom-section editor (`section axes`).
     SectionAxes(bool),
+    /// Set the global target edge length of the tessellation (`section mesh size`), in metres.
+    SectionMeshSize(f64),
+    /// Build or rebuild the tessellation of the open section draft (`section mesh generate`).
+    SectionMeshGenerate,
+    /// Drop the tessellation of the open section draft (`section mesh clear`).
+    SectionMeshClear,
+    /// Show or hide the tessellation on the canvas (`section mesh show`).
+    SectionMeshShow(bool),
+    /// Increase the density at the nearest mesh node (`section mesh refine node`), in metres.
+    SectionMeshRefineNode {
+        /// Where the node is, in the section plane (SI metres).
+        at: DVec2,
+        /// The target edge length asked for, or `None` for half of the local one.
+        size: Option<f64>,
+    },
+    /// Add a mesh node and a density site at a point of the material (`section mesh add node`).
+    SectionMeshAddNode {
+        /// Where the node is, in the section plane (SI metres).
+        at: DVec2,
+        /// The target edge length asked for, or `None` for half of the local one.
+        size: Option<f64>,
+    },
+    /// Drop the density edit nearest a point (`section mesh remove node`), in metres.
+    SectionMeshRemoveNode {
+        /// Where the node is, in the section plane (SI metres).
+        at: DVec2,
+    },
+    /// Choose the construction method of the section editor's mesh tool (`section tool mesh …`).
+    SectionMeshMethod(MeshMethod),
+    /// Save the open section draft as a section of the model (`section save`), with its mesh.
+    SaveSection {
+        /// The unique name the section takes.
+        name: String,
+    },
+    /// Open a section of the model in the editor (`section edit`), with its mesh.
+    EditSection(SectionId),
     /// Read the drawn contour: its inside, its holes and the mesh of its material.
     FinishSection,
     /// Open the `Command Reference` dialog.
@@ -848,6 +887,19 @@ pub(crate) fn section_fill_opacity_command(opacity: f32) -> String {
     format!("sections fill opacity {opacity:.2}")
 }
 
+/// The command that paints the tessellation of a section with `color`.
+pub(crate) fn section_mesh_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections mesh color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that would restore the tessellation's colour.
+pub(crate) fn section_mesh_commands(display: SectionDisplay) -> [String; 1] {
+    [section_mesh_color_command(display.mesh_color())]
+}
+
 /// The commands that would restore the point marker of the section editor: its size, then its
 /// colour.
 pub(crate) fn section_point_commands(display: SectionDisplay) -> [String; 2] {
@@ -885,15 +937,16 @@ pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 2] {
 }
 
 /// The commands that would restore `display`: the point marker, the line, the ring of an open
-/// point, then the highlight of a closed contour.
+/// point, the highlight of a closed contour, then the tessellation's colour.
 ///
 /// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
 /// exact commands that reproduce what the section editor draws.
-pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 8] {
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 9] {
     let [point_size, point_color] = section_point_commands(display);
     let [line_width, line_color] = section_line_commands(display);
     let [ring_diameter, ring_color] = section_ring_commands(display);
     let [fill_color, fill_opacity] = section_fill_commands(display);
+    let [mesh_color] = section_mesh_commands(display);
     [
         point_size,
         point_color,
@@ -903,6 +956,7 @@ pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 8] {
         ring_color,
         fill_color,
         fill_opacity,
+        mesh_color,
     ]
 }
 
@@ -1220,10 +1274,14 @@ pub(crate) enum SectionTool {
     Circle,
     /// Rounds a corner of the outline off - an arc (fillet) or a straight cut (chamfer).
     Fillet,
+    /// Refines a node of the tessellation or adds one (`section tool mesh refine|node`).
+    Mesh,
 }
 
 impl SectionTool {
     /// Every tool, in the order the `Geometry` frame draws them.
+    ///
+    /// The mesh tool is not one of them: its two methods fill the `Tessellation` frame instead.
     pub(crate) const ALL: [Self; 5] = [
         Self::Point,
         Self::Line,
@@ -1240,11 +1298,15 @@ impl SectionTool {
             Self::Construction => "construction",
             Self::Circle => "circle",
             Self::Fillet => "fillet",
+            Self::Mesh => "mesh",
         }
     }
 
     /// The tool `text` names, or `None` when it names no tool.
     pub(crate) fn from_name(text: &str) -> Option<Self> {
+        if text == "mesh" {
+            return Some(Self::Mesh);
+        }
         Self::ALL.into_iter().find(|tool| tool.name() == text)
     }
 
@@ -1359,6 +1421,84 @@ pub(crate) fn section_fillet_tool_command(method: FilletMethod, armed: bool) -> 
     } else {
         "section tool fillet off".to_owned()
     }
+}
+
+/// The two things the mesh tool does on the section canvas: refine the density at a node of the
+/// tessellation, or add a node (a forced vertex with its own density site) inside the material.
+///
+/// Every method is a command line (`section tool mesh refine`, `section tool mesh node`), so the
+/// `Tessellation` frame and the console mean the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MeshMethod {
+    /// Increase the density at a mesh node (`section mesh refine node <y> <z>`).
+    #[default]
+    Refine,
+    /// Add a mesh node at a point of the material (`section mesh add node <y> <z>`).
+    Node,
+}
+
+impl MeshMethod {
+    /// Every method, in the order the `Tessellation` frame draws them.
+    pub(crate) const ALL: [Self; 2] = [Self::Refine, Self::Node];
+
+    /// The `section tool mesh` argument that names this method.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Refine => "refine",
+            Self::Node => "node",
+        }
+    }
+
+    /// The method `text` names, or `None` when it names no method.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == text)
+    }
+
+    /// The line that toggles the mesh tool with this method - the `Tessellation` frame's buttons.
+    pub(crate) fn toggle_command(self) -> String {
+        format!("section tool mesh {} toggle", self.name())
+    }
+}
+
+/// The line that arms the mesh tool with `method`, or puts it down when `armed` is false.
+pub(crate) fn section_mesh_tool_command(method: MeshMethod, armed: bool) -> String {
+    if armed {
+        format!("section tool mesh {}", method.name())
+    } else {
+        "section tool mesh off".to_owned()
+    }
+}
+
+/// The line that shows or hides the tessellation on the canvas; `shown` is the state it prints.
+pub(crate) fn section_mesh_show_command(shown: bool) -> String {
+    let state = if shown { "on" } else { "off" };
+    format!("section mesh show {state}")
+}
+
+/// The command that refines the mesh node nearest `at`, in the millimetres the canvas works in.
+pub(crate) fn section_mesh_refine_command(at: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section mesh refine node {} {}", mm(at.x), mm(at.y))
+}
+
+/// The command that adds a mesh node at `at`, in the millimetres the canvas works in.
+pub(crate) fn section_mesh_add_command(at: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section mesh add node {} {}", mm(at.x), mm(at.y))
+}
+
+/// The command that sets the global target edge length of the tessellation, in millimetres.
+pub(crate) fn section_mesh_size_command(size: f32) -> String {
+    format!(
+        "section mesh size {}",
+        format_number((f64::from(size) * 1e3).round() / 1e3)
+    )
 }
 
 /// The `section fillet <line1> <line2> <radius>` or `section chamfer <line1> <line2> <distance>`
@@ -1881,6 +2021,7 @@ pub(crate) fn dispatch_commands(
             selection: targets.selection.clone(),
             section: SectionSnapshot {
                 open: targets.section_view.has_draft(),
+                name: targets.section_view.title().map(str::to_owned),
                 points: targets.section_view.point_count(),
                 lines: targets.section_view.line_count(),
                 selection: targets.section_view.selection().clone(),
@@ -1890,6 +2031,9 @@ pub(crate) fn dispatch_commands(
                 circle_method: targets.section_view.circle_method(),
                 fillet_method: targets.section_view.fillet_method(),
                 axes: targets.section_view.axes_shown(),
+                mesh: targets.section_view.tessellation().is_some(),
+                mesh_shown: targets.section_view.mesh_shown(),
+                mesh_method: targets.section_view.mesh_method(),
             },
             section_close: targets.section_view.closing_line(),
             settings: SettingsPaths {
@@ -2223,6 +2367,120 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::SectionAxes(on) => {
                     targets.section_view.set_axes(on);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshSize(size) => {
+                    // The density is the draft's: a mesh already shown follows it, and the
+                    // console prints what came of it.
+                    match targets.section_view.set_mesh_size(size) {
+                        Ok(Some(summary)) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshGenerate => {
+                    // The editor reads its draft and meshes its material; the console says how
+                    // many nodes and triangles came out, or why the contour cannot be meshed.
+                    match targets.section_view.generate_mesh() {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshClear => {
+                    targets.section_view.clear_mesh();
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshShow(on) => {
+                    targets.section_view.set_mesh_shown(on);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshRefineNode { at, size } => {
+                    match targets.section_view.refine_mesh_node(at, size) {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshAddNode { at, size } => {
+                    match targets.section_view.add_mesh_node(at, size) {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshRemoveNode { at } => {
+                    match targets.section_view.remove_mesh_node(at) {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshMethod(method) => {
+                    targets.section_view.set_mesh_method(method);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SaveSection { name } => {
+                    // The record the draft describes - outline and tessellation together - is
+                    // one model change: one undo entry, and the project is unsaved work from
+                    // here.
+                    let id = targets.model.next_section_id();
+                    match targets.section_view.save_section(id, name) {
+                        Ok(section) => {
+                            let label = format!("section {} added: {}", id, section.name);
+                            if apply_model_edit(
+                                &mut targets.model,
+                                &mut targets.history,
+                                ModelEdit::AddSection(section),
+                                label,
+                                &mut lines,
+                                targets.units.length,
+                            ) {
+                                targets.project.mark_dirty();
+                            }
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::EditSection(id) => {
+                    // The outline and the mesh the section carries become the draft; the editor
+                    // is brought to the front in its own tab beside the 3D view.
+                    if let Some(section) = targets.model.section(id).cloned() {
+                        targets.section_view.visible = true;
+                        if let Some(discarded) = targets.section_view.open_section(&section) {
+                            lines.push(LogLine::new(
+                                LogKind::Output,
+                                format!("the custom section \"{discarded}\" was discarded"),
+                            ));
+                        }
+                        targets.tiles.request(LayoutRequest::Focus {
+                            pane: Pane::SectionEditor,
+                        });
+                    }
                     redraw.write(RequestRedraw);
                 }
                 Effect::FinishSection => {

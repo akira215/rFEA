@@ -14,6 +14,7 @@
 | Math | glam 0.33.12 |
 | CAD exchange | acadrust 0.6.9 (`parallel`), **MPL-2.0** - GPL-3.0 compatible; DXF ASCII/binary and native binary DWG, R12-R2018+ |
 | File dialogs | rfd 0.18, **MIT**, `default-features = false, features = ["xdg-portal"]` - native IFileDialog / NSOpenPanel / XDG Desktop Portal |
+| Triangulation | spade 2.15.1, **MIT OR Apache-2.0** - constrained Delaunay + Ruppert-style refinement behind `src/model/section/tessellation.rs`; its only new transitive crate is `robust` 1.2 (exact predicates), `std` feature only (no `serde`/`mint`) |
 | License | GPL-3.0 |
 
 Direct dependencies: `bevy`, `bevy_egui`, `egui_tiles` 0.17 (the tiled workspace), `winit` 0.30
@@ -24,7 +25,8 @@ boundary), `serde` 1 (feature `derive`) + `toml` 1.2 (`settings.toml` in `src/ap
 build-time parsing of `res/i18n/*.toml`), `acadrust` 0.6.9 (the DWG/DXF engine of
 `file import` / `file export`; `render`, `import` and the other optional features stay off),
 `rfd` 0.18 (the OS file dialogs of the same two commands and of `file open|save`;
-`gtk3` and `common-controls-v6` stay off).
+`gtk3` and `common-controls-v6` stay off), and `spade` 2.15.1 (the constrained Delaunay
+triangulation and its refinement of the section tessellation - see the `spade` gotcha below).
 Build dependencies: `toml` 1.2 (i18n codegen, all targets)
 and `winresource` 0.1 (Windows only, embeds the exe icon + version metadata). Everything else in the
 lock file is transitive.
@@ -504,6 +506,19 @@ cargo add <crate>                                  # add deps; never hand-edit v
   `Vertex3D.location`, `Vertex3DPolyline.position`, `Point.location`. MPL-2.0 is file-level
   copyleft: linking it needs nothing of us, but **a patched acadrust source file must be published**
   - so the crate is consumed from crates.io, never copied into the tree.
+- **`spade` 2.15.1** (`ConstrainedDelaunayTriangulation<Point2<f64>>`): `bulk_load_cdt` **panics** when
+  two constraint edges conflict, so the tessellation calls `try_bulk_load_cdt(vertices, edges, |_| …)`
+  and refuses on the callback (`TessellationError::Crossing`). `RefinementParameters`:
+  `exclude_outer_faces(true)` peels from the hull across constraint edges and returns the excluded
+  faces in `RefinementResult::excluded_faces` (the outside **and** the holes must be filtered from
+  `inner_faces()`); `keep_constraint_edges()` stops constraint edges being split - **not** wanted, the
+  defaults split them so long boundary segments refine (the two halves stay constraint edges);
+  `with_angle_limit(AngleLimit::from_deg(25.0))` (>30° may not terminate), `with_max_allowed_area` from
+  the global target length, `with_min_required_area` from the smallest site, and
+  `with_max_additional_vertices` relative to the triangulation's own vertex count;
+  `refinement_complete == false` means the cap ran out (`TooDense`). `FaceHandle<InnerTag>` has
+  `vertices()` (`VertexHandle::fix()`/`position()`) and `positions()`; the `FixedVertexHandle` keys
+  the output vertex map, numbered by first use for a deterministic mesh.
 - **`rfd` 0.18** (MIT, `default-features = false, features = ["xdg-portal"]`): the OS file dialogs of
   `File ▸ Import…`/`Export…` and of `settings load`/`settings save as`. Windows needs no new crates
   (`windows-sys` 0.61, `raw-window-handle`

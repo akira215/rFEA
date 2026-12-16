@@ -172,10 +172,16 @@ pub(crate) enum Shape {
     Pipe,
     /// A solid rectangle, `h` tall and `b` wide.
     Rect,
+    /// An outline drawn in the custom-section editor: it has no dimension recipe, its stored
+    /// contours are the whole geometry.
+    Custom,
 }
 
 impl Shape {
-    /// Every family, in the order the dialog and `help` list them.
+    /// Every parametric family, in the order the dialog and `help` list them.
+    ///
+    /// `Custom` is not one of them: it has no dimensions and no recipe - its outline comes from
+    /// the editor and is stored as it was drawn.
     pub(crate) const ALL: [Self; 3] = [Self::Round, Self::Pipe, Self::Rect];
 
     /// The token a command line and the project document name the family with.
@@ -184,6 +190,7 @@ impl Shape {
             Self::Round => "round",
             Self::Pipe => "pipe",
             Self::Rect => "rect",
+            Self::Custom => "custom",
         }
     }
 
@@ -193,11 +200,15 @@ impl Shape {
             Self::Round => "round bar",
             Self::Pipe => "round tube",
             Self::Rect => "rectangular bar",
+            Self::Custom => "custom profile",
         }
     }
 
     /// The family `token` names, or `None`.
     pub(crate) fn from_token(token: &str) -> Option<Self> {
+        if token == "custom" {
+            return Some(Self::Custom);
+        }
         Self::ALL.into_iter().find(|shape| shape.token() == token)
     }
 
@@ -231,6 +242,7 @@ impl Shape {
             Self::Round => &ROUND,
             Self::Pipe => &PIPE,
             Self::Rect => &RECT,
+            Self::Custom => &[],
         }
     }
 
@@ -292,6 +304,8 @@ impl Shape {
                 outline.line(DVec2::new(-half_width, -half_height));
                 Contours::of(closed(outline))
             }
+            // A custom outline has no recipe to build from: its stored contours are its geometry.
+            Self::Custom => Contours::of(Vec::new()),
         }
     }
 
@@ -317,6 +331,9 @@ impl Shape {
                     * (1.0 / 3.0
                         - 0.21 * (short / long) * (1.0 - short.powi(4) / (12.0 * long.powi(4))))
             }
+            // The torsion constant of a drawn outline comes from a torsion finite element
+            // computation on its tessellation, which lands in a later phase.
+            Self::Custom => return (0.0, Method::Pending),
         };
         (j, Method::Exact)
     }
@@ -327,6 +344,8 @@ impl Shape {
             Self::Round => (6.0 / 7.0, 6.0 / 7.0),
             Self::Pipe => (0.5, 0.5),
             Self::Rect => (5.0 / 6.0, 5.0 / 6.0),
+            // Shear factors of a drawn outline follow its torsion computation (later phase).
+            Self::Custom => (0.0, 0.0),
         }
     }
 }

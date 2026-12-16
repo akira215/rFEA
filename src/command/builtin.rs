@@ -14,7 +14,7 @@ use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
-    BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod,
+    BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod, MeshMethod,
     OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, SectionTool,
 };
 use crate::app::settings::{
@@ -36,8 +36,8 @@ use crate::io::project::has_project_extension;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
-    Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, Group, GroupId, Model, ModelEdit,
-    Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape, circumcircle,
+    Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, Group, GroupId, MESH_MIN_SIZE,
+    Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape, circumcircle,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -102,7 +102,8 @@ const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrggbb>] | \
                               line [width <points> | color <#rrggbb>] | \
                               ring [diameter <points> | color <#rrggbb>] | \
-                              fill [color <#rrggbb> | opacity <0…1>]]";
+                              fill [color <#rrggbb> | opacity <0…1>] | \
+                              mesh [color <#rrggbb>]]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -166,13 +167,22 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              circle 3points <y1> <z1> <y2> <z2> <y3> <z3> | \
                              fillet <line1> <line2> <radius> | \
                              chamfer <line1> <line2> <distance> | \
-                             close | finish | \
-                             tool <point|line|construction|circle|fillet|select> \
+                             close | finish | save [<name>] | edit <id> | \
+                             mesh size <mm> | mesh generate | mesh clear | \
+                             mesh show [on|off|toggle] | \
+                             mesh refine node <y> <z> [size <mm>] | \
+                             mesh add node <y> <z> [size <mm>] | \
+                             mesh remove node <y> <z> | \
+                             tool <point|line|construction|circle|fillet|mesh|select> \
                              [<method> | on|off|toggle] | axes [on|off|toggle] | \
                              select [point <id>…] [line <id>…] \
                              [add|remove|toggle] | select clear | move by <dy> <dz> | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
                              rename <id> <name> | delete <id>]";
+
+/// What the section editor's mesh command answers while no mesh exists yet.
+const NO_SECTION_MESH: &str =
+    "the section draft has no mesh - type \"section mesh generate\" first";
 
 /// What the section editor's verbs answer while no draft is open.
 const NO_SECTION_OPEN: &str = "no custom section is open - type \"section custom\" to start one";
@@ -476,8 +486,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "sections",
             usage: SECTIONS_USAGE,
-            summary: "Print or change how the section editor draws its points, its lines and the \
-                      ring of an open point.",
+            summary: "Print or change how the section editor draws its points, its lines, the \
+                      ring of an open point, the fill highlight and the tessellation.",
             scope: Scope::View,
             run: sections,
         },
@@ -1046,15 +1056,17 @@ fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> Co
         ))
 }
 
-/// `sections [point [size <mm> | color <#rrggbb>] | … | fill [color <#rrggbb> | opacity <0…1>]]`:
+/// `sections [point [size <mm> | color <#rrggbb>] | … | fill [color <#rrggbb> | opacity <0…1>]
+/// | mesh [color <#rrggbb>]]`:
 /// prints or changes how the section editor draws the draft.
 ///
-/// The draft is **points and the lines between them**, so the editor has four things of its own
+/// The draft is **points and the lines between them**, so the editor has five things of its own
 /// to paint: the marker of every point (its diameter in millimetres and its colour), every line
 /// (its thickness in points and its colour), the thin ring around a point that fewer than two
-/// lines meet - the mark of an open point, which disappears as the geometry is built - and the
+/// lines meet - the mark of an open point, which disappears as the geometry is built - the
 /// highlight of a **closed** contour, the material its loops enclose filled with a colour at a
-/// transparency. None of the eight values belongs to the model: they are display preferences
+/// transparency, and the tessellation of the section, its edges and user nodes painted in one
+/// colour. None of the nine values belongs to the model: they are display preferences
 /// stored per user in the `[section-editor]` table, and the fields of the `Geometry` frame queue
 /// the very lines a user could type.
 fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
@@ -1068,10 +1080,11 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         "line" => Drawn::Line,
         "ring" => Drawn::Ring,
         "fill" => Drawn::Fill,
+        "mesh" => Drawn::Mesh,
         _ => return Err(usage(SECTIONS_USAGE)),
     };
     let Some((attribute, value)) = rest.split_first() else {
-        // Naming one of the four without an attribute only asks for its pair.
+        // Naming one of the five without an attribute only asks for what draws it.
         return Ok(describe_drawn(display, drawn));
     };
     let [value] = value else {
@@ -1081,7 +1094,7 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     Ok(CommandOutcome::text(line).effect(Effect::SectionDisplay(display)))
 }
 
-/// Which of the four things the section editor draws a `sections …` form edits.
+/// Which of the five things the section editor draws a `sections …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drawn {
     /// The marker of a draft point.
@@ -1092,16 +1105,19 @@ enum Drawn {
     Ring,
     /// The highlight of the material a closed contour encloses.
     Fill,
+    /// The tessellation of the section: its edges and the user's mesh nodes.
+    Mesh,
 }
 
 impl Drawn {
-    /// The pair of canonical lines that reproduce this part.
-    fn commands(self, display: SectionDisplay) -> [String; 2] {
+    /// The canonical lines that reproduce this part.
+    fn commands(self, display: SectionDisplay) -> Vec<String> {
         match self {
-            Self::Point => super::section_point_commands(display),
-            Self::Line => super::section_line_commands(display),
-            Self::Ring => super::section_ring_commands(display),
-            Self::Fill => super::section_fill_commands(display),
+            Self::Point => super::section_point_commands(display).to_vec(),
+            Self::Line => super::section_line_commands(display).to_vec(),
+            Self::Ring => super::section_ring_commands(display).to_vec(),
+            Self::Fill => super::section_fill_commands(display).to_vec(),
+            Self::Mesh => super::section_mesh_commands(display).to_vec(),
         }
     }
 
@@ -1146,6 +1162,10 @@ impl Drawn {
                 display.fill_opacity = parse_section_fill_opacity(value)?;
                 super::section_fill_opacity_command(display.fill_opacity())
             }
+            (Self::Mesh, "color") => {
+                display.mesh_color = parse_color(value)?;
+                super::section_mesh_color_command(display.mesh_color())
+            }
             _ => return Err(usage(SECTIONS_USAGE)),
         };
         Ok(line)
@@ -1161,7 +1181,7 @@ fn describe_section_display(display: SectionDisplay) -> CommandOutcome {
     outcome
 }
 
-/// Prints one of the four things the editor draws as the two commands that set it again.
+/// Prints one of the five things the editor draws as the commands that set it again.
 fn describe_drawn(display: SectionDisplay, drawn: Drawn) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     for command in drawn.commands(display) {
@@ -2910,6 +2930,9 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "chamfer" => round_section_corner(context, rest, FilletMethod::Chamfer),
         "close" => close_section(context, rest),
         "finish" => finish_section(context, rest),
+        "save" => save_section(context, rest),
+        "edit" => edit_section(context, rest),
+        "mesh" => section_mesh(context, rest),
         "tool" => section_tool(context, rest),
         "axes" => section_axes(context, rest),
         "select" => section_select(context, rest),
@@ -2943,7 +2966,7 @@ fn section_tool(
     }
     let tool = SectionTool::from_name(name).ok_or_else(|| CommandError::InvalidValue {
         value: name.clone(),
-        expected: "`point`, `line`, `construction`, `circle`, `fillet` or `select`",
+        expected: "`point`, `line`, `construction`, `circle`, `fillet`, `mesh` or `select`",
     })?;
     // The tool without a phase yet answers what it will draw, with the reference.
     if let SectionTool::Construction = tool {
@@ -2954,6 +2977,9 @@ fn section_tool(
     }
     if tool == SectionTool::Fillet {
         return section_fillet_tool(context, rest);
+    }
+    if tool == SectionTool::Mesh {
+        return section_mesh_tool(context, rest);
     }
     let armed = context.section.tool == Some(tool);
     let next = match rest {
@@ -3076,6 +3102,234 @@ fn section_fillet_tool(
         outcome = outcome.effect(Effect::SectionTool(state));
     }
     Ok(outcome)
+}
+
+/// `section save [<name>]`: saves the custom-section draft as a section of the model, outline and
+/// tessellation together.
+///
+/// The section takes the draft's name - made unique in the model like every section name -
+/// unless the line names another. The record and its mesh go in as one change: one undo entry.
+fn save_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let wanted = match args {
+        [] => context
+            .section
+            .name
+            .clone()
+            .ok_or(CommandError::Unavailable(NO_SECTION_OPEN))?,
+        [name] => section_name(name)?,
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let name = context.model.unique_section_name(&wanted, None);
+    let line = format!("section save \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::SaveSection { name }))
+}
+
+/// `section edit <id>`: opens a section of the model in the editor, outline and mesh together.
+///
+/// The section keeps its id and name; the editor shows its outline as the draft and its
+/// tessellation as the draft's mesh, ready for further drawing or density edits.
+fn edit_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let section = existing_section(context, id)?;
+    let line = format!("section {} opened: {}", section.id, section.name);
+    Ok(CommandOutcome::text(line).effect(Effect::EditSection(section.id)))
+}
+
+/// `section tool mesh [refine|node | on|off|toggle]`: the mesh tool and what it does.
+///
+/// A method word arms the tool with it and never toggles it off - the buttons of the
+/// `Tessellation` frame queue those lines. `on` and `toggle` keep the method the tool holds,
+/// `off` puts it down, and the bare form prints `section tool mesh <method>` (or
+/// `section tool mesh off` while the tool is down). The method is set through its own effect, so
+/// the editor drops the crosshair when it changes.
+fn section_mesh_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let armed = context.section.tool == Some(SectionTool::Mesh);
+    let current = context.section.mesh_method;
+    let (method, next) = match args {
+        // Naming the tool without an action only asks for its state.
+        [] => (current, armed),
+        [action] => match MeshMethod::from_name(action) {
+            Some(method) => (method, true),
+            None => match action.as_str() {
+                "on" => (current, true),
+                "off" => (current, false),
+                "toggle" => (current, !armed),
+                _ => return Err(usage(SECTION_USAGE)),
+            },
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let state = next.then_some(SectionTool::Mesh);
+    let line = super::section_mesh_tool_command(method, next);
+    let mut outcome = CommandOutcome::text(line);
+    if method != current {
+        outcome = outcome.effect(Effect::SectionMeshMethod(method));
+    }
+    if state != context.section.tool {
+        outcome = outcome.effect(Effect::SectionTool(state));
+    }
+    Ok(outcome)
+}
+
+/// `section mesh size <mm> | generate | clear | show [on|off|toggle] | refine … | add … | remove …`:
+/// the quality mesh of the custom-section draft.
+///
+/// The target edge length, the density edits and the mesh itself belong to the **draft**, like
+/// its outline: they are transient until the draft is saved as a section. Every form is a
+/// millimetre line, like the rest of the editor; the editor computes the mesh and the console
+/// prints its summary (`mesh: 412 nodes, 780 triangles, min angle 24.6 deg`), or why the contour
+/// could not be meshed. The `Tessellation` frame of the `Sections` pane queues the same lines.
+fn section_mesh(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let Some(action) = args.first().map(String::as_str) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let rest = &args[1..];
+    match action {
+        "size" => {
+            let [size] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let size =
+                parse_length(SECTION_UNIT, size).ok_or_else(|| CommandError::InvalidValue {
+                    value: size.clone(),
+                    expected: "a target edge length in millimetres",
+                })?;
+            if !size.is_finite() || size < MESH_MIN_SIZE {
+                return Err(CommandError::InvalidValue {
+                    value: format_length(SECTION_UNIT, size),
+                    expected: "a target edge length of at least 0.1 mm",
+                });
+            }
+            let line = format!("section mesh size {}", format_length(SECTION_UNIT, size));
+            Ok(CommandOutcome::text(line).effect(Effect::SectionMeshSize(size)))
+        }
+        "generate" => {
+            no_more_args(rest, SECTION_USAGE)?;
+            Ok(CommandOutcome::text("section mesh generate").effect(Effect::SectionMeshGenerate))
+        }
+        "clear" => {
+            no_more_args(rest, SECTION_USAGE)?;
+            Ok(CommandOutcome::text("section mesh clear").effect(Effect::SectionMeshClear))
+        }
+        "show" => {
+            let shown = context.section.mesh_shown;
+            let next = match rest {
+                // Naming the frame without an action only asks for its state.
+                [] => shown,
+                [action] => match action.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    "toggle" => !shown,
+                    _ => return Err(usage(SECTION_USAGE)),
+                },
+                _ => return Err(usage(SECTION_USAGE)),
+            };
+            let line = super::section_mesh_show_command(next);
+            if next == shown {
+                // Nothing changes: the line still reports the state it found.
+                return Ok(CommandOutcome::text(line));
+            }
+            Ok(CommandOutcome::text(line).effect(Effect::SectionMeshShow(next)))
+        }
+        "refine" | "add" | "remove" => section_mesh_node(context, action, rest),
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// `section mesh refine node <y> <z> [size <mm>] | add node … | remove node <y> <z>`: the local
+/// density edits of the section draft.
+///
+/// The point is in **millimetres**, like every point of the editor. `refine` anchors a size site
+/// at the nearest mesh node and keeps it; `add` places a new node (a forced vertex with its own
+/// site) inside the material; `remove` drops the edit nearest the point. The `size` word names
+/// the target edge length asked for; without it the edit halves the length the density field
+/// already gives there.
+fn section_mesh_node(
+    context: &CommandContext<'_>,
+    action: &str,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let Some(kind) = args.first().map(String::as_str) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if kind != "node" {
+        return Err(usage(SECTION_USAGE));
+    }
+    let rest = &args[1..];
+    if action == "remove" {
+        let [y, z] = rest else {
+            return Err(usage(SECTION_USAGE));
+        };
+        if !context.section.mesh {
+            return Err(CommandError::Unavailable(NO_SECTION_MESH));
+        }
+        let at = section_plane_point(y, z)?;
+        let line = format!(
+            "section mesh remove node ({}, {})",
+            format_length(SECTION_UNIT, at.x),
+            format_length(SECTION_UNIT, at.y)
+        );
+        return Ok(CommandOutcome::text(line).effect(Effect::SectionMeshRemoveNode { at }));
+    }
+    let (at, size) = match rest {
+        [y, z] => (section_plane_point(y, z)?, None),
+        [y, z, keyword, size] if keyword == "size" => {
+            let at = section_plane_point(y, z)?;
+            let size =
+                parse_length(SECTION_UNIT, size).ok_or_else(|| CommandError::InvalidValue {
+                    value: size.clone(),
+                    expected: "a target edge length in millimetres",
+                })?;
+            if !size.is_finite() || size < MESH_MIN_SIZE {
+                return Err(CommandError::InvalidValue {
+                    value: format_length(SECTION_UNIT, size),
+                    expected: "a target edge length of at least 0.1 mm",
+                });
+            }
+            (at, Some(size))
+        }
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    if action == "refine" && !context.section.mesh {
+        return Err(CommandError::Unavailable(NO_SECTION_MESH));
+    }
+    let mut line = format!(
+        "section mesh {action} node ({}, {})",
+        format_length(SECTION_UNIT, at.x),
+        format_length(SECTION_UNIT, at.y)
+    );
+    if let Some(size) = size {
+        line.push_str(&format!(" size {}", format_length(SECTION_UNIT, size)));
+    }
+    let effect = if action == "refine" {
+        Effect::SectionMeshRefineNode { at, size }
+    } else {
+        Effect::SectionMeshAddNode { at, size }
+    };
+    Ok(CommandOutcome::text(line).effect(effect))
 }
 
 /// `section fillet <line1> <line2> <radius>` | `section chamfer <line1> <line2> <distance>`:
@@ -3738,13 +3992,17 @@ fn describe_sections(context: &CommandContext<'_>) -> CommandOutcome {
 /// One section as the console prints it: id, name, the profile that built it and the values
 /// measured from its outline.
 fn section_line(section: &Section) -> String {
-    format!(
+    let mut line = format!(
         "section {} {} ({}) {}",
         section.id,
         section.name,
         section.profile_text(),
         section.properties.text()
-    )
+    );
+    if let Some(mesh) = &section.tessellation {
+        line.push_str(&format!(", {}", mesh.summary().text()));
+    }
+    line
 }
 
 /// The section a command names, or the `invalid value` error that lists the ids.
@@ -6546,11 +6804,12 @@ mod tests {
                 "sections ring color #E15555",
                 "sections fill color #4CF050",
                 "sections fill opacity 0.40",
+                "sections mesh color #4CF050",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
 
-        // Naming one of the four only asks for its pair.
+        // Naming one of the five only asks for what draws it.
         assert_eq!(
             run("sections", &["point"]).unwrap().lines,
             ["sections point size 2", "sections point color #E15555"]
@@ -6566,6 +6825,10 @@ mod tests {
         assert_eq!(
             run("sections", &["fill"]).unwrap().lines,
             ["sections fill color #4CF050", "sections fill opacity 0.40"]
+        );
+        assert_eq!(
+            run("sections", &["mesh"]).unwrap().lines,
+            ["sections mesh color #4CF050"]
         );
 
         // A value reaches the display and is echoed as the command that set it.
@@ -6623,6 +6886,13 @@ mod tests {
         let opacified = run("sections", &["fill", "opacity", "0.456"]).unwrap();
         assert_eq!(opacified.lines, ["sections fill opacity 0.46"]);
         assert_eq!(sections_of(opacified).fill_opacity(), 0.46);
+        // The tessellation's colour takes the same parser.
+        let meshed = run("sections", &["mesh", "color", "#00FF00"]).unwrap();
+        assert_eq!(meshed.lines, ["sections mesh color #00FF00"]);
+        assert_eq!(
+            sections_of(meshed).mesh_color(),
+            Color32::from_rgb(0x00, 0xFF, 0x00)
+        );
         assert_eq!(
             sections_of(run("sections", &["fill", "opacity", "9"]).unwrap()).fill_opacity(),
             SECTION_FILL_OPACITY_MAX
@@ -10615,5 +10885,201 @@ mod tests {
         assert!(error.to_string().contains("no group uses"), "{error}");
         let error = run_with_model("model", &["group", "section", "1", "9"], &model).unwrap_err();
         assert!(error.to_string().contains("section"), "{error}");
+    }
+
+    /// The mesh sub-commands of `section`: the draft's density, mesh and local edits, plus the
+    /// mesh tool and the save/edit lines - each one a command with its effect.
+    #[test]
+    fn the_section_mesh_commands_queue_their_effects() {
+        let model = Model::default();
+        // `size` is millimetres, like the rest of the editor, and refuses a target below 0.1 mm.
+        let outcome = run_in_custom_section("section", &["mesh", "size", "5"], &model).unwrap();
+        assert_eq!(outcome.lines, ["section mesh size 5"]);
+        assert_eq!(only_effect(outcome), Effect::SectionMeshSize(0.005));
+        assert!(run_in_custom_section("section", &["mesh", "size", "0.05"], &model).is_err());
+        assert!(run_in_custom_section("section", &["mesh", "size", "wide"], &model).is_err());
+
+        let outcome = run_in_custom_section("section", &["mesh", "generate"], &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshGenerate);
+        let outcome = run_in_custom_section("section", &["mesh", "clear"], &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshClear);
+        assert!(run_in_custom_section("section", &["mesh", "generate", "now"], &model).is_err());
+
+        // `show` toggles from the state the snapshot holds; a toggle that changes nothing queues
+        // no effect and still prints the state.
+        let shown = |mesh_shown| SectionSnapshot {
+            open: true,
+            mesh_shown,
+            ..SectionSnapshot::default()
+        };
+        let outcome =
+            run_in_section("section", &["mesh", "show", "toggle"], shown(false), &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshShow(true));
+        let outcome =
+            run_in_section("section", &["mesh", "show", "toggle"], shown(true), &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshShow(false));
+        let outcome = run_in_section("section", &["mesh", "show"], shown(true), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section mesh show on"]);
+
+        // The local edits: millimetre coordinates, an optional `size` word, and a mesh to edit.
+        let meshed = SectionSnapshot {
+            open: true,
+            mesh: true,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "refine", "node", "10", "20"],
+            meshed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshRefineNode {
+                at: DVec2::new(0.01, 0.02),
+                size: None,
+            }
+        );
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "refine", "node", "10", "20", "size", "2"],
+            meshed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshRefineNode {
+                at: DVec2::new(0.01, 0.02),
+                size: Some(0.002),
+            }
+        );
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "add", "node", "30", "40"],
+            meshed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshAddNode {
+                at: DVec2::new(0.03, 0.04),
+                size: None,
+            }
+        );
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "remove", "node", "30", "40"],
+            meshed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshRemoveNode {
+                at: DVec2::new(0.03, 0.04),
+            }
+        );
+        // `refine` and `remove` need a mesh; `add` may build the first one.
+        let unmeshed = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let error = run_in_section(
+            "section",
+            &["mesh", "refine", "node", "0", "0"],
+            unmeshed.clone(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no mesh"), "{error}");
+        assert!(
+            run_in_section(
+                "section",
+                &["mesh", "remove", "node", "0", "0"],
+                unmeshed.clone(),
+                &model,
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["mesh", "add", "node", "10", "20"],
+                unmeshed,
+                &model
+            )
+            .is_ok()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["mesh", "add", "point", "10", "20"],
+                meshed,
+                &model,
+            )
+            .is_err()
+        );
+        // The draft's mesh commands need an open draft.
+        let error = run_with_model("section", &["mesh", "generate"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_mesh_tool_and_the_section_save_and_edit_lines() {
+        let model = model_with_a_section();
+        // The mesh tool arms with its method and prints the state it found.
+        let outcome =
+            run_in_custom_section("section", &["tool", "mesh", "refine"], &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool mesh refine"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Mesh))
+        );
+        let armed = SectionSnapshot {
+            open: true,
+            tool: Some(SectionTool::Mesh),
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["tool", "mesh", "node"], armed, &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshMethod(MeshMethod::Node)
+        );
+        // `Esc` queues the line that puts the tool down.
+        assert_eq!(SectionTool::Mesh.off_command(), "section tool mesh off");
+
+        // `section save` takes the draft's name, made unique in the model, or the one it names.
+        let opened = |name: &str| SectionSnapshot {
+            open: true,
+            name: Some(name.to_owned()),
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["save"], opened("Bar"), &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveSection {
+                name: "Bar 2".to_owned(),
+            }
+        );
+        let outcome = run_in_section("section", &["save", "Drawn"], opened("Bar"), &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveSection {
+                name: "Drawn".to_owned(),
+            }
+        );
+        assert!(run_in_section("section", &["save"], SectionSnapshot::default(), &model).is_err());
+
+        // `section edit` opens an existing section by its id.
+        let outcome = run_with_model("section", &["edit", "1"], &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::EditSection(SectionId::new(1)));
+        assert!(run_with_model("section", &["edit", "9"], &model).is_err());
     }
 }

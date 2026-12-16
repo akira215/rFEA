@@ -21,7 +21,9 @@ mod properties;
 mod region;
 mod report;
 mod shapes;
+mod tessellation;
 
+use region::{RegionError, Regions};
 use shapes::ShapeError;
 
 pub(crate) use contour::{ContourError, Contours, Edge, Loop};
@@ -33,6 +35,10 @@ pub(crate) use mesh::{MeshSummary, SectionMesh};
 pub(crate) use properties::SectionProperties;
 pub(crate) use report::{SectionMeasurements, SectionReport};
 pub(crate) use shapes::{Dimensions, Shape};
+pub(crate) use tessellation::{
+    DEFAULT_SIZE as DEFAULT_MESH_SIZE, MIN_SIZE as MESH_MIN_SIZE, SizeSite, Tessellation,
+    TessellationError, TessellationSettings, TessellationSummary,
+};
 
 /// Identifier of a section.
 ///
@@ -85,6 +91,15 @@ pub(crate) enum SectionError {
     /// The outline the dimensions describe is not a section.
     #[error("{0}")]
     Contour(#[from] ContourError),
+    /// The closed rings of the section do not describe an inside.
+    #[error("{0}")]
+    Region(#[from] RegionError),
+    /// The tessellation does not cover the section.
+    #[error("{0}")]
+    Tessellation(#[from] TessellationError),
+    /// The draft is not a closed contour.
+    #[error("{0}")]
+    Draft(#[from] DraftError),
 }
 
 /// One section of the model: a named profile and everything derived from it.
@@ -106,6 +121,8 @@ pub(crate) struct Section {
     pub(crate) geometry: Contours,
     /// What the outline is worth to a beam.
     pub(crate) properties: SectionProperties,
+    /// The quality mesh of the outline, when one was generated and saved with the section.
+    pub(crate) tessellation: Option<Tessellation>,
 }
 
 impl Section {
@@ -131,6 +148,43 @@ impl Section {
             dimensions,
             geometry,
             properties,
+            tessellation: None,
+        })
+    }
+
+    /// A custom section `id` named `name`, made of the drawn `geometry` and its `tessellation`.
+    ///
+    /// The outline is the whole profile: `shape` is [`Shape::Custom`], its dimension table is
+    /// empty and its area and second moments are measured from the outline as they are. The
+    /// tessellation, when given, is checked against the material the outline encloses.
+    ///
+    /// # Errors
+    ///
+    /// [`SectionError`] when the outline is not a section or the tessellation does not cover it.
+    pub(crate) fn new_custom(
+        id: SectionId,
+        name: String,
+        geometry: Contours,
+        tessellation: Option<Tessellation>,
+    ) -> Result<Self, SectionError> {
+        let shape = Shape::Custom;
+        let dimensions = Dimensions::of(shape, [])?;
+        let geometry = if geometry.loops.is_empty() {
+            return Err(SectionError::Contour(ContourError::NoArea));
+        } else {
+            geometry
+        };
+        let properties =
+            SectionProperties::of(&geometry, shape.torsion(&dimensions), shape.shear())?;
+        let tessellation = checked_tessellation(&geometry, tessellation)?;
+        Ok(Self {
+            id,
+            name,
+            shape,
+            dimensions,
+            geometry,
+            properties,
+            tessellation,
         })
     }
 
@@ -142,13 +196,15 @@ impl Section {
     ///
     /// # Errors
     ///
-    /// [`SectionError`] when the stored outline is not a section.
+    /// [`SectionError`] when the stored outline is not a section or a stored tessellation does
+    /// not cover it.
     pub(crate) fn restore(
         id: SectionId,
         name: String,
         shape: Shape,
         dimensions: Dimensions,
         geometry: Contours,
+        tessellation: Option<Tessellation>,
     ) -> Result<Self, SectionError> {
         let geometry = if geometry.loops.is_empty() {
             shape.build(&dimensions)
@@ -157,6 +213,7 @@ impl Section {
         };
         let properties =
             SectionProperties::of(&geometry, shape.torsion(&dimensions), shape.shear())?;
+        let tessellation = checked_tessellation(&geometry, tessellation)?;
         Ok(Self {
             id,
             name,
@@ -164,6 +221,7 @@ impl Section {
             dimensions,
             geometry,
             properties,
+            tessellation,
         })
     }
 
@@ -198,6 +256,27 @@ impl Section {
         }
         text
     }
+}
+
+/// The tessellation a section carries, checked against the material its outline encloses.
+///
+/// A mesh that does not cover the section is refused instead of being kept: the solver must
+/// never discretise a geometry the section does not describe.
+///
+/// # Errors
+///
+/// [`SectionError::Region`] when the outline does not describe an inside, and
+/// [`SectionError::Tessellation`] when the mesh does not cover it.
+fn checked_tessellation(
+    geometry: &Contours,
+    tessellation: Option<Tessellation>,
+) -> Result<Option<Tessellation>, SectionError> {
+    let Some(mesh) = tessellation else {
+        return Ok(None);
+    };
+    let regions = Regions::of(geometry.loops.clone())?;
+    mesh.validate(&regions)?;
+    Ok(Some(mesh))
 }
 
 #[cfg(test)]
@@ -266,6 +345,7 @@ mod tests {
             Shape::Rect,
             dimensions(Shape::Rect, &[("h", 0.1), ("b", 0.1)]),
             outline,
+            None,
         )
         .expect("the stored outline is a section");
         assert!((restored.properties.area - 0.25).abs() < 1e-12);
@@ -279,6 +359,7 @@ mod tests {
             Shape::Round,
             dimensions(Shape::Round, &[("d", 0.02)]),
             Contours::of(Vec::new()),
+            None,
         )
         .expect("the dimensions describe a section");
         assert!((restored.properties.area - std::f64::consts::PI * 1e-4).abs() < 1e-12);
@@ -297,6 +378,7 @@ mod tests {
             Shape::Round,
             dimensions(Shape::Round, &[("d", 1.0)]),
             broken,
+            None,
         )
         .expect_err("a line is not a section");
         assert!(matches!(error, SectionError::Contour(ContourError::NoArea)));

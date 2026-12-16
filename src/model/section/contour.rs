@@ -49,7 +49,7 @@ impl Arc {
     /// The turn is normalised to the direction the arc runs in, so a counter-clockwise
     /// arc always ends at a greater angle than it starts (a clockwise one at a smaller
     /// angle), by at most one whole turn.
-    fn sweep(&self, from: DVec2, to: DVec2) -> (f64, f64) {
+    pub(crate) fn sweep(&self, from: DVec2, to: DVec2) -> (f64, f64) {
         use std::f64::consts::TAU;
         let start = (from.y - self.center.y).atan2(from.x - self.center.x);
         let end = (to.y - self.center.y).atan2(to.x - self.center.x);
@@ -210,7 +210,7 @@ impl Loop {
 /// A chord spanning `step` radians stands `radius * (1 - cos(step / 2))` off the circle, so the
 /// step is the inverse of that and the count is the sweep divided by it. The count is bounded so a
 /// tiny tolerance cannot ask for millions of points.
-fn arc_samples(radius: f64, sweep: f64, chord: f64) -> usize {
+pub(crate) fn arc_samples(radius: f64, sweep: f64, chord: f64) -> usize {
     /// Most samples one arc may take, whatever tolerance it was asked for.
     const MAX_SAMPLES: usize = 4096;
     if !radius.is_finite() || radius <= 0.0 || !sweep.is_finite() {

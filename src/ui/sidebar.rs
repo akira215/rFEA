@@ -33,19 +33,19 @@ use crate::app::settings::{
     SIDEBAR_WIDTH_MIN, SectionDisplay, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CircleMethod, CommandRequest, FilletMethod, SectionMethod, SectionTool,
-    beam_ghost_opacity_command, beam_gizmo_size_command, beam_highlight_color_command,
+    BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod, SectionMethod,
+    SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command, beam_highlight_color_command,
     beam_middle_size_command, beam_size_command, beam_snap_size_command, beam_width_command,
     node_color_command, node_ghost_opacity_command, node_hover_color_command,
     node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
     node_size_command, section_fill_color_command, section_fill_opacity_command,
-    section_line_color_command, section_line_width_command, section_point_color_command,
-    section_point_size_command, section_ring_color_command, section_ring_diameter_command,
-    sidebar_tab_command,
+    section_line_color_command, section_line_width_command, section_mesh_color_command,
+    section_mesh_size_command, section_point_color_command, section_point_size_command,
+    section_ring_color_command, section_ring_diameter_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
-use crate::model::SectionReport;
 use crate::model::units::format_grouped;
+use crate::model::{SectionReport, TessellationSummary};
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_sidebar_root";
@@ -159,6 +159,15 @@ const WIDEST_SECTION_WIDTH: &str = "8.0 pt";
 
 /// The line the `Section Properties` frame's axes button queues.
 const SECTION_AXES_COMMAND: &str = "section axes toggle";
+
+/// The target edge length the `Size:` field of the `Tessellation` frame accepts, in millimetres.
+const SECTION_MESH_SIZE_MIN: f32 = 0.1;
+const SECTION_MESH_SIZE_MAX: f32 = 1000.0;
+
+/// The lines the `Tessellation` frame's buttons queue.
+const SECTION_MESH_GENERATE_COMMAND: &str = "section mesh generate";
+const SECTION_MESH_CLEAR_COMMAND: &str = "section mesh clear";
+const SECTION_MESH_SHOW_COMMAND: &str = "section mesh show toggle";
 
 /// The line the cursor icon of the `Geometry` frame queues: the editor's selection mode.
 const SECTION_SELECT_COMMAND: &str = "section tool select";
@@ -462,6 +471,39 @@ struct SectionStyleDrafts {
     fill_color: Option<egui::Color32>,
     /// Transparency of the highlight of a closed contour.
     fill_opacity: Option<f32>,
+    /// Colour the tessellation of the section is painted with.
+    mesh_color: Option<egui::Color32>,
+    /// Target edge length of the tessellation in flight, in millimetres - the `Tessellation`
+    /// frame's `Size:` field while it is dragged or typed in.
+    mesh_size: Option<f32>,
+}
+
+/// What the `Tessellation` frame draws from: the mesh summary, the draft's target edge length and
+/// whether the mesh is shown or the mesh tool is in hand.
+#[derive(Debug, Clone, Copy)]
+struct SectionMeshPanel {
+    /// The summary of the mesh, `None` while no mesh exists.
+    summary: Option<TessellationSummary>,
+    /// The draft's global target edge length, in millimetres.
+    size_mm: f32,
+    /// Whether the mesh is painted on the canvas (`section mesh show`).
+    shown: bool,
+    /// The mesh tool's method while it is the tool in hand.
+    tool: Option<MeshMethod>,
+}
+
+impl Default for SectionMeshPanel {
+    /// The values a fresh draft has: no mesh yet, the default target edge length, the mesh
+    /// shown, no mesh tool in hand.
+    fn default() -> Self {
+        Self {
+            summary: None,
+            // The default target edge length of a draft, in millimetres.
+            size_mm: (crate::model::DEFAULT_MESH_SIZE * 1000.0) as f32,
+            shown: true,
+            tool: None,
+        }
+    }
 }
 
 /// Transient widget state of the bar: the width a command asked for, the rectangle
@@ -726,6 +768,13 @@ pub(crate) fn sidebar_panel(
                                 section_tool: modes.section.armed(),
                                 section_report: modes.section.report(),
                                 section_axes: modes.section.axes_shown(),
+                                section_mesh: SectionMeshPanel {
+                                    summary: modes.section.mesh_summary(),
+                                    size_mm: (modes.section.mesh_size() * 1000.0) as f32,
+                                    shown: modes.section.mesh_shown(),
+                                    tool: (modes.section.armed() == Some(SectionTool::Mesh))
+                                        .then(|| modes.section.mesh_method()),
+                                },
                                 menu: *modes.menu,
                                 tool: *modes.tool,
                                 beam_tool: *modes.beam_tool,
@@ -872,6 +921,9 @@ struct PaneData<'a> {
     section_report: Option<SectionReport>,
     /// Whether the section axes gizmo is shown (`section axes on`).
     section_axes: bool,
+    /// What the `Tessellation` frame draws from: the mesh summary, the target edge length, the
+    /// show flag and the mesh tool in hand.
+    section_mesh: SectionMeshPanel,
     /// The contextual-menu look the circle icon's method menu is drawn with.
     menu: MenuSettings,
     /// Whether the node tool is armed.
@@ -979,7 +1031,7 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
                 section_tools_row(body, pane);
                 section_style_group(body, pane);
             }
-            SectionFrame::Tessellation => {}
+            SectionFrame::Tessellation => section_tessellation_group(body, pane),
             SectionFrame::Properties => section_properties_group(body, pane),
         }) {
             toggled = Some(frame);
@@ -1073,6 +1125,119 @@ fn section_properties_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         .clicked()
     {
         pane.commands.push(SECTION_AXES_COMMAND.to_owned());
+    }
+}
+
+/// Draws the `Tessellation` frame: the target edge length of the mesh, the buttons that build,
+/// clear and show it, the two mesh-tool buttons and the read-out of what the mesh holds.
+///
+/// The `Size:` field is a draft across the gesture (like the `Style` fields) and queues one
+/// `section mesh size` line when it ends; `Generate`, `Clear` and `Show` queue their own lines;
+/// `Refine` and `Add Node` arm the mesh tool on the canvas (`section tool mesh refine|node
+/// toggle`). The read-out below prints the numbers the mesh holds - names and numbers only, no
+/// prose.
+fn section_tessellation_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let t = pane.t;
+    let enabled = ui.is_enabled();
+    let foregrounds = chrome::foregrounds(pane.colors.background_top);
+    let color = if enabled {
+        foregrounds.strong
+    } else {
+        foregrounds.idle.gamma_multiply(FRAME_GLYPH_DISABLED)
+    };
+
+    // The `Size:` field: the global target edge length in millimetres, one line when it ends.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.label(t.section_mesh_size);
+        let mut value = pane
+            .section_style
+            .mesh_size
+            .unwrap_or(pane.section_mesh.size_mm);
+        let response = ui.add(
+            egui::DragValue::new(&mut value)
+                .speed(0.5)
+                .range(SECTION_MESH_SIZE_MIN..=SECTION_MESH_SIZE_MAX)
+                .max_decimals(2)
+                .suffix(SECTION_SIZE_UNIT),
+        );
+        if response.dragged() || response.has_focus() {
+            pane.section_style.mesh_size = Some(value);
+        } else if response.drag_stopped() || response.lost_focus() {
+            pane.section_style.mesh_size = None;
+            pane.commands.push(section_mesh_size_command(value));
+        } else {
+            pane.section_style.mesh_size = None;
+        }
+    });
+
+    // `Generate`, `Clear` and `Show`: one command line per click, `Show` lit while the mesh is
+    // painted.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        let generate = egui::RichText::new(t.section_mesh_generate).color(color);
+        if ui
+            .add_enabled(enabled, egui::Button::new(generate))
+            .clicked()
+        {
+            pane.commands.push(SECTION_MESH_GENERATE_COMMAND.to_owned());
+        }
+        let clear = egui::RichText::new(t.section_mesh_clear).color(color);
+        if ui.add_enabled(enabled, egui::Button::new(clear)).clicked() {
+            pane.commands.push(SECTION_MESH_CLEAR_COMMAND.to_owned());
+        }
+        let show = egui::RichText::new(t.section_mesh_show).color(color);
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new(show).selected(pane.section_mesh.shown),
+            )
+            .clicked()
+        {
+            pane.commands.push(SECTION_MESH_SHOW_COMMAND.to_owned());
+        }
+    });
+
+    // `Refine` and `Add Node`: the mesh tool on the canvas, each lit while its method is in hand.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        let refine = egui::RichText::new(t.section_mesh_refine).color(color);
+        let refine_on = enabled && pane.section_mesh.tool == Some(MeshMethod::Refine);
+        if ui
+            .add_enabled(enabled, egui::Button::new(refine).selected(refine_on))
+            .clicked()
+        {
+            pane.commands.push(MeshMethod::Refine.toggle_command());
+        }
+        let add = egui::RichText::new(t.section_mesh_add_node).color(color);
+        let add_on = enabled && pane.section_mesh.tool == Some(MeshMethod::Node);
+        if ui
+            .add_enabled(enabled, egui::Button::new(add).selected(add_on))
+            .clicked()
+        {
+            pane.commands.push(MeshMethod::Node.toggle_command());
+        }
+    });
+
+    // The read-out of the mesh: nodes, triangles and the smallest interior angle.
+    if let Some(summary) = pane.section_mesh.summary {
+        ui.add_space(FRAME_FIELD_GAP);
+        let rows = [
+            (t.section_mesh_nodes.to_owned(), summary.nodes.to_string()),
+            (
+                t.section_mesh_triangles.to_owned(),
+                summary.triangles.to_string(),
+            ),
+            (
+                t.section_mesh_min_angle.to_owned(),
+                format!(
+                    "{} deg",
+                    format_grouped((summary.min_angle * 10.0).round() / 10.0)
+                ),
+            ),
+        ];
+        let table = property_table(ui, &rows);
+        property_rows(ui, &rows, table);
     }
 }
 
@@ -1408,6 +1573,23 @@ fn section_style_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         },
         pane.commands,
     );
+
+    // The tessellation of the section: the colour its edges and its user nodes are painted
+    // with - one swatch, the mesh having no thickness or diameter of its own.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.sections_frame_mesh);
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        color_control(
+            ui,
+            &mut pane.section_style.mesh_color,
+            display.mesh_color(),
+            t.sections_frame_color,
+            section_mesh_color_command,
+            pane.commands,
+        );
+    });
 }
 
 /// The `Opacity:` field of the section fill row: `0 … 1`, in hundredths, with no unit.
@@ -2436,6 +2618,9 @@ fn paint_section_tool_icon(
     let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
     let dot = glyph.width() * 0.09;
     match tool {
+        // The mesh tool has no icon of the `Geometry` frame: its two methods are buttons of the
+        // `Tessellation` frame, so nothing is painted here.
+        SectionTool::Mesh => {}
         SectionTool::Point => {
             // A point being placed: a filled dot with four ticks aiming at it.
             painter.circle_filled(point(0.50, 0.50), dot * 2.0, color);
@@ -2900,6 +3085,8 @@ mod tests {
                 section_tool: None,
                 section_report: None,
                 section_axes: false,
+                section_mesh: SectionMeshPanel::default(),
+
                 menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
@@ -2953,6 +3140,8 @@ mod tests {
                 section_tool: None,
                 section_report: None,
                 section_axes: false,
+                section_mesh: SectionMeshPanel::default(),
+
                 menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
@@ -3015,6 +3204,8 @@ mod tests {
                 section_tool: None,
                 section_report: None,
                 section_axes: false,
+                section_mesh: SectionMeshPanel::default(),
+
                 menu: MenuSettings::default(),
 
                 tool: NodeTool::default(),
@@ -3352,6 +3543,8 @@ mod tests {
                     section_tool: None,
                     section_report: None,
                     section_axes: false,
+                    section_mesh: SectionMeshPanel::default(),
+
                     menu: MenuSettings::default(),
 
                     tool: NodeTool::default(),
@@ -3539,7 +3732,19 @@ mod tests {
                 "0.40".to_owned(),
                 // The opacity field carries no unit suffix of its own.
                 String::new(),
+                t.sections_frame_mesh.to_owned(),
+                t.sections_frame_color.to_owned(),
                 t.section_frame_tessellation.to_owned(),
+                // The `Tessellation` frame: the target edge length field (value and unit painted
+                // apart) and the five buttons of the mesh, with no read-out while it holds none.
+                t.section_mesh_size.to_owned(),
+                "5.0".to_owned(),
+                SECTION_SIZE_UNIT.to_owned(),
+                t.section_mesh_generate.to_owned(),
+                t.section_mesh_clear.to_owned(),
+                t.section_mesh_show.to_owned(),
+                t.section_mesh_refine.to_owned(),
+                t.section_mesh_add_node.to_owned(),
                 // The `Section Properties` frame: its title and the axes button, inert while no
                 // draft measures anything.
                 t.section_frame_properties.to_owned(),
@@ -3805,6 +4010,8 @@ mod tests {
                     section_tool: None,
                     section_report: None,
                     section_axes: false,
+                    section_mesh: SectionMeshPanel::default(),
+
                     menu: MenuSettings::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
@@ -3944,6 +4151,8 @@ mod tests {
                     section_tool: None,
                     section_report: report,
                     section_axes: axes,
+                    section_mesh: SectionMeshPanel::default(),
+
                     menu: MenuSettings::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),
@@ -4376,6 +4585,8 @@ mod tests {
                     section_tool: None,
                     section_report: None,
                     section_axes: false,
+                    section_mesh: SectionMeshPanel::default(),
+
                     menu: MenuSettings::default(),
                     tool: NodeTool::default(),
                     beam_tool: BeamTool::default(),

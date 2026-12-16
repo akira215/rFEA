@@ -16,6 +16,7 @@ use bevy::math::DVec2;
 use super::contour::{Loop, Outline};
 use super::mesh::{MESH_CHORD, MeshError, MeshSummary, SectionMesh};
 use super::region::{RegionError, Regions};
+use super::tessellation::TessellationSettings;
 
 /// The circle an **arc edge** of the draft runs on: its centre, its radius and the way it turns
 /// from the edge's start to its end.
@@ -50,6 +51,7 @@ pub(crate) struct DraftLine {
 
 impl DraftLine {
     /// The straight edge from point `start` to point `end`.
+    #[cfg(test)]
     pub(crate) fn new(start: usize, end: usize) -> Self {
         Self {
             start,
@@ -280,6 +282,8 @@ pub(crate) struct SectionDraft {
     lines: Vec<DraftLine>,
     /// The circles, in the order they were created: each one names its centre point.
     circles: Vec<DraftCircle>,
+    /// How the outline is tessellated: the target edge length and the local density edits.
+    tessellation: TessellationSettings,
 }
 
 impl SectionDraft {
@@ -290,7 +294,18 @@ impl SectionDraft {
             points: Vec::new(),
             lines: Vec::new(),
             circles: Vec::new(),
+            tessellation: TessellationSettings::default(),
         }
+    }
+
+    /// How the draft is tessellated: the global target edge length and the local density edits.
+    pub(crate) fn tessellation(&self) -> &TessellationSettings {
+        &self.tessellation
+    }
+
+    /// The tessellation settings, to edit (`section mesh size`, the local refinements).
+    pub(crate) fn tessellation_mut(&mut self) -> &mut TessellationSettings {
+        &mut self.tessellation
     }
 
     /// The name the tab shows and the section will be saved under.
@@ -381,6 +396,18 @@ impl SectionDraft {
     /// Answers the line, or `None` when it has no length (a double click is not a line) - which is
     /// also what keeps a point from being created by one.
     pub(crate) fn push_line(&mut self, start: DVec2, end: DVec2) -> Option<DraftLine> {
+        self.push_edge(start, end, None)
+    }
+
+    /// Appends one edge from `start` to `end`, on the circle `arc` when it is curved (a stored
+    /// section read back into the editor, or a fillet), resolving both ends to points of the
+    /// draft. Answers the edge, or `None` when it has no length.
+    pub(crate) fn push_edge(
+        &mut self,
+        start: DVec2,
+        end: DVec2,
+        arc: Option<DraftArc>,
+    ) -> Option<DraftLine> {
         if start.distance(end) <= 1e-12 {
             return None;
         }
@@ -389,7 +416,7 @@ impl SectionDraft {
         if start == end {
             return None;
         }
-        let line = DraftLine::new(start, end);
+        let line = DraftLine { start, end, arc };
         self.lines.push(line);
         Some(line)
     }
@@ -946,17 +973,26 @@ impl SectionDraft {
         degree == 1 || (degree == 0 && !self.is_circle_center(point))
     }
 
+    /// The inside of the loops the draft has closed so far, `None` while no loop is closed or
+    /// while the closed loops cross each other.
+    ///
+    /// The same source the fill highlight and the tessellation read: a contour still being drawn
+    /// is simply left out of the material.
+    pub(crate) fn closed_regions(&self) -> Option<Regions> {
+        let closed = self.closed_loops();
+        if closed.loops.is_empty() {
+            return None;
+        }
+        Regions::of(closed.loops).ok()
+    }
+
     /// The material the closed loops of the draft enclose, for the canvas' highlight.
     ///
     /// `None` while no loop is closed yet, or while the closed loops cross each other - the
     /// highlight appears the moment a contour closes and follows the geometry afterwards, so
     /// nothing has to be finished first.
     pub(crate) fn closed_material(&self) -> Option<SectionMesh> {
-        let closed = self.closed_loops();
-        if closed.loops.is_empty() {
-            return None;
-        }
-        let regions = Regions::of(closed.loops).ok()?;
+        let regions = self.closed_regions()?;
         SectionMesh::of(&regions, MESH_CHORD).ok()
     }
 

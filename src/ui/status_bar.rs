@@ -30,7 +30,7 @@ use crate::app::settings::{
     SnapSettings, UnitSettings,
 };
 use crate::command::{
-    CommandRequest, SectionTool, group_current_command, snap_node_radius_command,
+    CommandRequest, MeshMethod, SectionTool, group_current_command, snap_node_radius_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::Model;
@@ -355,6 +355,7 @@ pub(crate) fn status_bar(
     let section = SectionFront {
         active: matches!(data.section.pane, PaneSlot::At(_)),
         tool: data.section.armed(),
+        mesh_method: data.section.mesh_method(),
         warning: data.section.warning(),
     };
     // A move in flight - in either view, origin pick included - names itself.
@@ -413,6 +414,10 @@ fn tool_readout(
             Some(SectionTool::Point) => t.status_creating_point,
             Some(SectionTool::Circle) => t.status_creating_circle,
             Some(SectionTool::Fillet) => t.status_creating_fillet,
+            Some(SectionTool::Mesh) => match section.mesh_method {
+                MeshMethod::Refine => t.status_refining_mesh,
+                MeshMethod::Node => t.status_adding_mesh_node,
+            },
             Some(_) => t.status_creating_line,
             None if moving => t.status_moving,
             None => t.status_select,
@@ -447,6 +452,8 @@ pub(crate) struct SectionFront {
     pub(crate) active: bool,
     /// The creation tool in its hand, `None` in its selection mode.
     pub(crate) tool: Option<SectionTool>,
+    /// What the mesh tool does when it is the tool in hand (`refine` a node or add one).
+    pub(crate) mesh_method: MeshMethod,
     /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
     /// tool while the editor is the view in front.
     pub(crate) warning: Option<SectionWarning>,
@@ -1129,6 +1136,7 @@ mod tests {
             active,
             tool: Some(SectionTool::Fillet),
             warning: Some(SectionWarning::NoIntersection),
+            ..SectionFront::default()
         };
         // The warning sits beside `Creating Fillet` while the editor is the view in front, to the
         // right of the tool it belongs to.

@@ -33,14 +33,16 @@ use crate::app::persist::write_text;
 use crate::app::settings::{AngleUnit, ForceUnit, GridSettings, LengthUnit, UnitSettings};
 use crate::model::{
     Beam, BeamId, Contours, DEFAULT_GROUP_COLOR, Dimensions, Edge, Group, GroupId, Loop, Model,
-    Node, NodeId, Section, SectionId, Shape,
+    Node, NodeId, Section, SectionId, Shape, SizeSite, Tessellation, TessellationSettings,
 };
 
 /// Schema version this build writes and reads.
 ///
-/// A file carrying a higher number is refused, never guessed at: a converter migrates the
-/// older direction, the application never has to read a layout it does not know.
-pub(crate) const PROJECT_VERSION: u32 = 1;
+/// Version 1 held the sections' outlines and recipes; version 2 adds the optional tessellation
+/// record of a section (`[sections.mesh]`). A file carrying a higher number is refused, never
+/// guessed at: a converter migrates the older direction, the application never has to read a
+/// layout it does not know.
+pub(crate) const PROJECT_VERSION: u32 = 2;
 
 /// The file extension of a project document, without the dot.
 pub(crate) const PROJECT_EXTENSION: &str = "rfea";
@@ -344,6 +346,90 @@ pub(crate) struct LoopRecord {
     pub(crate) edges: Vec<EdgeRecord>,
 }
 
+/// One local-density point of a section's tessellation.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct SiteRecord {
+    /// Where the local density is anchored, as `[y, z]` in metres.
+    pub(crate) at: [f64; 2],
+    /// The target edge length at the point, in metres.
+    pub(crate) size: f64,
+    /// The distance from the point at which the target length is the global one again, in metres.
+    pub(crate) radius: f64,
+}
+
+/// The tessellation of a section: its density settings and the mesh they produced.
+///
+/// The mesh itself is stored, not only the recipe: the nodes the user added or refined and the
+/// elements a later finite element computation reports on must survive a save and a load
+/// unchanged.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct MeshRecord {
+    /// The global target edge length, in metres.
+    pub(crate) size: f64,
+    /// The local density edits.
+    pub(crate) sites: Vec<SiteRecord>,
+    /// The mesh nodes the user added or refined, as `[y, z]` in metres.
+    pub(crate) fixed: Vec<[f64; 2]>,
+    /// The mesh vertices, as `[y, z]` in metres.
+    pub(crate) vertices: Vec<[f64; 2]>,
+    /// The triangles, as counter-clockwise index triples.
+    pub(crate) triangles: Vec<[u32; 3]>,
+}
+
+impl From<&Tessellation> for MeshRecord {
+    fn from(mesh: &Tessellation) -> Self {
+        Self {
+            size: mesh.settings.size,
+            sites: mesh
+                .settings
+                .sites
+                .iter()
+                .map(|site| SiteRecord {
+                    at: [site.at.x, site.at.y],
+                    size: site.size,
+                    radius: site.radius,
+                })
+                .collect(),
+            fixed: mesh
+                .settings
+                .fixed
+                .iter()
+                .map(|point| [point.x, point.y])
+                .collect(),
+            vertices: mesh
+                .vertices
+                .iter()
+                .map(|point| [point.x, point.y])
+                .collect(),
+            triangles: mesh.triangles.clone(),
+        }
+    }
+}
+
+/// The tessellation a document record describes.
+fn tessellation_of(record: &MeshRecord) -> Tessellation {
+    let point = |pair: [f64; 2]| DVec2::new(pair[0], pair[1]);
+    Tessellation {
+        settings: TessellationSettings {
+            size: record.size,
+            sites: record
+                .sites
+                .iter()
+                .map(|site| SizeSite {
+                    at: point(site.at),
+                    size: site.size,
+                    radius: site.radius,
+                })
+                .collect(),
+            fixed: record.fixed.iter().map(|pair| point(*pair)).collect(),
+        },
+        vertices: record.vertices.iter().map(|pair| point(*pair)).collect(),
+        triangles: record.triangles.clone(),
+    }
+}
+
 /// One section of the document: its profile, its dimension table and its outline.
 ///
 /// The outline is authoritative - it is what the section is measured from - and the
@@ -363,6 +449,9 @@ pub(crate) struct SectionRecord {
     pub(crate) definition: BTreeMap<String, f64>,
     /// The outline, in metres.
     pub(crate) contours: Vec<LoopRecord>,
+    /// The tessellation of the section, when one was generated and saved with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mesh: Option<MeshRecord>,
 }
 
 impl From<&Section> for SectionRecord {
@@ -377,6 +466,7 @@ impl From<&Section> for SectionRecord {
                 .map(|(name, value)| (name.to_owned(), value))
                 .collect(),
             contours: contour_records(&section.geometry),
+            mesh: section.tessellation.as_ref().map(MeshRecord::from),
         }
     }
 }
@@ -472,23 +562,23 @@ fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
     }
     let dimensions = Dimensions::of(shape, pairs)
         .map_err(|error| invalid(format!("section {}: {error}", record.id)))?;
+    let tessellation = record.mesh.as_ref().map(tessellation_of);
     Section::restore(
         SectionId::new(record.id),
         record.name,
         shape,
         dimensions,
         contours_of_records(&record.contours),
+        tessellation,
     )
     .map_err(|error| invalid(format!("section {}: {error}", record.id)))
 }
 
 /// The profile tokens this build reads, as an error message lists them.
 fn shape_tokens() -> String {
-    Shape::ALL
-        .iter()
-        .map(|shape| shape.token())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut tokens: Vec<&'static str> = Shape::ALL.iter().map(|shape| shape.token()).collect();
+    tokens.push(Shape::Custom.token());
+    tokens.join(", ")
 }
 
 /// Reads the `sections` key of a document.
@@ -1279,5 +1369,81 @@ mod tests {
         assert!(!state.dirty());
         assert_eq!(state.path(), None);
         assert_eq!(state.take_pending(), None);
+    }
+
+    /// The 100 x 100 mm square as the closed loop a custom section stores.
+    fn square_contours() -> Contours {
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.0, 0.1),
+        ];
+        let edges = (0..4)
+            .map(|index| Edge::line(corners[index], corners[(index + 1) % 4]))
+            .collect();
+        Contours::of(vec![Loop { edges }])
+    }
+
+    #[test]
+    fn a_custom_section_round_trips_with_its_tessellation() {
+        use crate::model::{Tessellation, TessellationSettings};
+
+        let contours = square_contours();
+        let mesh = Tessellation::from_contours(&contours, &TessellationSettings::new(0.02))
+            .expect("the square meshes");
+        let section = Section::new_custom(
+            SectionId::new(1),
+            "Custom".to_owned(),
+            contours,
+            Some(mesh.clone()),
+        )
+        .expect("a drawn square is a section");
+        let model = Model::from_document(
+            vec![section],
+            vec![Group::new(
+                GroupId::new(1),
+                "Default".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )],
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("the model holds the section");
+        let file = ProjectFile::from_model(
+            &model,
+            UnitSettings::default(),
+            GridSettings::default(),
+            ReservedSections::default(),
+        );
+        let text = text_of(&file);
+        assert!(text.contains("shape = \"custom\""), "{text}");
+        assert!(text.contains("[sections.mesh]"), "{text}");
+        assert!(text.contains("vertices = ["), "{text}");
+        assert!(text.contains("triangles = ["), "{text}");
+
+        let loaded = parsed(&text).load().expect("the document loads");
+        assert_eq!(loaded.model, model);
+        let restored = loaded
+            .model
+            .section(SectionId::new(1))
+            .expect("the section is back");
+        assert_eq!(restored.shape, Shape::Custom);
+        assert_eq!(restored.tessellation.as_ref(), Some(&mesh));
+        assert!(restored.properties.text().ends_with("(pending)"));
+
+        // A file whose mesh does not cover the section is refused.
+        let mut broken = file.clone();
+        broken.sections[0]
+            .mesh
+            .as_mut()
+            .expect("the mesh is written")
+            .triangles
+            .clear();
+        let error = broken
+            .load()
+            .expect_err("an empty mesh is not a tessellation");
+        assert!(error.to_string().contains("section 1"), "{error}");
     }
 }

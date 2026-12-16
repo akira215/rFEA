@@ -1943,6 +1943,10 @@ pub(crate) const SECTION_FILL_OPACITY_DEFAULT: f32 = 0.40;
 /// the filled material reads as the section's surface under the outline.
 pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0xF0, 0x50);
 
+/// Colour the tessellation of a section starts with: the same bright green as the fill highlight
+/// (the RDM7 mesh green), so the mesh reads as the discretisation of the filled material.
+pub(crate) const SECTION_MESH_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0xF0, 0x50);
+
 /// How the custom-section editor draws the draft it is being given.
 ///
 /// The draft is **points and the lines between them**, so the editor paints two things of its
@@ -1957,7 +1961,10 @@ pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0
 /// A contour that is **closed** is highlighted: the material its loops enclose is filled with
 /// `fill_color` at `fill_opacity`, a background the outline is drawn on.
 ///
-/// All eight values are display preferences, not project state: they belong to the user, are stored
+/// The section's **tessellation** is painted in `mesh_color`: its triangle edges and the nodes the
+/// user placed or refined, which are the only mesh nodes that carry a marker.
+///
+/// All nine values are display preferences, not project state: they belong to the user, are stored
 /// in the `[section-editor]` table of the settings file, and `sections point size 2` / `sections
 /// line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1987,6 +1994,10 @@ pub(crate) struct SectionDisplay {
     /// Transparency of the highlight, kept inside
     /// [`SECTION_FILL_OPACITY_MIN`]..=[`SECTION_FILL_OPACITY_MAX`].
     pub(crate) fill_opacity: f32,
+    /// Colour the tessellation of the section is painted with: its edges and the user's mesh
+    /// nodes.
+    #[serde(with = "hex_color", default = "section_mesh_color_default")]
+    pub(crate) mesh_color: Color32,
 }
 
 /// The point colour a settings file without a `point_color` key is drawn with.
@@ -2009,6 +2020,11 @@ fn section_fill_color_default() -> Color32 {
     SECTION_FILL_COLOR_DEFAULT
 }
 
+/// The mesh colour a settings file without a `mesh_color` key is drawn with.
+fn section_mesh_color_default() -> Color32 {
+    SECTION_MESH_COLOR_DEFAULT
+}
+
 impl SectionDisplay {
     /// Every value floored and capped into its allowed range, the colours unchanged.
     pub(crate) fn clamped(self) -> Self {
@@ -2021,6 +2037,7 @@ impl SectionDisplay {
             ring_color: self.ring_color,
             fill_color: self.fill_color,
             fill_opacity: clamp_section_fill_opacity(self.fill_opacity),
+            mesh_color: self.mesh_color,
         }
     }
 
@@ -2063,6 +2080,12 @@ impl SectionDisplay {
     pub(crate) fn fill_opacity(self) -> f32 {
         self.clamped().fill_opacity
     }
+
+    /// Colour the tessellation of the section is painted with: its edges and the user's mesh
+    /// nodes.
+    pub(crate) fn mesh_color(self) -> Color32 {
+        self.mesh_color
+    }
 }
 
 impl Default for SectionDisplay {
@@ -2079,6 +2102,7 @@ impl Default for SectionDisplay {
             ring_color: SECTION_RING_COLOR_DEFAULT,
             fill_color: SECTION_FILL_COLOR_DEFAULT,
             fill_opacity: SECTION_FILL_OPACITY_DEFAULT,
+            mesh_color: SECTION_MESH_COLOR_DEFAULT,
         }
     }
 }
@@ -3671,6 +3695,8 @@ mod tests {
         assert_eq!(default.fill_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
         assert_eq!(default.fill_opacity(), SECTION_FILL_OPACITY_DEFAULT);
         assert_eq!(default.fill_opacity(), 0.40);
+        assert_eq!(default.mesh_color(), SECTION_MESH_COLOR_DEFAULT);
+        assert_eq!(default.mesh_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
 
         // Out-of-range values are pulled back in; `0` is allowed - that is how a user hides
         // the point markers or the ring without losing the geometry.
