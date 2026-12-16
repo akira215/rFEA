@@ -141,14 +141,26 @@ opens the same name dialog, so the editor is one click away from where sections 
     the move - and the pointer then carries it **with the button up** (or still held, if the move
     was started by a drag). A **second click** lands it: one `section move by <dy> <dz>` is queued
     (its press, not a release, ends the move; `Enter` and the last `,` land it too), and `Esc`
-    cancels the whole gesture. What travels is the picked points **and both ends of every picked
-    line**, so a line picked on its own moves as if its two points had been picked. The block
-    reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
+    cancels the whole gesture. The context menu's **`Move`** starts the same move from an origin
+    the user picks first: the crosshair shows `Select Origin` with the live `Y`/`Z` fields of the
+    point it stands on, every enabled snap captures a point, a typed field owns its coordinate
+    (`Y` first, `,`/`Tab` locking and handing over, `,` on `Z` taking the origin like `Enter`),
+    and once it is taken the block reads the move's own fields exactly as the click grab does.
+    During any move, `!` switches the block to **polar** (`Dist` + `θ` relative to the move
+    origin), `@` to the **relative** vector (`ΔY` + `ΔZ` from the origin) and `#` to the
+    **absolute** coordinates of the origin point (`Y` + `Z`), for the rest of the gesture and
+    whatever snapping mode aims the pointer; the pointer still aims the move and the ghost follows
+    the fields, and a new move starts automatic. What travels is the picked points **and both
+    ends of every picked line**, so a line picked on its own moves as if its two points had been
+    picked. The block automatically reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
     `snap middle` capture gives the target, and one `Dist` along the `snap ortho` axis. The free
     plane is the only plane the editor has, so a move never asks for a height, and `snap grid`
     rounds the pointer onto the 10 mm lattice. The moved geometry is previewed as a ghost at the
     `Nodes ▸ Ghost` transparency, the status bar reads `Moving` while the move is in hand, and the
     original geometry stays drawn under the ghost.
+  - The **context menu** follows the pick: with something picked it offers `Move` (the origin pick
+    above) and `Delete` (`delete`); with nothing picked it offers `Close contour` and
+    `Finish section`.
 - **Points are first-class**: the draft is the list of its **points**, the **lines** that run
   between them and the **circles** centred on them, so a point no line uses is still a point of the
   draft - it is drawn, and the next line can start or end on it, or a circle can be centred on it.
@@ -175,8 +187,9 @@ opens the same name dialog, so the editor is one click away from where sections 
   a middle or an edge under the pointer takes the crosshair even with `snap ortho` on, and the block
   shows that object's coordinates instead of the one distance (the axis is back as soon as the
   pointer leaves the object).
-- **The right-click menu** offers `Close contour` and `Finish section`, each queueing its own
-  `section close` / `section finish` line, so a menu click and a typed line are the same action.
+- **The right-click menu with nothing picked** offers `Close contour` and `Finish section`, each
+  queueing its own `section close` / `section finish` line, so a menu click and a typed line are
+  the same action.
   `Close contour` adds the line from the last point drawn back to the open start of its chain: it
   walks back along the chain while the point it meets meets two lines, and stops on the point that
   meets one, so a rectangle drawn as a chain closes back onto its first corner. A contour that is

@@ -61,7 +61,8 @@ use super::node_tool::{
 use super::nodes::NodeMarker;
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
 use super::selection::{
-    Selection, select_tool, snap_beam_middle_excluding, snap_node_excluding, world,
+    Selection, select_tool, snap_beam, snap_beam_middle, snap_beam_middle_excluding, snap_node,
+    snap_node_excluding, world,
 };
 
 /// Which geometry the pointer gives the clicked node this frame.
@@ -82,39 +83,6 @@ pub(crate) enum Kind {
     Length,
     /// An angle, in the project angle unit.
     Angle,
-}
-
-impl MoveMode {
-    /// How many fields the block shows for this mode.
-    pub(crate) fn field_count(self) -> usize {
-        match self {
-            Self::Plane => 2,
-            Self::Snapped => 3,
-            Self::Axis => 1,
-        }
-    }
-
-    /// What field `index` holds.
-    pub(crate) fn kind(self, index: usize) -> Kind {
-        match (self, index) {
-            (Self::Plane, 1) => Kind::Angle,
-            _ => Kind::Length,
-        }
-    }
-
-    /// The live number field `index` reads while the user has not typed over it.
-    pub(crate) fn live(self, index: usize, live: &Live) -> f64 {
-        match self {
-            Self::Plane if index == 0 => live.distance,
-            Self::Plane => live.angle,
-            Self::Snapped => match index {
-                0 => live.offset.x,
-                1 => live.offset.y,
-                _ => live.offset.z,
-            },
-            Self::Axis => live.along,
-        }
-    }
 }
 
 /// The live quantities of one aim, as the block's fields read them.
@@ -160,13 +128,16 @@ pub(crate) enum MoveCapture {
     Middle(DVec3),
 }
 
-/// What the user grabbed: the node they clicked, or the member whose middle they clicked.
+/// What the user grabbed: the node they clicked, the member whose middle they clicked, or the
+/// origin point the context menu's `Move` picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MovePivot {
     /// The clicked node, grabbed at its position.
     Node(NodeId),
     /// The clicked member, grabbed at its middle.
     Beam(BeamId),
+    /// An origin the user picked: the gesture is valid while the selection moves something.
+    Selection,
 }
 
 impl MovePivot {
@@ -175,8 +146,29 @@ impl MovePivot {
         match self {
             Self::Node(id) => model.node(id).is_some(),
             Self::Beam(id) => model.beam(id).is_some(),
+            Self::Selection => true,
         }
     }
+}
+
+/// What an origin pick captured this frame, and which mark shows it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OriginCapture {
+    /// An existing node, at its position in metres.
+    Node(DVec3),
+    /// The middle of a member, in metres.
+    Middle(DVec3),
+    /// A point along a member (`snap beam`), in metres.
+    Beam(DVec3),
+}
+
+/// The origin pick in flight: the point the crosshair stands on and the capture that marked it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MoveOrigin {
+    /// The aimed point, in metres; `None` while the pointer has no answer (an edge-on view).
+    pub(crate) cursor: Option<DVec3>,
+    /// The node, middle or member point the snapping captured this frame.
+    pub(crate) capture: Option<OriginCapture>,
 }
 
 /// The grab in flight: the point the user grabbed, and where the pointer carries it.
@@ -213,6 +205,8 @@ pub(crate) struct MoveGrab {
 pub(crate) struct MoveTool {
     /// The grab in flight, `None` while no move is being aimed.
     grab: Option<MoveGrab>,
+    /// The origin pick in flight (`model node move` armed), `None` otherwise.
+    origin: Option<MoveOrigin>,
     /// The displacement the block read from its fields, in metres: what the ghost shows and what
     /// `Enter` queues. `None` until the block has drawn a frame of the gesture.
     delta: Option<DVec3>,
@@ -226,6 +220,75 @@ pub(crate) struct MoveTool {
 }
 
 impl MoveTool {
+    /// Arms the graphical move's origin pick: the next validated point is the origin the move's
+    /// fields measure from. Drops a grab in flight and any lingering preview.
+    pub(crate) fn arm_origin(&mut self) {
+        self.grab = None;
+        self.delta = None;
+        self.lingering = false;
+        self.origin = Some(MoveOrigin {
+            cursor: None,
+            capture: None,
+        });
+    }
+
+    /// Whether the move is waiting for its origin point.
+    pub(crate) fn is_origin(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The origin pick in flight, if any.
+    pub(crate) fn origin(&self) -> Option<MoveOrigin> {
+        self.origin
+    }
+
+    /// Records the point the origin pick aims at and the capture it took; reports whether either
+    /// changed, so an idle frame writes nothing.
+    pub(crate) fn publish_origin(
+        &mut self,
+        cursor: Option<DVec3>,
+        capture: Option<OriginCapture>,
+    ) -> bool {
+        let Some(origin) = &mut self.origin else {
+            return false;
+        };
+        if origin.cursor == cursor && origin.capture == capture {
+            return false;
+        }
+        origin.cursor = cursor;
+        origin.capture = capture;
+        true
+    }
+
+    /// Drops the origin pick without starting a move; reports whether there was one.
+    pub(crate) fn cancel_origin(&mut self) -> bool {
+        self.origin.take().is_some()
+    }
+
+    /// Takes the validated origin point and starts the move from it; answers whether an origin
+    /// pick was in flight.
+    ///
+    /// The grab starts exactly at the picked point, so the ghost and the fields begin as a no-op
+    /// and the first pointer move is what offsets them - the same state a click on a selected node
+    /// starts, with the selection driving what travels.
+    pub(crate) fn begin_origin(&mut self, origin: DVec3) -> bool {
+        if self.origin.take().is_none() {
+            return false;
+        }
+        self.grab = Some(MoveGrab {
+            pivot: MovePivot::Selection,
+            origin,
+            target: origin,
+            axis: AxisDirection::default(),
+            capture: None,
+            mode: MoveMode::Plane,
+            fresh: true,
+        });
+        self.delta = None;
+        self.lingering = false;
+        true
+    }
+
     /// Grabs `pivot` for a move, and reports whether the model holds it.
     ///
     /// The grab starts exactly where the node is, so the ghost and the fields begin as a no-op and
@@ -234,6 +297,7 @@ impl MoveTool {
         let Some(node) = model.node(pivot) else {
             return false;
         };
+        self.origin = None;
         self.grab = Some(MoveGrab {
             pivot: MovePivot::Node(pivot),
             origin: node.position,
@@ -264,6 +328,7 @@ impl MoveTool {
             return false;
         };
         let middle = Beam::middle(start, end);
+        self.origin = None;
         self.grab = Some(MoveGrab {
             pivot: MovePivot::Beam(beam),
             origin: middle,
@@ -302,8 +367,10 @@ impl MoveTool {
     /// as the ring the node snapping paints.
     pub(crate) fn handle_point(&self) -> Option<DVec3> {
         let grab = self.grab?;
-        matches!(grab.pivot, MovePivot::Beam(_))
-            .then(|| grab.origin + self.delta.unwrap_or(DVec3::ZERO))
+        match grab.pivot {
+            MovePivot::Beam(_) => Some(grab.origin + self.delta.unwrap_or(DVec3::ZERO)),
+            MovePivot::Node(_) | MovePivot::Selection => None,
+        }
     }
 
     /// Whether a move is being aimed right now.
@@ -335,6 +402,7 @@ impl MoveTool {
     /// between. [`Self::cancel`] is the other ending, for a gesture that places nothing.
     pub(crate) fn end(&mut self) -> bool {
         let live = self.grab.take().is_some();
+        self.origin = None;
         self.lingering = live;
         live
     }
@@ -345,6 +413,7 @@ impl MoveTool {
     /// gesture was not started on.
     pub(crate) fn cancel(&mut self) -> bool {
         let live = self.grab.take().is_some();
+        self.origin = None;
         self.delta = None;
         self.lingering = false;
         live
@@ -399,8 +468,8 @@ impl Plugin for MoveToolPlugin {
     }
 }
 
-/// Keeps the point the grabbed node would land on in the tool, so the block and the ghost can draw
-/// themselves.
+/// Keeps the point the grabbed node would land on - or the point the origin pick stands on - in
+/// the tool, so the block and the ghost can draw themselves.
 ///
 /// View state: it writes its own transients and asks for a redraw only when what it shows actually
 /// moved. A pointer away from the view is a **pause**, not a cancel - the aim keeps the point it
@@ -422,15 +491,76 @@ fn aim_move(
     nodes: Res<NodeDisplay>,
     grid: Res<GridSettings>,
     snap: Res<SnapSettings>,
+    constraint: Res<AimConstraint>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    // A tool in hand owns the viewport: neither the origin pick nor a grab may share it.
+    if node_tool.armed || beam_tool.armed {
+        let dropped = tool.cancel_origin() || tool.cancel();
+        if dropped {
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+    // The origin pick (`model node move` armed): the point the crosshair stands on, through the
+    // snapping locks and the fields the block has locked, exactly like a creation crosshair.
+    if tool.is_origin() {
+        if selection.moved_nodes(&model).is_empty() {
+            if tool.cancel_origin() {
+                redraw.write(RequestRedraw);
+            }
+            return;
+        }
+        let Some(pointer) = windows
+            .single()
+            .ok()
+            .and_then(|window| window.cursor_position())
+        else {
+            return;
+        };
+        // Over a panel the pointer is the panel's: the origin keeps the point it shows.
+        if capture.over_ui() {
+            return;
+        }
+        let Some(viewport) = view.viewport() else {
+            return;
+        };
+        let size = Vec2::new(viewport.width(), viewport.height());
+        let local = pointer - Vec2::new(viewport.min.x, viewport.min.y);
+        let Ok(pose) = poses.single() else {
+            return;
+        };
+        let ray = cameras
+            .single()
+            .ok()
+            .and_then(|(camera, transform)| camera.viewport_to_world(transform, pointer).ok());
+        let (cursor, captured) = aim_origin(
+            pose,
+            size,
+            *projection,
+            local,
+            ray,
+            &model,
+            *nodes,
+            &snap,
+            scale_of(&grid, &snap),
+            *constraint,
+        );
+        if tool.publish_origin(cursor, captured) {
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
     let Some(grab) = tool.grab else {
         return;
     };
-    // A tool in hand owns the viewport, and the grabbed object may be gone (an undo, another
-    // command). A model change moves the selection out from under the origin the fields are
-    // measured from, so the gesture ends rather than aiming at a state it was not started on.
-    if node_tool.armed || beam_tool.armed || model.is_changed() || !grab.pivot.exists(&model) {
+    // The grabbed object may be gone (an undo, another command), and an origin-picked move has no
+    // object of its own: it needs the selection to still move something. A model change moves the
+    // selection out from under the origin the fields are measured from, so the gesture ends
+    // rather than aiming at a state it was not started on.
+    let vanished = !grab.pivot.exists(&model)
+        || (matches!(grab.pivot, MovePivot::Selection) && selection.moved_nodes(&model).is_empty());
+    if model.is_changed() || vanished {
         tool.cancel();
         redraw.write(RequestRedraw);
         return;
@@ -493,6 +623,66 @@ fn aim_move(
         ..grab
     });
     redraw.write(RequestRedraw);
+}
+
+/// Where the origin pick aims, and what it captured.
+///
+/// The precedence is the creation tools' one: a **typed coordinate** owns its axis, so nothing is
+/// captured while a field is locked (`AimConstraint::lets_object_snaps`); otherwise an object
+/// under the pointer wins (a node over a member's middle, the middle over a point along a member)
+/// and the free ground plane (on the grid while `snap grid` is on) answers when nothing is
+/// there. `snap ortho` does not apply to the origin: it is the first point of the gesture, and an
+/// axis lock needs a point to run through.
+#[allow(clippy::too_many_arguments)]
+fn aim_origin(
+    camera: &OrbitCamera,
+    size: Vec2,
+    mode: ViewProjection,
+    pointer: Vec2,
+    ray: Option<Ray3d>,
+    model: &Model,
+    display: NodeDisplay,
+    snap: &SnapSettings,
+    scale: Option<f32>,
+    constraint: AimConstraint,
+) -> (Option<DVec3>, Option<OriginCapture>) {
+    if constraint.lets_object_snaps() {
+        if snap.node
+            && let Some(id) = snap_node(
+                model,
+                display,
+                camera,
+                size,
+                mode,
+                pointer,
+                snap.node_radius(),
+            )
+            && let Some(node) = model.node(id)
+        {
+            return (
+                Some(node.position),
+                Some(OriginCapture::Node(node.position)),
+            );
+        }
+        if snap.middle
+            && let Some((_, middle)) =
+                snap_beam_middle(model, camera, size, mode, pointer, snap.node_radius())
+        {
+            return (Some(middle), Some(OriginCapture::Middle(middle)));
+        }
+        if snap.beam
+            && let Some(beam) = snap_beam(model, camera, size, mode, pointer, snap.node_radius())
+        {
+            return (Some(beam.point), Some(OriginCapture::Beam(beam.point)));
+        }
+    }
+    // The origin has no first point to run an axis through: an ortho constraint falls back on the
+    // free ground plane like no lock at all.
+    let aim = match constraint {
+        AimConstraint::Ortho { .. } => AimConstraint::Ground,
+        other => other,
+    };
+    (ray.and_then(|ray| aim_point(ray, aim, scale)), None)
 }
 
 /// Where the grabbed point would land, and which geometry that came from.
@@ -1338,17 +1528,6 @@ mod tests {
         assert!((live.distance - 5f64.sqrt()).abs() < 1e-12);
         assert!((live.angle - 1f64.atan2(2.0)).abs() < 1e-12);
         assert_eq!(live.along, 2.0);
-
-        // The fields of the three modes read the quantity they name, in their own unit.
-        assert_eq!(MoveMode::Plane.live(0, &live), live.distance);
-        assert_eq!(MoveMode::Plane.live(1, &live), live.angle);
-        assert_eq!(MoveMode::Snapped.live(2, &live), 1.0);
-        assert_eq!(MoveMode::Axis.live(0, &live), 2.0);
-        assert_eq!(MoveMode::Plane.kind(1), Kind::Angle);
-        assert_eq!(MoveMode::Snapped.kind(1), Kind::Length);
-        assert_eq!(MoveMode::Plane.field_count(), 2);
-        assert_eq!(MoveMode::Snapped.field_count(), 3);
-        assert_eq!(MoveMode::Axis.field_count(), 1);
     }
 
     #[test]
@@ -1595,5 +1774,166 @@ mod tests {
         assert_eq!(visibility(&app, moving), Visibility::Visible);
         assert_eq!(visibility(&app, still), Visibility::Visible);
         assert_eq!(visibility(&app, attached), Visibility::Visible);
+    }
+
+    #[test]
+    fn the_origin_pick_arms_takes_its_point_and_starts_the_selection_move() {
+        let model = model_with([(1, DVec3::ZERO), (2, DVec3::X)]);
+        let mut tool = MoveTool::default();
+        assert!(!tool.is_origin());
+        assert!(!tool.begin_origin(DVec3::ZERO), "nothing to begin");
+
+        tool.arm_origin();
+        assert!(tool.is_origin());
+        assert_eq!(
+            tool.origin(),
+            Some(MoveOrigin {
+                cursor: None,
+                capture: None,
+            })
+        );
+        // The pick publishes its aim only when something changed.
+        let aimed = DVec3::new(1.0, 2.0, 0.0);
+        assert!(tool.publish_origin(Some(aimed), Some(OriginCapture::Node(aimed))));
+        assert!(!tool.publish_origin(Some(aimed), Some(OriginCapture::Node(aimed))));
+
+        // Validating the origin starts the move from that point, with the selection driving it.
+        let origin = DVec3::new(1.0, 2.0, 3.0);
+        assert!(tool.begin_origin(origin));
+        assert!(!tool.is_origin());
+        let grab = tool.grab_ref().expect("the move began");
+        assert_eq!(grab.pivot, MovePivot::Selection);
+        assert_eq!(grab.origin, origin);
+        assert_eq!(grab.target, origin);
+        assert!(grab.fresh);
+        // The selection pivot is not a node or a member: it exists, and only a grabbed member
+        // carries the mid handle ring.
+        assert!(MovePivot::Selection.exists(&model));
+        assert_eq!(tool.handle_point(), None);
+
+        // `Esc` drops a pending origin pick without starting a move.
+        tool.arm_origin();
+        assert!(tool.cancel_origin());
+        assert!(!tool.is_origin());
+        assert!(tool.grab_ref().is_none());
+    }
+
+    #[test]
+    fn the_origin_pick_snaps_to_objects_before_the_ground_plane() {
+        let model = model_with_a_beam();
+        let camera = OrbitCamera::default_pose();
+        let size = Vec2::new(800.0, 600.0);
+        let mode = ViewProjection::Perspective;
+        let at = |point: DVec3| {
+            camera
+                .project(world(point), size, mode)
+                .expect("in front of the camera")
+                .position
+        };
+        let from_above = |x: f32, y: f32| Ray3d::new(Vec3::new(x, y, 4.0), Dir3::NEG_Z);
+
+        // `snap node`: the node under the pointer wins, at its exact position.
+        let snap = SnapSettings {
+            node: true,
+            ..SnapSettings::default()
+        };
+        let (cursor, captured) = aim_origin(
+            &camera,
+            size,
+            mode,
+            at(DVec3::ZERO),
+            Some(from_above(0.0, 0.0)),
+            &model,
+            NodeDisplay::default(),
+            &snap,
+            None,
+            AimConstraint::Ground,
+        );
+        assert_eq!(cursor, Some(DVec3::ZERO));
+        assert_eq!(captured, Some(OriginCapture::Node(DVec3::ZERO)));
+
+        // `snap middle`: the member's middle is the point the crosshair takes.
+        let snap = SnapSettings {
+            middle: true,
+            ..SnapSettings::default()
+        };
+        let middle = DVec3::new(0.0, 1.0, 0.0);
+        let (cursor, captured) = aim_origin(
+            &camera,
+            size,
+            mode,
+            at(middle),
+            Some(from_above(0.0, 1.0)),
+            &model,
+            NodeDisplay::default(),
+            &snap,
+            None,
+            AimConstraint::Ground,
+        );
+        assert_eq!(cursor, Some(middle));
+        assert_eq!(captured, Some(OriginCapture::Middle(middle)));
+
+        // `snap beam`: a point along the member answers with the snap handle's mark.
+        let snap = SnapSettings {
+            beam: true,
+            ..SnapSettings::default()
+        };
+        let along = DVec3::new(0.0, 0.5, 0.0);
+        let (cursor, captured) = aim_origin(
+            &camera,
+            size,
+            mode,
+            at(along),
+            Some(from_above(0.0, 0.5)),
+            &model,
+            NodeDisplay::default(),
+            &snap,
+            None,
+            AimConstraint::Ground,
+        );
+        let point = cursor.expect("a point along the member");
+        assert!((point - along).length() < 1e-2, "{point:?}");
+        assert!(matches!(captured, Some(OriginCapture::Beam(_))));
+
+        // Nothing snaps: the free ground plane answers, on the grid while `snap grid` is on.
+        let (cursor, captured) = aim_origin(
+            &camera,
+            size,
+            mode,
+            Vec2::new(400.0, 300.0),
+            Some(from_above(1.2, -0.6)),
+            &model,
+            NodeDisplay::default(),
+            &SnapSettings::default(),
+            Some(0.5),
+            AimConstraint::Ground,
+        );
+        assert_eq!(cursor, Some(DVec3::new(1.0, -0.5, 0.0)));
+        assert_eq!(captured, None);
+
+        // A typed coordinate owns its axis: nothing is captured while a field is locked.
+        let snap = SnapSettings {
+            node: true,
+            ..SnapSettings::default()
+        };
+        let sideways = Ray3d::new(
+            Vec3::new(0.0, 1.0, 2.0),
+            Dir3::new(Vec3::new(1.0, 0.0, 0.0)).expect("a direction"),
+        );
+        let (cursor, captured) = aim_origin(
+            &camera,
+            size,
+            mode,
+            at(DVec3::ZERO),
+            Some(sideways),
+            &model,
+            NodeDisplay::default(),
+            &snap,
+            None,
+            AimConstraint::Plane(2.0),
+        );
+        assert_eq!(captured, None);
+        let point = cursor.expect("the ray crosses the plane");
+        assert_eq!(point.x, 2.0);
     }
 }

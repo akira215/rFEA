@@ -308,7 +308,10 @@ src/ui/selection_overlay.rs the selection overlay: a filled ring around every se
                            hover colour, sized `beams middle size` / `beams snap size` (egui painter on
                            the background layer, projected with `OrbitCamera::project`, clipped to the
                            band the panels leave)
-src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point: while a tool is
+src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point; `Stroke`/
+                           `stroke_of` are the shared field vocabulary (and `VectorMode`/`mode_key_of`
+                           the move's `!`/`@`/`#` modes read from the layout's produced character):
+                           while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
                            the tool published, with its name (`Node`/`Beam`) and three fields
                            `X`/`Y`/`Z` beside it (`+X`/`-Y`/… and one field while the ortho lock draws a
@@ -395,9 +398,16 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            a captured line), `snap node` (the nearest point of the draft) and
                            `snap grid`; every line is one `section line …` command, `Esc` drops the
                            line in hand (`cancel_line` via `escape_tool`); the right-click menu
-                           (`section_menu`, the gizmo's context-menu style) offers `Close contour`
-                           -> `section close` and `Finish section` -> `section finish`, and its
-                           open flag gates the pointer and `Esc` (`menu_open`); `fill` is the
+                           (`section_menu`, the gizmo's context-menu style) offers `Move` ->
+                           `section move` and `Delete` -> `delete` while something is picked, and
+                           `Close contour` -> `section close` / `Finish section` -> `section finish`
+                           while nothing is; its open flag gates the pointer and `Esc` (`menu_open`);
+                           the **origin pick** (`SectionOrigin`, armed by `arm_move_origin`): the
+                           `Select Origin` crosshair with the live `Y`/`Z` fields, node/middle/beam/grid
+                           captures and field locks, validated into `SectionMove::grab_origin`; the
+                           move's `!`/`@`/`#` `VectorMode` picks `SectionFields` (polar `Dist`/`θ`,
+                           relative `ΔY`/`ΔZ`, absolute `Y`/`Z` of the origin); its keys are read from
+                           `KeyboardInput` into a `FrameKey` buffer; `fill` is the
                            material the closed loops enclose (`SectionDraft::closed_material`,
                            refreshed by every edit) painted by `paint_fill` under the draft in the
                            user's fill colour/opacity, and `finish()` only reports the summary;
@@ -449,15 +459,18 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            console, the properties panel and the gizmo stay clear of)
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
-src/ui/move_block.rs       the move block: the crosshair on the point the clicked node would take and
-                           the fields beside it - `Move` with `Dist`+`θ` (free plane), `ΔX`/`ΔY`/`ΔZ`
-                           (a capture) or one `+ΔX`/`-ΔY`/… field (ortho) - live and typable (`Axis`,
-                           `Stroke`, `stroke_of` shared with the creation crosshair), publishing the
-                           displacement they describe into `MoveTool::delta` and queueing one
-                           `model node move by <dx> <dy> <dz>` on `Enter`, a click or `,`/`Tab` on the last
-                           field
-src/ui/move_nodes_dialog.rs `Move…`: the modal that moves the selected nodes by a typed offset - one
-                           `model node move` per node on OK, queued from the positions of that moment
+src/ui/move_block.rs       the move block: two stages. The **origin pick** (`Select Origin`): the
+                           crosshair on the aimed point with the live `X`/`Y`/`Z` fields, typable and
+                           lockable (`Axis`/`Stroke`/`stroke_of` shared with the creation crosshair), the
+                           locked fields published as `AimConstraint`, and the validated point handed to
+                           `MoveTool::begin_origin`. Then the **move**: the crosshair on the point the
+                           clicked node would take and the fields beside it - `Move` with `Dist`+`θ`
+                           (free plane), `ΔX`/`ΔY`/`ΔZ` (a capture) or one `+ΔX`/`-ΔY`/… field (ortho) -
+                           live and typable, publishing the displacement they describe into
+                           `MoveTool::delta` and queueing one `model node move by <dx> <dy> <dz>` on
+                           `Enter`, a click or `,`/`Tab` on the last field; `!`/`@`/`#` set the
+                           `VectorMode` (`MoveFields`: polar `Dist`/`θ`, relative `ΔX/ΔY/ΔZ`, absolute
+                           `X/Y/Z` of the origin) for the rest of the gesture
 src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
                            angle - one `model beam orientation` per beam the angle really turns
 src/ui/native_file_dialog.rs `File ▸ Open… / Save / Save as…`, `File ▸ Import…` / `File ▸ Export…`
@@ -477,9 +490,10 @@ src/ui/native_file_dialog.rs `File ▸ Open… / Save / Save as…`, `File ▸ I
                            modal; `import_command` / `export_command` / `project_command` /
                            `settings_file_command` and the extension defaults are pure and tested
 src/ui/selection_menu.rs   the selection context menu: right-clicking the 3D view while something is
-                           selected - three shapes (nodes, beams, mixed) whose items only queue
-                           commands (`Delete`, `Move…`, `Orientation…`); SelectionMenu (where it is
-                           open), drawn with the contextual-menu look
+                           selected - three shapes (nodes: `Move`/`Delete`; beams:
+                           `Move`/`Delete`/`Orientation…`; mixed: `Move`/`Delete`) whose items only
+                           queue commands; SelectionMenu (where it is open), drawn with the
+                           contextual-menu look
 src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
                            title-bar move (UiSettingsDialog::offset); the navigation table row and the
                            gizmo preview are the selectors (no listbox, no corner picker)
@@ -541,15 +555,19 @@ src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (
                            **its group** - `group_colour`, the one answer the ghosts share - rebuilt on
                            change); each member carries the `BeamId`, for the same reason
 src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press on a node **of the
-                           selection** (`MoveTool::grab`) or on a selected **member, by its middle**
-                           (`MoveTool::grab_beam`) writes (`MoveGrab`: the `MovePivot` - the node or the
-                           member, origin, the
+                           selection** (`MoveTool::grab`), on a selected **member, by its middle**
+                           (`MoveTool::grab_beam`), or the **origin pick** (`arm_origin` ->
+                           `MoveOrigin`/`OriginCapture`, `begin_origin` with `MovePivot::Selection`)
+                           writes (`MoveGrab`: the `MovePivot` - the node, the member or the selection,
+                           origin, the
                            point the pointer gives, the picked ortho axis, the `MoveCapture` - a node or
                            a member's middle - and the mode, plus `fresh` for the press that started it),
-                           `aim_move` (node/middle capture -> the ortho axis -> the horizontal plane
-                           through the grabbed point, the axis picked every frame so a capture that
-                           ends leaves the move on it, with the moved set and their members excluded
-                           from the captures), the `MoveMode`/`Kind`/`Live` vocabulary the block reads, the
+                           `aim_move` (origin pick: node/middle/beam capture -> the locked `AimConstraint`
+                           or free ground plane/grid, `aim_origin`; move: node/middle capture -> the ortho
+                           axis -> the horizontal plane through the grabbed point, the axis picked every
+                           frame so a capture that ends leaves the move on it, with the moved set and
+                           their members excluded from the captures), the `MoveMode`/`Kind`/`Live`
+                           vocabulary the block reads, the
                            ghost (a translucent marker per moved node - the selected ones and both ends
                            of every selected beam, `Selection::moved_nodes` - and a member per attached
                            or picked beam, in the colour of **its group**, spawned on its place,
@@ -905,7 +923,16 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     chords are left alone) writes a `MoveTool` grab - the clicked node's position, or the **middle of
     the clicked member**, is its origin - and nothing is logged. The press is what starts it, so a
     click (press and release) and a drag are the same gesture; the block consumes `MoveGrab::fresh` on
-    that frame, so the starting press is not also the click that ends the move.
+    that frame, so the starting press is not also the click that ends the move. The context menu's
+    **`Move`** (`model node move`) arms the same gesture from a picked **origin** instead: the
+    `Select Origin` crosshair (`aim_origin`: node > middle > beam capture while no field is locked,
+    else the `AimConstraint` the block published from its locked `X`/`Y`/`Z` fields, `snap ortho`
+    ignored), then `begin_origin` starts the grab with origin there and `MovePivot::Selection` - the
+    fields and ghost run exactly as a grabbed node. `Esc` drops the pending origin pick
+    (`cancel_origin`, no command). During the move `!`/`@`/`#` set `MoveBlock`'s `VectorMode`
+    (polar `Dist`/`θ`, relative `ΔX/ΔY/ΔZ`, absolute `X/Y/Z` of `grab.origin`), overriding the
+    `MoveFields` the aim geometry picked; the fields reset in the new layout, the pointer aim and
+    ghost keep following, and a new grab (`fresh`) resets the mode to automatic.
     **A selected member is its two nodes**: `Selection::moved_nodes` is the selected nodes plus both
     ends of every selected beam, and it is the one set the gesture aims from, the ghost previews, the
     hidden geometry comes from and the queued `model node move by` translates - so a member picked on
@@ -989,18 +1016,21 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   in with `set_style_of(theme, …)` for the duration of the popup, then restored, so no other egui
   surface sees it. The popup is only built while it is open (or on the opening click) so the idle app
   sleeps, and a dismissing click does not snap the view.
-- **The node context menu is the same idea, hand-rolled** (`src/ui/node_menu.rs`): it has no widget to own
-  a `Response` (the 3D view is not an egui surface), so it opens on `pointer.secondary_clicked()` in the
-  parts of the window the UI does not already own (`UiPointerCapture`, no modal - `node_menu` runs last in
-  the egui chain for exactly that reason), draws a `Frame::menu` in an `Area` on `Order::Foreground` with
-  `context_menu_style`, and puts itself away on its own item, on `Esc`, on a click outside its rect, or
-  when the selection empties. Its items are commands and nothing else: `Delete` queues the `delete` verb
-  (which expands the selection, beams first, one change per object, so `undo` steps node by node),
-  `Move…` queues `model node move`, the bare
-  form that opens the move dialog (`Effect::OpenMoveNodesDialog`). The open state is a widget-owned
-  transient (`NodeMenu`), and while it is open `Esc` closes the menu instead of clearing the selection
-  (`escape_tool` treats it like a dialog), and a pointer on the menu is captured, so the camera and the
-  select tool leave it alone.
+- **The selection context menu is the same idea, hand-rolled** (`src/ui/selection_menu.rs`): it has no
+  widget to own a `Response` (the 3D view is not an egui surface), so it opens on
+  `pointer.secondary_clicked()` in the parts of the window the UI does not already own
+  (`UiPointerCapture`, no modal - `selection_menu` runs last in the egui chain for exactly that reason),
+  draws a `Frame::menu` in an `Area` on `Order::Foreground` with `context_menu_style`, and puts itself
+  away on its own item, on `Esc`, on a click outside its rect, or when the selection empties. Its
+  labels never wrap (`TextWrapMode::Extend`) and the inner ui's minimum width is the widest label plus
+  its button padding, so `Orientation…` stays on one line even though the `Area` is reused with the
+  width of a narrower menu (nodes -> beams). Its items
+  are commands and nothing else: `Move` queues `model node move`, whose bare form arms the graphical
+  move's origin pick (`Effect::ArmMoveOrigin`), and `Delete` queues the `delete` verb (which expands the
+  selection, beams first, one change per object, so `undo` steps node by node). The open state is a
+  widget-owned transient (`SelectionMenu`), and while it is open `Esc` closes the menu instead of
+  clearing the selection (`escape_tool` treats it like a dialog), and a pointer on the menu is captured,
+  so the camera and the select tool leave it alone.
 - **Camera flights**: `view axis` does not jump the camera. `ViewTransition` (a `Resource` holding a
   `Copy` of the from/to poses) is advanced by `advance_view_transition`, eased with smoothstep over
   0.3 s, taking the short yaw arc; any gesture or `view reset` cancels it. `ViewProjection` is a
@@ -1402,8 +1432,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   sheet tests) has no strip - the sheet keeps its old dock math, and only then does its edge mirror a
   dragged width back into `[properties]`.
 - **The context menu has three shapes** (`src/ui/selection_menu.rs`): `MenuKind::of(&Selection)`
-  picks nodes (`Delete`, `Move…`), beams (`Delete`, `Orientation…`) or mixed (`Delete`, `Move…`) -
-  a mixed selection is the multiple-selection menu, and its `Delete` queues the `delete` verb. That
+  picks nodes (`Move`, `Delete`), beams (`Move`, `Delete`, `Orientation…`) or mixed (`Move`,
+  `Delete`) - a mixed selection is the multiple-selection menu, and its `Delete` queues the `delete`
+  verb while `Move` arms the origin pick (`model node move`). That
   verb is the **one** owner of the expansion - beams first, one `Effect::Model` per object, and the
   beams it deletes itself are left out of a node's batch so nothing names a beam that is gone - which
   is why the menu item, the `Del` key (`delete-selection`) and the typed line are one action.
@@ -1559,10 +1590,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   line's middle, then the free plane rounded by `snap grid`), excluding the moved geometry; the
   block asks `Dist`/`θ` (free), `ΔY`/`ΔZ` (captured) or one axis `Dist` (ortho), the geometry is
   previewed at the ghost transparency, and the landing click queues one `section move by <dy>
-  <dz>`. `SectionSelection` names **indices into the draft** and `moved` adds both ends of every
+  <dz>`. The canvas context menu offers `Move` (`section move`, arming the `SectionOrigin` pick:
+  `Select Origin` with live `Y`/`Z` fields, node/middle/beam/grid captures and typed locks, then
+  `SectionMove::grab_origin` starts the move with `SectionPivot::Origin`) and `Delete` (`delete`)
+  while something is picked, and `Close contour` / `Finish section` while nothing is. During the
+  move `!`/`@`/`#` set its `VectorMode` (`SectionFields`: polar `Dist`/`θ`, relative `ΔY`/`ΔZ`,
+  absolute `Y`/`Z` of the origin), overriding the aim geometry's layout; the system drains
+  `KeyboardInput` into a `FrameKey` buffer so the modes read the layout's produced character and
+  the other blocks read the same strokes.
+  `SectionSelection` names **indices into the draft** and `moved` adds both ends of every
   picked line; the command line spells them 1-based (`section_select_command`). Nothing of it is
-  undoable: the draft is transient. `Esc` cancels a move or a box (`SectionView::cancel_gesture`,
-  no command) and otherwise queues the front view's `section tool … off` (`escape_tool`).
+  undoable: the draft is transient. `Esc` cancels an origin pick, a move or a box
+  (`SectionView::cancel_gesture`, no command) and otherwise queues the front view's `section tool … off`
+  (`escape_tool`).
   `Delete` queues the global `delete` (`delete-selection`), which `SectionSnapshot::front`
   (`SectionView::is_front`, the tile gave the editor a pane) routes to the draft: it removes the
   pick as `Effect::SectionRemove { points, lines }` → `SectionView::remove` →

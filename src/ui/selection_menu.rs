@@ -6,14 +6,15 @@
 //!
 //! It has **three shapes**, taken from what the selection holds:
 //!
-//! - nodes only: `Delete` and `Move…`;
-//! - beams only: `Delete` and `Orientation…`;
-//! - nodes and beams together: the multiple-selection menu - `Delete` and `Move…`, since a
+//! - nodes only: `Move` and `Delete`;
+//! - beams only: `Move`, `Delete` and `Orientation…`;
+//! - nodes and beams together: the multiple-selection menu - `Move` and `Delete`, since a
 //!   move is a move of the nodes the beams hang from.
 //!
-//! It is drawn with the contextual-menu look (`MenuSettings`), like the gizmo's menu, and it
-//! goes away with its own item, with `Esc`, with a click outside it, or when the selection
-//! empties - a deleted object prunes it.
+//! `Move` arms the graphical move: the crosshair asks for its origin point first, then the
+//! move block asks for the displacement. It is drawn with the contextual-menu look
+//! (`MenuSettings`), like the gizmo's menu, and it goes away with its own item, with `Esc`,
+//! with a click outside it, or when the selection empties - a deleted object prunes it.
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
@@ -52,11 +53,14 @@ impl MenuKind {
     }
 
     /// The items this menu offers, in the order it draws them.
+    ///
+    /// `Move` comes first in every shape - it is the gesture the menu is mostly for - and
+    /// `Orientation…` is the third item of a beam-only selection.
     fn items(self) -> &'static [MenuItem] {
         match self {
-            Self::Nodes => &[MenuItem::Delete, MenuItem::Move],
-            Self::Beams => &[MenuItem::Delete, MenuItem::Orientation],
-            Self::Mixed => &[MenuItem::Delete, MenuItem::Move],
+            Self::Nodes => &[MenuItem::Move, MenuItem::Delete],
+            Self::Beams => &[MenuItem::Move, MenuItem::Delete, MenuItem::Orientation],
+            Self::Mixed => &[MenuItem::Move, MenuItem::Delete],
         }
     }
 }
@@ -66,7 +70,7 @@ impl MenuKind {
 pub(crate) enum MenuItem {
     /// Deletes every selected object, through the `delete` verb.
     Delete,
-    /// Opens the dialog that moves the selected nodes.
+    /// Arms the graphical move of the selection (its origin pick).
     Move,
     /// Opens the dialog that turns the selected beams.
     Orientation,
@@ -86,8 +90,9 @@ impl MenuItem {
     ///
     /// `Delete` is the one `delete` line: the verb itself expands the selection (beams
     /// first, one change per object, so `undo` steps through it object by object), which is
-    /// also what the `Del` key queues - one owner of the expansion, not three. `Move…` and
-    /// `Orientation…` are the one line each that opens their dialog.
+    /// also what the `Del` key queues - one owner of the expansion, not three. `Move` arms
+    /// the graphical move (`model node move`, whose origin pick comes first) and
+    /// `Orientation…` opens its dialog.
     fn commands(self) -> Vec<String> {
         match self {
             Self::Delete => vec!["delete".to_owned()],
@@ -217,6 +222,23 @@ fn draw_menu(
         .fixed_pos(position)
         .show(ctx, |ui| {
             egui::Frame::menu(ui.style()).show(ui, |ui| {
+                // A menu item is one line: the frame sizes to its widest label instead of
+                // wrapping a longer one (`Orientation…`) onto a second line at the width a
+                // previous, narrower menu left on the reused area.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let font = egui::FontId::proportional(settings.font_size());
+                let widest = kind
+                    .items()
+                    .iter()
+                    .map(|item| {
+                        ui.painter()
+                            .layout_no_wrap(item.label(t).to_owned(), font.clone(), settings.text)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0_f32, f32::max);
+                let padding = 2.0 * ui.spacing().button_padding.x;
+                ui.set_min_width(widest + padding);
                 for item in kind.items() {
                     if ui.button(item.label(t)).clicked() {
                         chosen = Some(*item);
@@ -255,13 +277,14 @@ mod tests {
 
     #[test]
     fn every_kind_offers_delete_and_one_dialog() {
-        assert_eq!(MenuKind::Nodes.items(), [MenuItem::Delete, MenuItem::Move]);
+        assert_eq!(MenuKind::Nodes.items(), [MenuItem::Move, MenuItem::Delete]);
+        // Beams are also turned: `Orientation…` is the third item of that shape.
         assert_eq!(
             MenuKind::Beams.items(),
-            [MenuItem::Delete, MenuItem::Orientation]
+            [MenuItem::Move, MenuItem::Delete, MenuItem::Orientation]
         );
-        // A mixed selection is deleted or moved: the beams follow the nodes they hang from.
-        assert_eq!(MenuKind::Mixed.items(), [MenuItem::Delete, MenuItem::Move]);
+        // A mixed selection is moved or deleted: the beams follow the nodes they hang from.
+        assert_eq!(MenuKind::Mixed.items(), [MenuItem::Move, MenuItem::Delete]);
     }
 
     #[test]
@@ -269,7 +292,7 @@ mod tests {
         // `Delete` is the `delete` verb: the verb expands the selection itself (beams
         // first, one change per object), which is also what the `Del` key queues.
         assert_eq!(MenuItem::Delete.commands(), ["delete"]);
-        // The dialogs are the one line each that opens them.
+        // `Move` arms the graphical move; `Orientation…` opens its dialog.
         assert_eq!(MenuItem::Move.commands(), ["model node move"]);
         assert_eq!(MenuItem::Orientation.commands(), ["model beam orientation"]);
     }
@@ -315,5 +338,88 @@ mod tests {
         menu.close();
         assert!(!menu.is_open());
         assert_eq!(menu.open_at, None);
+    }
+
+    /// The text shapes and the menu rect the selection menu paints for `kind` after the same
+    /// menu was first opened for `opening` - the state the reused area carries between right
+    /// clicks.
+    fn painted_menu(opening: MenuKind, kind: MenuKind) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let t = Language::English.translations();
+        let mut texts = Vec::new();
+        let mut rect = egui::Rect::NOTHING;
+        // The transition frame itself is read: the menu is drawn on the right click, and the
+        // reactive shell may sleep before another frame.
+        for pass in [opening, opening, kind] {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                let (_, menu_rect) = draw_menu(
+                    ui.ctx(),
+                    egui::pos2(100.0, 100.0),
+                    pass,
+                    t,
+                    MenuSettings::default(),
+                );
+                rect = menu_rect;
+            });
+            output.textures_delta.clear();
+            if pass != kind {
+                continue;
+            }
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .map(|(text, size)| (text, egui::Rect::from_min_size(egui::Pos2::ZERO, size)))
+                .collect();
+        }
+        (texts, rect)
+    }
+
+    #[test]
+    fn every_item_is_painted_on_one_line_inside_the_menu() {
+        // The area is reused between right clicks: a narrow menu (nodes) opened first must not
+        // leave its width on the wider beam menu, which would fold `Orientation…` onto a second
+        // line.
+        let (texts, rect) = painted_menu(MenuKind::Nodes, MenuKind::Beams);
+        let size_of = |label: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, size)| *size)
+                .unwrap_or_else(|| panic!("{label} was not painted: {texts:?}"))
+        };
+        let t = Language::English.translations();
+        let mut single_line = None;
+        for item in MenuKind::Beams.items() {
+            let size = size_of(item.label(t));
+            let height = size.height();
+            let reference = *single_line.get_or_insert(height);
+            assert!(
+                (height - reference).abs() < 0.5,
+                "{} wraps onto another line: {texts:?}",
+                item.label(t)
+            );
+        }
+        // The frame is at least as wide as its longest item and its padding.
+        let longest = MenuKind::Beams
+            .items()
+            .iter()
+            .map(|item| size_of(item.label(t)).width())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            rect.width() > longest,
+            "the menu ({}) is narrower than its longest item ({longest})",
+            rect.width()
+        );
     }
 }

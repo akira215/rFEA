@@ -211,9 +211,8 @@ group_table_beams = "poutres"
 group_select_all = "Sélectionner tous les objets"
 
 menu_node_delete = "Supprimer"
-menu_node_move = "Déplacer…"
+menu_node_move = "Déplacer"
 menu_beam_orientation = "Orientation…"
-move_nodes_title = "Déplacer les nœuds"
 beam_orientation_title = "Orientation de la poutre"
 label_angle = "Angle :"
 
@@ -245,6 +244,7 @@ cursor_distance = "Distance"
 cursor_from_start = "Depuis le début"
 cursor_select_first_line = "Sélectionner la 1re ligne"
 cursor_select_second_line = "Sélectionner la 2e ligne"
+cursor_select_origin = "Sélectionner l'origine"
 status_units = "Unité :"
 status_current_group = "Groupe courant"
 

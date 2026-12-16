@@ -216,9 +216,8 @@ group_table_beams = "beams"
 group_select_all = "Select all objects"
 
 menu_node_delete = "Delete"
-menu_node_move = "Move…"
+menu_node_move = "Move"
 menu_beam_orientation = "Orientation…"
-move_nodes_title = "Move nodes"
 beam_orientation_title = "Beam orientation"
 label_angle = "Angle:"
 
@@ -250,6 +249,7 @@ cursor_distance = "Distance"
 cursor_from_start = "From start"
 cursor_select_first_line = "Select 1st line"
 cursor_select_second_line = "Select 2nd line"
+cursor_select_origin = "Select Origin"
 status_units = "Unit:"
 status_current_group = "Current Group"
 

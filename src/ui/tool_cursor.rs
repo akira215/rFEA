@@ -57,7 +57,7 @@
 //! into the console.
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::keyboard::{KeyCode, KeyboardInput};
+use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
 use bevy::input::mouse::MouseButton;
 use bevy::math::DVec3;
 use bevy::prelude::*;
@@ -76,8 +76,8 @@ use crate::i18n::Language;
 use crate::model::Model;
 use crate::model::units::{format_length, parse_length};
 use crate::viewport::{
-    AimConstraint, AxisDirection, OrbitCamera, ViewProjection, current_member_colour, pick_axis,
-    world,
+    AimConstraint, AxisDirection, MoveTool, OrbitCamera, ViewProjection, current_member_colour,
+    pick_axis, world,
 };
 
 /// Id of the egui layer the crosshair is painted in.
@@ -253,6 +253,56 @@ pub(crate) enum Stroke {
     Next,
     /// `Enter`: place the point.
     Place,
+}
+
+/// How the graphical move expresses its vector in the block's fields.
+///
+/// The three manual modes are chosen with a key (`!`, `@`, `#`) and stay in hand for the rest of
+/// the gesture, whatever snapping mode aims the pointer; [`Self::Auto`] is the default and follows
+/// the geometry that aimed the move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum VectorMode {
+    /// Follow the aim geometry: `Dist`/`θ` on the free plane, deltas on a capture, one axis field
+    /// under `snap ortho`.
+    #[default]
+    Auto,
+    /// `!`: polar - `Dist` and `θ` relative to the move origin.
+    Polar,
+    /// `@`: a relative vector - `ΔX`/`ΔY`/`ΔZ` (or `ΔY`/`ΔZ`) from the move origin.
+    Relative,
+    /// `#`: the new absolute coordinates of the move origin - `X`/`Y`/`Z` (or `Y`/`Z`).
+    Absolute,
+}
+
+impl VectorMode {
+    /// The mode `character` selects, if it is one of the three mode keys.
+    ///
+    /// A geometry-free symbol, like the axis letters: `!`, `@` and `#` are the same in every
+    /// language and on every layout.
+    pub(crate) fn from_key(character: char) -> Option<Self> {
+        match character {
+            '!' => Some(Self::Polar),
+            '@' => Some(Self::Relative),
+            '#' => Some(Self::Absolute),
+            _ => None,
+        }
+    }
+}
+
+/// The move-vector mode a keypress asks for, read from the character its layout produced.
+///
+/// Matching the produced text (not the physical key) makes `!`, `@` and `#` work on layouts where
+/// they need Shift or AltGr; a key that produces none of the three is not a mode key.
+pub(crate) fn mode_key_of(key: &KeyboardInput) -> Option<VectorMode> {
+    let produced = key
+        .text
+        .as_deref()
+        .and_then(|text| text.chars().next())
+        .or_else(|| match &key.logical_key {
+            Key::Character(text) => text.chars().next(),
+            _ => None,
+        })?;
+    VectorMode::from_key(produced)
 }
 
 /// Every key a block of fields understands, as the stroke it stands for.
@@ -637,6 +687,9 @@ pub(crate) struct CursorScene<'w> {
     model: Res<'w, Model>,
     /// The projection the point is projected with.
     projection: Res<'w, ViewProjection>,
+    /// The graphical move: while its origin pick is armed it owns the aim constraint, so the
+    /// crosshair's "nothing in hand" branch leaves that resource alone.
+    move_tool: Res<'w, MoveTool>,
     /// The band the docked panels leave to the 3D view.
     bands: PanelBands<'w>,
     /// The panels' hit test: a panel under the pointer owns it, not the crosshair.
@@ -692,8 +745,11 @@ pub(crate) fn tool_cursor(
     }
     let Some(tool) = hand else {
         // Nothing is in hand: `state.hand(None, …)` above has already thrown the entry away, so there
-        // is nothing to draw and nothing to keep.
-        publish(&state, &mut constraint, &mut redraw);
+        // is nothing to draw and nothing to keep. The move's origin pick owns the aim constraint
+        // while it is armed, so the crosshair leaves that resource alone then.
+        if !scene.move_tool.is_origin() {
+            publish(&state, &mut constraint, &mut redraw);
+        }
         publish_ghost(&state, None, &mut scene.beam_tool, &mut redraw);
         set_pointer_hidden(&mut pointers, false, &mut redraw);
         return;

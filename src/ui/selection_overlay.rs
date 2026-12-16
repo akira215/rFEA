@@ -41,8 +41,8 @@ use crate::app::settings::{
 use crate::model::triangulate;
 use crate::model::{Beam, BeamId, Model, Node, NodeId};
 use crate::viewport::{
-    Band, MoveCapture, MoveTool, OrbitCamera, SelectMode, Selection, SelectionWindow,
-    ViewProjection, world, world_of,
+    Band, MoveCapture, MoveTool, OrbitCamera, OriginCapture, SelectMode, Selection,
+    SelectionWindow, ViewProjection, world, world_of,
 };
 
 /// Id of the egui layer the overlay paints in.
@@ -313,12 +313,15 @@ pub(crate) fn selection_overlay(
     // ... and the point the graphical move captured, which marks itself the same way: a ring for a
     // node, the mid handle's triangle for a member's middle.
     let move_capture = move_tool.grab_ref().and_then(|grab| grab.capture);
+    // The point the move's origin pick captured: the same three marks, for the same snaps.
+    let origin_capture = move_tool.origin().and_then(|origin| origin.capture);
     // The handle of the member in hand: a node ring on the middle of the ghost, while the gesture runs.
     let move_handle = move_tool.handle_point();
     let drawing = snapped.is_some()
         || middle.is_some()
         || beam_snap.is_some()
         || move_capture.is_some()
+        || origin_capture.is_some()
         || move_handle.is_some();
     if selection.is_empty()
         && selection.hovered_node().is_none()
@@ -460,6 +463,14 @@ pub(crate) fn selection_overlay(
     match move_capture {
         Some(MoveCapture::Node(point)) => draw_snap(&painter, point, camera, look),
         Some(MoveCapture::Middle(point)) => draw_middle(&painter, point, camera, look),
+        None => {}
+    }
+    // The point the move's origin pick captured: the node's ring, the mid handle's triangle or the
+    // snap handle's hourglass, exactly as the creation tools mark the same captures.
+    match origin_capture {
+        Some(OriginCapture::Node(point)) => draw_snap(&painter, point, camera, look),
+        Some(OriginCapture::Middle(point)) => draw_middle(&painter, point, camera, look),
+        Some(OriginCapture::Beam(point)) => draw_snap_handle(&painter, point, camera, look),
         None => {}
     }
 }

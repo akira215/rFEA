@@ -357,8 +357,8 @@ pub(crate) fn status_bar(
         tool: data.section.armed(),
         warning: data.section.warning(),
     };
-    // A move in flight - in either view - names itself.
-    let moving = data.move_tool.is_grab() || data.section.moving();
+    // A move in flight - in either view, origin pick included - names itself.
+    let moving = data.move_tool.is_grab() || data.move_tool.is_origin() || data.section.moving();
 
     let (lines, bar) = draw_status_bar(
         &ctx,

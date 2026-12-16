@@ -498,7 +498,7 @@ fn selection_window_tool(
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     // A tool in hand, or a move in flight, owns the viewport: a box would only fight them.
-    let blocked = tool.armed || beam_tool.armed || move_tool.is_grab();
+    let blocked = tool.armed || beam_tool.armed || move_tool.is_grab() || move_tool.is_origin();
     let Ok(primary) = windows.single() else {
         if window.cancel() {
             redraw.write(RequestRedraw);

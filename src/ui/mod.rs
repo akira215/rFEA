@@ -30,7 +30,6 @@ pub(crate) mod group_table;
 pub(crate) mod help;
 pub(crate) mod modal_drag;
 pub(crate) mod move_block;
-pub(crate) mod move_nodes_dialog;
 pub(crate) mod native_file_dialog;
 pub(crate) mod node_table;
 pub(crate) mod properties;
@@ -58,7 +57,6 @@ use gizmo::{ViewportGizmo, orientation_gizmo};
 use group_table::{GroupTablePanel, group_table_panel};
 use help::{HelpDialog, help_dialog};
 use move_block::{MoveBlock, move_block};
-use move_nodes_dialog::{MoveNodesDialog, move_nodes_dialog};
 use native_file_dialog::{open_drawing_dialog, open_project_dialog, open_settings_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
 use properties::{PropertiesPanel, properties_panel};
@@ -93,7 +91,6 @@ impl Plugin for UiPlugin {
         app.init_resource::<UiSettingsDialog>()
             .init_resource::<HelpDialog>()
             .init_resource::<UnitsDialog>()
-            .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
             .init_resource::<UnsavedDialog>()
@@ -181,21 +178,20 @@ impl Plugin for UiPlugin {
                         // The custom-section canvas is a pane body like the tables: it draws
                         // into the rectangle the tile workspace published for it.
                         section_view,
-                        // The move's crosshair and fields, drawn just before the creation
-                        // crosshair: the move reads the keys first, and only one of the two
-                        // gestures is ever live (a tool in hand ends the move).
-                        move_block,
-                        // The creation crosshair, drawn last of the overlays: it stands where
-                        // the armed tool would create something, writes the tool's name
-                        // against it and lets the point be typed instead of clicked.
+                        // The creation crosshair: it stands where the armed tool would create
+                        // something, writes the tool's name against it and lets the point be
+                        // typed instead of clicked.
                         tool_cursor,
+                        // The move's crosshair and fields: the move reads the keys, and while
+                        // its origin pick is armed its field locks publish the `AimConstraint`
+                        // after the creation crosshair published its own (no tool is armed then).
+                        move_block,
                     )
                         .chain(),
                     (
                         ui_settings_dialog,
                         units_dialog,
                         shortcuts_dialog,
-                        move_nodes_dialog,
                         beam_orientation_dialog,
                         section_dialog,
                         section_name_dialog,
@@ -281,7 +277,8 @@ fn escape_tool(
     }
     // The move in flight goes first: it is a gesture, not an armed tool, and the selection it was
     // about must survive the escape. Nothing bridges: the geometry it hid comes back at once.
-    if move_tool.cancel() {
+    // A pending origin pick is the same kind of gesture: `Esc` drops it and queues nothing.
+    if move_tool.cancel_origin() || move_tool.cancel() {
         return;
     }
     // ... and a selection window too: dropping the rubber band changes no selection.
@@ -323,8 +320,6 @@ pub(crate) struct Modals<'w> {
     units: Res<'w, UnitsDialog>,
     /// The command reference.
     help: Res<'w, HelpDialog>,
-    /// The `Move nodes` dialog.
-    move_nodes: Res<'w, MoveNodesDialog>,
     /// The `Beam orientation` dialog.
     orientation: Res<'w, BeamOrientationDialog>,
     /// The keyboard shortcuts dialog.
@@ -353,7 +348,6 @@ impl Modals<'_> {
         self.settings.is_open()
             || self.units.is_open()
             || self.help.is_open()
-            || self.move_nodes.is_open()
             || self.orientation.is_open()
             || self.shortcuts.is_open()
             || self.unsaved.is_open()
@@ -421,7 +415,7 @@ fn keep_tab_for_the_blocks(
 ) {
     if !keeps_tab(
         tool.armed || beam_tool.armed,
-        move_tool.is_grab(),
+        move_tool.is_grab() || move_tool.is_origin(),
         modals.any_open() || egui_wants.wants_any_keyboard_input(),
     ) {
         return;
@@ -477,7 +471,6 @@ mod tests {
         app.init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<HelpDialog>()
-            .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
             .init_resource::<UnsavedDialog>()
@@ -510,7 +503,6 @@ mod tests {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<HelpDialog>()
-            .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
             .init_resource::<UnsavedDialog>()
@@ -810,7 +802,6 @@ mod tests {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<HelpDialog>()
-            .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
             .init_resource::<UnsavedDialog>()

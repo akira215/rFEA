@@ -35,12 +35,11 @@ use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{format_length, format_number};
-use crate::model::{BeamId, GroupId, Model, ModelEdit, NodeId, SectionId};
+use crate::model::{BeamId, GroupId, Model, ModelEdit, SectionId};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
-use crate::ui::move_nodes_dialog::MoveNodesDialog;
 use crate::ui::properties::PropertiesPanel;
 use crate::ui::section_name_dialog::SectionNameDialog;
 use crate::ui::section_view::SectionView;
@@ -50,7 +49,7 @@ use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
 use crate::ui::unsaved_dialog::UnsavedDialog;
-use crate::viewport::{Focus, Selection, ViewAxis, ViewProjection};
+use crate::viewport::{Focus, MoveTool, Selection, ViewAxis, ViewProjection};
 
 mod builtin;
 mod clean;
@@ -397,8 +396,8 @@ pub(crate) enum Effect {
     OpenUnitsDialog,
     /// Open the `Keyboard Shortcuts` dialog.
     OpenShortcutsDialog,
-    /// Open the dialog that moves the selected nodes by a typed offset.
-    OpenMoveNodesDialog,
+    /// Arm the graphical move of the 3D selection: the crosshair asks for its origin point.
+    ArmMoveOrigin,
     /// Open the dialog that turns the selected beams to a typed orientation.
     OpenBeamOrientationDialog,
     /// Open the dialog that builds a parametric section.
@@ -440,6 +439,8 @@ pub(crate) enum Effect {
         /// The offset, in the section plane (SI metres).
         by: DVec2,
     },
+    /// Arm the graphical move of the section draft: the crosshair asks for its origin point.
+    SectionArmMove,
     /// Remove the picked points and lines from the draft (`delete` in the section editor).
     SectionRemove {
         /// The picked points, as indices into the draft.
@@ -920,26 +921,11 @@ pub(crate) fn node_add_command(position: DVec3, unit: LengthUnit) -> String {
     )
 }
 
-/// The command that moves node `id` to `position`, in the project unit.
-///
-/// Built from metres, so the dialog that moves a whole selection and the node table that
-/// moves one cell write the same line for the same target: the console log then holds the
-/// exact command that reproduces the move.
-pub(crate) fn node_move_command(id: NodeId, position: DVec3, unit: LengthUnit) -> String {
-    format!(
-        "model node move {} {} {} {}",
-        id,
-        format_length(unit, position.x),
-        format_length(unit, position.y),
-        format_length(unit, position.z)
-    )
-}
-
 /// The command that translates every selected node by `delta`, in the project unit.
 ///
-/// Built from metres, so the graphical move's fields and the `Move…` dialog write the same line
-/// for the same displacement: the console log then holds the exact command that reproduces the
-/// move, and the history holds one entry for the whole selection.
+/// Built from metres, so every mode of the graphical move writes the same line for the same
+/// displacement: the console log then holds the exact command that reproduces the move, and the
+/// history holds one entry for the whole selection.
 pub(crate) fn node_move_by_command(delta: DVec3, unit: LengthUnit) -> String {
     format!(
         "model node move by {} {} {}",
@@ -1780,6 +1766,8 @@ pub(crate) struct CommandTargets<'w> {
     model: ResMut<'w, Model>,
     /// The nodes selected in the 3D view.
     selection: ResMut<'w, Selection>,
+    /// The graphical move of the 3D selection: what `model node move` arms and the block ends.
+    move_tool: ResMut<'w, MoveTool>,
     /// The custom-section draft the editor draws into.
     section_view: ResMut<'w, SectionView>,
     /// The undo and redo stacks of the model.
@@ -1826,8 +1814,6 @@ pub(crate) struct CommandPanels<'w> {
     units: ResMut<'w, UnitsDialog>,
     /// The `Keyboard Shortcuts` dialog.
     shortcuts: ResMut<'w, ShortcutsDialog>,
-    /// The `Move nodes` dialog.
-    move_nodes: ResMut<'w, MoveNodesDialog>,
     /// The `Beam orientation` dialog.
     orientation: ResMut<'w, BeamOrientationDialog>,
     /// The dialog that builds a parametric section.
@@ -2127,7 +2113,30 @@ pub(crate) fn dispatch_commands(
                 Effect::OpenHelpDialog => panels.help.open(),
                 Effect::OpenUnitsDialog => panels.units.open(*targets.units),
                 Effect::OpenShortcutsDialog => panels.shortcuts.open(*targets.shortcuts),
-                Effect::OpenMoveNodesDialog => panels.move_nodes.open(&targets.selection),
+                Effect::ArmMoveOrigin => {
+                    // The move reads the pointer, so a creation tool in hand goes down: one
+                    // gesture owns the viewport.
+                    if targets.tool.armed {
+                        let mut tool = *targets.tool;
+                        tool.armed = false;
+                        tool.cursor = None;
+                        tool.middle = None;
+                        tool.beam_snap = None;
+                        *targets.tool = tool;
+                    }
+                    if targets.beam_tool.armed {
+                        let mut beam_tool = *targets.beam_tool;
+                        beam_tool.armed = false;
+                        beam_tool.cursor = None;
+                        beam_tool.snap = None;
+                        beam_tool.middle = None;
+                        beam_tool.beam_snap = None;
+                        beam_tool.ghost = None;
+                        *targets.beam_tool = beam_tool;
+                    }
+                    targets.move_tool.arm_origin();
+                    redraw.write(RequestRedraw);
+                }
                 Effect::OpenBeamOrientationDialog => {
                     panels
                         .orientation
@@ -2169,6 +2178,10 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::SectionMove { points, by } => {
                     targets.section_view.move_points(&points, by);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionArmMove => {
+                    targets.section_view.arm_move_origin();
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionRemove { points, lines } => {
@@ -2876,6 +2889,7 @@ mod tests {
 
     use super::*;
     use crate::app::settings::SidebarSide;
+    use crate::model::NodeId;
 
     /// An empty model for the snapshots below.
     ///

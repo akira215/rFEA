@@ -307,7 +307,11 @@ pub(super) fn select_tool(
     // pointer itself, as is a selection window that is being armed or dragged. Nothing is picked,
     // nothing is highlighted and no click selects while one of them runs; each gesture validates
     // the click that ends it.
-    let armed = tool.armed || beam_tool.armed || move_tool.is_grab() || window_state.is_active();
+    let armed = tool.armed
+        || beam_tool.armed
+        || move_tool.is_grab()
+        || move_tool.is_origin()
+        || window_state.is_active();
     let Ok(window) = windows.single() else {
         return;
     };

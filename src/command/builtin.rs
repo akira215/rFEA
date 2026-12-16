@@ -3490,6 +3490,14 @@ fn move_section(
     if !context.section.open {
         return Err(CommandError::Unavailable(NO_SECTION_OPEN));
     }
+    // The bare form arms the graphical move: the crosshair asks for its origin point, then the
+    // move block asks for the offset and ends as one `section move by` line.
+    if args.is_empty() {
+        if context.section.moved.is_empty() {
+            return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+        }
+        return Ok(CommandOutcome::text(SELECT_MOVE_ORIGIN).effect(Effect::SectionArmMove));
+    }
     let Some((keyword, rest)) = args.split_first() else {
         return Err(usage(SECTION_USAGE));
     };
@@ -3941,12 +3949,17 @@ pub(super) fn split_member(
     )
 }
 
+/// What the bare `model node move` and `section move` answer: the origin pick the graphical move
+/// starts with.
+const SELECT_MOVE_ORIGIN: &str = "select the move origin";
+
 /// `model node move [<id> <x> <y> <z> | by <dx> <dy> <dz>]`: moves an existing node, translates
-/// the whole selection by a vector, or opens the dialog that moves the selection by an offset.
+/// the whole selection by a vector, or arms the graphical move of the selection (its origin pick).
 ///
-/// The bare form is the line a context menu queues: the dialog asks for one offset and
-/// sends one `model node move by` line, so a menu item, a typed line and the graphical move of
-/// the 3D view all end up on the same undo history entry.
+/// The bare form is the line a context menu queues: the crosshair asks for the move's origin
+/// point, then the move block asks for the displacement, and validating it sends one
+/// `model node move by` line - so a menu item, a typed line and the graphical move of the 3D view
+/// all end up on the same undo history entry.
 ///
 /// **A node that lands on another node is merged with it**: both stand on one point, so the one
 /// with the higher id goes, its beams are re-hung on the node that keeps the point (a beam that
@@ -3962,14 +3975,13 @@ fn move_node(
         return move_selection(context, &args[1..]);
     }
     let [id, x, y, z] = args else {
-        // Naming no node asks for the dialog of the selection - and with nothing selected
+        // Naming no node arms the graphical move of the selection - and with nothing selected
         // there is nothing it could move.
         if args.is_empty() {
             if context.selection.is_empty() {
                 return Err(CommandError::Unavailable(NO_SELECTION_TO_MOVE));
             }
-            return Ok(CommandOutcome::text("opened the Move Nodes dialog")
-                .effect(Effect::OpenMoveNodesDialog));
+            return Ok(CommandOutcome::text(SELECT_MOVE_ORIGIN).effect(Effect::ArmMoveOrigin));
         }
         return Err(usage(MODEL_USAGE));
     };
@@ -7611,11 +7623,11 @@ mod tests {
         let error = run_with_model("model", &["node", "move"], &model).unwrap_err();
         assert!(error.to_string().contains(NO_SELECTION_TO_MOVE), "{error}");
 
-        // With a selection the bare form asks the bus for the dialog, and prints what it
-        // did - the menu item queues exactly this line.
+        // With a selection the bare form arms the graphical move's origin pick - the menu item
+        // queues exactly this line.
         let outcome = run_with_selection("model", &["node", "move"], &model, &[1, 2]).unwrap();
-        assert_eq!(outcome.lines, ["opened the Move Nodes dialog"]);
-        assert_eq!(only_effect(outcome), Effect::OpenMoveNodesDialog);
+        assert_eq!(outcome.lines, [SELECT_MOVE_ORIGIN]);
+        assert_eq!(only_effect(outcome), Effect::ArmMoveOrigin);
     }
 
     /// A model holding nodes 1 and 2 and the beam that joins them.
@@ -10454,6 +10466,12 @@ mod tests {
         assert!(
             run_in_section("section", &["move", "by", "0", "0"], moving.clone(), &model).is_err()
         );
+        // The bare form arms the graphical move's origin pick; it needs something picked.
+        let error = run_in_section("section", &["move"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        let outcome = run_in_section("section", &["move"], moving.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_MOVE_ORIGIN]);
+        assert_eq!(only_effect(outcome), Effect::SectionArmMove);
         assert!(run_in_section("section", &["move", "10", "0"], moving, &model).is_err());
         assert!(run_with_model("section", &["move", "by", "10", "0"], &model).is_err());
     }

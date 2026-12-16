@@ -94,7 +94,6 @@ mod tests {
     use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
     use crate::ui::group_table::GroupTablePanel;
     use crate::ui::help::HelpDialog;
-    use crate::ui::move_nodes_dialog::MoveNodesDialog;
     use crate::ui::section_dialog::SectionDialog;
     use crate::ui::section_name_dialog::SectionNameDialog;
     use crate::ui::section_table::SectionTablePanel;
@@ -114,7 +113,6 @@ mod tests {
             .init_resource::<UiSettingsDialog>()
             .init_resource::<UnitsDialog>()
             .init_resource::<HelpDialog>()
-            .init_resource::<MoveNodesDialog>()
             .init_resource::<BeamOrientationDialog>()
             .init_resource::<ShortcutsDialog>()
             .init_resource::<UnsavedDialog>()

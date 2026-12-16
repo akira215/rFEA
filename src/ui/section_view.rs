@@ -19,6 +19,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use bevy::ecs::system::SystemParam;
 use std::collections::BTreeSet;
 
+use bevy::input::keyboard::KeyboardInput;
 use bevy::input::mouse::{
     AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine,
 };
@@ -31,8 +32,8 @@ use bevy_egui::{EguiContexts, egui};
 use super::gizmo::{DrawnAxis, context_menu_style, gizmo_hit, gizmo_rect, paint_gizmo};
 use super::tiles::PaneSlot;
 use super::tool_cursor::{
-    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, anchor, block_size, field_row,
-    paint_crosshair, prompt_row, stroke_of, types,
+    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, VectorMode, anchor, block_size,
+    field_row, mode_key_of, paint_crosshair, prompt_row, stroke_of, types,
 };
 use crate::app::settings::AngleUnit;
 use crate::app::settings::{
@@ -111,6 +112,15 @@ const SECTION_CLOSE_COMMAND: &str = "section close";
 
 /// The line the canvas' `Finish section` item queues.
 const SECTION_FINISH_COMMAND: &str = "section finish";
+
+/// The line the canvas' `Move` item queues: the graphical move's origin pick.
+const SECTION_MOVE_COMMAND: &str = "section move";
+
+/// The line the canvas' `Delete` item queues: the global deletion of the picked objects.
+const DELETE_COMMAND: &str = "delete";
+
+/// How many rows the origin pick's block has: `Select Origin`, then `Y` and `Z`.
+const ORIGIN_ROWS: f32 = 3.0;
 
 /// Smallest grid cell drawn, in millimetres.
 const MINOR_MM: f64 = 10.0;
@@ -1181,17 +1191,47 @@ enum SectionBand {
 /// Which geometry the pointer gives the grabbed object this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SectionMoveMode {
-    /// The free plane: the block asks for `Dist` and `θ` - the section plane is the only one the
-    /// editor has, so a move never leaves it and there is no height to ask for.
+    /// The free plane: `Dist` and `θ` - the section plane is the only one the editor has, so a move
+    /// never leaves it and there is no height to ask for.
     Free,
-    /// A captured point or line middle: the block asks for `ΔY` and `ΔZ`.
+    /// A captured point or line middle: the vector to it.
     Snapped,
     /// The ortho lock: one axis through the pivot, one `Dist`.
     Axis,
 }
 
-impl SectionMoveMode {
-    /// How many fields the block shows for this mode.
+/// Which fields the section move block shows, and how they are read back into a displacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SectionFields {
+    /// `Dist` + `θ`: the free plane, or `!` polar.
+    Plane,
+    /// `ΔY` + `ΔZ`: a capture, or `@` relative.
+    Relative,
+    /// `Y` + `Z`: the absolute position of the move origin after the move (`#`).
+    Absolute,
+    /// One signed distance along the ortho axis.
+    Axis,
+}
+
+impl SectionFields {
+    /// The fields `vector_mode` asks for over the aim geometry `aim`.
+    ///
+    /// `Auto` follows the aim; `!`, `@` and `#` override its own presentation, whatever snapping
+    /// mode is on.
+    fn of(vector_mode: VectorMode, aim: SectionMoveMode) -> Self {
+        match vector_mode {
+            VectorMode::Polar => Self::Plane,
+            VectorMode::Relative => Self::Relative,
+            VectorMode::Absolute => Self::Absolute,
+            VectorMode::Auto => match aim {
+                SectionMoveMode::Free => Self::Plane,
+                SectionMoveMode::Snapped => Self::Relative,
+                SectionMoveMode::Axis => Self::Axis,
+            },
+        }
+    }
+
+    /// How many fields the layout uses.
     fn field_count(self) -> usize {
         match self {
             Self::Axis => 1,
@@ -1200,13 +1240,167 @@ impl SectionMoveMode {
     }
 }
 
-/// What the user grabbed for a move: a point, or a line grabbed by its middle.
+/// One key of the frame, as the section editor's gestures read it.
+///
+/// `!`, `@` and `#` are read from the character the keyboard layout produced (they may need
+/// Shift or AltGr), so they are told apart from the digits a block types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameKey {
+    /// A field stroke: a digit, `.`, `,`/`Tab`, `Enter` or `Backspace`.
+    Stroke(Stroke),
+    /// A move-vector mode key.
+    Mode(VectorMode),
+}
+
+/// What the user grabbed for a move: a point, a line grabbed by its middle, or the origin the
+/// context menu's `Move` picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SectionPivot {
     /// The clicked point, grabbed at its position.
     Point(usize),
     /// The clicked line, grabbed at its middle; the moved set carries both its ends.
     Line(usize),
+    /// An origin the user picked: the gesture is valid while the selection still picks objects.
+    Origin,
+}
+
+/// The move's origin pick in the section canvas (`section move` armed from the context menu).
+///
+/// The 2D twin of the 3D origin pick: the crosshair asks for the one point the move measures
+/// from, with the live `Y`/`Z` fields of the point it stands on. Every enabled snap captures a
+/// point (`snap node`, `snap middle`, `snap beam`), `snap grid` rounds the free coordinates, and
+/// a typed field owns its coordinate. Validating hands the point to `SectionMove::grab_origin`.
+#[derive(Debug, Clone, PartialEq)]
+struct SectionOrigin {
+    /// The two coordinates, `Y` then `Z`, in millimetres.
+    fields: [Axis; 2],
+    /// The end of a drawn edge `snap node` captured this frame, in millimetres.
+    node: Option<DVec2>,
+    /// The middle of a drawn edge `snap middle` captured this frame, in millimetres.
+    middle: Option<DVec2>,
+    /// The point of a drawn line or circle circumference `snap beam` captured this frame.
+    curve: Option<CurveSnap>,
+}
+
+impl Default for SectionOrigin {
+    /// Nothing typed and nothing captured: the crosshair follows the pointer.
+    fn default() -> Self {
+        Self {
+            fields: fresh(),
+            node: None,
+            middle: None,
+            curve: None,
+        }
+    }
+}
+
+impl SectionOrigin {
+    /// Whether nothing is locked, so a snapping capture may take the pointer.
+    fn is_free(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|field| !matches!(field, Axis::Locked(_)))
+    }
+
+    /// Captures the drawn point, middle or curve the pointer is near, into the marks the aim reads.
+    ///
+    /// The order is the line tool's: an **end** wins over a middle and a middle over a curve, and
+    /// a **locked field** owns its coordinate, so nothing is captured while one is typed in.
+    fn capture(&mut self, draft: &SectionDraft, raw: DVec2, modes: Modes) {
+        self.node = None;
+        self.middle = None;
+        self.curve = None;
+        if !self.is_free() {
+            return;
+        }
+        let radius = modes.radius / MM_PER_M;
+        let point = raw / MM_PER_M;
+        if modes.node {
+            self.node = draft
+                .nearest_endpoint(point, radius)
+                .map(|end| end * MM_PER_M);
+        }
+        if modes.middle && self.node.is_none() {
+            self.middle = draft
+                .nearest_middle(point, radius)
+                .map(|middle| middle * MM_PER_M);
+        }
+        if modes.line && self.node.is_none() && self.middle.is_none() {
+            self.curve = draft.nearest_curve(point, radius).map(captured_curve);
+        }
+    }
+
+    /// Where the crosshair stands: the captured point, or the pointer through the locked fields
+    /// and `snap grid`.
+    fn aim(&self, raw: DVec2, modes: Modes) -> DVec2 {
+        if let Some(node) = self.node {
+            return node;
+        }
+        if let Some(middle) = self.middle {
+            return middle;
+        }
+        if let Some(curve) = self.curve {
+            return curve.point();
+        }
+        let mut point = raw;
+        if let Axis::Locked(value) = self.fields[0] {
+            point.x = value;
+        }
+        if let Axis::Locked(value) = self.fields[1] {
+            point.y = value;
+        }
+        if modes.grid {
+            if !matches!(self.fields[0], Axis::Locked(_)) {
+                point.x = grid_value(point.x);
+            }
+            if !matches!(self.fields[1], Axis::Locked(_)) {
+                point.y = grid_value(point.y);
+            }
+        }
+        point
+    }
+
+    /// The point the two fields describe, in millimetres; `None` while one is not a number.
+    fn point(&self, live: DVec2) -> Option<DVec2> {
+        Some(DVec2::new(
+            self.fields[0].parsed(live.x, parse_millimetres)?,
+            self.fields[1].parsed(live.y, parse_millimetres)?,
+        ))
+    }
+
+    /// Applies one keystroke; `true` when it asks for the origin to be taken.
+    ///
+    /// `,` (and `Tab`) locks the field it was typed in and hands the keystrokes to the next one,
+    /// and on the last field (`Z`) it takes the origin like `Enter`.
+    fn apply(&mut self, stroke: Stroke, live: DVec2) -> bool {
+        if stroke == Stroke::Place {
+            return true;
+        }
+        let Some(index) = self
+            .fields
+            .iter()
+            .position(|axis| !matches!(axis, Axis::Locked(_)))
+        else {
+            return stroke == Stroke::Next;
+        };
+        if stroke == Stroke::Next {
+            let Some(value) = self.fields[index].parsed(coordinate(live, index), parse_millimetres)
+            else {
+                // What was typed is not a number: nothing is locked, the user can fix it.
+                return false;
+            };
+            self.fields[index] = Axis::Locked(value);
+            return match self.fields.get_mut(index + 1) {
+                Some(next) if index + 1 < 2 => {
+                    *next = Axis::Entering(None);
+                    false
+                }
+                _ => true,
+            };
+        }
+        edit_field(&mut self.fields[index], stroke);
+        false
+    }
 }
 
 /// The live quantities of one aim, as the block's fields read them.
@@ -1252,19 +1446,31 @@ pub(crate) struct SectionMove {
     axis: AxisDirection,
     /// The point an object capture gave, while that is what the target is.
     capture: Option<DVec2>,
-    /// Which geometry the target came from, so the block knows which fields to show.
+    /// Which geometry the target came from.
     mode: SectionMoveMode,
+    /// The manual vector presentation chosen with `!`, `@` or `#`; `Auto` follows the aim.
+    vector_mode: VectorMode,
     /// Whether the press that started the grab is this very frame's - it must not also end it.
     fresh: bool,
-    /// The block's fields: `Dist`/`θ`, `ΔY`/`ΔZ` or one `Dist`, by mode.
+    /// The block's fields: `Dist`/`θ`, `ΔY`/`ΔZ`, `Y`/`Z` or one axis `Dist`.
     fields: [Axis; 2],
-    /// Which mode the fields were seeded for; a change throws the typed values away.
-    seeded: Option<SectionMoveMode>,
+    /// Which fields the block was seeded for; a change throws the typed values away.
+    seeded: Option<SectionFields>,
 }
 
 impl SectionMove {
     /// The move that starts on `pivot` at `origin` (millimetres).
     fn grab(pivot: SectionPivot, origin: DVec2) -> Self {
+        Self::starting_at(pivot, origin)
+    }
+
+    /// The move that starts at the origin the user picked (millimetres).
+    fn grab_origin(origin: DVec2) -> Self {
+        Self::starting_at(SectionPivot::Origin, origin)
+    }
+
+    /// A move whose fields begin as a no-op at `origin`.
+    fn starting_at(pivot: SectionPivot, origin: DVec2) -> Self {
         Self {
             pivot,
             origin,
@@ -1272,30 +1478,51 @@ impl SectionMove {
             axis: AxisDirection::default(),
             capture: None,
             mode: SectionMoveMode::Free,
+            vector_mode: VectorMode::Auto,
             fresh: true,
             fields: fresh(),
-            seeded: Some(SectionMoveMode::Free),
+            seeded: Some(SectionFields::Plane),
         }
     }
 
-    /// Seeds the fields for the mode the aim found; a change throws the typed values away, like
-    /// the 3D move block.
-    fn seed(&mut self) {
-        if self.seeded == Some(self.mode) {
+    /// The fields the block shows: the manual mode over the aim geometry.
+    fn fields_mode(&self) -> SectionFields {
+        SectionFields::of(self.vector_mode, self.mode)
+    }
+
+    /// Chooses the manual vector mode (`!`, `@`, `#`); a change restarts the fields in the new
+    /// layout.
+    fn set_vector_mode(&mut self, mode: VectorMode) {
+        if self.vector_mode == mode {
             return;
         }
-        self.seeded = Some(self.mode);
+        self.vector_mode = mode;
+        self.seeded = None;
+        self.fields = fresh();
+        self.seed();
+    }
+
+    /// Seeds the fields for the layout the vector mode and the aim ask for; a change throws the
+    /// typed values away, like the 3D move block.
+    fn seed(&mut self) {
+        let fields = self.fields_mode();
+        if self.seeded == Some(fields) {
+            return;
+        }
+        self.seeded = Some(fields);
         self.fields = fresh();
     }
 
     /// The value field `index` shows while it is live, and how a typed one is read.
     fn reading(&self, index: usize, live: &MoveLive) -> (f64, fn(&str) -> Option<f64>) {
-        match (self.mode, index) {
-            (SectionMoveMode::Free, 0) => (live.distance, parse_millimetres),
-            (SectionMoveMode::Free, _) => (live.angle, parse_degrees),
-            (SectionMoveMode::Axis, _) => (live.along, parse_millimetres),
-            (SectionMoveMode::Snapped, 0) => (live.offset.x, parse_millimetres),
-            (SectionMoveMode::Snapped, _) => (live.offset.y, parse_millimetres),
+        match (self.fields_mode(), index) {
+            (SectionFields::Plane, 0) => (live.distance, parse_millimetres),
+            (SectionFields::Plane, _) => (live.angle, parse_degrees),
+            (SectionFields::Axis, _) => (live.along, parse_millimetres),
+            (SectionFields::Relative, 0) => (live.offset.x, parse_millimetres),
+            (SectionFields::Relative, _) => (live.offset.y, parse_millimetres),
+            (SectionFields::Absolute, 0) => (self.origin.x + live.offset.x, parse_millimetres),
+            (SectionFields::Absolute, _) => (self.origin.y + live.offset.y, parse_millimetres),
         }
     }
 
@@ -1308,14 +1535,18 @@ impl SectionMove {
             let (base, parse) = self.reading(index, live);
             self.fields[index].parsed(base, parse)
         };
-        match self.mode {
-            SectionMoveMode::Free => {
+        match self.fields_mode() {
+            SectionFields::Plane => {
                 let distance = value(0)?;
                 let angle = value(1)?.to_radians();
                 Some(DVec2::new(distance * angle.cos(), distance * angle.sin()))
             }
-            SectionMoveMode::Snapped => Some(DVec2::new(value(0)?, value(1)?)),
-            SectionMoveMode::Axis => Some(direction_unit(self.axis) * value(0)?),
+            SectionFields::Relative => Some(DVec2::new(value(0)?, value(1)?)),
+            SectionFields::Absolute => Some(DVec2::new(
+                value(0)? - self.origin.x,
+                value(1)? - self.origin.y,
+            )),
+            SectionFields::Axis => Some(direction_unit(self.axis) * value(0)?),
         }
     }
 
@@ -1327,7 +1558,7 @@ impl SectionMove {
         if stroke == Stroke::Place {
             return true;
         }
-        let count = self.mode.field_count();
+        let count = self.fields_mode().field_count();
         let Some(index) = (0..count).find(|index| !matches!(self.fields[*index], Axis::Locked(_)))
         else {
             // Every field is locked: `,` applies exactly like `Enter`, a keystroke is dropped.
@@ -1406,6 +1637,8 @@ pub(crate) struct SectionView {
     band: Option<SectionBand>,
     /// The move in flight, `None` while no point or line is being dragged.
     grab: Option<SectionMove>,
+    /// The origin pick the context menu's `Move` armed, `None` while no origin is being picked.
+    move_origin: Option<SectionOrigin>,
     /// The snapped point under the pointer, in millimetres; kept while the pointer is away so
     /// the crosshair stays where the user left it.
     cursor: Option<DVec2>,
@@ -1442,6 +1675,7 @@ impl Default for SectionView {
             hover: SectionPick::default(),
             band: None,
             grab: None,
+            move_origin: None,
             cursor: None,
             gizmo_hovered: None,
             flight: None,
@@ -1491,6 +1725,7 @@ impl SectionView {
         self.hover = SectionPick::default();
         self.band = None;
         self.grab = None;
+        self.move_origin = None;
         self.cursor = None;
         self.gizmo_hovered = None;
         self.flight = None;
@@ -1658,10 +1893,29 @@ impl SectionView {
             self.cursor = None;
             self.warning = None;
         }
+        // The move's origin pick is a selection gesture: putting a creation tool in hand (or
+        // picking the select tool again) drops it.
+        self.move_origin = None;
         self.tool_kind = tool;
         if changed && tool == Some(SectionTool::Fillet) {
             self.seed_fillet();
         }
+    }
+
+    /// Arms the graphical move of the selection: the crosshair asks for its origin point first.
+    ///
+    /// The origin pick is a selection gesture, so a creation tool in hand goes down - exactly as
+    /// the 3D view's `model node move` puts its own tools down. The selection stays: it is what
+    /// the move will translate.
+    pub(crate) fn arm_move_origin(&mut self) {
+        if self.draft.is_none() {
+            return;
+        }
+        self.set_tool(None);
+        self.band = None;
+        self.grab = None;
+        self.hover = SectionPick::default();
+        self.move_origin = Some(SectionOrigin::default());
     }
 
     /// The points and lines of the draft the user picked.
@@ -1672,6 +1926,10 @@ impl SectionView {
     /// Replaces the picked points and lines (`section select`).
     pub(crate) fn set_selection(&mut self, points: BTreeSet<usize>, lines: BTreeSet<usize>) {
         self.selection.replace(points, lines);
+        // An origin pick needs something to move: clearing the selection drops it.
+        if self.selection.is_empty() {
+            self.move_origin = None;
+        }
     }
 
     /// How many points the draft holds.
@@ -1739,6 +1997,7 @@ impl SectionView {
         if changed {
             self.selection = SectionSelection::default();
             self.hover = SectionPick::default();
+            self.move_origin = None;
             self.refresh_fill();
             self.axes = false;
         }
@@ -1750,9 +2009,10 @@ impl SectionView {
         self.hover
     }
 
-    /// Whether a point or line is being dragged - the editor's `Moving`.
+    /// Whether a point or line is being dragged - or the move's origin is being picked: the
+    /// editor's `Moving`.
     pub(crate) fn moving(&self) -> bool {
-        self.grab.is_some()
+        self.grab.is_some() || self.move_origin.is_some()
     }
 
     /// Drops the move in flight; answers whether there was one.
@@ -1760,18 +2020,26 @@ impl SectionView {
         self.grab.take().is_some()
     }
 
-    /// Drops the selection gesture in flight - the move first, then the box; answers whether there
-    /// was one. A gesture never touched the draft, so nothing is queued for it.
+    /// Drops the selection gesture in flight - the origin pick first, then the move, then the
+    /// box; answers whether there was one. A gesture never touched the draft, so nothing is
+    /// queued for it.
     pub(crate) fn cancel_gesture(&mut self) -> bool {
+        let picking = self.move_origin.take().is_some();
         let grabbed = self.cancel_grab();
         let banded = self.band.take().is_some();
-        grabbed || banded
+        picking || grabbed || banded
     }
 
     /// The move in flight, for the tests.
     #[cfg(test)]
     pub(crate) fn grab_ref(&self) -> Option<&SectionMove> {
         self.grab.as_ref()
+    }
+
+    /// Whether the move's origin pick is armed, for the tests.
+    #[cfg(test)]
+    pub(crate) fn origin_armed(&self) -> bool {
+        self.move_origin.is_some()
     }
 
     /// What `section close` would add to the drawn contour, or why there is none.
@@ -2207,7 +2475,7 @@ pub(crate) struct SectionScene<'w> {
     language: Res<'w, Language>,
     /// The buttons a drag is made with.
     buttons: Res<'w, ButtonInput<MouseButton>>,
-    /// The keys the fields read.
+    /// The modifier keys and view chords (`Shift`, `Ctrl`, `Alt`, the navigation chords).
     keys: Res<'w, ButtonInput<KeyCode>>,
     /// The pointer motion the chords turn the plane with.
     motion: Res<'w, AccumulatedMouseMotion>,
@@ -2230,9 +2498,26 @@ pub(crate) fn section_view(
     mut section: ResMut<SectionView>,
     scene: SectionScene,
     mut press: Local<Option<egui::Pos2>>,
+    mut keyboard: MessageReader<KeyboardInput>,
+    mut frame_keys: Local<Vec<FrameKey>>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    // The frame's keys, read once: the strokes a block types and the `!`/`@`/`#` vector modes.
+    // `KeyboardInput` carries the character the layout produced, so the mode symbols work where
+    // they need Shift or AltGr and are never also typed as digits. Drained before the early
+    // returns, so a key pressed while the pane is hidden is never replayed later.
+    frame_keys.clear();
+    for key in keyboard.read() {
+        if !key.state.is_pressed() || key.repeat {
+            continue;
+        }
+        if let Some(mode) = mode_key_of(key) {
+            frame_keys.push(FrameKey::Mode(mode));
+        } else if let Some(stroke) = stroke_of(key.key_code) {
+            frame_keys.push(FrameKey::Stroke(stroke));
+        }
+    }
     let PaneSlot::At(rect) = section.pane else {
         return;
     };
@@ -2281,6 +2566,7 @@ pub(crate) fn section_view(
         hover,
         band,
         grab,
+        move_origin,
         cursor,
         gizmo_hovered,
         flight,
@@ -2347,7 +2633,20 @@ pub(crate) fn section_view(
         (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
         axis_lock,
     );
-    if fillet_mode {
+    if armed.is_none() && move_origin.is_some() {
+        // The move's origin pick: the crosshair aims through the snaps and the locked fields,
+        // exactly like the point block of a creation tool. Clearing the selection drops it.
+        if picked.is_empty() {
+            *move_origin = None;
+            *cursor = None;
+        } else if let Some(origin) = move_origin.as_mut()
+            && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
+        {
+            let raw = view.section(position, centre);
+            origin.capture(draft, raw, modes);
+            *cursor = Some(origin.aim(raw, modes));
+        }
+    } else if fillet_mode {
         // The fillet in hand reads the pointer itself: the crosshair stands on it in every step -
         // the two line picks are made under it and the size step reads the distance from the
         // corner to it - and nothing snaps.
@@ -2393,19 +2692,20 @@ pub(crate) fn section_view(
         && ((over && !on_gizmo && !menu_was_open) || tool.is_busy() || circle.is_busy())
     {
         let mut validate = false;
-        for key in scene.keys.get_just_pressed() {
-            if let Some(stroke) = stroke_of(*key) {
-                match armed {
-                    Some(SectionTool::Circle) if circle.radius_step().is_some() => match stroke {
-                        // The one `Radius` field takes the keystrokes; `Enter` or a click adds
-                        // the circle with the typed radius, or with the crosshair's distance.
-                        Stroke::Place => validate = true,
-                        Stroke::Type(_) | Stroke::Erase => edit_field(&mut circle.radius, stroke),
-                        Stroke::Next => {}
-                    },
-                    Some(SectionTool::Circle) => validate |= circle.pick.apply(stroke, live),
-                    _ => validate |= tool.apply(stroke, live),
-                }
+        for key in frame_keys.iter() {
+            let FrameKey::Stroke(stroke) = *key else {
+                continue;
+            };
+            match armed {
+                Some(SectionTool::Circle) if circle.radius_step().is_some() => match stroke {
+                    // The one `Radius` field takes the keystrokes; `Enter` or a click adds
+                    // the circle with the typed radius, or with the crosshair's distance.
+                    Stroke::Place => validate = true,
+                    Stroke::Type(_) | Stroke::Erase => edit_field(&mut circle.radius, stroke),
+                    Stroke::Next => {}
+                },
+                Some(SectionTool::Circle) => validate |= circle.pick.apply(stroke, live),
+                _ => validate |= tool.apply(stroke, live),
             }
         }
         if response.clicked() && !on_gizmo && !menu_was_open {
@@ -2485,8 +2785,8 @@ pub(crate) fn section_view(
             }
             FilletStage::Size => {
                 let mut validate = false;
-                for key in scene.keys.get_just_pressed() {
-                    if let Some(stroke) = stroke_of(*key) {
+                for key in frame_keys.iter() {
+                    if let FrameKey::Stroke(stroke) = *key {
                         validate |= fillet.apply(stroke);
                     }
                 }
@@ -2530,6 +2830,40 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
+    // The move's origin pick: the fields and the click take the one point the move measures from.
+    // `Enter`, a left click or `,` on the last field takes it, and the move then starts from that
+    // point on the picked geometry - exactly as a click on a picked object starts it.
+    let mut picked_origin = None;
+    if armed.is_none()
+        && move_origin.is_some()
+        && let Some(origin) = move_origin.as_mut()
+        && let Some(live) = *cursor
+        && !owns_keyboard
+        && over
+        && !on_gizmo
+        && !menu_was_open
+    {
+        let mut validate = false;
+        for key in frame_keys.iter() {
+            if let FrameKey::Stroke(stroke) = *key {
+                validate |= origin.apply(stroke, live);
+            }
+        }
+        if response.clicked() {
+            validate = true;
+        }
+        if validate {
+            picked_origin = origin.point(live);
+        }
+    }
+    if let Some(origin) = picked_origin {
+        *grab = Some(SectionMove::grab_origin(origin));
+        *move_origin = None;
+        *band = None;
+        *press = None;
+        redraw.write(RequestRedraw);
+    }
+
     // ---- the selection mode ------------------------------------------------------------
     //
     // With no creation tool in hand the canvas is the editor's select tool: a click names a point
@@ -2546,6 +2880,16 @@ pub(crate) fn section_view(
         *hover = SectionPick::default();
         *press = None;
         if had_band || had_grab || had_hover {
+            redraw.write(RequestRedraw);
+        }
+    } else if move_origin.is_some() {
+        // The origin pick owns the canvas until its point is taken: the selection stays as it
+        // is, the hover highlight goes, and no box or move starts underneath.
+        let had_hover = !hover.is_empty();
+        *hover = SectionPick::default();
+        *band = None;
+        *press = None;
+        if had_hover {
             redraw.write(RequestRedraw);
         }
     } else {
@@ -2575,6 +2919,7 @@ pub(crate) fn section_view(
             let exists = match running.pivot {
                 SectionPivot::Point(id) => id < draft.points().len(),
                 SectionPivot::Line(id) => id < draft.lines().len(),
+                SectionPivot::Origin => !picked.is_empty(),
             };
             if !exists {
                 *grab = None;
@@ -2589,9 +2934,17 @@ pub(crate) fn section_view(
                 let live = MoveLive::of(running);
                 let mut apply = false;
                 if !owns_keyboard {
-                    for key in scene.keys.get_just_pressed() {
-                        if let Some(stroke) = stroke_of(*key) {
-                            apply |= running.apply(stroke, &live);
+                    for key in frame_keys.iter() {
+                        match *key {
+                            // `!`, `@` and `#` choose how the vector is read, whatever geometry
+                            // aims the pointer; the fields start over in the new layout.
+                            FrameKey::Mode(mode) => {
+                                running.set_vector_mode(mode);
+                                redraw.write(RequestRedraw);
+                            }
+                            FrameKey::Stroke(stroke) => {
+                                apply |= running.apply(stroke, &live);
+                            }
                         }
                     }
                 }
@@ -2726,7 +3079,8 @@ pub(crate) fn section_view(
                             let (start, end) = draft.line_points(*line);
                             (start + end) * 0.5
                         }),
-                        None => None,
+                        // An origin-picked move is never started by a click on an object.
+                        Some(SectionPivot::Origin) | None => None,
                     };
                     match (pivot, origin) {
                         (Some(pivot), Some(origin)) if !shift => {
@@ -2887,60 +3241,83 @@ pub(crate) fn section_view(
             paint_move_fields(&ctx, rect, running, &live, at, *scene.cursor, *scene.colors);
         }
     }
-    // The crosshair, its fields and the capture rings belong to the creation tool in hand: with
-    // no tool armed the canvas is in its selection mode and nothing of them is painted.
-    if armed.is_some() {
+    // The crosshair, its fields and the capture rings belong to the creation tool in hand or to
+    // the move's origin pick: with neither the canvas is in its selection mode and nothing of
+    // them is painted.
+    if armed.is_some() || move_origin.is_some() {
+        let origin = move_origin.as_ref();
         // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
-        // tool otherwise.
-        let gesture = if circle_mode { &circle.pick } else { &*tool };
-        if let (Some(first), Some(live)) = (tool.first, *cursor) {
-            // The line in hand ends where the crosshair stands: on the axis the ortho lock picked,
-            // on the captured line, or on the free point. It is drawn as the **ghost** of the line
-            // it will become - the draft line's own width and colour at the `beams ghost opacity`
-            // the 3D beam tool previews its member with, while the line itself appears on release.
-            painter.line_segment(
-                [view.screen(first, centre), view.screen(live, centre)],
-                line_ghost_stroke(*scene.display, *scene.beams),
-            );
-        }
-        if circle_mode {
-            // The ghost circle follows the crosshair - the circle the next validated step would
-            // add - at the ghost transparency, with the points it is built on marked.
-            if let Some((center, radius)) = cursor.as_ref().and_then(|live| circle.ghost(*live)) {
-                paint_circle_ghost(
-                    &painter,
-                    view,
-                    centre,
-                    center,
-                    radius,
-                    *scene.display,
-                    scene.beams.ghost_opacity(),
+        // tool otherwise. None while only the move's origin pick is active.
+        let gesture = if circle_mode {
+            Some(&circle.pick)
+        } else if armed.is_some() {
+            Some(&*tool)
+        } else {
+            None
+        };
+        if let Some(gesture) = gesture {
+            if let (Some(first), Some(live)) = (tool.first, *cursor) {
+                // The line in hand ends where the crosshair stands: on the axis the ortho lock
+                // picked, on the captured line, or on the free point. It is drawn as the **ghost**
+                // of the line it will become - the draft line's own width and colour at the
+                // `beams ghost opacity` the 3D beam tool previews its member with, while the line
+                // itself appears on release.
+                painter.line_segment(
+                    [view.screen(first, centre), view.screen(live, centre)],
+                    line_ghost_stroke(*scene.display, *scene.beams),
                 );
             }
-            let marker = scene.display.point_size() * 0.5 * view.zoom();
-            if marker > 0.0 {
-                let alpha = scene.nodes.ghost_opacity();
-                for point in &circle.points {
-                    painter.circle_filled(
-                        view.screen(*point, centre),
-                        marker,
-                        scene.display.point_color().gamma_multiply(alpha),
+            if circle_mode {
+                // The ghost circle follows the crosshair - the circle the next validated step
+                // would add - at the ghost transparency, with the points it is built on marked.
+                if let Some((center, radius)) = cursor.as_ref().and_then(|live| circle.ghost(*live))
+                {
+                    paint_circle_ghost(
+                        &painter,
+                        view,
+                        centre,
+                        center,
+                        radius,
+                        *scene.display,
+                        scene.beams.ghost_opacity(),
                     );
                 }
+                let marker = scene.display.point_size() * 0.5 * view.zoom();
+                if marker > 0.0 {
+                    let alpha = scene.nodes.ghost_opacity();
+                    for point in &circle.points {
+                        painter.circle_filled(
+                            view.screen(*point, centre),
+                            marker,
+                            scene.display.point_color().gamma_multiply(alpha),
+                        );
+                    }
+                }
+            }
+            // The points the snapping locks captured wear a ring, so the user sees why the
+            // crosshair jumped - the 2D answer to the ring and the triangle of the 3D overlay.
+            for captured in [gesture.node, gesture.middle].into_iter().flatten() {
+                paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
+            }
+            if let Some(line) = gesture.line {
+                paint_capture(&painter, view.screen(line.point(), centre), *scene.cursor);
             }
         }
-        // The points the snapping locks captured wear a ring, so the user sees why the crosshair
-        // jumped - the 2D answer to the ring, the triangle and the hourglass of the 3D overlay.
-        for captured in [gesture.node, gesture.middle].into_iter().flatten() {
-            paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
-        }
-        if let Some(line) = gesture.line {
-            paint_capture(&painter, view.screen(line.point(), centre), *scene.cursor);
+        if let Some(origin) = origin {
+            // The origin pick's captures wear the same rings as a creation tool's.
+            for captured in [origin.node, origin.middle].into_iter().flatten() {
+                paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
+            }
+            if let Some(curve) = origin.curve {
+                paint_capture(&painter, view.screen(curve.point(), centre), *scene.cursor);
+            }
         }
         if let Some(live) = *cursor {
             let at = view.screen(live, centre);
             paint_crosshair(&painter, at, *scene.cursor);
-            let fields = if circle_mode {
+            let fields = if let Some(origin) = origin {
+                Fields::Origin(origin)
+            } else if circle_mode {
                 Fields::Circle(&*circle)
             } else if fillet_mode {
                 // The live size of the corner: the distance from the corner point to the crosshair,
@@ -2970,6 +3347,7 @@ pub(crate) fn section_view(
                     distance: t.cursor_distance,
                     select_first: t.cursor_select_first_line,
                     select_second: t.cursor_select_second_line,
+                    select_origin: t.cursor_select_origin,
                 },
             );
         }
@@ -2991,13 +3369,15 @@ pub(crate) fn section_view(
         );
     }
 
-    // The right-click menu: `Close contour` and `Finish section`, each the command line the user
-    // could type. The pointer is not read while it is up, so dismissing it places nothing.
+    // The right-click menu: with something picked it offers the graphical move and the deletion of
+    // the pick; with nothing picked it offers `Close contour` and `Finish section`. Each item is
+    // the command line the user could type; the pointer is not read while it is up.
     let open = section_menu(
         &ctx,
         &response,
         *scene.menu,
         *scene.language,
+        !picked.is_empty(),
         &mut requests,
         &mut redraw,
     );
@@ -3018,6 +3398,7 @@ fn section_menu(
     response: &egui::Response,
     menu: MenuSettings,
     language: Language,
+    selected: bool,
     requests: &mut MessageWriter<CommandRequest>,
     redraw: &mut MessageWriter<RequestRedraw>,
 ) -> bool {
@@ -3028,13 +3409,24 @@ fn section_menu(
         ctx.set_style_of(theme, context_menu_style(&previous, menu));
         let t = language.translations();
         let _ = response.context_menu(|ui| {
-            if ui.button(t.section_menu_close_contour).clicked() {
-                command = Some(SECTION_CLOSE_COMMAND);
-                ui.close();
-            }
-            if ui.button(t.section_menu_finish).clicked() {
-                command = Some(SECTION_FINISH_COMMAND);
-                ui.close();
+            if selected {
+                if ui.button(t.menu_node_move).clicked() {
+                    command = Some(SECTION_MOVE_COMMAND);
+                    ui.close();
+                }
+                if ui.button(t.menu_node_delete).clicked() {
+                    command = Some(DELETE_COMMAND);
+                    ui.close();
+                }
+            } else {
+                if ui.button(t.section_menu_close_contour).clicked() {
+                    command = Some(SECTION_CLOSE_COMMAND);
+                    ui.close();
+                }
+                if ui.button(t.section_menu_finish).clicked() {
+                    command = Some(SECTION_FINISH_COMMAND);
+                    ui.close();
+                }
             }
         });
         ctx.set_style_of(theme, previous);
@@ -3375,6 +3767,8 @@ struct FieldStyle<'a> {
     select_first: &'a str,
     /// The prompt of the fillet tool's second step, already translated (`Select 2nd line`).
     select_second: &'a str,
+    /// The prompt of the move's origin pick, already translated (`Select Origin`).
+    select_origin: &'a str,
 }
 
 /// The gesture whose fields the block beside the crosshair shows.
@@ -3388,6 +3782,8 @@ enum Fields<'a> {
     /// The fillet tool: the prompt of the line it asks for, or its one `Radius`/`Distance` field
     /// with the live distance from the corner to the crosshair, in millimetres.
     Fillet(&'a FilletTool, Option<f64>),
+    /// The move's origin pick: the prompt `Select Origin` and the live `Y`/`Z` coordinates.
+    Origin(&'a SectionOrigin),
 }
 
 /// Rings the picked points and repaints the picked lines in one colour pair.
@@ -3573,8 +3969,9 @@ fn paint_move_ghost(
     }
 }
 
-/// Draws the moved object's fields: `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` on a capture,
-/// one `Dist` along the ortho axis - the 3D move block's own rows, in the section's own units.
+/// Draws the moved object's fields: `Dist` and `θ` on the free plane (`!` polar), `ΔY` and `ΔZ`
+/// on a capture (`@` relative), `Y` and `Z` in absolute mode, one `Dist` along the ortho axis -
+/// the 3D move block's own rows, in the section's own units.
 fn paint_move_fields(
     ctx: &egui::Context,
     area: egui::Rect,
@@ -3584,8 +3981,9 @@ fn paint_move_fields(
     display: CursorDisplay,
     colors: GuiColors,
 ) {
-    let rows = match movement.mode {
-        SectionMoveMode::Axis => ONE_ROW,
+    let fields = movement.fields_mode();
+    let rows = match fields {
+        SectionFields::Axis => ONE_ROW,
         _ => FIELD_ROWS,
     };
     let gap = display.half_span().max(CROSSHAIR_GAP) + BLOCK_GAP;
@@ -3599,8 +3997,8 @@ fn paint_move_fields(
         .show(ctx, |ui| {
             ui.set_width(BLOCK_WIDTH);
             ui.spacing_mut().item_spacing.y = ROW_GAP;
-            match movement.mode {
-                SectionMoveMode::Free => {
+            match fields {
+                SectionFields::Plane => {
                     row(
                         ui,
                         MOVE_DISTANCE,
@@ -3618,7 +4016,7 @@ fn paint_move_fields(
                         colors,
                     );
                 }
-                SectionMoveMode::Snapped => {
+                SectionFields::Relative => {
                     row(
                         ui,
                         MOVE_OFFSETS[0],
@@ -3636,7 +4034,25 @@ fn paint_move_fields(
                         colors,
                     );
                 }
-                SectionMoveMode::Axis => row(
+                SectionFields::Absolute => {
+                    row(
+                        ui,
+                        "Y",
+                        &movement.fields[0],
+                        movement.origin.x + live.offset.x,
+                        display,
+                        colors,
+                    );
+                    row(
+                        ui,
+                        "Z",
+                        &movement.fields[1],
+                        movement.origin.y + live.offset.y,
+                        display,
+                        colors,
+                    );
+                }
+                SectionFields::Axis => row(
                     ui,
                     movement.axis.label(),
                     &movement.fields[0],
@@ -3668,16 +4084,18 @@ fn paint_fields(
     // The `Radius` row of the circle's second step; every other step is the point block.
     let radius = match fields {
         Fields::Circle(circle) => circle.radius_step().map(|center| center.distance(live)),
-        Fields::Line(_) | Fields::Fillet(..) => None,
+        Fields::Line(_) | Fields::Fillet(..) | Fields::Origin(_) => None,
     };
     let tool = match fields {
         Fields::Line(tool) => Some(tool),
         Fields::Circle(circle) => Some(&circle.pick),
-        Fields::Fillet(..) => None,
+        Fields::Fillet(..) | Fields::Origin(_) => None,
     };
     let ortho = tool.and_then(|tool| tool.ortho_row(live));
-    // The fillet tool's block is always one row: a prompt or its size.
+    // The fillet tool's block is always one row (a prompt or its size); the origin pick's is the
+    // prompt and its two coordinates.
     let rows = match (fields, tool) {
+        (Fields::Origin(..), _) => ORIGIN_ROWS,
         (Fields::Fillet(..), None) => ONE_ROW,
         (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
         _ => FIELD_ROWS,
@@ -3691,12 +4109,18 @@ fn paint_fields(
         .interactable(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            // The fillet block sizes itself to its prompt or its one field; every other block is
+            // The fillet and origin blocks size themselves to their prompt; every other block is
             // one fixed width, so its digits never move it.
-            if !matches!(fields, Fields::Fillet(..)) {
+            if !matches!(fields, Fields::Fillet(..) | Fields::Origin(..)) {
                 ui.set_width(BLOCK_WIDTH);
             }
             ui.spacing_mut().item_spacing.y = ROW_GAP;
+            if let Fields::Origin(origin) = fields {
+                prompt_row(ui, style.select_origin, display, colors);
+                row(ui, "Y", &origin.fields[0], live.x, display, colors);
+                row(ui, "Z", &origin.fields[1], live.y, display, colors);
+                return;
+            }
             if let Fields::Fillet(fillet, distance) = fields {
                 match fillet.stage() {
                     // The two line steps ask for the line under the crosshair by name.
@@ -4337,6 +4761,73 @@ mod tests {
         // The menu is a binding, never a back door: each item is the line a user can type.
         assert_eq!(SECTION_CLOSE_COMMAND, "section close");
         assert_eq!(SECTION_FINISH_COMMAND, "section finish");
+        assert_eq!(SECTION_MOVE_COMMAND, "section move");
+        assert_eq!(DELETE_COMMAND, "delete");
+    }
+
+    #[test]
+    fn the_origin_pick_types_locks_and_snaps_its_two_coordinates() {
+        let mut origin = SectionOrigin::default();
+        let live = DVec2::new(12.0, -7.0);
+        assert_eq!(origin.point(live), Some(live));
+        // `,` locks `Y` to the value it shows and hands the keystrokes to `Z`.
+        assert!(!origin.apply(Stroke::Next, live));
+        assert!(matches!(origin.fields[0], Axis::Locked(_)));
+        assert!(matches!(origin.fields[1], Axis::Entering(None)));
+        // The locked coordinate keeps owning its axis while `Z` follows the pointer.
+        assert_eq!(
+            origin.aim(DVec2::new(99.0, 5.0), modes()),
+            DVec2::new(12.0, 5.0)
+        );
+        // `,` on the last field takes the origin, like `Enter`.
+        assert!(origin.apply(Stroke::Next, live));
+        assert_eq!(origin.point(live), Some(live));
+        // `Enter` takes it from anywhere.
+        assert!(origin.apply(Stroke::Place, live));
+
+        // The enabled snaps capture a point; a locked field suppresses them.
+        let draft = edge();
+        let mut snapped = SectionOrigin::default();
+        let modes = Modes {
+            node: true,
+            radius: 8.0,
+            ..modes()
+        };
+        snapped.capture(&draft, DVec2::new(99.0, 1.0), modes);
+        assert_eq!(snapped.node, Some(DVec2::new(100.0, 0.0)));
+        assert_eq!(
+            snapped.aim(DVec2::new(99.0, 1.0), modes),
+            DVec2::new(100.0, 0.0)
+        );
+        snapped.fields[0] = Axis::Locked(50.0);
+        snapped.capture(&draft, DVec2::new(99.0, 1.0), modes);
+        assert_eq!(snapped.node, None, "a typed coordinate owns its axis");
+    }
+
+    #[test]
+    fn arming_the_move_drops_the_tool_and_keeps_the_selection_for_the_origin_pick() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new());
+        view.arm_move_origin();
+        assert_eq!(view.armed(), None, "the origin pick is a selection gesture");
+        assert!(view.origin_armed());
+        assert!(view.moving(), "the status bar names the gesture");
+        assert!(!view.selection().is_empty(), "the selection is what moves");
+        // `Esc` drops the origin pick without a command ...
+        assert!(view.cancel_gesture());
+        assert!(!view.origin_armed());
+        // ... and so does emptying the selection.
+        view.arm_move_origin();
+        view.set_selection(BTreeSet::new(), BTreeSet::new());
+        assert!(!view.origin_armed());
+
+        // The move the pick starts keeps the picked origin as its pivot.
+        let moved = SectionMove::grab_origin(DVec2::new(10.0, 20.0));
+        assert_eq!(moved.pivot, SectionPivot::Origin);
+        assert_eq!(moved.origin, DVec2::new(10.0, 20.0));
+        assert!(moved.fresh);
     }
 
     #[test]
@@ -5236,6 +5727,92 @@ mod tests {
         assert_eq!(movement.delta(&live), Some(DVec2::new(12.0, 7.0)));
         // `Enter` applies at any time.
         assert!(movement.apply(Stroke::Place, &live));
+    }
+
+    #[test]
+    fn the_section_vector_modes_override_the_aim_layout() {
+        for aim in [
+            SectionMoveMode::Free,
+            SectionMoveMode::Snapped,
+            SectionMoveMode::Axis,
+        ] {
+            assert_eq!(
+                SectionFields::of(VectorMode::Polar, aim),
+                SectionFields::Plane
+            );
+            assert_eq!(
+                SectionFields::of(VectorMode::Relative, aim),
+                SectionFields::Relative
+            );
+            assert_eq!(
+                SectionFields::of(VectorMode::Absolute, aim),
+                SectionFields::Absolute
+            );
+        }
+        assert_eq!(
+            SectionFields::of(VectorMode::Auto, SectionMoveMode::Free),
+            SectionFields::Plane
+        );
+        assert_eq!(
+            SectionFields::of(VectorMode::Auto, SectionMoveMode::Snapped),
+            SectionFields::Relative
+        );
+        assert_eq!(
+            SectionFields::of(VectorMode::Auto, SectionMoveMode::Axis),
+            SectionFields::Axis
+        );
+    }
+
+    #[test]
+    fn a_forced_mode_reads_the_move_vector_relative_to_the_picked_origin() {
+        let origin = DVec2::new(10.0, 20.0);
+        let offset = DVec2::new(30.0, 40.0);
+        let mut movement = SectionMove::grab(SectionPivot::Origin, origin);
+        movement.target = origin + offset;
+        let live = MoveLive::of(&movement);
+
+        // `!` polar over any aim: distance and angle from the origin reconstruct the offset.
+        movement.mode = SectionMoveMode::Snapped;
+        movement.set_vector_mode(VectorMode::Polar);
+        assert_eq!(movement.fields_mode(), SectionFields::Plane);
+        let delta = movement.delta(&live).expect("a number");
+        assert!((delta - offset).length() < 1e-9);
+
+        // `@` relative over the ortho aim: the two deltas straight.
+        movement.mode = SectionMoveMode::Axis;
+        movement.set_vector_mode(VectorMode::Relative);
+        assert_eq!(movement.fields_mode(), SectionFields::Relative);
+        let delta = movement.delta(&live).expect("a number");
+        assert!((delta - offset).length() < 1e-9);
+
+        // `#` absolute: live fields show the origin moved by the offset.
+        movement.mode = SectionMoveMode::Free;
+        movement.set_vector_mode(VectorMode::Absolute);
+        assert_eq!(movement.fields_mode(), SectionFields::Absolute);
+        assert_eq!(
+            movement.reading(0, &live).0,
+            origin.x + offset.x,
+            "`Y` reads the absolute position"
+        );
+        assert_eq!(movement.reading(1, &live).0, origin.y + offset.y);
+        let delta = movement.delta(&live).expect("a number");
+        assert!((delta - offset).length() < 1e-9);
+
+        // Typing an absolute coordinate wins for that field only.
+        for character in "35".chars() {
+            assert!(!movement.apply(Stroke::Type(character), &live));
+        }
+        assert!(!movement.apply(Stroke::Next, &live), "`Y` locks");
+        let delta = movement.delta(&live).expect("a number");
+        assert!((delta - DVec2::new(25.0, 40.0)).length() < 1e-9);
+
+        // The aim changing does not throw the chosen layout away; a new gesture starts automatic.
+        movement.mode = SectionMoveMode::Snapped;
+        movement.seed();
+        assert_eq!(movement.fields_mode(), SectionFields::Absolute);
+        assert_eq!(movement.fields[0], Axis::Locked(35.0));
+        let fresh = SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO);
+        assert_eq!(fresh.vector_mode, VectorMode::Auto);
     }
 
     #[test]
