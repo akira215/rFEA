@@ -1,17 +1,21 @@
-//! Undo/redo history: the model changes a user can take back.
+//! Undo/redo history: the changes a user can take back.
 //!
-//! Only the model is recorded (`memory-bank/projectbrief.md`): the camera, the
-//! projection, the grid display, the chrome, the panels and the dialogs are view
-//! state, and reverting them would fight the user's own hands. One model change is
-//! one entry, and the entry carries the edit that produced it, so `undo` applies its
-//! exact inverse and `redo` replays it - no state is reconstructed by hand.
+//! Two kinds of change are recorded: a **model** change (`ModelEdit` - a node, a member, a
+//! group, a section ...) and a **section draft** change - a step of the transient custom-section
+//! draft the editor works on, kept as the draft state before and after the edit. View state (the
+//! camera, the projection, the grid display, the chrome, the panels, the dialogs, the draft's
+//! selection and tools) is **never** recorded (`memory-bank/projectbrief.md`), because reverting
+//! it would fight the user's own hands. One change is one entry, and the entry carries what
+//! produced it, so `undo` applies its exact inverse and `redo` replays it - no state is
+//! reconstructed by hand.
 //!
-//! The stacks belong to the command bus: `dispatch_commands` is the only writer, so a
-//! change can never reach the model without being recorded.
+//! The stacks belong to the command bus: `dispatch_commands` is the only writer, so a change can
+//! never reach the model or the draft without being recorded.
 
 use bevy::prelude::*;
 
 use crate::model::ModelEdit;
+use crate::ui::section_view::DraftState;
 
 /// How many changes the history keeps.
 ///
@@ -20,10 +24,30 @@ use crate::model::ModelEdit;
 const HISTORY_CAPACITY: usize = 200;
 
 /// What `undo` prints while nothing has been recorded yet.
-pub(crate) const NOTHING_TO_UNDO: &str = "nothing to undo - no action has changed the model yet";
+pub(crate) const NOTHING_TO_UNDO: &str =
+    "nothing to undo - no action has changed the model or the section draft yet";
 
 /// What `redo` prints while nothing has been undone.
 pub(crate) const NOTHING_TO_REDO: &str = "nothing to redo - no action has been undone yet";
+
+/// What one history entry records.
+// One change lives for one user action on the stacks, never in a collection of thousands, so the
+// draft snapshots travel inline rather than behind a box that would ripple through the history
+// API - the same rule `Effect` and `ModelEdit` follow.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RecordedChange {
+    /// A model change; applying [`ModelEdit::inverted`] takes it back.
+    Model(ModelEdit),
+    /// A step of the custom-section draft: the draft as it was before the edit and as it stands
+    /// after it. `undo` restores `before`, `redo` restores `after`.
+    Draft {
+        /// The draft before the edit.
+        before: DraftState,
+        /// The draft after the edit.
+        after: DraftState,
+    },
+}
 
 /// One recorded change.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,16 +55,24 @@ pub(crate) struct HistoryEntry {
     /// The line the command printed, which `undo` / `redo` echo as `undid …` /
     /// `redid …`. Keeping the text makes the log read as a mirror of the action.
     pub(crate) label: String,
-    /// The change itself; applying [`ModelEdit::inverted`] takes it back.
-    pub(crate) edit: ModelEdit,
+    /// What changed.
+    pub(crate) change: RecordedChange,
 }
 
 impl HistoryEntry {
-    /// A change named by the line it printed.
+    /// A model change named by the line it printed.
     pub(crate) fn new(label: impl Into<String>, edit: ModelEdit) -> Self {
         Self {
             label: label.into(),
-            edit,
+            change: RecordedChange::Model(edit),
+        }
+    }
+
+    /// A section-draft change named by the line it printed: the draft before and after the edit.
+    pub(crate) fn draft(label: impl Into<String>, before: DraftState, after: DraftState) -> Self {
+        Self {
+            label: label.into(),
+            change: RecordedChange::Draft { before, after },
         }
     }
 }
@@ -72,6 +104,19 @@ impl History {
     pub(crate) fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+    }
+
+    /// Drops every **draft** entry from both stacks, keeping the model changes as they were.
+    ///
+    /// A custom-section draft is replaced as a whole when another one opens (`section custom`,
+    /// `section edit`): the edits of the draft it discarded describe geometry the editor no
+    /// longer holds, so they leave the history with it. The model changes around them stay
+    /// undoable, in their order.
+    pub(crate) fn forget_draft(&mut self) {
+        self.undo
+            .retain(|entry| matches!(entry.change, RecordedChange::Model(_)));
+        self.redo
+            .retain(|entry| matches!(entry.change, RecordedChange::Model(_)));
     }
 
     /// Takes the newest change to revert.
@@ -109,10 +154,11 @@ fn push(stack: &mut Vec<HistoryEntry>, entry: HistoryEntry) {
 
 #[cfg(test)]
 mod tests {
-    use bevy::math::DVec3;
+    use bevy::math::{DVec2, DVec3};
 
     use super::*;
     use crate::model::{Model, Node, NodeId};
+    use crate::ui::section_view::SectionView;
 
     fn entry(id: u64) -> HistoryEntry {
         let node = Node::at(NodeId::new(id), DVec3::new(id as f64, 0.0, 0.0));
@@ -193,14 +239,52 @@ mod tests {
         assert!(!model.is_empty());
 
         let taken = history.take_undo().expect("recorded");
-        model.apply(&taken.edit.inverted()).unwrap();
-        history.undone(taken);
+        let RecordedChange::Model(model_edit) = taken.change else {
+            panic!("a model change was recorded");
+        };
+        model.apply(&model_edit.inverted()).unwrap();
+        history.undone(HistoryEntry {
+            label: taken.label,
+            change: RecordedChange::Model(model_edit),
+        });
         assert!(model.is_empty());
 
         let taken = history.take_redo().expect("filed for redo");
-        model.apply(&taken.edit).unwrap();
-        history.redone(taken);
+        let RecordedChange::Model(model_edit) = taken.change else {
+            panic!("a model change was filed for redo");
+        };
+        model.apply(&model_edit).unwrap();
+        history.redone(HistoryEntry {
+            label: taken.label,
+            change: RecordedChange::Model(model_edit),
+        });
         assert_eq!(model.node(NodeId::new(1)), Some(&node));
+    }
+
+    #[test]
+    fn forgetting_the_draft_drops_only_its_entries_and_keeps_the_model_changes() {
+        let mut history = History::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let before = view.draft_state().expect("a draft is open");
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        let after = view.draft_state().expect("a draft is open");
+
+        history.record(entry(1));
+        history.record(HistoryEntry::draft("section line added", before, after));
+        history.record(entry(2));
+        history.forget_draft();
+
+        // The model changes survive, in their order; the draft step is gone.
+        assert_eq!(
+            history.take_undo().map(|entry| entry.label),
+            Some("node 2 added".to_owned())
+        );
+        assert_eq!(
+            history.take_undo().map(|entry| entry.label),
+            Some("node 1 added".to_owned())
+        );
+        assert_eq!(history.take_undo(), None);
     }
 
     #[test]

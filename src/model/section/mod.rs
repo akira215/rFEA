@@ -29,11 +29,11 @@ use shapes::ShapeError;
 pub(crate) use contour::{ContourError, Contours, Edge, Loop};
 pub(crate) use draft::{
     ContourClose, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine,
-    SectionDraft, arc_points, arc_steps, circumcircle,
+    RadiusError, SectionDraft, Split, SplitKind, arc_points, arc_steps, circumcircle,
 };
 pub(crate) use mesh::{MeshSummary, SectionMesh};
 pub(crate) use properties::SectionProperties;
-pub(crate) use report::{SectionMeasurements, SectionReport};
+pub(crate) use report::{CENTRED_TOLERANCE, SectionMeasurements, SectionReport};
 pub(crate) use shapes::{Dimensions, Shape};
 pub(crate) use tessellation::{
     DEFAULT_SIZE as DEFAULT_MESH_SIZE, MIN_SIZE as MESH_MIN_SIZE, SizeSite, Tessellation,

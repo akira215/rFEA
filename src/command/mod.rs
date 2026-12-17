@@ -34,15 +34,15 @@ use crate::app::settings::{
 use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::{CadFormat, DrawingVersion};
-use crate::model::units::{format_length, format_number};
-use crate::model::{BeamId, GroupId, Model, ModelEdit, SectionId};
+use crate::model::units::{SECTION_UNIT, format_length, format_number};
+use crate::model::{BeamId, GroupId, Model, ModelEdit, SectionId, Split, SplitKind};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::properties::PropertiesPanel;
 use crate::ui::section_name_dialog::SectionNameDialog;
-use crate::ui::section_view::SectionView;
+use crate::ui::section_view::{DraftState, SectionView};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
@@ -57,7 +57,7 @@ mod history;
 mod parser;
 mod registry;
 
-use history::{History, HistoryEntry, NOTHING_TO_REDO, NOTHING_TO_UNDO};
+use history::{History, HistoryEntry, NOTHING_TO_REDO, NOTHING_TO_UNDO, RecordedChange};
 use parser::format_color;
 use registry::{CommandContext, CommandRegistry, Scope, SectionSnapshot, SettingsPaths};
 
@@ -444,6 +444,9 @@ pub(crate) enum Effect {
     },
     /// Arm the graphical move of the section draft: the crosshair asks for its origin point.
     SectionArmMove,
+    /// Translate the whole draft so the centroid of its closed contour lands on the origin
+    /// (`section center cog`).
+    SectionCenter,
     /// Remove the picked points and lines from the draft (`delete` in the section editor).
     SectionRemove {
         /// The picked points, as indices into the draft.
@@ -464,6 +467,18 @@ pub(crate) enum Effect {
         /// The radius of the circle, in metres.
         radius: f64,
     },
+    /// Arm the radius edit of one circle or fillet arc (`section radius circle|line <id>`): the
+    /// crosshair reads the distance from the curve's centre and the `Radius` field shows it.
+    SectionRadiusEdit(RadiusTarget),
+    /// Set the radius of one circle or fillet arc (`section radius circle|line <id> <radius>`).
+    SectionRadius {
+        /// The curve whose radius changes.
+        target: RadiusTarget,
+        /// The new radius, in the section plane (SI metres).
+        radius: f64,
+    },
+    /// Put the radius edit down (`section radius off`).
+    SectionRadiusOff,
     /// Round one corner of the custom-section draft (`section fillet` / `section chamfer`).
     SectionFillet {
         /// Which corner the gesture makes - an arc (a fillet) or a straight cut (a chamfer).
@@ -1253,6 +1268,18 @@ impl SectionMethod {
     }
 }
 
+/// What a radius edit of the section draft changes: a circle of the draft or a fillet arc edge.
+///
+/// Both are named by their **0-based index** in the draft - the 1-based id of a `section radius`
+/// line, like every id of a `section` line (`section select line 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RadiusTarget {
+    /// The circle at this index in the draft's circles (`section radius circle <id>`).
+    Circle(usize),
+    /// The arc edge at this index in the draft's lines (`section radius line <id>`).
+    Line(usize),
+}
+
 /// The five drawing tools of the section editor - the icons of the `Geometry` frame.
 ///
 /// Every tool is a command line (`section tool <name>`), so the `Geometry` frame and the console
@@ -1538,6 +1565,36 @@ pub(crate) fn section_circle_center_command(center: DVec2, radius: f64) -> Strin
         mm(center.y),
         mm(radius)
     )
+}
+
+/// The `section radius off` line: what `Esc` queues to put down the radius edit in hand.
+pub(crate) const SECTION_RADIUS_OFF: &str = "section radius off";
+
+/// The line that arms the radius edit of one curve of the draft - `section radius circle <id>` or
+/// `section radius line <id>`, the id 1-based - which the `Radius` item of the canvas' right-click
+/// menu queues.
+pub(crate) fn section_radius_edit_command(target: RadiusTarget) -> String {
+    let (kind, id) = radius_target_parts(target);
+    format!("section radius {kind} {id}")
+}
+
+/// The line that sets the radius of one curve of the draft - `section radius circle <id>
+/// <radius>` or `section radius line <id> <radius>`, in the millimetres the section view works in.
+pub(crate) fn section_radius_command(target: RadiusTarget, radius: f64) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    let (kind, id) = radius_target_parts(target);
+    format!("section radius {kind} {id} {}", mm(radius))
+}
+
+/// The sub-verb name and 1-based id a radius edit is spelled with.
+fn radius_target_parts(target: RadiusTarget) -> (&'static str, usize) {
+    match target {
+        RadiusTarget::Circle(id) => ("circle", id + 1),
+        RadiusTarget::Line(id) => ("line", id + 1),
+    }
 }
 
 /// The `section circle diameter <y1> <z1> <y2> <z2>` line of one circle, in millimetres.
@@ -2024,6 +2081,8 @@ pub(crate) fn dispatch_commands(
                 name: targets.section_view.title().map(str::to_owned),
                 points: targets.section_view.point_count(),
                 lines: targets.section_view.line_count(),
+                circles: targets.section_view.circle_count(),
+                arcs: targets.section_view.arc_lines(),
                 selection: targets.section_view.selection().clone(),
                 moved: targets.section_view.moved_points(),
                 front: targets.section_view.is_front(),
@@ -2034,6 +2093,11 @@ pub(crate) fn dispatch_commands(
                 mesh: targets.section_view.tessellation().is_some(),
                 mesh_shown: targets.section_view.mesh_shown(),
                 mesh_method: targets.section_view.mesh_method(),
+                centroid: targets
+                    .section_view
+                    .report()
+                    .and_then(|report| report.measurements)
+                    .map(|measurements| measurements.centroid()),
             },
             section_close: targets.section_view.closing_line(),
             settings: SettingsPaths {
@@ -2045,6 +2109,9 @@ pub(crate) fn dispatch_commands(
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
+        // The line the command printed, which an undo or redo of a draft edit echoes as its
+        // label. Read before the effects below add their own read-outs to the log.
+        let label = printed_label(&lines, &request.line);
 
         for effect in effects {
             match effect {
@@ -2159,16 +2226,40 @@ pub(crate) fn dispatch_commands(
                     prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Undo => {
-                    if apply_undo(&mut targets.model, &mut targets.history, &mut lines) {
-                        targets.project.mark_dirty();
+                    match apply_undo(
+                        &mut targets.model,
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &mut lines,
+                    ) {
+                        Undone::Model => {
+                            targets.project.mark_dirty();
+                            prune_selection(&targets.model, &mut targets.selection);
+                        }
+                        // A draft edit is not part of the project document: nothing to mark
+                        // dirty, only the canvas to repaint.
+                        Undone::Draft => {
+                            redraw.write(RequestRedraw);
+                        }
+                        Undone::Nothing => {}
                     }
-                    prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Redo => {
-                    if apply_redo(&mut targets.model, &mut targets.history, &mut lines) {
-                        targets.project.mark_dirty();
+                    match apply_redo(
+                        &mut targets.model,
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &mut lines,
+                    ) {
+                        Undone::Model => {
+                            targets.project.mark_dirty();
+                            prune_selection(&targets.model, &mut targets.selection);
+                        }
+                        Undone::Draft => {
+                            redraw.write(RequestRedraw);
+                        }
+                        Undone::Nothing => {}
                     }
-                    prune_selection(&targets.model, &mut targets.selection);
                 }
                 Effect::Projection(next) => *targets.projection = next,
                 Effect::ViewAxis(axis) => {
@@ -2298,6 +2389,9 @@ pub(crate) fn dispatch_commands(
                             format!("the custom section \"{discarded}\" was discarded"),
                         ));
                     }
+                    // The edits of the draft that went with it leave the history: they describe
+                    // geometry the editor no longer holds.
+                    targets.history.forget_draft();
                     // The editor is a tab of the 3D view's group: the command brings it to the
                     // front, so the name the dialog took is the tab the user sees.
                     targets.tiles.request(LayoutRequest::Focus {
@@ -2305,15 +2399,35 @@ pub(crate) fn dispatch_commands(
                     });
                 }
                 Effect::SectionLine { start, end } => {
-                    targets.section_view.push_line(start, end);
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.push_line(start, end),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
                 }
                 Effect::SectionClose { start, end } => {
                     // The contour is closed: the chain the user was drawing ends here, so the
                     // next click starts a new one instead of chording the closed outline.
-                    targets.section_view.close_contour(start, end);
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.close_contour(start, end),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
                 }
                 Effect::SectionPoint { at } => {
-                    targets.section_view.push_point(at);
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.push_point(at),
+                    );
+                    lines.extend(split_lines(&splits));
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionSelect { points, lines } => {
@@ -2321,15 +2435,52 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMove { points, by } => {
-                    targets.section_view.move_points(&points, by);
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.move_points(&points, by),
+                    );
+                    lines.extend(split_lines(&splits));
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionArmMove => {
                     targets.section_view.arm_move_origin();
                     redraw.write(RequestRedraw);
                 }
+                Effect::SectionCenter => {
+                    // The draft's geometry is its own call: the view translates every point and
+                    // answers the offset it applied, or `None` while the centroid is on the
+                    // origin already - the console says which came of it.
+                    let moved = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.center_on_centroid(),
+                    );
+                    match moved {
+                        Some(by) => lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!(
+                                "centred on its centroid - moved by ({}, {})",
+                                format_length(SECTION_UNIT, by.x),
+                                format_length(SECTION_UNIT, by.y)
+                            ),
+                        )),
+                        None => lines.push(LogLine::new(
+                            LogKind::Output,
+                            "the section is already centred on its centroid".to_owned(),
+                        )),
+                    }
+                    redraw.write(RequestRedraw);
+                }
                 Effect::SectionRemove { points, lines } => {
-                    targets.section_view.remove(&points, &lines);
+                    record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.remove(&points, &lines),
+                    );
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionTool(tool) => {
@@ -2345,7 +2496,41 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionCircle { center, radius } => {
-                    targets.section_view.push_circle(center, radius);
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.push_circle(center, radius),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionRadiusEdit(target) => {
+                    // Only a circle or a fillet between two straight lines has a radius to edit;
+                    // the console says so when the target has none.
+                    if let Err(error) = targets.section_view.arm_radius(target) {
+                        lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionRadiusOff => {
+                    targets.section_view.clear_radius();
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionRadius { target, radius } => {
+                    // The geometry is the draft's call, like a fillet corner: a radius a circle
+                    // cannot take or one too large for the fillet's two lines is refused here,
+                    // and the console says why.
+                    let changed = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.set_radius(target, radius),
+                    );
+                    match changed {
+                        Ok(splits) => lines.extend(split_lines(&splits)),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionFillet {
@@ -2357,11 +2542,15 @@ pub(crate) fn dispatch_commands(
                     // The geometry is the draft's call: a corner it cannot take (no common point,
                     // a radius too large, a collinear pair) is refused here, and the console says
                     // why - the same reason the canvas shows on the status bar.
-                    if let Err(error) = targets
-                        .section_view
-                        .round_corner(first, second, size, method)
-                    {
-                        lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                    let rounded = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.round_corner(first, second, size, method),
+                    );
+                    match rounded {
+                        Ok(splits) => lines.extend(split_lines(&splits)),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
                     }
                     redraw.write(RequestRedraw);
                 }
@@ -2372,7 +2561,13 @@ pub(crate) fn dispatch_commands(
                 Effect::SectionMeshSize(size) => {
                     // The density is the draft's: a mesh already shown follows it, and the
                     // console prints what came of it.
-                    match targets.section_view.set_mesh_size(size) {
+                    let meshed = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.set_mesh_size(size),
+                    );
+                    match meshed {
                         Ok(Some(summary)) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -2386,7 +2581,13 @@ pub(crate) fn dispatch_commands(
                 Effect::SectionMeshGenerate => {
                     // The editor reads its draft and meshes its material; the console says how
                     // many nodes and triangles came out, or why the contour cannot be meshed.
-                    match targets.section_view.generate_mesh() {
+                    let generated = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.generate_mesh(),
+                    );
+                    match generated {
                         Ok(summary) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -2397,7 +2598,12 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshClear => {
-                    targets.section_view.clear_mesh();
+                    record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.clear_mesh(),
+                    );
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshShow(on) => {
@@ -2405,7 +2611,13 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshRefineNode { at, size } => {
-                    match targets.section_view.refine_mesh_node(at, size) {
+                    let refined = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.refine_mesh_node(at, size),
+                    );
+                    match refined {
                         Ok(summary) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -2416,7 +2628,13 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshAddNode { at, size } => {
-                    match targets.section_view.add_mesh_node(at, size) {
+                    let added = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.add_mesh_node(at, size),
+                    );
+                    match added {
                         Ok(summary) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -2427,7 +2645,13 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshRemoveNode { at } => {
-                    match targets.section_view.remove_mesh_node(at) {
+                    let removed = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.remove_mesh_node(at),
+                    );
+                    match removed {
                         Ok(summary) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -2477,6 +2701,9 @@ pub(crate) fn dispatch_commands(
                                 format!("the custom section \"{discarded}\" was discarded"),
                             ));
                         }
+                        // The draft that was replaced takes its edits with it: they describe
+                        // geometry the editor no longer holds.
+                        targets.history.forget_draft();
                         targets.tiles.request(LayoutRequest::Focus {
                             pane: Pane::SectionEditor,
                         });
@@ -2912,57 +3139,190 @@ fn plural(n: usize, noun: &str) -> String {
     }
 }
 
-/// Reverts the last change made to the model and files it for `redo`.
+/// The line a command printed, which an undo or redo of its draft edit echoes: the last output
+/// line the handler wrote, or the echo of the input while it wrote none.
+fn printed_label(lines: &[LogLine], echo: &str) -> String {
+    lines
+        .iter()
+        .rev()
+        .find(|line| line.kind == LogKind::Output)
+        .map(|line| line.text.clone())
+        .unwrap_or_else(|| echo.trim().to_owned())
+}
+
+/// Records a section-draft edit on the undo history: `before` and `after` are the draft's state
+/// around the effect and `label` is the line the command printed.
 ///
-/// Returns whether a change was taken back, which is what tells the dispatcher the document
-/// now differs from its file.
-fn apply_undo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) -> bool {
-    let Some(entry) = history.take_undo() else {
-        lines.push(LogLine::new(LogKind::Output, NOTHING_TO_UNDO));
-        return false;
-    };
-    match model.apply(&entry.edit.inverted()) {
-        Ok(()) => {
-            lines.push(LogLine::new(
-                LogKind::Output,
-                format!("undid {}", entry.label),
-            ));
-            history.undone(entry);
-            true
-        }
-        Err(error) => {
-            lines.push(LogLine::new(
-                LogKind::Error,
-                format!("{} was not undone: {error}", entry.label),
-            ));
-            false
-        }
+/// A command that changed nothing - a zero-length line, a point the draft already held, a corner
+/// the draft refused, a mesh already built - leaves the two states equal and records nothing.
+fn record_draft_edit(
+    history: &mut History,
+    label: &str,
+    before: Option<DraftState>,
+    after: Option<DraftState>,
+) {
+    if let (Some(before), Some(after)) = (before, after)
+        && before != after
+    {
+        history.record(HistoryEntry::draft(label, before, after));
     }
 }
 
+/// Runs one edit of the section draft and records it on the undo history when it changed the
+/// draft: `edit` is the edit itself and `label` the line the command printed.
+fn record_draft_change<T>(
+    section_view: &mut SectionView,
+    history: &mut History,
+    label: &str,
+    edit: impl FnOnce(&mut SectionView) -> T,
+) -> T {
+    let before = section_view.draft_state();
+    let answer = edit(section_view);
+    record_draft_edit(history, label, before, section_view.draft_state());
+    answer
+}
+
+/// The console lines for the splits resolving the section draft's intersections made, in the
+/// order they were made: a line or arc cut at a point the draft held, two lines or arcs cut at a
+/// new point where they cross, a line or arc cut at a circle's circumference, or two circles cut
+/// into arcs where they cross. Coordinates read in the section's millimetres, like every form of
+/// the editor.
+fn split_lines(splits: &[Split]) -> Vec<LogLine> {
+    let at_text = |at: DVec2| {
+        format!(
+            "({}, {})",
+            format_length(SECTION_UNIT, at.x),
+            format_length(SECTION_UNIT, at.y)
+        )
+    };
+    splits
+        .iter()
+        .map(|split| {
+            let at = at_text(split.at);
+            let text = match split.kind {
+                SplitKind::Point => format!("line split at {at}"),
+                SplitKind::Crossing => {
+                    format!("lines cross at {at}: point added, both lines split")
+                }
+                SplitKind::Circle => {
+                    format!("circle crossed at {at}: point added, line split")
+                }
+                SplitKind::Circles(other) => format!(
+                    "circles cross at {at} and {}: points added, both circles cut into arcs",
+                    at_text(other)
+                ),
+                SplitKind::CircleCut(count) => format!("circle cut into {count} arcs"),
+            };
+            LogLine::new(LogKind::Output, text)
+        })
+        .collect()
+}
+
+/// What one `undo` or `redo` changed: a model change (the document is unsaved work from there),
+/// a step of the section draft (not part of the document, only the canvas to repaint), or
+/// nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Undone {
+    /// The history was empty on the side asked for.
+    Nothing,
+    /// A model change was applied.
+    Model,
+    /// A section-draft edit was applied.
+    Draft,
+}
+
+/// Reverts the last change - a model change or a step of the section draft - and files it for
+/// `redo`.
+///
+/// A model change applies its exact inverse to the [`Model`]; a draft step puts the draft back on
+/// the state it recorded before the edit ([`SectionView::restore_draft`]). What was taken back is
+/// what tells the dispatcher whether the document now differs from its file and whether the
+/// canvas has to repaint.
+fn apply_undo(
+    model: &mut Model,
+    section_view: &mut SectionView,
+    history: &mut History,
+    lines: &mut Vec<LogLine>,
+) -> Undone {
+    let Some(entry) = history.take_undo() else {
+        lines.push(LogLine::new(LogKind::Output, NOTHING_TO_UNDO));
+        return Undone::Nothing;
+    };
+    let undone = match &entry.change {
+        RecordedChange::Model(edit) => match model.apply(&edit.inverted()) {
+            Ok(()) => Undone::Model,
+            Err(error) => {
+                lines.push(LogLine::new(
+                    LogKind::Error,
+                    format!("{} was not undone: {error}", entry.label),
+                ));
+                return Undone::Nothing;
+            }
+        },
+        RecordedChange::Draft { before, .. } => {
+            if !section_view.restore_draft(before) {
+                lines.push(LogLine::new(
+                    LogKind::Error,
+                    format!(
+                        "{} was not undone: no custom-section draft is open",
+                        entry.label
+                    ),
+                ));
+                return Undone::Nothing;
+            }
+            Undone::Draft
+        }
+    };
+    lines.push(LogLine::new(
+        LogKind::Output,
+        format!("undid {}", entry.label),
+    ));
+    history.undone(entry);
+    undone
+}
+
 /// Re-applies the change the last `undo` reverted and files it for `undo` again.
-fn apply_redo(model: &mut Model, history: &mut History, lines: &mut Vec<LogLine>) -> bool {
+fn apply_redo(
+    model: &mut Model,
+    section_view: &mut SectionView,
+    history: &mut History,
+    lines: &mut Vec<LogLine>,
+) -> Undone {
     let Some(entry) = history.take_redo() else {
         lines.push(LogLine::new(LogKind::Output, NOTHING_TO_REDO));
-        return false;
+        return Undone::Nothing;
     };
-    match model.apply(&entry.edit) {
-        Ok(()) => {
-            lines.push(LogLine::new(
-                LogKind::Output,
-                format!("redid {}", entry.label),
-            ));
-            history.redone(entry);
-            true
+    let redone = match &entry.change {
+        RecordedChange::Model(edit) => match model.apply(edit) {
+            Ok(()) => Undone::Model,
+            Err(error) => {
+                lines.push(LogLine::new(
+                    LogKind::Error,
+                    format!("{} was not redone: {error}", entry.label),
+                ));
+                return Undone::Nothing;
+            }
+        },
+        RecordedChange::Draft { after, .. } => {
+            if !section_view.restore_draft(after) {
+                lines.push(LogLine::new(
+                    LogKind::Error,
+                    format!(
+                        "{} was not redone: no custom-section draft is open",
+                        entry.label
+                    ),
+                ));
+                return Undone::Nothing;
+            }
+            Undone::Draft
         }
-        Err(error) => {
-            lines.push(LogLine::new(
-                LogKind::Error,
-                format!("{} was not redone: {error}", entry.label),
-            ));
-            false
-        }
-    }
+    };
+    lines.push(LogLine::new(
+        LogKind::Output,
+        format!("redid {}", entry.label),
+    ));
+    history.redone(entry);
+    redone
 }
 
 /// Keeps the selection to the nodes the model still holds.
@@ -4002,6 +4362,7 @@ mod tests {
     #[test]
     fn undo_and_redo_step_back_and_forth_through_the_model() {
         let mut model = Model::default();
+        let mut view = SectionView::default();
         let mut history = History::default();
         dispatch_model("model node add 1 2 0", &mut model, &mut history);
         dispatch_model("model node add 3 0 0", &mut model, &mut history);
@@ -4009,41 +4370,42 @@ mod tests {
 
         // undo: the second node goes away and the log says what was reverted.
         let mut lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(model.nodes().count(), 1);
         assert_eq!(lines[0].text, "undid node 2 added at (3, 0, 0)");
         assert_eq!(lines[0].kind, LogKind::Output);
 
         // undo again: back to the empty model.
         let mut lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
         assert!(model.is_empty());
         assert_eq!(lines[0].text, "undid node 1 added at (1, 2, 0)");
 
         // Nothing left to revert: the documented line, no change.
         let mut lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
         assert!(model.is_empty());
         assert_eq!(lines[0].text, NOTHING_TO_UNDO);
 
         // redo replays the two additions in order.
         let mut lines = Vec::new();
-        apply_redo(&mut model, &mut history, &mut lines);
+        apply_redo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(model.nodes().count(), 1);
         assert_eq!(lines[0].text, "redid node 1 added at (1, 2, 0)");
         let mut lines = Vec::new();
-        apply_redo(&mut model, &mut history, &mut lines);
+        apply_redo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(model.nodes().count(), 2);
         assert_eq!(lines[0].text, "redid node 2 added at (3, 0, 0)");
 
         let mut lines = Vec::new();
-        apply_redo(&mut model, &mut history, &mut lines);
+        apply_redo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(lines[0].text, NOTHING_TO_REDO);
     }
 
     #[test]
     fn a_deletion_is_undone_with_exactly_the_node_that_was_removed() {
         let mut model = Model::default();
+        let mut view = SectionView::default();
         let mut history = History::default();
         dispatch_model("model node add 1 2 0", &mut model, &mut history);
         let before = model.node(crate::model::NodeId::new(1)).cloned();
@@ -4052,7 +4414,7 @@ mod tests {
         assert!(model.is_empty());
 
         let mut lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(model.node(crate::model::NodeId::new(1)).cloned(), before);
     }
 
@@ -4124,8 +4486,9 @@ mod tests {
 
         // One undo takes the whole gesture back - the move, the merge and the member with it - and
         // one redo replays it, so a move is exactly one entry on both stacks.
+        let mut view = SectionView::default();
         let mut lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(lines[0].text, "undid node 2 moved by (-2, 0, 0)");
         assert_eq!(
             model
@@ -4141,7 +4504,7 @@ mod tests {
         );
 
         let mut lines = Vec::new();
-        apply_redo(&mut model, &mut history, &mut lines);
+        apply_redo(&mut model, &mut view, &mut history, &mut lines);
         assert_eq!(lines[0].text, "redid node 2 moved by (-2, 0, 0)");
         assert!(model.node(crate::model::NodeId::new(2)).is_none());
     }
@@ -4176,8 +4539,9 @@ mod tests {
         assert_eq!(model.beams().count(), 4);
 
         // One undo takes the member, the crossing's node and the four halves back together.
+        let mut view = SectionView::default();
         let mut undo_lines = Vec::new();
-        apply_undo(&mut model, &mut history, &mut undo_lines);
+        apply_undo(&mut model, &mut view, &mut history, &mut undo_lines);
         assert_eq!(
             undo_lines[0].text,
             "undid beam 2 added between node 3 and node 4 in group 1"
@@ -4242,5 +4606,1012 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// The command context a section-editor command sees, read from `view` the way the
+    /// dispatcher reads its `SectionSnapshot`.
+    fn draft_context<'a>(
+        registry: &'a CommandRegistry,
+        model: &'a Model,
+        view: &SectionView,
+        front: bool,
+    ) -> CommandContext<'a> {
+        CommandContext {
+            model,
+            section: SectionSnapshot {
+                open: view.has_draft(),
+                name: view.title().map(str::to_owned),
+                points: view.point_count(),
+                lines: view.line_count(),
+                circles: view.circle_count(),
+                arcs: view.arc_lines(),
+                selection: view.selection().clone(),
+                moved: view.moved_points(),
+                front,
+                tool: view.armed(),
+                circle_method: view.circle_method(),
+                fillet_method: view.fillet_method(),
+                axes: view.axes_shown(),
+                mesh: view.tessellation().is_some(),
+                mesh_shown: view.mesh_shown(),
+                mesh_method: view.mesh_method(),
+                centroid: view
+                    .report()
+                    .and_then(|report| report.measurements)
+                    .map(|measurements| measurements.centroid()),
+            },
+            section_close: view.closing_line(),
+            ..context(registry)
+        }
+    }
+
+    /// Runs `line` the way the dispatcher does for the section draft: the effects that edit the
+    /// draft go through `record_draft_change` with the printed line as the history label.
+    /// Answers the lines the command printed.
+    fn dispatch_section(
+        line: &str,
+        view: &mut SectionView,
+        history: &mut History,
+        model: &Model,
+        front: bool,
+    ) -> Vec<LogLine> {
+        let registry = CommandRegistry::default();
+        let context = draft_context(&registry, model, view, front);
+        let (mut lines, effects) = run_line(&registry, line, &context);
+        let label = printed_label(&lines, line);
+        for effect in effects {
+            apply_section_effect(effect, view, history, &label, &mut lines);
+        }
+        lines
+    }
+
+    /// Applies one effect of the section editor the way `dispatch_commands` does: a draft edit
+    /// is recorded on the undo history, a read-out is printed, and a view effect only changes
+    /// the editor.
+    fn apply_section_effect(
+        effect: Effect,
+        view: &mut SectionView,
+        history: &mut History,
+        label: &str,
+        lines: &mut Vec<LogLine>,
+    ) {
+        match effect {
+            Effect::SectionLine { start, end } => {
+                let splits =
+                    record_draft_change(view, history, label, |view| view.push_line(start, end));
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionClose { start, end } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.close_contour(start, end)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionPoint { at } => {
+                let splits = record_draft_change(view, history, label, |view| view.push_point(at));
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionCircle { center, radius } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.push_circle(center, radius)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionRadiusEdit(target) => {
+                if let Err(error) = view.arm_radius(target) {
+                    lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                }
+            }
+            Effect::SectionRadiusOff => {
+                view.clear_radius();
+            }
+            Effect::SectionRadius { target, radius } => {
+                match record_draft_change(view, history, label, |view| {
+                    view.set_radius(target, radius)
+                }) {
+                    Ok(splits) => lines.extend(split_lines(&splits)),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionSelect {
+                points,
+                lines: picked,
+            } => {
+                view.set_selection(points, picked);
+            }
+            Effect::SectionMove { points, by } => {
+                let splits =
+                    record_draft_change(view, history, label, |view| view.move_points(&points, by));
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionCenter => {
+                let moved =
+                    record_draft_change(view, history, label, |view| view.center_on_centroid());
+                match moved {
+                    Some(by) => lines.push(LogLine::new(
+                        LogKind::Output,
+                        format!(
+                            "centred on its centroid - moved by ({}, {})",
+                            format_length(SECTION_UNIT, by.x),
+                            format_length(SECTION_UNIT, by.y)
+                        ),
+                    )),
+                    None => lines.push(LogLine::new(
+                        LogKind::Output,
+                        "the section is already centred on its centroid".to_owned(),
+                    )),
+                }
+            }
+            Effect::SectionRemove {
+                points,
+                lines: removed,
+            } => {
+                record_draft_change(view, history, label, |view| view.remove(&points, &removed));
+            }
+            Effect::SectionFillet {
+                method,
+                first,
+                second,
+                size,
+            } => {
+                let rounded = record_draft_change(view, history, label, |view| {
+                    view.round_corner(first, second, size, method)
+                });
+                match rounded {
+                    Ok(splits) => lines.extend(split_lines(&splits)),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionTool(tool) => view.set_tool(tool),
+            Effect::SectionAxes(on) => view.set_axes(on),
+            Effect::SectionMeshSize(size) => {
+                let meshed =
+                    record_draft_change(view, history, label, |view| view.set_mesh_size(size));
+                match meshed {
+                    Ok(Some(summary)) => {
+                        lines.push(LogLine::new(LogKind::Output, summary.text()));
+                    }
+                    Ok(None) => {}
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionMeshGenerate => {
+                let generated =
+                    record_draft_change(view, history, label, |view| view.generate_mesh());
+                match generated {
+                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionMeshClear => {
+                record_draft_change(view, history, label, |view| view.clear_mesh());
+            }
+            Effect::SectionMeshShow(on) => view.set_mesh_shown(on),
+            Effect::SectionMeshRefineNode { at, size } => {
+                let refined = record_draft_change(view, history, label, |view| {
+                    view.refine_mesh_node(at, size)
+                });
+                match refined {
+                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionMeshAddNode { at, size } => {
+                let added =
+                    record_draft_change(view, history, label, |view| view.add_mesh_node(at, size));
+                match added {
+                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionMeshRemoveNode { at } => {
+                let removed =
+                    record_draft_change(view, history, label, |view| view.remove_mesh_node(at));
+                match removed {
+                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            other => panic!("`{label}` produced {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drawing_in_the_section_view_is_undone_and_redone_line_by_line() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+
+        // A 100 mm square drawn as one chain: each line is one command and one undo entry.
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        assert_eq!(view.line_count(), 4);
+        let closed = |view: &SectionView| {
+            view.report()
+                .and_then(|report| report.measurements)
+                .is_some()
+        };
+        assert!(closed(&view), "the square is closed");
+
+        // Undo steps back one line at a time, newest first, echoing the line the command
+        // printed; the contour opens with the first line taken back.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section line (0, 100) -> (0, 0) added");
+        assert_eq!(view.line_count(), 3);
+        assert!(!closed(&view), "an open chain encloses nothing");
+        for _ in 0..3 {
+            let mut lines = Vec::new();
+            assert_eq!(
+                apply_undo(&mut model, &mut view, &mut history, &mut lines),
+                Undone::Draft
+            );
+            assert_eq!(lines[0].kind, LogKind::Output);
+        }
+        assert_eq!(view.line_count(), 0);
+        assert_eq!(view.point_count(), 0, "the corners went with the lines");
+
+        // Nothing left to undo in the draft.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Nothing
+        );
+        assert_eq!(lines[0].text, NOTHING_TO_UNDO);
+
+        // Redo replays the lines in their order.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "redid section line (0, 0) -> (100, 0) added");
+        assert_eq!(view.line_count(), 1);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(
+            lines[0].text,
+            "redid section line (100, 0) -> (100, 100) added"
+        );
+        assert_eq!(view.line_count(), 2);
+    }
+
+    #[test]
+    fn every_section_draft_edit_is_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+
+        // A point of the draft: one entry, and `undo` takes the point back.
+        dispatch_section("section point 50 25", &mut view, &mut history, &model, true);
+        assert_eq!(view.point_count(), 5);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section point 50 25");
+        assert_eq!(view.point_count(), 4);
+
+        // A move of the pick: the line the canvas drag queues.
+        dispatch_section(
+            "section select point 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section move by 10 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(
+            view.draft().expect("a draft").points()[0],
+            DVec2::new(0.01, 0.0)
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid 1 point moved by (10, 0)");
+        assert_eq!(view.draft().expect("a draft").points()[0], DVec2::ZERO);
+
+        // `Center on CoG`: the draft slides onto its centroid and `undo` slides it back.
+        dispatch_section("section center cog", &mut view, &mut history, &model, true);
+        let centered = view
+            .report()
+            .and_then(|report| report.measurements)
+            .expect("the square encloses an area");
+        assert!(centered.centroid().length() < 1e-12);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section center cog");
+        assert_eq!(view.draft().expect("a draft").points()[0], DVec2::ZERO);
+
+        // A circle.
+        dispatch_section(
+            "section circle center 50 50 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.draft().expect("a draft").circles().len(), 1);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section circle (50, 50) R 10 added");
+        assert!(view.draft().expect("a draft").circles().is_empty());
+
+        // A corner of the square rounded off by a fillet.
+        dispatch_section(
+            "section fillet 1 2 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.line_count(), 5);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section fillet 1 2 10 added");
+        assert_eq!(view.line_count(), 4);
+
+        // `delete` while the editor is in front: the picked line leaves, and `undo` puts it back.
+        dispatch_section(
+            "section select line 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section("delete", &mut view, &mut history, &model, true);
+        assert_eq!(view.line_count(), 3);
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid 1 line removed");
+        assert_eq!(view.line_count(), 4);
+    }
+
+    #[test]
+    fn section_mesh_edits_are_undone_with_the_mesh() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+
+        // The global size is the draft's setting, so it is one undo entry.
+        dispatch_section(
+            "section mesh size 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.mesh_size(), 0.02);
+        // Building the mesh is another entry, and the density edit a third.
+        dispatch_section(
+            "section mesh generate",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert!(view.tessellation().is_some());
+        dispatch_section(
+            "section mesh add node 50 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.draft().expect("a draft").tessellation().fixed.len(), 1);
+
+        // The density edit: the site and the forced node go, and the mesh comes back as it was -
+        // rebuilt from the state before the edit, never stored in the history.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section mesh add node (50, 50)");
+        let draft = view.draft().expect("a draft");
+        assert!(draft.tessellation().sites.is_empty());
+        assert!(draft.tessellation().fixed.is_empty());
+        assert!(view.tessellation().is_some(), "the mesh is back as it was");
+
+        // Building the mesh taken back leaves no tessellation; `redo` builds it again.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section mesh generate");
+        assert!(view.tessellation().is_none());
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "redid section mesh generate");
+        assert!(view.tessellation().is_some());
+
+        // Taking it back once more and stepping past it reaches the global size, back at its
+        // default.
+        let mut lines = Vec::new();
+        apply_undo(&mut model, &mut view, &mut history, &mut lines);
+        assert_eq!(lines[0].text, "undid section mesh generate");
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section mesh size 20");
+        assert_eq!(view.mesh_size(), crate::model::DEFAULT_MESH_SIZE);
+    }
+
+    #[test]
+    fn section_view_actions_are_not_on_the_undo_history() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        // The view state of the editor: picking, the tool in hand, the axes gizmo and the mesh's
+        // `Show` flag. None of them is a change to the section; all leave the history alone.
+        for line in [
+            "section select point 1",
+            "section tool point on",
+            "section tool select",
+            "section axes on",
+            "section mesh show off",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        assert!(view.axes_shown(), "the axes gizmo was armed");
+        assert!(!view.mesh_shown(), "the mesh was hidden");
+        assert!(view.armed().is_none(), "the select tool is in hand");
+        assert_eq!(view.line_count(), 4);
+
+        // Four edits and nothing else are on the stack: take them all back and nothing is left.
+        for _ in 0..4 {
+            let mut lines = Vec::new();
+            assert_eq!(
+                apply_undo(&mut model, &mut view, &mut history, &mut lines),
+                Undone::Draft
+            );
+        }
+        assert_eq!(view.line_count(), 0);
+        assert_eq!(history.take_undo(), None);
+    }
+
+    #[test]
+    fn opening_another_draft_forgets_its_edits_but_keeps_the_model_history() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        let mut view = SectionView::default();
+
+        // A model change, then two lines in a draft.
+        dispatch_model("model node add 1 2 0", &mut model, &mut history);
+        view.open("Bar".to_owned());
+        dispatch_section(
+            "section line 0 0 100 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section line 100 0 100 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+
+        // Opening another draft discards this one, so the dispatcher drops its edits from the
+        // history: the node change is still there to undo, the two lines are not.
+        view.open("Other".to_owned());
+        history.forget_draft();
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Model
+        );
+        assert_eq!(lines[0].text, "undid node 1 added at (1, 2, 0)");
+        assert!(model.is_empty());
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Nothing
+        );
+        assert_eq!(lines[0].text, NOTHING_TO_UNDO);
+    }
+
+    #[test]
+    fn a_point_on_a_line_and_a_crossing_line_split_the_draft_in_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        dispatch_section(
+            "section line 0 0 100 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.line_count(), 1);
+
+        // A second line crossing the first: a point at the crossing, both lines split, and the
+        // console says so after the line the command printed.
+        let lines = dispatch_section(
+            "section line 50 -50 50 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.kind, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LogKind::Input, "section line 50 -50 50 50"),
+                (LogKind::Output, "section line (50, -50) -> (50, 50) added"),
+                (
+                    LogKind::Output,
+                    "lines cross at (50, 0): point added, both lines split"
+                ),
+            ]
+        );
+        assert_eq!(view.line_count(), 4);
+        assert_eq!(view.point_count(), 5);
+
+        // One undo takes the line and the splits back together...
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(
+            lines[0].text,
+            "undid section line (50, -50) -> (50, 50) added"
+        );
+        assert_eq!(view.line_count(), 1);
+        assert_eq!(view.point_count(), 2);
+        // ... and redo puts them back.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(view.line_count(), 4);
+        assert_eq!(view.point_count(), 5);
+
+        // A point placed on a line splits it in two, and the console says where.
+        let lines = dispatch_section("section point 25 0", &mut view, &mut history, &model, true);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.kind, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LogKind::Input, "section point 25 0"),
+                (LogKind::Output, "section point 25 0"),
+                (LogKind::Output, "line split at (25, 0)"),
+            ]
+        );
+        assert_eq!(view.line_count(), 5);
+        assert_eq!(view.point_count(), 6);
+    }
+
+    #[test]
+    fn a_circle_splits_the_line_it_crosses_on_the_console() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        dispatch_section(
+            "section line 0 50 100 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section circle center 50 50 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.kind, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LogKind::Input, "section circle center 50 50 20"),
+                (LogKind::Output, "section circle (50, 50) R 20 added"),
+                (
+                    LogKind::Output,
+                    "circle crossed at (30, 50): point added, line split"
+                ),
+                (
+                    LogKind::Output,
+                    "circle crossed at (70, 50): point added, line split"
+                ),
+                (LogKind::Output, "circle cut into 2 arcs"),
+            ]
+        );
+        assert_eq!(view.line_count(), 5, "three line pieces and two arcs");
+        assert!(view.draft().expect("a draft").circles().is_empty());
+        // One undo takes the circle and the two cuts back together.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(undone[0].text, "undid section circle (50, 50) R 20 added");
+        assert_eq!(view.line_count(), 1);
+    }
+
+    #[test]
+    fn a_radius_command_sets_a_circle_or_refillets_an_arc_on_the_console() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        dispatch_section(
+            "section circle center 50 50 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        // The circle's radius is set from its 1-based id; the outcome is the canonical line and
+        // the edit is one undo entry.
+        let lines = dispatch_section(
+            "section radius circle 1 30",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| (line.kind, line.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (LogKind::Input, "section radius circle 1 30"),
+                (LogKind::Output, "section radius circle 1 30"),
+            ]
+        );
+        assert_eq!(view.draft().expect("a draft").circles()[0].radius, 0.03);
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(undone[0].text, "undid section radius circle 1 30");
+        assert_eq!(view.draft().expect("a draft").circles()[0].radius, 0.02);
+
+        // The arming form queues no edit: the radius edit is in hand, and `off` puts it down.
+        dispatch_section(
+            "section radius circle 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert!(view.editing_radius());
+        dispatch_section("section radius off", &mut view, &mut history, &model, true);
+        assert!(!view.editing_radius());
+
+        // A radius that is no length and a circle the draft does not hold are errors.
+        let refused = dispatch_section(
+            "section radius circle 1 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+        let refused = dispatch_section(
+            "section radius circle 2 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+
+        // A radius that reaches the line of the draft cuts it at the circumference, and the
+        // console reports the crossings after the command's own line.
+        dispatch_section(
+            "section line 0 0 100 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section radius circle 1 60",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, "section radius circle 1 60");
+        assert_eq!(
+            lines.len(),
+            5,
+            "two crossings and the cut are reported: {lines:?}"
+        );
+        assert!(
+            lines[2..4]
+                .iter()
+                .all(|line| line.kind == LogKind::Output
+                    && line.text.starts_with("circle crossed at")),
+            "{lines:?}"
+        );
+        assert_eq!(lines[4].text, "circle cut into 2 arcs");
+        assert_eq!(
+            view.line_count(),
+            5,
+            "the line in three pieces and the circle in two arcs"
+        );
+        assert!(view.draft().expect("a draft").circles().is_empty());
+
+        // A fillet arc between two straight lines is re-filleted by its 1-based line id; a
+        // straight line and a radius too large for the lines are refused.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        dispatch_section(
+            "section fillet 4 1 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section radius line 5 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, "section radius line 5 10");
+        assert_eq!(
+            view.draft().expect("a draft").lines()[4]
+                .arc
+                .expect("an arc")
+                .radius,
+            0.01
+        );
+        let refused = dispatch_section(
+            "section radius line 1 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+        assert!(
+            refused
+                .last()
+                .is_some_and(|line| line.text.contains("arc edge")),
+            "{refused:?}"
+        );
+        let refused = dispatch_section(
+            "section radius line 5 500",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+        assert!(
+            refused
+                .last()
+                .is_some_and(|line| line.text.contains("too large")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_circle_segment_is_selected_deleted_and_radius_edited_with_its_angles() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        // Two crossing circles cut each other into arcs on their own centres.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        dispatch_section(
+            "section circle center 50 0 30",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section circle center 70 0 30",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let draft = view.draft().expect("a draft is open");
+        assert!(draft.circles().is_empty(), "the circles cut each other");
+        assert_eq!(view.line_count(), 4, "two arcs per circle");
+        // An arc of the first circle, as a 1-based line id.
+        let segment = draft
+            .lines()
+            .iter()
+            .position(|line| {
+                line.arc
+                    .is_some_and(|arc| arc.center.distance(DVec2::new(0.05, 0.0)) <= 1e-9)
+            })
+            .expect("an arc of the first circle");
+        let edge = draft.lines()[segment];
+        let arc = edge.arc.expect("the segment is an arc");
+        // Select the segment and delete it: the segment leaves, the other arc of the circle
+        // stays, and its endpoints stay as the draft's points.
+        let points_before = view.point_count();
+        dispatch_section(
+            &format!("section select line {}", segment + 1),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section("delete", &mut view, &mut history, &model, true);
+        assert_eq!(view.line_count(), 3, "one arc removed");
+        assert_eq!(view.point_count(), points_before, "the ends stay");
+        assert!(view.selection().is_empty(), "the removal clears the pick");
+        // The remaining arc of the first circle is a circle segment; its radius is set by its
+        // 1-based line id after the renumbering, and it keeps its start and end angles.
+        let draft = view.draft().expect("a draft is open");
+        let remaining = draft
+            .lines()
+            .iter()
+            .position(|line| {
+                line.arc
+                    .is_some_and(|arc| arc.center.distance(DVec2::new(0.05, 0.0)) <= 1e-9)
+            })
+            .expect("the other arc of the first circle");
+        let edge = draft.lines()[remaining];
+        let (from, to) = draft.line_points(edge);
+        let angle = |point: DVec2| (point.y - arc.center.y).atan2(point.x - arc.center.x);
+        let (from_angle, to_angle) = (angle(from), angle(to));
+        // Delete the arcs of the second circle too, so the radius edit has a lone segment to
+        // scale without cutting anything.
+        let others: BTreeSet<usize> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.arc
+                    .is_some_and(|arc| arc.center.distance(DVec2::new(0.07, 0.0)) <= 1e-9)
+            })
+            .map(|(index, _)| index + 1)
+            .collect();
+        let ids: String = others.iter().map(|id| format!(" {id}")).collect::<String>();
+        dispatch_section(
+            &format!("section select line{ids}"),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section("delete", &mut view, &mut history, &model, true);
+        assert_eq!(view.line_count(), 1, "only the circle segment is left");
+        let segment = view
+            .draft()
+            .expect("a draft is open")
+            .lines()
+            .iter()
+            .position(|line| line.arc.is_some())
+            .expect("the segment");
+        let lines = dispatch_section(
+            &format!("section radius line {} 50", segment + 1),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(
+            lines[1].text,
+            format!("section radius line {} 50", segment + 1)
+        );
+        let draft = view.draft().expect("a draft is open");
+        let edge = draft.lines()[segment];
+        let scaled = edge.arc.expect("still an arc");
+        assert!((scaled.radius - 0.05).abs() < 1e-12);
+        assert_eq!(scaled.center, DVec2::new(0.05, 0.0));
+        let (from, to) = draft.line_points(edge);
+        assert!((angle(from) - from_angle).abs() < 1e-12);
+        assert!((angle(to) - to_angle).abs() < 1e-12);
+        // The edit is one undo entry, and `undo` puts the segment's radius back.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            format!("undid section radius line {} 50", segment + 1)
+        );
+        assert!(
+            (view.draft().expect("a draft").lines()[segment]
+                .arc
+                .expect("an arc")
+                .radius
+                - 0.03)
+                .abs()
+                < 1e-12
+        );
     }
 }

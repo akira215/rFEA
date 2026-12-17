@@ -66,7 +66,8 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            `section tool mesh …`) and the section-mesh effects
                            (`SectionMeshSize|Generate|Clear|Show|RefineNode|AddNode|RemoveNode`,
                            `SectionMeshMethod`, `SaveSection { name }` -> `Model::AddSection` with
-                           the mesh, `EditSection(id)`); `ImportDrawing`/`ExportDrawing` read or
+                           the mesh, `EditSection(id)`, `SectionCenter` -> `center_on_centroid()`
+                           + the offset line); `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
                            `OpenProject`/`SaveProject` read or write the `.rfea` project document
@@ -78,8 +79,13 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            `SaveUnsaved`/`DiscardUnsaved`/`CancelUnsaved` answer the unsaved
                            prompt, which holds a `NewProject`/`OpenProject` back while
                            `ProjectState::dirty`; the dispatcher marks the document dirty from
-                           `apply_model_edit`/`apply_undo`/`apply_redo` and from a units, grid or
-                           current-group change; `DrawingDialogMode` and the
+                           `apply_model_edit` and from a **model** undo/redo (`apply_undo`/
+                           `apply_redo` answer `Undone::{Nothing, Model, Draft}` - a draft undo
+                           only requests a redraw) and from a units, grid or current-group
+                           change; every section-draft edit is recorded in the same step by
+                           `record_draft_change`/`record_draft_edit` (snapshot before/after,
+                           label = `printed_label`: the last output line the handler wrote);
+                           `DrawingDialogMode` and the
                            `OpenDrawingDialog` message (mode, format, version) open the OS dialog
                            for the bare forms; `ProjectDialogMode` / `OpenProjectDialog` do the
                            same for `file open` and the save forms without a file; `SettingsDialogMode` /
@@ -89,7 +95,9 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            <dim>=<value>… [group <id>]` builds the profile, measures it and binds the
                            group in one batch, `section list|properties|rename|delete` and
                            `section dialog` (Effect::OpenSectionDialog), `section save [<name>]` /
-                           `section edit <id>`, `section mesh size|generate|clear|show|refine|add|
+                           `section edit <id>`, `section center cog` (`center_section`: the whole
+                           draft onto its centroid, `Effect::SectionCenter`), `section mesh
+                           size|generate|clear|show|refine|add|
                            remove node` and `section tool mesh [refine|node]`, and `model group section
                            <group> <section|none>` (the group record carries the section id) -
                            `model node add` / `model beam add` cut the member a created node
@@ -116,10 +124,17 @@ src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicat
                            holds a geometry the cleaner has not finished with
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
-                           docs/commands.md sync test
-src/command/history.rs     History: the undo/redo stacks of the model (HistoryEntry = the line a
-                           command printed + the ModelEdit that made it); `clear` empties both
-                           when a project document replaces the model
+                           SectionSnapshot (the section editor as a command sees it: open, name,
+                           point/line counts, selection/moved, tool/method/axes/mesh flags and
+                           `centroid: Option<DVec2>` for `section center cog` - `PartialEq`, no
+                           `Eq`: it carries a float), docs/commands.md sync test
+src/command/history.rs     History: the undo/redo stacks of the model **and** the section draft
+                           (HistoryEntry = the line a command printed + a RecordedChange - a
+                           ModelEdit, or Draft { before, after } of the custom-section draft with
+                           the `DraftState` of `section_view.rs`); `clear` empties both when a
+                           project document replaces the model, `forget_draft` drops only the
+                           draft entries when another draft opens (`section custom`, `section
+                           edit`)
 src/model/mod.rs           Model resource (sections, groups, nodes and beams by id + the four
                            next-id counters), apply/invert of a ModelEdit (with Batch),
                            ModelError, ModelPlugin - the
@@ -157,7 +172,9 @@ src/model/section/report.rs  what the custom editor reads from the draft: Sectio
                            unclosed), SectionUnits (mm- or cm-family by the 50 mm extent:
                            lengths/areas/moduli/second moments), the principal axes (Iu >= Iv,
                            angle from +Y towards +Z, rGu/rGv, Wel.u/Wel.v), the perimeter
-                           (Loop::perimeter) - a pure read, none of it stored
+                           (Loop::perimeter), `centroid()` (SI) beside `centroid_mm()`, and
+                           `CENTRED_TOLERANCE` (1 nm: the "already centred" no-op of
+                           `section center cog`) - a pure read, none of it stored
 src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect) and `Shape::Custom`
                            (not in `ALL`, no dimensions, its stored outline is the geometry;
                            `from_token("custom")`, torsion `(0.0, Method::Pending)`), the dimensions
@@ -185,7 +202,14 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            8..=256 - the fillet reads as a round arc at any zoom),
                            `move_points` (both ends of an arc edge
                            carry its centre; one end straightens the edge into its chord),
-                           `closing_line` -> `ContourClose` for `section close`, and
+                           `translate` (the whole draft rigidly: every point and the tessellation
+                           settings, for `section center cog`),
+                           `closing_line` -> `ContourClose` for `section close` (joins the two
+                           **degree-1 open ends** of the chain the last line belongs to: walked
+                           as a graph - `chain_walk` -> `ChainWalk::{Open, Closed, Junction}` -
+                           from the last line's end and start, never by drawing order, so a line
+                           deleted from a closed contour is put back; direction end side ->
+                           start side), and
                            `tessellation: TessellationSettings` (global target edge length, local
                            size sites, forced vertices; `tessellation()`/`tessellation_mut()`),
                            `closed_regions` -> `Regions` (the source of the fill and the mesh) and
@@ -203,6 +227,43 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            centre on the bisector at `r/sin(θ/2)`) and `round_corner` (the two lines
                            end at the tangent points, the arc or straight cut joins them as a new
                            edge, the old corner point is **deleted** when nothing else uses it),
+                           `set_circle_radius` / `set_arc_radius` + `radius_plan` / `radius_origin`
+                           / `fillet_corner` (the radius edit: a circle keeps its centre; a fillet
+                           arc between two straight lines is **re-cut** - `fillet_sides` extends
+                           the two straight neighbours to the corner they meet at, `fillet_plan`
+                           makes the tangent points and arc of the new radius, both ends move
+                           along their lines; **any other arc edge** runs on a circle, and the
+                           **circle** takes the new radius: every arc edge on it (`same_circle`)
+                           gets it and every point on it scales along its ray from the centre
+                           (`point' = centre + (point - centre) * r/r0`), so all arcs keep their
+                           angles and no arc is left with an end off its circle;
+                           `straighten_other_arcs` turns any arc on *another* circle that shared
+                           a moved point into its chord, the `move_points` rule; invariant: an
+                           arc's ends always lie on its circle (`closest_on_arc`/`arc_points` rely
+                           on it); `ArcPlan { first, second, arc }`,
+                           `RadiusError::{Missing, NotAnArc, NotPositive, NoCorner, TooLarge}`),
+                           `resolve_intersections` -> `Vec<Split { at, kind: SplitKind }>`
+                           (the draft's twin of the model's cleaner, a pass the editor runs
+                           after an outline edit; three rules, working on straight lines AND
+                           fillet arcs: (1) a point strictly inside an edge - `ON_LINE_TOLERANCE`
+                           1 µm, `on_open_segment`/`point_on_open_arc` - splits it in two with
+                           the second half inserted right after the first (arc halves keep the
+                           `DraftArc`), (2) two crossing edges get a new point and both are split
+                           - `crossing_point` for two lines, `segment_circle`/`circle_circle`
+                           for lines and arcs, tangency (two points closer than the tolerance)
+                           and same-circle arcs cross nothing - (3) an edge crossing a
+                           `DraftCircle`'s circumference is split there, and a circle with **two
+                           points or more** on its circumference (`circle_with_points`: crossings
+                           of the edges through it or points of the draft on it, sorted by angle)
+                           is cut into arc edges between them (`cut_circle_at` /
+                           `cut_circle_through`, ccw on its own centre/radius, centre point
+                           dropped when unused); two crossing circles are cut into arcs the same
+                           way; a circle centre that is no edge vertex cuts nothing;
+                           `SplitKind::{Point, Crossing, Circle, Circles(DVec2), CircleCut(usize)}`
+                           (`circle cut into 2 arcs`); a `MAX_SPLIT_PASSES`/`MAX_SPLITS` cap;
+                           `push_*`/`open_section`/`restore_draft` never run it;
+                           `loops`/`closed_loops` accept a loop of two arcs (or an arc and a
+                           chord) - a loop of two straight lines stays `TooFewEdges`),
                            `DraftError` naming what is not a closed contour,
                            including a point no line uses) - transient, not a model record, not
                            on the undo history
@@ -222,7 +283,8 @@ src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles, o
 src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { at, size, radius },
                            TessellationSettings { size, sites, fixed } (size_at: min of the global
                            length and every site's linear ramp; refine_node/add_node/remove_node,
-                           prune to the material), Tessellation { settings, vertices, triangles }
+                           prune to the material, translate: the sites and forced vertices move
+                           with the section), Tessellation { settings, vertices, triangles }
                            with `of(&Regions, settings)` and `from_contours` (test door),
                            `validate(&Regions)` (finite, in range, CCW, centroids in material, area
                            match), `min_angle`, `summary` -> TessellationSummary, `boundary_edges`
@@ -329,7 +391,9 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            `snap grid toggle`; StatusBarData bundles the resources it reads, because a
                            Bevy system holds at most sixteen parameters. `SectionFront` carries
                            the editor's tool, its mesh method (`Refining Mesh` / `Adding Mesh Node`)
-                           and its warning for `tool_readout`
+                           and its warning for `tool_readout`; `StatusBarData::section_name` carries
+                           the Custom section name dialog, whose `warning(t)` (`bar_warning`) wins
+                           on the bar while the modal dialog is open
 src/ui/console.rs          the console pane body: log, prompt, focus/history; `PaneSlot::Unmanaged`
                            keeps its old docked strip for the panel tests
 src/ui/selection_overlay.rs the selection overlay: a filled ring around every selected node's marker
@@ -404,9 +468,17 @@ src/ui/section_dialog.rs   the **Section** dialog (`section dialog`): shape comb
                            outline preview and the measured values; `OK` queues one
                            `section add parametric … [group <id>]` line
 src/ui/section_name_dialog.rs  the **Custom section** name dialog (`section custom`): one name field
-                           (empty on open, `OK` disabled while blank) and `OK`/`Cancel`;
-                           `OK` queues `section custom "<name>"`, the command that makes the name
-                           unique and opens the editor
+                           (empty on open; `OK` disabled while the name is invalid) and
+                           `OK`/`Cancel`; `name_dialog_body` is the testable body - `Enter` in the
+                           field is `OK` (`lost_focus()` read BEFORE the field re-requests focus:
+                           read after, the key is swallowed), `name_warning` is the rule of
+                           `section custom "<name>"` (blank -> `NameWarning::Empty`, a double
+                           quote -> `Quoted`), `settle` accepts a valid name (queues
+                           `section custom "<name>"`, the command that makes the name unique and
+                           opens the editor), refuses an invalid one (dialog stays open, raises
+                           `warning: Option<NameWarning>`) and clears the warning once a valid name
+                           is typed, or on `Cancel`/`open`; `warning(t)` is what the status bar
+                           prints (`section_warning_no_name`/`section_warning_no_quote`)
 src/ui/section_view.rs     the custom-section editor: SectionView (visible, the pane rect, the one
                            draft, View2d focus/zoom/roll, the tool in hand - `tool_kind:
                            Option<SectionTool>`, `None` being the selection mode - the LineTool
@@ -438,7 +510,21 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            (`section_menu`, the gizmo's context-menu style) offers `Move` ->
                            `section move` and `Delete` -> `delete` while something is picked, and
                            `Close contour` -> `section close` / `Finish section` -> `section finish`
-                           while nothing is; its open flag gates the pointer and `Esc` (`menu_open`);
+                           while nothing is, and both shapes end with `Center on CoG` ->
+                           `section center cog` (disabled while no closed contour encloses an
+                           area); the menu's `Radius` item (over a circle, a circle's centre or an
+                           arc edge - a fillet or a circle segment, `radius_target_at`) queues
+                           `section radius circle|line <id>`; its open flag gates the pointer and
+                           `Esc` (`menu_open`, with `menu_radius` keeping the target the opening
+                           click landed on); the
+                           **radius edit** (`radius: Option<RadiusEdit>`, armed by `arm_radius`,
+                           `radius_anchor` = the circle's centre or the fillet's corner): the
+                           crosshair shows one `Radius` field (`Fields::Radius`, live from the
+                           anchor), `Enter`/`,`/`Tab`/click queues `section radius circle|line
+                           <id> <radius>`, `paint_radius_ghost` previews the curve,
+                           `escape_command` (`section radius off`) is what `Esc` queues, the
+                           status bar reads `Editing Radius`, `refresh_outline` drops the edit and
+                           `set_radius` applies it (`Effect::SectionRadius`, one undo entry);
                            the **origin pick** (`SectionOrigin`, armed by `arm_move_origin`): the
                            `Select Origin` crosshair with the live `Y`/`Z` fields, node/middle/beam/grid
                            captures and field locks, validated into `SectionMove::grab_origin`; the
@@ -450,8 +536,18 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            user's fill colour/opacity, and `finish()` only reports the summary;
                            `report()` is the pure read the `Section Properties` frame uses, and
                            `axes` (armed by `section axes`, cleared by `push_line`/`push_point`/
-                           `push_circle`/`move_points`/`open`) paints `paint_principal_axes` at the
-                           centroid along the principal axes; the **circle tool** (`CircleTool`:
+                           `push_circle`/`move_points`/`center_on_centroid`/`open`) paints
+                           `paint_principal_axes` at the centroid along the principal axes;
+                           `center_on_centroid()` (`section center cog`): the closed contour's
+                           centroid within `CENTRED_TOLERANCE` -> `None`, else the whole draft
+                           translated by `-centroid` (`SectionDraft::translate`), fill/mesh
+                           refreshed, axes put away, and the offset answered so the dispatcher
+                           logs it; `DraftState { draft, mesh }` with `draft_state()` and
+                           `restore_draft(&state)` - the undo history's snapshot of the draft:
+                           restoring puts the outline, the settings, the fill and the rebuilt
+                           mesh back, drops the line in hand, hover, gestures, warning and axes
+                           and prunes the pick (`SectionSelection::retain_within`); the **circle
+                           tool** (`CircleTool`:
                            `center` = centre then the `Radius` field or a clicked radius aimed
                            with every lock, `diameter` = two points, `3points` = three points;
                            `ghost`/`typed_line`/`place` queue `section circle …` on the last step,
@@ -498,6 +594,9 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            point|line|construction|circle|fillet`, the **circle** icon opening the
                            menu of its three methods and the **fillet** icon the menu of the two
                            corners (`section_circle_icon`/`section_fillet_icon`, `egui::Popup::menu`),
+                           a second row holding the icon-only `Center on CoG` (`section_center_row`/
+                           `section_center_icon`/`paint_center_cog_icon`: `section center cog`,
+                           hover text `section_center_cog`, inert without a closed contour),
                            and its `Style` group -
                            `section_style_group` - edits `SectionDisplay`: the point, line,
                            open-point ring, closed-contour fill and mesh rows queue
@@ -505,7 +604,9 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            `section_properties_group` prints the read-only measurements with
                            `format_grouped` in tabulated label/number cells (`property_table`:
                            two columns when they fit, one column, or stacked), the
-                           unclosed-contour warning in `chrome::warning` and the axes button
+                           unclosed-contour warning in `chrome::warning` and the axes icon
+                           (`section_axes_icon`/`paint_section_axes_icon`, the first control
+                           under the frame title: icon-only, lit while the gizmo is shown)
                            queueing `section axes toggle`; `tab_content` wraps the body in one
                            vertical `ScrollArea` per tab, slider when needed),
                            PaneModes (the
@@ -740,26 +841,40 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   4. only then bind the GUI control: it writes `CommandRequest::new("…")` and nothing else.
   Direct writes are limited to widget-owned transients (dialog draft/preview, prompt buffer/history/
   focus, hover flags) and continuous gestures (console resize drag, gizmo orbit drag).
-- **Undo/redo is for the model, never for the view (STRICT, `projectbrief.md`)**: the history exists so
-  a user can take back a *model* action - creating, moving, editing or deleting a node, member,
-  material, section, support or load - from a `model …` command or from a viewport gesture alike. The
-  scene is derived from the model, so one model change is one stack entry and the redraw follows it.
-  **Never recorded**: the camera (`view axis|reset|navigation`), the projection, the grid display
+- **Undo/redo is for changes (the model and the section draft), never for the view (STRICT,
+  `projectbrief.md`)**: the history exists so a user can take back a *change to the geometry* - a
+  node, member, material, section, support or load created/moved/edited/deleted from a `model …`
+  command or a viewport gesture, **and** a step of the transient custom-section draft (a line,
+  point, circle, fillet/chamfer, close, move, `delete`, `section center cog`, and the draft's mesh
+  size/generate/clear/density edits). The scene and the canvas are derived from the model and the
+  draft, so one change is one stack entry and the redraw follows it. **Never recorded**: the camera
+  (`view axis|reset|navigation`), the projection, the grid display
   (`grid show|hide|scale|subdivision|fade|color`), the orientation gizmo, the chrome (colours, fonts,
   language, menu look), the console and tool sidedock layout, the dialogs and their pickers, the
-  settings files, `quit` - and `undo` / `redo` themselves. Reverting those would fight the user's own
-  hands (dragging the console edge is not a change to the document) and a dragged slider would need
-  one entry per frame. **Implemented** in `src/command/history.rs`: `History` owns the two stacks of
-  `HistoryEntry { label, edit }`, `CommandSpec::scope` (`View`/`Model`) declares which verbs may
-  change the model - `run_line` refuses an `Effect::Model` from a `View` verb - and
-  `dispatch_commands` applies `Effect::Model { edit, label }` through `Model::apply`, records the
-  same edit (dropping the redo side) and prints `undid <label>` / `redid <label>` for
-  `Effect::Undo` / `Effect::Redo`. The stacks are capped (200) and the entries carry the edit, so an
-  undo applies its exact inverse instead of reconstructing state. **Opening a project document
-  clears both stacks** (`History::clear`): a change of the previous model could not be undone
-  against the new one, so the history starts empty at a file boundary. `undo` and `redo` are bound to
-  `Edit ▸ Undo|Redo` (`src/ui/app_bar.rs`) and stay `Scope::View`: a history verb never records
-  itself.
+  settings files, `quit`, and in the section editor the selection (`section select …`), the tool in
+  hand (`section tool …`), `section axes` and `section mesh show` - and `undo` / `redo` themselves.
+  Reverting those would fight the user's own hands (dragging the console edge is not a change to
+  the document) and a dragged slider would need one entry per frame. **Implemented** in
+  `src/command/history.rs`: `History` owns the two stacks of `HistoryEntry { label, change }` where
+  `RecordedChange` is a `ModelEdit` or a `Draft { before, after }` pair of `DraftState`s
+  (`{ draft: SectionDraft, mesh: bool }` - the mesh is derived and deterministic, so
+  `SectionView::restore_draft` rebuilds it instead of the stacks storing it); `CommandSpec::scope`
+  (`View`/`Model`) declares which verbs may change the model - `run_line` refuses an
+  `Effect::Model` from a `View` verb - and `dispatch_commands` applies `Effect::Model { edit,
+  label }` through `Model::apply`, records the same edit (dropping the redo side), runs every
+  draft-mutating effect through `record_draft_change` (label = `printed_label`, the last output
+  line the handler wrote; a snapshot pair that did not change records nothing) and prints
+  `undid <label>` / `redid <label>` for `Effect::Undo` / `Effect::Redo`. `apply_undo`/`apply_redo`
+  answer `Undone::{Nothing, Model, Draft}`: a model undo marks the document dirty and prunes the
+  3D selection, a draft undo restores the snapshot (`restore_draft`: draft, fill and mesh, pick
+  pruned by `SectionSelection::retain_within`, gestures/hover/axes dropped, view flags kept) and
+  only requests a redraw. The stacks are capped (200), an undo applies its exact inverse (or the
+  recorded state) instead of reconstructing by hand, and opening another draft calls
+  `History::forget_draft` (the discarded draft's edits leave both stacks; model entries stay).
+  **Opening a project document clears both stacks** (`History::clear`): a change of the previous
+  model could not be undone against the new one, so the history starts empty at a file boundary.
+  `undo` and `redo` are bound to `Edit ▸ Undo|Redo` (`src/ui/app_bar.rs`) and stay `Scope::View`:
+  a history verb never records itself.
 - **The project document is the whole session in one versioned file (STRICT, `docs/project-file.md`)**:
   `file open|save|save as` (`src/io/project.rs`, effects `OpenProject`/`SaveProject`) read and write
   a TOML `.rfea` file holding the groups, nodes and beams, the current group, the project units,
@@ -1362,8 +1477,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   of its two corners (`Fillet`, `Chamfer`), each item queueing its
   `section tool circle|fillet <word>` line; the icon of the tool in the
   editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
-  down is the canvas' selection mode. `Tessellation` is empty until its mesh controls
-  land. `Properties` is `section_properties_group`: the closed contour's numbers from
+  down is the canvas' selection mode. The row below the tools holds the icon-only **`Center on
+  CoG`** (`section_center_row`/`section_center_icon`/`paint_center_cog_icon`: an origin cross
+  with the CoG ringed on its crossing, hover text `section_center_cog`), queueing
+  `section center cog`; it is not a mode (never lit) and is inert while no closed contour
+  encloses an area or on the 3D view. `Tessellation` is `section_tessellation_group`.
+  `Properties` is `section_properties_group`: the closed contour's numbers from
   `SectionView::report()` (`format_grouped` - two decimals, `,` thousands, mm- or cm-family by
   section size) tabulated by `property_table`/`property_rows` as **label/number cells**
   (`property_cell`: label flush left, number flush right, painted text so every column lines up
@@ -1372,9 +1491,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (one column of the same cells) or `Stacked` (`property_stacked`: number under its label when the
   pane is narrower than a cell) - the pairs being `Perimeter/Area`, `CoG y/CoG z`, `Iy/Iz`,
   `Iyz/α`, `Iu/Iv`, `rGu/rGv`, `Wel.u/Wel.v`; the unclosed-contour warning painted in
-  `chrome::warning` (derived from the surface like `foregrounds`), and the axes button (explicit
-  foreground like `New Custom`, `Button::selected` while the gizmo is on, inert without a closed
-  contour).
+  `chrome::warning` (derived from the surface like `foregrounds`), and the **axes icon** - the
+  first control under the frame title, icon-only (`section_axes_icon`/`paint_section_axes_icon`
+  through `section_frame_icon`, two perpendicular arrows like the canvas gizmo, hover text
+  `section_properties_axes`), lit while the gizmo is on, inert without a closed contour and while
+  the 3D view is in front.
   **Every tab's body scrolls** through one vertical `ScrollArea` in `tab_content` (id salt per tab
   name, `auto_shrink([false, false])`, egui's default `VisibleWhenNeeded` slider and mouse wheel);
   the title stays fixed above it. The
@@ -1634,7 +1755,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   colours and fill) and a travelling press a `SectionBand::Lasso`, both committed as one
   `section select …` line built by `band_command` from `covered` - which reuses
   `viewport::selection_window`'s `point_in_rect`/`segment_meets_rect`/`point_in_polygon`/
-  `segment_meets_polygon`, now `pub(crate)`. The line tool's captures follow the 3D precedence -
+  `segment_meets_polygon`, now `pub(crate)`; an arc edge is sampled with
+  `arc_steps`/`arc_points` and covered on its **curve**, never on its chord. The line tool's captures follow the 3D precedence -
   **typed field > object snap > ortho mode > free plane**: `LineTool::capture` stops only at a
   locked field (`is_free`), never at the ortho lock, and `ortho_origin` answers `None` while
   `LineTool::captured` (an end, a middle or an edge held), so the aim, the block and the placed
@@ -1649,7 +1771,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   <dz>`. The canvas context menu offers `Move` (`section move`, arming the `SectionOrigin` pick:
   `Select Origin` with live `Y`/`Z` fields, node/middle/beam/grid captures and typed locks, then
   `SectionMove::grab_origin` starts the move with `SectionPivot::Origin`) and `Delete` (`delete`)
-  while something is picked, and `Close contour` / `Finish section` while nothing is. During the
+  while something is picked, and `Close contour` / `Finish section` while nothing is; both shapes
+  end with a separator and `Center on CoG` (`section center cog`), enabled while a closed contour
+  encloses an area (`SectionReport::of(draft).measurements.is_some()`). `section close` closes the
+  chain of the **last** line by connecting its two degree-1 open ends (`closing_line`,
+  `chain_walk`), so a line deleted from a closed contour is put back between the points it left
+  open. During the
   move `!`/`@`/`#` set its `VectorMode` (`SectionFields`: polar `Dist`/`θ`, relative `ΔY`/`ΔZ`,
   absolute `Y`/`Z` of the origin), overriding the aim geometry's layout; the system drains
   `KeyboardInput` into a `FrameKey` buffer so the modes read the layout's produced character and
@@ -1665,6 +1792,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `SectionDraft::remove` (a removed point takes the lines through it and the circles centred on
   it; survivors renumber, the pick is cleared, the fill refreshed, the axes put away) and prints
   `N points and M lines removed`; nothing picked prints `NO_SECTION_SELECTED`.
+  Every outline edit - `push_line` (`section line`, `section close`), `push_point`, `push_circle`
+  (`section circle …`), `move_points`, `round_corner` - ends with
+  `SectionView::resolve_intersections` → `SectionDraft::resolve_intersections` (`Vec<Split>`): a
+  point on an edge (line or arc) splits it (`line split at (…)`), two crossing edges (line/arc
+  pairs, both crossings of two arcs) get a point and are split there (`lines cross at (…): point
+  added, both lines split`), an edge crossing a circle is cut at its circumference (`circle
+  crossed at (…): point added, line split`), two crossing circles are cut into arcs (`circles
+  cross at (…) and (…): points added, both circles cut into arcs`) - printed by
+  `command/mod.rs::split_lines`; a split renumbers lines, so the pick/hover/move origin go; the
+  view methods return `Vec<Split>` (`round_corner` `Result<Vec<Split>, CornerError>`), while
+  `restore_draft`, `open_section`, `remove` and `center_on_centroid` never resolve. `as_circle`
+  only recognises the canonical two half-turns of `circle_loop` (vertices `centre ± (r, 0)`), so a
+  cut circle reloads as arcs.
 - **The section properties are derived from the closed loops, never stored**
   (`model::section::report`, `SectionDraft::closed_loops`): the draft peels its free ends (a line
   whose point meets one line) and its junctions away, so a closed loop with a dangling line still
@@ -1677,7 +1817,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   (`paint_principal_axes`: `u` in `frame_color(0)`, `v` in `frame_color(1)`, fixed screen length
   at the centroid, each lettered `u`/`v` `AXES_LABEL_GAP` past its tip in the axis colour);
   every real draft edit clears `SectionView::axes`, so the gizmo never outlives
-  the outline it describes.
+  the outline it describes. `section center cog` (`Effect::SectionCenter`) calls
+  `SectionView::center_on_centroid()`: the centroid within `CENTRED_TOLERANCE` (1 nm) is the
+  "already centred" no-op, otherwise `SectionDraft::translate(-centroid)` moves every point (arc
+  and circle centres included) and `TessellationSettings::translate` the sites and forced
+  vertices, `refresh_outline` rebuilds the mesh, the axes go away, and the dispatcher prints
+  `centred on its centroid - moved by (…)` in mm. Nothing turns, so area, moments and `α` are
+  unchanged and the `CoG y`/`CoG z` read-out becomes `0.00 mm`.
 - **The status bar names the tool of the view in front** (`tool_readout`, `SectionFront`): the
   section editor's point/line/circle/fillet tools and its selection mode read `Creating Point`/
   `Creating Line`/`Creating Circle`/`Creating Fillet`/`Select`, a move `Moving` (the 3D tools keep
@@ -1685,8 +1831,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   nothing. `SectionFront::warning: Option<SectionWarning>` (from `SectionView::warning`) is shown
   right after the tool read-out in `chrome::warning(background_frame)` while the editor is in
   front - `NoIntersection`/`NotStraight`/`NoCorner`/`NotPositive`/`TooLarge`, translated by
-  `Translations::section_warning`. The `Geometry` icons read the armed tool
-  (`PaneData::section_tool`) and queue its `section tool <name> toggle`.
+  `Translations::section_warning`. `bar_warning` puts the **name dialog's** warning ahead of it
+  while the dialog raised one: `SectionNameDialog::warning(t)` (`The section needs a name` / `A
+  section name cannot contain a double quote`) is shown whatever view is in front, because the
+  dialog is modal and drawn over the bar's frame (the dialog system runs after `status_bar` in the
+  pass and writes `RequestRedraw` when the warning changes). The `Geometry` icons read the armed
+  tool (`PaneData::section_tool`) and queue its `section tool <name> toggle`.
 - **A section's inside is decided by containment, and its mesh is derived**
   (`model::section::region`, `model::section::mesh`, `model::triangulate`): the loops of a drawn
   contour nest by the **even-odd

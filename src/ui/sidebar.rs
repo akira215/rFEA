@@ -157,8 +157,11 @@ const WIDEST_SECTION_SIZE: &str = "20.0 mm";
 /// The widest thickness a section line field ever shows, with its unit.
 const WIDEST_SECTION_WIDTH: &str = "8.0 pt";
 
-/// The line the `Section Properties` frame's axes button queues.
+/// The line the `Section Properties` frame's axes icon queues.
 const SECTION_AXES_COMMAND: &str = "section axes toggle";
+
+/// The line the `Geometry` frame's `Center on CoG` icon queues.
+const SECTION_CENTER_COMMAND: &str = "section center cog";
 
 /// The target edge length the `Size:` field of the `Tessellation` frame accepts, in millimetres.
 const SECTION_MESH_SIZE_MIN: f32 = 0.1;
@@ -1029,6 +1032,7 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
         if chrome::collapsible(ui, colors, active, open, title, |body| match frame {
             SectionFrame::Geometry => {
                 section_tools_row(body, pane);
+                section_center_row(body, pane);
                 section_style_group(body, pane);
             }
             SectionFrame::Tessellation => section_tessellation_group(body, pane),
@@ -1041,27 +1045,48 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
     toggled
 }
 
-/// Draws the `Section Properties` frame: the read-only numbers the closed contour of the draft
-/// measures, the warning while an unclosed contour is being edited, and the button that shows the
-/// section axes.
+/// Draws the `Section Properties` frame: the control that shows the section axes, the read-only
+/// numbers the closed contour of the draft measures and the warning while an unclosed contour is
+/// being edited.
+///
+/// The axes control heads the frame, right under its title: an icon-only button (its translated
+/// name is the hover text) that queues `section axes toggle`, the line the console understands,
+/// and reads lit while the gizmo is shown. It is inert while no closed contour encloses an area
+/// and while the frame itself cannot act (the 3D view is in front).
 ///
 /// Every number is a `Label` - a read-out of the draft, never an input - rounded to two decimals
 /// with a `,` thousand separator ([`format_grouped`]), in millimetres or centimetres by the size
-/// of the section. The axes button queues `section axes toggle`, the line the console understands
-/// and reads lit while the gizmo is shown.
+/// of the section.
 fn section_properties_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let t = pane.t;
     let report = pane.section_report;
+    let measurements = report.and_then(|report| report.measurements);
+    let colors = pane.colors;
+    let axes = pane.section_axes;
+    let commands = &mut *pane.commands;
+
+    // The axes icon is the first control of the frame body, flush under the frame title. It is
+    // drawn by `section_frame_icon`, which takes the frame's own foregrounds - so a hovered
+    // control never letters itself with the drag-edge colour.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        ui.add_enabled_ui(measurements.is_some(), |ui| {
+            if section_axes_icon(ui, axes, t, colors) {
+                commands.push(SECTION_AXES_COMMAND.to_owned());
+            }
+        });
+    });
+
     if report.is_some_and(|report| report.open) {
-        let color = chrome::warning(pane.colors.background_top);
+        ui.add_space(FRAME_FIELD_GAP);
+        let color = chrome::warning(colors.background_top);
         ui.add(egui::Label::new(
             egui::RichText::new(t.section_properties_warning).color(color),
         ));
-        ui.add_space(FRAME_FIELD_GAP);
     }
 
-    let measurements = report.and_then(|report| report.measurements);
     if let Some(measurements) = measurements {
+        ui.add_space(FRAME_FIELD_GAP);
         let units = measurements.units();
         let (length, area) = (units.length_unit(), units.area_unit());
         let (third, fourth) = (units.cubic_unit(), units.fourth_unit());
@@ -1102,29 +1127,6 @@ fn section_properties_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         // lines in one column when the pane is too narrow for both (`property_table`).
         let table = property_table(ui, &rows);
         property_rows(ui, &rows, table);
-        ui.add_space(FRAME_FIELD_GAP);
-    }
-
-    // The button is inert while there is no closed contour to anchor the axes on, and while the
-    // frame itself cannot act (the 3D view is in front). An explicit foreground keeps the
-    // lettering out of the drag-edge colour a hovered control would otherwise take - the same
-    // reason the `New Custom` button carries one.
-    let enabled = ui.is_enabled() && measurements.is_some();
-    let foregrounds = chrome::foregrounds(pane.colors.background_top);
-    let color = if enabled {
-        foregrounds.strong
-    } else {
-        foregrounds.idle.gamma_multiply(FRAME_GLYPH_DISABLED)
-    };
-    let label = egui::RichText::new(t.section_properties_axes).color(color);
-    if ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(label).selected(pane.section_axes),
-        )
-        .clicked()
-    {
-        pane.commands.push(SECTION_AXES_COMMAND.to_owned());
     }
 }
 
@@ -1418,6 +1420,36 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
         commands.push(tool.toggle_command());
     }
     row.response.rect
+}
+
+/// Draws the second row of the `Geometry` frame: the **`Center on CoG`** icon-only control.
+///
+/// One button on a line of its own, directly under the row of drawing tools and on the same left
+/// edge, queueing `section center cog` - which slides the whole draft so the centroid of its
+/// closed contour lands on the origin of the plane. It is never lit (it is no mode of its own) and
+/// inert while no closed contour encloses an area and while the frame cannot act (the 3D view is
+/// in front), the rule the axes icon of `Section Properties` follows too.
+///
+/// Returns the rectangle the row took, which is where a test aims at the icon.
+fn section_center_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
+    let colors = pane.colors;
+    let t = pane.t;
+    let centrable = pane
+        .section_report
+        .and_then(|report| report.measurements)
+        .is_some();
+    let commands = &mut *pane.commands;
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        ui.add_enabled_ui(centrable, |ui| {
+            if section_center_icon(ui, t, colors) {
+                commands.push(SECTION_CENTER_COMMAND.to_owned());
+            }
+        });
+    })
+    .response
+    .rect
 }
 
 /// Draws the `Style` group of the `Geometry` frame: the point marker, the drawn line, the ring
@@ -2431,11 +2463,11 @@ fn paint_frame_icon(
     }
 }
 
-/// Draws the box, the lit/hover surface and the glyph of one icon-only control of the `Geometry`
-/// frame of the `sections` pane.
+/// Draws the box, the lit/hover surface and the glyph of one icon-only control of a frame of the
+/// `sections` pane.
 ///
-/// Drawn like [`frame_icon`] - the raised surface while its tool is the one in hand, the
-/// top-level shade under the pointer - and dimmed while the frame is disabled, so the row reads
+/// Drawn like [`frame_icon`] - the raised surface while its mode is on, the
+/// top-level shade under the pointer - and dimmed while the frame is disabled, so the control reads
 /// as part of the pane on the 3D view without pretending to be usable there. Answers the
 /// response and whether the frame is enabled: a disabled control takes no click.
 fn section_frame_icon(
@@ -2506,6 +2538,33 @@ fn section_select_icon(ui: &mut egui::Ui, on: bool, t: &Translations, colors: Gu
         return false;
     }
     response.on_hover_text(t.section_tool_select).clicked()
+}
+
+/// Draws the **axes** control of the `Section Properties` frame and returns whether it was
+/// clicked.
+///
+/// It is the first control under the frame title: an icon-only button - its translated name is the
+/// hover text - that shows or hides the section axes gizmo (`section axes toggle`), lit while the
+/// gizmo is shown.
+fn section_axes_icon(ui: &mut egui::Ui, on: bool, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, paint_section_axes_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_properties_axes).clicked()
+}
+
+/// Draws the **`Center on CoG`** control of the `Geometry` frame and returns whether it was
+/// clicked.
+///
+/// An icon-only button on the second row of the frame: its translated name is the hover text, and
+/// a click queues `section center cog`.
+fn section_center_icon(ui: &mut egui::Ui, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, false, colors, paint_center_cog_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_center_cog).clicked()
 }
 
 /// Draws the **circle** control of the `Geometry` frame: a click opens the menu of its three
@@ -2602,6 +2661,38 @@ fn paint_select_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Co
     for index in 0..arrow.len() {
         painter.line_segment([arrow[index], arrow[(index + 1) % arrow.len()]], stroke);
     }
+}
+
+/// Paints the glyph of the axes control of the `Section Properties` frame: the two principal axes
+/// as perpendicular arrows from one origin, the way the canvas gizmo draws them.
+fn paint_section_axes_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    let origin = point(0.16, 0.84);
+    let head = glyph.width() * 0.34;
+    for tip in [point(0.94, 0.84), point(0.16, 0.06)] {
+        painter.line_segment([origin, tip], stroke);
+        let back = (origin - tip).normalized() * head;
+        for turn in [0.42_f32, -0.42] {
+            let (sin, cos) = turn.sin_cos();
+            let side = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+            painter.line_segment([tip, tip + side], stroke);
+        }
+    }
+    painter.circle_filled(origin, glyph.width() * 0.09, color);
+}
+
+/// Paints the glyph of the `Center on CoG` control: the origin mark - a crosshair through the
+/// centre of the box - with the centroid (CoG) ringed on its crossing.
+fn paint_center_cog_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    // The origin: one tick from each edge, meeting in the centre of the box.
+    painter.line_segment([point(0.50, 0.04), point(0.50, 0.96)], stroke);
+    painter.line_segment([point(0.04, 0.50), point(0.96, 0.50)], stroke);
+    // The CoG: the ring on the crossing, with a dot at its centre.
+    painter.circle_stroke(glyph.center(), glyph.width() * 0.22, stroke);
+    painter.circle_filled(glyph.center(), glyph.width() * 0.08, color);
 }
 
 /// Paints the glyph of one drawing tool of the section editor inside `glyph`, in `color`.
@@ -3745,10 +3836,9 @@ mod tests {
                 t.section_mesh_show.to_owned(),
                 t.section_mesh_refine.to_owned(),
                 t.section_mesh_add_node.to_owned(),
-                // The `Section Properties` frame: its title and the axes button, inert while no
-                // draft measures anything.
-                t.section_frame_properties.to_owned(),
-                t.section_properties_axes.to_owned()
+                // The `Section Properties` frame: its title alone - its axes control is a glyph,
+                // not prose, and the frame has nothing to read out without a draft.
+                t.section_frame_properties.to_owned()
             ],
             "the `Sections` pane is its title, the `New Custom` button and its three frames"
         );
@@ -4085,6 +4175,8 @@ mod tests {
         report: Option<SectionReport>,
         /// Whether the axes gizmo is shown.
         axes: bool,
+        /// The icon-only control boxes the last frame painted.
+        icons: Vec<egui::Rect>,
         /// Lines the pane queued.
         commands: Vec<String>,
     }
@@ -4107,8 +4199,19 @@ mod tests {
                 width,
                 report,
                 axes: false,
+                icons: Vec::new(),
                 commands: Vec::new(),
             }
+        }
+
+        /// The centre of the axes icon the frame painted: its one icon-only control, whose box is
+        /// the square button every icon-only control of the pane takes.
+        fn axes_icon(&self) -> egui::Pos2 {
+            self.icons
+                .first()
+                .copied()
+                .expect("the frame painted no axes icon")
+                .center()
         }
 
         /// One frame of the `sections` tab, answering every caption it painted with where.
@@ -4171,6 +4274,7 @@ mod tests {
             });
             // The delta belongs to a renderer this test does not have.
             output.textures_delta.clear();
+            self.icons = painted_icon_boxes(&output);
             output
                 .shapes
                 .iter()
@@ -4270,20 +4374,28 @@ mod tests {
         let mut pane = SectionPropertiesPane::new(Some(report));
         let painted = pane.frame(Vec::new());
         let t = Language::default().translations();
-        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        // The icon heads the frame body: below the frame title, above the numbers it measures.
+        let at = pane.axes_icon();
+        let title = caption_at(&painted, t.section_frame_properties);
+        let perimeter = caption_at(&painted, t.section_properties_perimeter);
+        assert!(at.y > title.y, "the axes icon is not under its title");
+        assert!(
+            at.y < perimeter.y,
+            "the axes icon is not above the numbers: {at:?} vs {perimeter:?}"
+        );
         pane.frame(vec![moved(at)]);
         pane.frame(vec![button(at, true)]);
         pane.frame(vec![button(at, false)]);
         assert_eq!(pane.commands, ["section axes toggle"]);
 
-        // Without a closed contour there is nothing to draw the axes on: the button is inert.
+        // Without a closed contour there is nothing to draw the axes on: the icon is inert.
         let no_contour = SectionReport {
             measurements: None,
             open: true,
         };
         let mut empty = SectionPropertiesPane::new(Some(no_contour));
-        let painted = empty.frame(Vec::new());
-        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        empty.frame(Vec::new());
+        let at = empty.axes_icon();
         empty.frame(vec![moved(at)]);
         empty.frame(vec![button(at, true)]);
         empty.frame(vec![button(at, false)]);
@@ -4291,12 +4403,45 @@ mod tests {
 
         // And with no draft open at all.
         let mut closed = SectionPropertiesPane::new(None);
-        let painted = closed.frame(Vec::new());
-        let at = caption_at(&painted, t.section_properties_axes) + egui::vec2(3.0, 4.0);
+        closed.frame(Vec::new());
+        let at = closed.axes_icon();
         closed.frame(vec![moved(at)]);
         closed.frame(vec![button(at, true)]);
         closed.frame(vec![button(at, false)]);
         assert!(closed.commands.is_empty(), "{:?}", closed.commands);
+    }
+
+    #[test]
+    fn the_section_axes_glyph_stays_inside_its_box() {
+        let ctx = egui::Context::default();
+        let box_ = egui::Rect::from_min_size(egui::pos2(4.0, 6.0), egui::Vec2::splat(20.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_section_axes_icon(ui.painter(), box_, egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let mut points = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Circle(circle) => {
+                    let radius = egui::vec2(circle.radius, circle.radius);
+                    points.push(circle.center - radius);
+                    points.push(circle.center + radius);
+                }
+                egui::Shape::LineSegment { points: ends, .. } => points.extend_from_slice(ends),
+                _ => {}
+            }
+        }
+        assert!(!points.is_empty(), "the axes glyph painted nothing");
+        let painted = egui::Rect::from_points(&points);
+        assert!(
+            box_.contains_rect(painted),
+            "the axes glyph paints outside its box: {painted:?} vs {box_:?}"
+        );
+        // Two arrows fill the box they are given, which is what makes the icon readable at 22 pt.
+        assert!(
+            painted.width() > box_.width() * 0.6 && painted.height() > box_.height() * 0.6,
+            "the axes glyph only paints {painted:?}"
+        );
     }
 
     #[test]
@@ -4490,19 +4635,23 @@ mod tests {
         );
     }
 
-    /// The row of drawing tools of the `Geometry` frame, driven headlessly.
+    /// The rows of the `Geometry` frame, driven headlessly.
     ///
-    /// The icons paint no text, so the row reports the rectangle it took and the test aims at
-    /// one button of it by the constants the row itself lays them out with. The text a frame
+    /// The icons paint no text, so the rows report the rectangles they took and the test aims at
+    /// one button of them by the constants the rows themselves lay them out with. The text a frame
     /// painted is kept too, so a test can aim at an item of the circle's method menu.
     struct SectionToolRow {
         ctx: egui::Context,
         screen: egui::Rect,
         /// Whether the frame is enabled - false while the 3D view is the one in front.
         enabled: bool,
-        /// Rectangle the row took in the last frame.
+        /// What the draft measures, `None` while no closed contour encloses an area.
+        report: Option<SectionReport>,
+        /// Rectangle the row of drawing tools took in the last frame.
         row: egui::Rect,
-        /// Lines the row queued.
+        /// Rectangle the second row - the `Center on CoG` icon - took in the last frame.
+        center: egui::Rect,
+        /// Lines the rows queued.
         commands: Vec<String>,
         /// Every string the last frame painted, with the rectangle it took.
         texts: Vec<(String, egui::Rect)>,
@@ -4514,7 +4663,9 @@ mod tests {
                 ctx: egui::Context::default(),
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0)),
                 enabled,
+                report: None,
                 row: egui::Rect::NOTHING,
+                center: egui::Rect::NOTHING,
                 commands: Vec::new(),
                 texts: Vec::new(),
             }
@@ -4527,6 +4678,14 @@ mod tests {
                     + index as f32 * (FRAME_ICON_BUTTON + FRAME_ICON_SPACING)
                     + FRAME_ICON_BUTTON * 0.5,
                 self.row.center().y,
+            )
+        }
+
+        /// Centre of the `Center on CoG` icon of the second row.
+        fn center_icon_centre(&self) -> egui::Pos2 {
+            egui::pos2(
+                self.center.min.x + FRAME_ICON_BUTTON * 0.5,
+                self.center.center().y,
             )
         }
 
@@ -4575,7 +4734,9 @@ mod tests {
             let mut section_style = SectionStyleDrafts::default();
             let commands = &mut self.commands;
             let enabled = self.enabled;
+            let report = self.report;
             let row = &mut self.row;
+            let center = &mut self.center;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
@@ -4583,7 +4744,7 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: enabled,
                     section_tool: None,
-                    section_report: None,
+                    section_report: report,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
 
@@ -4601,14 +4762,46 @@ mod tests {
                     colors: GuiColors::default(),
                     commands,
                 };
-                *row = ui
-                    .add_enabled_ui(enabled, |ui| section_tools_row(ui, &mut pane))
+                let (tools, second) = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        let tools = section_tools_row(ui, &mut pane);
+                        let second = section_center_row(ui, &mut pane);
+                        (tools, second)
+                    })
                     .inner;
+                *row = tools;
+                *center = second;
             });
             self.texts = painted_texts(&output);
             // The delta belongs to a renderer this test does not have.
             output.textures_delta.clear();
         }
+    }
+
+    /// The boxes of the icon-only controls a frame painted: the square buttons every
+    /// `section_frame_icon` allocates, nested shape lists included.
+    fn painted_icon_boxes(output: &egui::FullOutput) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - FRAME_ICON_BUTTON).abs() < 0.01
+                        && (rect.rect.height() - FRAME_ICON_BUTTON).abs() < 0.01 =>
+                {
+                    out.push(rect.rect);
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
     }
 
     /// Every string a frame painted and the rectangle it took - popups included.
@@ -4715,6 +4908,43 @@ mod tests {
             // The menu closed with the pick; open it again for the next corner.
             row.click(fillet);
         }
+    }
+
+    #[test]
+    fn the_center_icon_sits_under_the_tools_and_queues_its_line() {
+        let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.2, 0.1));
+        let mut row = SectionToolRow::new(true);
+        row.report = Some(report);
+        row.frame(Vec::new());
+        // The `Center on CoG` icon is a second row: under the drawing tools, on their left edge.
+        assert!(
+            row.center.min.y > row.row.max.y,
+            "the center icon is not on a second row: {:?} vs {:?}",
+            row.center,
+            row.row
+        );
+        assert!(
+            (row.center.min.x - row.row.min.x).abs() < 0.5,
+            "the two rows do not share their left edge: {:?} vs {:?}",
+            row.center,
+            row.row
+        );
+        row.click_at(row.center_icon_centre());
+        assert_eq!(row.commands, ["section center cog"]);
+
+        // Without a closed contour there is no centroid: the icon is inert.
+        row.commands.clear();
+        row.report = None;
+        row.frame(Vec::new());
+        row.click_at(row.center_icon_centre());
+        assert!(row.commands.is_empty(), "{:?}", row.commands);
+
+        // And while the 3D view is the one in front.
+        let mut off = SectionToolRow::new(false);
+        off.report = Some(report);
+        off.frame(Vec::new());
+        off.click_at(off.center_icon_centre());
+        assert!(off.commands.is_empty(), "{:?}", off.commands);
     }
 
     #[test]

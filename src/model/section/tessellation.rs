@@ -124,6 +124,18 @@ impl TessellationSettings {
         }
     }
 
+    /// Translates every density site and forced vertex by `by`, in metres: the settings travel with
+    /// the section when the whole draft is moved (`section center cog`), so a mesh already built
+    /// stays registered on the outline it belongs to. Sizes and radii stay as they are.
+    pub(crate) fn translate(&mut self, by: DVec2) {
+        for site in &mut self.sites {
+            site.at += by;
+        }
+        for fixed in &mut self.fixed {
+            *fixed += by;
+        }
+    }
+
     /// The target edge length the mesh aims for at `point`, in metres: the smallest of the global
     /// length and every site's linear ramp back to it.
     pub(crate) fn size_at(&self, point: DVec2) -> f64 {

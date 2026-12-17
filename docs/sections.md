@@ -34,6 +34,9 @@ name the line printed. The name is made unique like any other record's (`Bar` be
 while it is taken). One draft at a time - choosing `Custom` again replaces it, and the log names
 the draft it discarded. The tool sidedock's `Sections` tab carries a **`New Custom`** button that
 opens the same name dialog, so the editor is one click away from where sections are worked on.
+`Enter` in the name field is `OK`: a valid name opens the editor exactly as a click on `OK` would,
+and a name the line cannot carry - blank, or holding a double quote - changes nothing and raises a
+warning on the status bar.
 
 - **The plane is the beam's local Y-Z**: `Y` to the right (the member's reference axis), `Z` up.
   The `Y` axis is drawn green and the `Z` axis blue; `X`, along the member, is not drawn.
@@ -55,8 +58,15 @@ opens the same name dialog, so the editor is one click away from where sections 
   like the 3D crosshair. **Every line starts and ends at a point of the draft**: placing the second
   point of a line creates it between two points, a point the draft already holds is reused (two
   lines drawn onto the same place share one point, rather than a pair of values a nanometre apart),
-  and the placed line continues from its end, so an outline is a chain of clicks. The line in hand
-  is drawn as a **ghost** - the draft line's width and colour at the `Beams ▸ Ghost` transparency
+  and the placed line continues from its end, so an outline is a chain of clicks. The draft's
+  **intersections are resolved** in the same click (see *Points are first-class* below): a line
+  drawn across another line or a fillet arc gets a point where they meet and both are split
+  there; across a circle it is cut at the circumference, and a circle two points of the outline
+  sit on is cut into arc edges between them (a line crossing a circle twice leaves two
+  selectable arcs, as two crossing circles cut each other into arcs); and a line ending on
+  another line or an arc cuts it. The line
+  in hand is drawn as a **ghost** - the draft line's width and colour at the `Beams ▸ Ghost`
+  transparency
   (`beams ghost opacity`), like the 3D beam tool's ghost member - so the edge being edited reads
   apart from the lines already placed until it is validated. `Esc` puts the
   tool down - the console records `section tool line off` - and the line in hand goes with it; the
@@ -70,7 +80,8 @@ opens the same name dialog, so the editor is one click away from where sections 
   applies to the edge tools, not to a lone point - and every point starts a fresh block, so the two
   fields of each are read (or locked) for that point alone. A point placed where the draft already
   holds one reuses it, which is what makes the command idempotent; the point is ringed as open
-  until two lines meet it.
+  until two lines meet it - and a point placed **on a line or a fillet arc** splits that edge in
+  two with the new point in the middle (see *Points are first-class* below).
 - **The circle tool** (`section tool circle <method>`) draws a circle in one of three ways, picked
   from the context menu of the circle icon in the `Geometry` frame:
   - **`Center + Radius`** (`section tool circle center`): the **centre** is entered first, by the
@@ -116,7 +127,13 @@ opens the same name dialog, so the editor is one click away from where sections 
   that share a point** are selected takes them as the corner and opens directly at the size step.
   A fillet edge is a true arc of the draft - it snaps, is picked and moves on its curve, and the
   contour, fill and `Section Properties` read it exactly; moving **one** end of an arc edge
-  straightens that edge into its chord, while moving both ends carries the arc along.
+  straightens that edge into its chord, while moving both ends carries the arc along. The
+  shortened lines and the new arc resolve the draft's intersections afterwards, like every outline
+  edit: a fillet arc splits like a straight line - a point on it cuts it, a crossing splits it
+  into two arcs on its circle, and a circle it crosses cuts it at the circumference. The context
+  menu's **`Radius`** re-cuts a fillet between two straight lines at its corner with a new radius
+  (`section radius line <id> <radius>`); any other arc edge - a **circle segment**, e.g. the half
+  of a cut circle - takes its new radius about its own centre (see *Changing a radius* below).
 - **With every tool down the canvas is in its selection mode** - the editor's select tool, the 2D
   twin of the 3D view's:
   - The pointer highlights the **point** under it, or the **line** when no point wins, in the
@@ -132,6 +149,10 @@ opens the same name dialog, so the editor is one click away from where sections 
     crossing selection, exactly like the 3D lasso.
   - An empty box clears the pick (`section select clear`), and `Esc` drops an armed box or a
     running gesture without a command - neither ever changed the draft.
+  - An edge is covered on the **curve the user sees**: a straight line is its one segment, an arc
+    edge (a fillet, a **circle segment** of a cut circle) is tested on its arc - a box or a lasso
+    drawn over the bulge of a circle segment selects that edge, and never a chord it does not
+    draw.
   - **`Delete`** removes the picked objects (`delete`, the `delete-selection` shortcut - the
     command acts on the view in front): a picked point takes the lines through it and the circles
     centred on it, the survivors are renumbered, the fill follows the edit and the pick is
@@ -161,7 +182,30 @@ opens the same name dialog, so the editor is one click away from where sections 
     original geometry stays drawn under the ghost.
   - The **context menu** follows the pick: with something picked it offers `Move` (the origin pick
     above) and `Delete` (`delete`); with nothing picked it offers `Close contour` and
-    `Finish section`.
+    `Finish section`. Over a **circle**, a circle's **centre** or an **arc edge** - a fillet or a
+    circle segment - it also offers **`Radius`**, which arms the radius edit of that curve; the
+    item is absent everywhere else. **`Center on CoG`** (`section center cog`) ends every shape of
+    the menu - with a pick or without one, in the selection mode and with whichever tool is in
+    hand - since it acts on the whole section rather than the pick; it is disabled while no closed
+    contour encloses an area.
+  - **Changing a radius** is that **`Radius`** item (`section radius circle <id>` / `section
+    radius line <id>`): the crosshair then shows a **`Radius`** field, live as the distance from
+    the circle's centre (a fillet's corner, the centre of the circle a circle segment runs on) to
+    the pointer, with a **ghost** of the curve at that radius. A typed number owns the field -
+    `Enter`, or `,`/`Tab` after a typed number, sets it - and a click sets the radius at the
+    crosshair; the edit ends as one `section radius circle <id> <radius>` or `section radius
+    line <id> <radius>` line and one undo entry. `Esc` puts it down through `section radius off`,
+    the status bar reads `Editing Radius`, and any outline edit drops it. A **circle** keeps its
+    centre and takes the new radius (bigger or smaller); a **fillet arc** between two straight
+    lines is **re-cut at its corner** - both of its ends move along their lines to the new
+    **tangent points**, so the fillet stays tangent to both lines and a radius too large for them
+    is refused with its reason on the console; **any other arc edge**, a **circle segment**,
+    takes its circle with it - the **circle** it runs on changes its radius, so **every** arc
+    edge on it (the other pieces of a cut circle) takes the new radius and every point on it
+    moves along its ray from the centre by the same factor: every arc keeps its **start and end
+    angles**, the lines that ended there follow, and no arc is left with an end off its circle
+    (cut a circle into segments by crossing it, select the segment to keep and `Delete` the
+    rest, then set the radius of the remaining arc).
 - **Points are first-class**: the draft is the list of its **points**, the **lines** that run
   between them and the **circles** centred on them, so a point no line uses is still a point of the
   draft - it is drawn, and the next line can start or end on it, or a circle can be centred on it.
@@ -171,6 +215,35 @@ opens the same name dialog, so the editor is one click away from where sections 
   no line uses is drawn without a ring. The ring is a read-out, never a record - the line that
   joins the point drops it on the next frame, so what is ringed is exactly what the geometry still
   lacks.
+- **Intersections are resolved**: after every edit of the outline - a line or close, a point, a
+  circle, a move, a fillet or chamfer, a radius - three rules run to a fixpoint, the twin of the 3D geometry
+  cleaner's node-on-member and crossing-members rules. They work on **every edge** - a straight
+  line or the arc of a fillet - and on the **circles**:
+  1. **A point that lies on an edge splits it.** A point placed on a line or an arc (the point
+     tool, a typed `section point`, the end of a line that lands on another edge) cuts the edge in
+     two at the point; an edge drawn over a point the draft already holds is cut at that point. An
+     arc cut in two stays two arcs on its own circle. A circle's centre that is no edge's vertex
+     cuts nothing; a point on a circle's circumference is no vertex of the circle either - a
+     circle is cut into arcs only when **two** points or more lie on it (rule 3).
+  2. **Two edges that cross get a point where they meet.** A line and a line, a line and an arc,
+     two arcs: both are split at a new point at the crossing. Two curves that cross twice (a line
+     through an arc's circle, two arcs) are cut at both crossings; a tangent touch, two arcs on
+     one circle and parallel or collinear lines share no crossing.
+  3. **Circles.** An edge that crosses a circle's circumference is cut at a new point there, and
+     a circle that holds **two points or more** on its circumference - the crossings of the edges
+     through it, or points of the draft lying on it - is **cut into arc edges** between them, in
+     the order they run round it, on its own centre and radius: a line crossing a circle twice
+     leaves two arcs a click, a box or a lasso picks, editable and deletable like any other edge.
+     Its centre point goes when nothing else uses it, and a point that already lay on the circle
+     becomes a vertex of the new arcs. A circle nothing meets twice stays a circle; two circles
+     that cross cut each other into arcs the same way.
+  The rules repeat until none changes anything, the console names every split (`line split at
+  (25, 0)`, `lines cross at (50, 0): point added, both lines split`, `circle crossed at (30, 50):
+  point added, line split`, `circle cut into 2 arcs`, `circles cross at (…) and (…): points
+  added, both circles cut into arcs`), and the split is part of the edit's one undo entry. A
+  crossing is a junction of four
+  edges; a loop of two arcs (or an arc and a chord) is a closed contour, a loop of two straight
+  lines is not.
 - **The locks** are the 3D snapping modes, with the same meaning:
   - `snap ortho` confines the far end to one axis through the line's first point - the axis the
     pointer runs along on screen (`+Y`, `-Y`, `+Z`, `-Z`) - and the block turns into **one
@@ -191,12 +264,14 @@ opens the same name dialog, so the editor is one click away from where sections 
 - **The right-click menu with nothing picked** offers `Close contour` and `Finish section`, each
   queueing its own `section close` / `section finish` line, so a menu click and a typed line are
   the same action.
-  `Close contour` adds the line from the last point drawn back to the open start of its chain: it
-  walks back along the chain while the point it meets meets two lines, and stops on the point that
-  meets one, so a rectangle drawn as a chain closes back onto its first corner. A contour that is
-  closed already, a single line or a junction changes nothing, and the console says so. Closing
-  also ends the chain, so the next click starts a new one. `Esc` closes the menu instead of
-  putting the tool down.
+  `Close contour` adds the line that joins the two **open ends** of the chain the last line belongs
+  to - the points that meet one line. It follows the chain itself rather than the drawing order:
+  from each end of the last line it goes on along the one other line meeting each point while every
+  point on the way meets two lines, so a line deleted from a closed contour is put back between the
+  two points it left open (whichever line of the chain it was), and a rectangle drawn as a chain
+  closes back onto its first corner. A contour that is closed already, a single line or a junction
+  changes nothing, and the console says so. Closing also ends the chain, so the next click starts
+  a new one. `Esc` closes the menu instead of putting the tool down.
 - **`Finish section`** reads the closed contour and meshes the material inside it:
 
   - **The inside is decided by containment**, not by the drawing order. A loop that sits inside an
@@ -209,8 +284,10 @@ opens the same name dialog, so the editor is one click away from where sections 
     tolerance (0.05 mm), so a section of straight edges - one drawn here, or a circle - is meshed
     exactly for the straight edges and to that tolerance for the arcs.
   - The console reports what was found (`finished: 1 outline, 1 hole, 8 triangles, A 96 cm2`). An
-    open chain, a point no line uses, a junction, a crossing or a hole touching its outline is
-    refused with the reason. The material of a closed contour is already **highlighted** on the
+    open chain, a point no line uses, a junction (a crossing of two edges or of two circles is
+    one - the crossing point meets four edges) or a hole touching its outline is refused with the
+    reason.
+    The material of a closed contour is already **highlighted** on the
     canvas - filled under the outline with the user's fill colour and transparency the moment a
     loop closes, holes cut out, and following every edit - so the highlight is the live read-out
     of what is closed, before and after `finish`.
@@ -221,12 +298,19 @@ opens the same name dialog, so the editor is one click away from where sections 
   (millimetres), the point tool `section point <y> <z>`, the circle tool `section circle center
   …` / `diameter …` / `3points …` when its last step validates and the fillet tool `section
   fillet <line1> <line2> <radius>` / `section chamfer <line1> <line2> <distance>` when its size
+  validates, the radius edit `section radius circle|line <id> <radius>` when its `Radius` field
   validates, the lines a user can type, and the ends of a line resolve to points of the draft; a
   selection, a box, a lasso and a move are `section select …` and `section move by …`, so the
-  pointer and the console are one action throughout. The draft is transient - it is not a model
-  record and not on the undo history - until `section save` stores it as a section of the model:
-  outline and tessellation together, `shape = "custom"`, one undo entry. `section edit <id>` opens
-  a saved section back in the editor with its mesh.
+  pointer and the console are one action throughout. The draft is not a model record until
+  `section save` stores it as a section of the model (outline and tessellation together,
+  `shape = "custom"`, one undo entry), but **every edit of the draft is on the undo history**:
+  `undo`/`redo` step back and forth through the lines, points, circles, corners, moves, radii,
+  deletions, `Center on CoG` and the tessellation's size, generation and density edits of the draft
+  itself - the splits an edit resolved go with the edit as one entry.
+  What is view state - the selection, the tool in hand, `section axes` and `section mesh show` - is
+  not on the history. Opening another draft (`section custom`, `section edit`) forgets the edits
+  of the one it discarded. `section edit <id>` opens a saved section back in the editor with its
+  mesh.
 - **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
   `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
   hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
@@ -241,8 +325,10 @@ opens the same name dialog, so the editor is one click away from where sections 
   turn) the menu of the two corners it makes (`Fillet`, `Chamfer`), queueing `section tool fillet
   fillet` and `section tool fillet chamfer`. `point`, `line`, `circle` and `fillet` are the tools
   the canvas draws with today; `construction` answers what it will draw, with this document,
-  until its phase lands. The frames are **disabled while the 3D view is the one in front**,
-  because their tools act on the section view.
+  until its phase lands. Under that row sits a second one: the icon-only **`Center on CoG`**
+  button (its name on hover), which queues `section center cog` - the whole draft slides so the
+  centroid of its closed contour lands on the origin, without turning anything. The frames are
+  **disabled while the 3D view is the one in front**, because their tools act on the section view.
 - **`Section Properties` reads the closed contour of the draft**: the numbers appear as soon as a
   loop closes and follow every edit, with `Perimeter`, `Area`, the centroid (`CoG y`, `CoG z` in
   mm), the centroidal second-moment matrix (`Iy`, `Iyz`, `Iz`), the **principal** moments (`Iu`,
@@ -258,10 +344,14 @@ opens the same name dialog, so the editor is one click away from where sections 
   extent switches to centimetres), while the centroid stays in millimetres. A chain that is still
   **open** is left out of the numbers - a closed loop with a dangling line is still measured - and
   raises a warning line in the frame, so the numbers never silently include a contour that is not
-  closed yet. The frame's **axes button** queues `section axes toggle`: the canvas draws a local
+  closed yet. The frame's **axes icon** queues `section axes toggle`: the canvas draws a local
   gizmo at the centroid along the principal axes (`u` in the gizmo's red, `v` in its green, a
   fixed screen size), each axis lettered `u`/`v` just past its arrow tip in its own colour, and
   any edit of the draft puts it away, because the axes it draws no longer describe the section.
+  **`Center on CoG`** - the icon on the second row of `Geometry`, and an item of the context
+  menu - queues `section center cog`: the whole draft is translated rigidly (no rotation, and the
+  tessellation's density edits travel with it) so the centroid read here as `CoG y`/`CoG z` sits
+  on the origin and then reads `0.00 mm`.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
   width|color`, `sections ring diameter|color`, `sections fill color|opacity` and
   `sections mesh color`, queued by the `Style` group of `Geometry` and
@@ -317,7 +407,9 @@ it.
   is refused, and so is a density that would need more than 20 000 nodes.
 - **The mesh follows the outline.** Every edit that changes the closed contour rebuilds a mesh
   already shown, dropping the density edits that left the material; a mesh never appears on its own.
-  The mesh is not on the undo history while it belongs to a draft, like the draft itself.
+  The draft's mesh edits - `section mesh size`, `generate`, `clear` and the local density edits -
+  are undo entries of the draft, like its outline edits: `undo` rebuilds the mesh of the state it
+  returns to.
 - **Saving and loading.** `section save [<name>]` stores the draft as a **section** of the model
   with its outline and its tessellation together (`shape = "custom"`, one undo entry); the project
   document writes the tessellation as `[sections.mesh]` (see

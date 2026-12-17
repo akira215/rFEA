@@ -15,7 +15,8 @@ use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
     BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod, MeshMethod,
-    OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, SectionTool,
+    OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, RadiusTarget, SECTION_RADIUS_OFF,
+    SectionTool,
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
@@ -177,8 +178,11 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              [<method> | on|off|toggle] | axes [on|off|toggle] | \
                              select [point <id>…] [line <id>…] \
                              [add|remove|toggle] | select clear | move by <dy> <dz> | \
+                             center cog | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
-                             rename <id> <name> | delete <id>]";
+                             rename <id> <name> | delete <id> | \
+                             radius circle <id> [<radius>] | radius line <id> [<radius>] | \
+                             radius off]";
 
 /// What the section editor's mesh command answers while no mesh exists yet.
 const NO_SECTION_MESH: &str =
@@ -2926,6 +2930,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "line" => add_section_line(context, rest),
         "point" => add_section_point(context, rest),
         "circle" => add_section_circle(context, rest),
+        "radius" => section_radius(context, rest),
         "fillet" => round_section_corner(context, rest, FilletMethod::Fillet),
         "chamfer" => round_section_corner(context, rest, FilletMethod::Chamfer),
         "close" => close_section(context, rest),
@@ -2937,6 +2942,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "axes" => section_axes(context, rest),
         "select" => section_select(context, rest),
         "move" => move_section(context, rest),
+        "center" => center_section(context, rest),
         _ => Err(usage(SECTION_USAGE)),
     }
 }
@@ -3782,6 +3788,130 @@ fn move_section(
         _ => format!("{} points moved by {offset}", points.len()),
     };
     Ok(CommandOutcome::text(text).effect(Effect::SectionMove { points, by }))
+}
+
+/// What `section center cog` answers while the draft encloses no area.
+const NO_SECTION_AREA: &str = "the section draft encloses no area - close a contour first";
+
+/// `section center cog`: moves the whole draft so the centroid (CoG) of its closed contour lands on
+/// the origin of the section plane.
+///
+/// A **rigid translation**: every point - both ends of every line, every arc's centre, every
+/// circle's centre - travels by the same offset `-centroid`, nothing turns, and the tessellation's
+/// local density edits travel with it. The centroid is the one the `Section Properties` frame
+/// prints (`CoG y`/`CoG z`), so the numbers then read `0.00 mm`. It is the line the `Center on CoG`
+/// icon of the tool sidedock's `Geometry` frame and the item of the canvas' right-click menu
+/// queue. The view applies the move and the dispatcher prints the offset (`centred on its centroid
+/// - moved by (100, -50)`), or that the section sits on the origin already.
+fn center_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [target] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if target != "cog" {
+        return Err(usage(SECTION_USAGE));
+    }
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if context.section.centroid.is_none() {
+        return Err(CommandError::Unavailable(NO_SECTION_AREA));
+    }
+    Ok(CommandOutcome::text("section center cog").effect(Effect::SectionCenter))
+}
+
+/// `section radius circle|line <id> [<radius>] | off`: sets the radius of one circle or arc edge
+/// of the draft, or arms the radius edit of it.
+///
+/// The ids are **1-based** like every id of a `section` line: `circle <id>` is the n-th circle in
+/// creation order, `line <id>` a line of the draft that is an arc edge - a fillet or a **circle
+/// segment** cut out of a circle; a straight line has no radius and is refused. Without a radius
+/// the line **arms the radius edit**: the canvas shows a `Radius` field beside the crosshair,
+/// live as the distance from the curve's centre (a fillet's corner) to the crosshair, for the
+/// user to type over or click - it is the line the `Radius` item of the canvas' right-click menu
+/// queues for the circle or arc it was opened on. With a radius the command sets it at once: a
+/// circle keeps its centre, a fillet arc is re-cut at its corner (both ends move along the two
+/// lines to the new tangent points), and any other arc edge is scaled about its centre - both
+/// ends move along their rays from it, so the arc keeps its start and end angles. `off` puts the
+/// edit down, the line `Esc` queues. A radius of zero or less is refused, and the outcome line is
+/// the canonical `section radius …` form, so `undo` echoes it.
+fn section_radius(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let Some(kind) = args.first().map(String::as_str) else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if kind == "off" {
+        no_more_args(&args[1..], SECTION_USAGE)?;
+        return Ok(CommandOutcome::text(SECTION_RADIUS_OFF).effect(Effect::SectionRadiusOff));
+    }
+    let [id, radius @ ..] = &args[1..] else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let (target, number) = match kind {
+        "circle" => {
+            let index = section_radius_id(id, context.section.circles)?;
+            (RadiusTarget::Circle(index), index + 1)
+        }
+        "line" => {
+            let index = section_radius_id(id, context.section.lines)?;
+            if !context.section.arcs.contains(&index) {
+                return Err(CommandError::InvalidValue {
+                    value: id.clone(),
+                    expected: "the number of an arc edge in the draft - a straight line has no radius",
+                });
+            }
+            (RadiusTarget::Line(index), index + 1)
+        }
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    match radius {
+        [] => {
+            let line = format!("section radius {kind} {number}");
+            Ok(CommandOutcome::text(line).effect(Effect::SectionRadiusEdit(target)))
+        }
+        [radius] => {
+            let value =
+                parse_length(SECTION_UNIT, radius).ok_or_else(|| CommandError::InvalidValue {
+                    value: radius.clone(),
+                    expected: "a radius in millimetres",
+                })?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(CommandError::InvalidValue {
+                    value: radius.clone(),
+                    expected: "a radius greater than zero",
+                });
+            }
+            let line = format!(
+                "section radius {kind} {number} {}",
+                format_length(SECTION_UNIT, value)
+            );
+            Ok(CommandOutcome::text(line).effect(Effect::SectionRadius {
+                target,
+                radius: value,
+            }))
+        }
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// A 1-based id of a `section radius` line as the 0-based index it names, refused when the draft
+/// holds fewer objects than that.
+fn section_radius_id(text: &str, count: usize) -> Result<usize, CommandError> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|id| (1..=count).contains(id))
+        .map(|id| id - 1)
+        .ok_or_else(|| CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "the number of an object the draft holds, from 1",
+        })
 }
 
 /// `section close`: adds the edge that closes the drawn contour.
@@ -10594,6 +10724,51 @@ mod tests {
         assert!(run_with_model("section", &["axes", "on"], &model).is_err());
         assert!(run_in_section("section", &["axes", "up"], open.clone(), &model).is_err());
         assert!(run_in_section("section", &["axes", "on", "x"], open, &model).is_err());
+    }
+
+    #[test]
+    fn section_center_cog_queues_the_view_effect() {
+        let model = Model::default();
+        // A closed contour with a centroid off the origin: the line echoes itself and asks the
+        // view to centre the whole draft on that centroid.
+        let centred = SectionSnapshot {
+            open: true,
+            points: 4,
+            lines: 4,
+            centroid: Some(DVec2::new(0.1, 0.05)),
+            ..SectionSnapshot::default()
+        };
+        let outcome =
+            run_in_section("section", &["center", "cog"], centred.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section center cog"]);
+        assert_eq!(only_effect(outcome), Effect::SectionCenter);
+
+        // No closed contour encloses an area: there is no centroid to move onto the origin.
+        let no_area = SectionSnapshot {
+            centroid: None,
+            ..centred.clone()
+        };
+        let error = run_in_section("section", &["center", "cog"], no_area, &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_AREA));
+
+        // No draft open at all.
+        let error = run_with_model("section", &["center", "cog"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+
+        // The sub-command takes the one word, and it is `cog`.
+        for args in [
+            vec!["center"],
+            vec!["center", "origin"],
+            vec!["center", "cog", "x"],
+        ] {
+            assert!(
+                run_in_section("section", &args, centred.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

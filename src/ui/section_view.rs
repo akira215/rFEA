@@ -42,18 +42,19 @@ use crate::app::settings::{
     SnapSettings,
 };
 use crate::command::{
-    CircleMethod, CommandRequest, FilletMethod, MeshMethod, SectionTool,
-    section_circle_center_command, section_circle_diameter_command, section_circle_points_command,
-    section_fillet_command, section_line_command, section_mesh_add_command,
-    section_mesh_refine_command, section_move_command, section_point_command,
+    CircleMethod, CommandRequest, FilletMethod, MeshMethod, RadiusTarget, SECTION_RADIUS_OFF,
+    SectionTool, section_circle_center_command, section_circle_diameter_command,
+    section_circle_points_command, section_fillet_command, section_line_command,
+    section_mesh_add_command, section_mesh_refine_command, section_move_command,
+    section_point_command, section_radius_command, section_radius_edit_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
-    ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError,
-    DraftLine, Loop, MeshSummary, Section, SectionDraft, SectionError, SectionId,
-    SectionMeasurements, SectionMesh, SectionReport, Tessellation, TessellationError,
-    TessellationSummary, arc_points, arc_steps, circumcircle,
+    CENTRED_TOLERANCE, ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap,
+    DraftArc, DraftError, DraftLine, Loop, MeshSummary, RadiusError, Section, SectionDraft,
+    SectionError, SectionId, SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation,
+    TessellationError, TessellationSummary, arc_points, arc_steps, circumcircle,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -117,6 +118,9 @@ const SECTION_FINISH_COMMAND: &str = "section finish";
 
 /// The line the canvas' `Move` item queues: the graphical move's origin pick.
 const SECTION_MOVE_COMMAND: &str = "section move";
+
+/// The line the canvas' `Center on CoG` item - and the `Geometry` frame's icon - queues.
+const SECTION_CENTER_COMMAND: &str = "section center cog";
 
 /// The line the canvas' `Delete` item queues: the global deletion of the picked objects.
 const DELETE_COMMAND: &str = "delete";
@@ -1053,6 +1057,60 @@ impl FilletTool {
     }
 }
 
+/// The radius edit in hand: a circle of the draft or an arc edge whose radius the `Radius`
+/// field beside the crosshair changes.
+///
+/// Entered from the canvas' right-click menu (`Radius`, offered over a circle, a circle's centre
+/// or an arc edge - a fillet or a circle segment), or by `section radius circle|line <id>`: the
+/// field reads the distance from the curve's centre (a fillet's corner) to the crosshair while
+/// nothing is typed, and the edit ends as one `section radius circle|line <id> <radius>` line
+/// when it validates - `Enter`, `,`/`Tab` after a typed number, or a click.
+#[derive(Debug, Clone, PartialEq)]
+struct RadiusEdit {
+    /// The circle or arc edge the edit changes.
+    target: RadiusTarget,
+    /// The `Radius` field: what the user typed, or the live distance from the centre.
+    field: Axis,
+}
+
+impl RadiusEdit {
+    /// The radius edit of `target`, with the `Radius` field empty.
+    fn new(target: RadiusTarget) -> Self {
+        Self {
+            target,
+            field: Axis::Entering(None),
+        }
+    }
+
+    /// Applies one keystroke of the `Radius` field; `true` when it asks for the radius to be set.
+    ///
+    /// `Enter` validates with what was typed or with the live distance from the centre, and
+    /// `,`/`Tab` - the `next` stroke - validate too once something is typed: they are `Enter`'s
+    /// twins. Typing edits the field.
+    fn apply(&mut self, stroke: Stroke) -> bool {
+        match stroke {
+            Stroke::Place => true,
+            Stroke::Next => matches!(self.field, Axis::Entering(Some(_))),
+            Stroke::Type(_) | Stroke::Erase => {
+                edit_field(&mut self.field, stroke);
+                false
+            }
+        }
+    }
+
+    /// The radius the edit would set, in millimetres, from the `Radius` field and `distance`, the
+    /// live distance from the curve's centre to the crosshair in millimetres.
+    fn radius(&self, distance: f64) -> Option<f64> {
+        let radius = self.field.parsed(distance, parse_millimetres)?;
+        (radius.is_finite() && radius > 0.0).then_some(radius)
+    }
+
+    /// The command line the edit ends as, or `None` while the radius is not a positive length.
+    fn command(&self, distance: f64) -> Option<String> {
+        Some(section_radius_command(self.target, self.radius(distance)?))
+    }
+}
+
 /// The custom-section editor's own selection: the draft's points and lines the user picked.
 ///
 /// It is the 2D twin of [`crate::viewport::Selection`], and it names **indices into the draft**,
@@ -1087,6 +1145,16 @@ impl SectionSelection {
     pub(crate) fn replace(&mut self, points: BTreeSet<usize>, lines: BTreeSet<usize>) {
         self.points = points;
         self.lines = lines;
+    }
+
+    /// Keeps only the ids the draft of `points` points and `lines` lines still holds.
+    ///
+    /// `undo` and `redo` of a draft edit put the draft back on an earlier state, which may hold
+    /// fewer points or lines than it does now: a picked index that names nothing any more is
+    /// dropped instead of pointing past the end of the draft.
+    pub(crate) fn retain_within(&mut self, points: usize, lines: usize) {
+        self.points.retain(|id| *id < points);
+        self.lines.retain(|id| *id < lines);
     }
 
     /// The points a move of this selection translates.
@@ -1608,6 +1676,20 @@ impl SectionMove {
     }
 }
 
+/// The part of the custom-section editor a draft edit changes, for the undo history: the draft
+/// itself and whether a tessellation was built for it.
+///
+/// The tessellation is derived from the draft and deterministic, so an undo entry keeps only
+/// whether one existed and [`SectionView::restore_draft`] rebuilds it - the stacks never store a
+/// mesh of tens of thousands of vertices.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DraftState {
+    /// The draft: its points, lines, circles, tessellation settings and name.
+    draft: SectionDraft,
+    /// Whether a tessellation had been built for it.
+    mesh: bool,
+}
+
 /// The custom-section editor: its pane, the draft, the view and the line tool.
 ///
 /// One draft at a time: choosing `Custom` again replaces it (the dispatcher prints the name it
@@ -1644,6 +1726,11 @@ pub(crate) struct SectionView {
     grab: Option<SectionMove>,
     /// The origin pick the context menu's `Move` armed, `None` while no origin is being picked.
     move_origin: Option<SectionOrigin>,
+    /// The radius edit in hand, `None` while no circle or arc edge is being re-radiused.
+    radius: Option<RadiusEdit>,
+    /// The circle or arc the right-click menu's `Radius` item would edit: what the click that
+    /// opened the menu landed on, kept while the pointer travels to an item over the menu.
+    menu_radius: Option<RadiusTarget>,
     /// The snapped point under the pointer, in millimetres; kept while the pointer is away so
     /// the crosshair stays where the user left it.
     cursor: Option<DVec2>,
@@ -1688,6 +1775,8 @@ impl Default for SectionView {
             band: None,
             grab: None,
             move_origin: None,
+            radius: None,
+            menu_radius: None,
             cursor: None,
             gizmo_hovered: None,
             flight: None,
@@ -1741,6 +1830,8 @@ impl SectionView {
         self.band = None;
         self.grab = None;
         self.move_origin = None;
+        self.radius = None;
+        self.menu_radius = None;
         self.cursor = None;
         self.gizmo_hovered = None;
         self.flight = None;
@@ -1766,6 +1857,9 @@ impl SectionView {
     /// density edits pruned to the material. No mesh appears on its own - `section mesh generate`
     /// builds the first one.
     fn refresh_outline(&mut self) {
+        // The radius edit in hand names an index into the draft, which an outline edit may
+        // renumber: it goes with the geometry it was asked on.
+        self.radius = None;
         self.refresh_fill();
         if self.tessellation.is_some() {
             self.tessellation = self.mesh_from_draft().ok();
@@ -1788,36 +1882,123 @@ impl SectionView {
     /// Appends one line to the draft, in the section plane (SI metres).
     ///
     /// Both ends resolve to points of the draft - a line always starts and ends at one - and the
-    /// line changes the outline, so the highlight and the axes gizmo no longer describe it.
-    pub(crate) fn push_line(&mut self, start: DVec2, end: DVec2) {
+    /// line changes the outline, so the highlight and the axes gizmo no longer describe it. The
+    /// draft's intersections are resolved afterwards ([`Self::resolve_intersections`]): a line
+    /// crossing another gets a point where they meet and splits both, and a line through a point
+    /// of the draft is cut at that point. Answers the splits the resolution made, in the order
+    /// they were made, for the console.
+    pub(crate) fn push_line(&mut self, start: DVec2, end: DVec2) -> Vec<Split> {
         let changed = match &mut self.draft {
             Some(draft) => draft.push_line(start, end).is_some(),
             None => false,
         };
         // Only a real line changes the outline: a zero-length one leaves the contour it did
         // before.
-        if changed {
-            self.refresh_outline();
-            // The axes gizmo describes the section as it was: an edit puts it away.
-            self.axes = false;
+        if !changed {
+            return Vec::new();
         }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        // The axes gizmo describes the section as it was: an edit puts it away.
+        self.axes = false;
+        splits
+    }
+
+    /// Resolves the intersections of the draft's edges - straight lines and the arcs of fillets -
+    /// and of its circles after an outline edit ([`SectionDraft::resolve_intersections`]): a
+    /// point that lies on an edge splits it, two edges that cross get a point where they meet and
+    /// are split there, an edge crossing a circle is split at its circumference, a circle with two
+    /// points or more on its circumference (the crossings, or points placed on it) is cut into
+    /// arcs there, and two circles that cross are cut into arcs. Answers what was split, in the
+    /// order it was split, for the console.
+    ///
+    /// A split renumbers the lines behind the one it cut, so the pick, the hover and a move's
+    /// origin go with the edit - exactly as `remove` drops them: what was picked no longer names
+    /// the same objects.
+    fn resolve_intersections(&mut self) -> Vec<Split> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Vec::new();
+        };
+        let splits = draft.resolve_intersections();
+        if !splits.is_empty() {
+            self.selection = SectionSelection::default();
+            self.hover = SectionPick::default();
+            self.move_origin = None;
+        }
+        splits
     }
 
     /// Appends one circle to the draft, in the section plane (SI metres).
     ///
     /// The circle's centre becomes a point of the draft (reused when one is already there), so it
     /// snaps, is picked and moves like any other point; like a line, a circle changes the outline,
-    /// so the highlight follows it and the axes gizmo goes.
-    pub(crate) fn push_circle(&mut self, center: DVec2, radius: f64) {
+    /// so the highlight follows it and the axes gizmo goes. The draft's intersections are resolved
+    /// afterwards ([`Self::resolve_intersections`]): the circle cuts every line or arc it crosses
+    /// at its circumference and is cut into arcs itself at two crossings or more, and a circle
+    /// that crosses another cuts both into arcs. Answers the splits the resolution made, in the
+    /// order they were made, for the console.
+    pub(crate) fn push_circle(&mut self, center: DVec2, radius: f64) -> Vec<Split> {
         let changed = match &mut self.draft {
             Some(draft) => draft.push_circle(center, radius).is_some(),
             None => false,
         };
-        if changed {
-            self.refresh_outline();
-            // The axes gizmo describes the section as it was: an edit puts it away.
-            self.axes = false;
+        if !changed {
+            return Vec::new();
         }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        // The axes gizmo describes the section as it was: an edit puts it away.
+        self.axes = false;
+        splits
+    }
+
+    /// The draft state an undo entry keeps: the draft as it stands and whether a tessellation
+    /// exists for it; `None` while no draft is open.
+    pub(crate) fn draft_state(&self) -> Option<DraftState> {
+        self.draft.as_ref().map(|draft| DraftState {
+            draft: draft.clone(),
+            mesh: self.tessellation.is_some(),
+        })
+    }
+
+    /// Puts the draft back on `state` - what `undo` and `redo` of a draft edit do: the outline
+    /// and the tessellation settings as they were, the fill and (when one existed) the
+    /// tessellation rebuilt from them. Answers whether a draft was open to restore into.
+    ///
+    /// Everything that describes the geometry as it was goes with the edit: the line, circle or
+    /// fillet in hand, the hover, the selection gesture, a move in flight, the warning and the
+    /// axes gizmo; the pick keeps only the points and lines the restored draft still holds. What
+    /// the user chose to see - the camera, the tool in hand, the mesh's `Show` flag - is left
+    /// untouched: an undo is not a change of the view.
+    pub(crate) fn restore_draft(&mut self, state: &DraftState) -> bool {
+        if self.draft.is_none() {
+            return false;
+        }
+        self.draft = Some(state.draft.clone());
+        self.cancel_line();
+        self.selection
+            .retain_within(state.draft.points().len(), state.draft.lines().len());
+        self.hover = SectionPick::default();
+        self.band = None;
+        self.grab = None;
+        self.move_origin = None;
+        self.radius = None;
+        self.cursor = None;
+        self.warning = None;
+        self.refresh_fill();
+        // The mesh is derived and deterministic: rebuild it rather than storing it in the
+        // history. `Tessellation::of` leaves the restored settings alone - a state that held a
+        // mesh was built with these very settings.
+        self.tessellation = if state.mesh {
+            self.draft.as_ref().and_then(|draft| {
+                let regions = draft.closed_regions()?;
+                Tessellation::of(&regions, draft.tessellation()).ok()
+            })
+        } else {
+            None
+        };
+        self.axes = false;
+        true
     }
 
     /// Drops the line, circle or fillet corner in hand (the picks, the typed fields); answers
@@ -1895,7 +2076,9 @@ impl SectionView {
     ///
     /// The edit belongs to the draft, so its answer is the draft's: the selection, the hover and
     /// the fillet gesture are dropped (the corner point's id is gone and the survivors are
-    /// renumbered), and the fill and axes follow the outline.
+    /// renumbered), and the fill and axes follow the outline. The draft's intersections are
+    /// resolved afterwards - the shortened lines can land on another line, or the arc or cut can
+    /// cross one - and the splits are answered for the console.
     ///
     /// # Errors
     ///
@@ -1906,18 +2089,19 @@ impl SectionView {
         second: usize,
         size: f64,
         method: FilletMethod,
-    ) -> Result<(), CornerError> {
+    ) -> Result<Vec<Split>, CornerError> {
         let Some(draft) = self.draft.as_mut() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         draft.round_corner(first, second, size, corner_kind(method))?;
         self.selection = SectionSelection::default();
         self.hover = SectionPick::default();
         self.fillet.restart();
         self.warning = None;
+        let splits = self.resolve_intersections();
         self.refresh_outline();
         self.axes = false;
-        Ok(())
+        Ok(splits)
     }
 
     /// Puts `tool` in the hand, or puts the tool down when it is `None` (`section tool … off`).
@@ -1935,9 +2119,10 @@ impl SectionView {
             self.cursor = None;
             self.warning = None;
         }
-        // The move's origin pick is a selection gesture: putting a creation tool in hand (or
-        // picking the select tool again) drops it.
+        // The move's origin pick and the radius edit are gestures: putting a creation tool in
+        // hand (or picking the select tool again) drops them.
         self.move_origin = None;
+        self.radius = None;
         self.tool_kind = tool;
         if changed && tool == Some(SectionTool::Fillet) {
             self.seed_fillet();
@@ -1958,6 +2143,101 @@ impl SectionView {
         self.grab = None;
         self.hover = SectionPick::default();
         self.move_origin = Some(SectionOrigin::default());
+    }
+
+    /// Arms the radius edit of the circle or arc edge `target` (`section radius circle|line
+    /// <id>`): the crosshair reads the radius from the circle's centre, the fillet's corner or
+    /// the centre of the circle a circle segment runs on, and the `Radius` field shows it, for
+    /// the user to type over or click.
+    ///
+    /// The radius edit is a gesture in the user's hand like the move's origin pick: a creation
+    /// tool goes down, and the hover, the box and a move in flight go with the command. The
+    /// selection stays.
+    ///
+    /// # Errors
+    ///
+    /// [`RadiusError::Missing`] when the draft holds no such circle or line or the draft is not
+    /// open, [`RadiusError::NotAnArc`] for a straight line.
+    pub(crate) fn arm_radius(&mut self, target: RadiusTarget) -> Result<(), RadiusError> {
+        let draft = self.draft.as_ref().ok_or(RadiusError::Missing)?;
+        if radius_anchor(draft, target).is_none() {
+            let missing = match target {
+                RadiusTarget::Circle(id) => draft.circles().get(id).is_none(),
+                RadiusTarget::Line(id) => draft.lines().get(id).is_none(),
+            };
+            return Err(if missing {
+                RadiusError::Missing
+            } else {
+                RadiusError::NotAnArc
+            });
+        }
+        self.set_tool(None);
+        self.band = None;
+        self.grab = None;
+        self.hover = SectionPick::default();
+        self.cursor = None;
+        self.radius = Some(RadiusEdit::new(target));
+        Ok(())
+    }
+
+    /// Puts the radius edit down (`section radius off`, `Esc`); answers whether one was in hand.
+    pub(crate) fn clear_radius(&mut self) -> bool {
+        let had = self.radius.take().is_some();
+        if had {
+            self.cursor = None;
+        }
+        had
+    }
+
+    /// Whether a radius edit is in hand (`section radius circle|line <id>`).
+    pub(crate) fn editing_radius(&self) -> bool {
+        self.radius.is_some()
+    }
+
+    /// The line `Esc` queues to put down what the editor holds in its hand: `section radius off`
+    /// for an armed radius edit, otherwise the creation tool's own `section tool … off`. `None`
+    /// in the plain selection mode, where there is nothing to put down.
+    pub(crate) fn escape_command(&self) -> Option<String> {
+        if self.radius.is_some() {
+            return Some(SECTION_RADIUS_OFF.to_owned());
+        }
+        self.armed().map(SectionTool::off_command)
+    }
+
+    /// Sets the radius of the circle or arc edge `target` (`section radius circle|line <id>
+    /// <radius>`), in the section plane (SI metres): a circle keeps its centre, a fillet arc is
+    /// **re-filleted** - both of its ends move along their lines to the new tangent points, so
+    /// the arc takes the radius it is given the way the fillet tool would make it - and any
+    /// other arc edge, a **circle segment**, is scaled about its centre: both ends move along
+    /// their rays from it, so the arc keeps its **start and end angles**. The edit is an outline
+    /// edit - the radius edit in hand drops, the draft's intersections are resolved (the new
+    /// curve can cross a line, an arc or a circle), the highlight follows and the axes gizmo
+    /// goes. Answers the splits the resolution made, for the console.
+    ///
+    /// # Errors
+    ///
+    /// [`RadiusError`]: `Missing` when the draft holds no such circle or arc edge, `NotAnArc`
+    /// for a straight line, `NotPositive`, `NoCorner` and `TooLarge` when the radius does not
+    /// fit the fillet's two lines. The draft is untouched then.
+    pub(crate) fn set_radius(
+        &mut self,
+        target: RadiusTarget,
+        radius: f64,
+    ) -> Result<Vec<Split>, RadiusError> {
+        let changed = match &mut self.draft {
+            Some(draft) => match target {
+                RadiusTarget::Circle(id) => draft.set_circle_radius(id, radius)?,
+                RadiusTarget::Line(id) => draft.set_arc_radius(id, radius)?,
+            },
+            None => return Err(RadiusError::Missing),
+        };
+        if !changed {
+            return Ok(Vec::new());
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        Ok(splits)
     }
 
     /// The points and lines of the draft the user picked.
@@ -1984,6 +2264,26 @@ impl SectionView {
         self.draft.as_ref().map_or(0, |draft| draft.lines().len())
     }
 
+    /// How many circles the draft holds.
+    pub(crate) fn circle_count(&self) -> usize {
+        self.draft.as_ref().map_or(0, |draft| draft.circles().len())
+    }
+
+    /// The lines that are arc edges (fillets and circle segments), as indices into the draft's
+    /// lines.
+    pub(crate) fn arc_lines(&self) -> Vec<usize> {
+        let Some(draft) = self.draft.as_ref() else {
+            return Vec::new();
+        };
+        draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// The points a move of the selection translates, in index order.
     pub(crate) fn moved_points(&self) -> Vec<usize> {
         match &self.draft {
@@ -1996,8 +2296,10 @@ impl SectionView {
     ///
     /// A point the draft already holds is reused, so the command is idempotent. The draft is an
     /// outline the user is building, so a point that changed it refreshes the highlight - a loose
-    /// point alone makes `section finish` refuse the contour.
-    pub(crate) fn push_point(&mut self, at: DVec2) {
+    /// point alone makes `section finish` refuse the contour. A point placed **on a line** splits
+    /// that line in two with the new point in the middle ([`Self::resolve_intersections`]);
+    /// the splits are answered for the console.
+    pub(crate) fn push_point(&mut self, at: DVec2) -> Vec<Split> {
         let changed = match &mut self.draft {
             Some(draft) => {
                 let before = draft.points().len();
@@ -2006,22 +2308,59 @@ impl SectionView {
             }
             None => false,
         };
-        if changed {
-            self.refresh_outline();
-            self.axes = false;
+        if !changed {
+            return Vec::new();
         }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
     }
 
     /// Translates `points` of the draft by `by`, in the section plane (SI metres).
-    pub(crate) fn move_points(&mut self, points: &[usize], by: DVec2) {
+    ///
+    /// A move can make lines meet: the draft's intersections are resolved afterwards
+    /// ([`Self::resolve_intersections`]), so a line dragged across another gets a point at the
+    /// crossing and a point dragged onto a line splits it, exactly as a drawn line does. Answers
+    /// the splits the resolution made, for the console.
+    pub(crate) fn move_points(&mut self, points: &[usize], by: DVec2) -> Vec<Split> {
         let changed = match &mut self.draft {
             Some(draft) => draft.move_points(points, by),
+            None => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
+    }
+
+    /// Translates the whole draft so the centroid (CoG) of its closed contour lands on the origin
+    /// (`section center cog`); answers the offset applied, or `None` while the centroid is on the
+    /// origin already (or while no closed contour encloses an area).
+    ///
+    /// A **rigid translation**: every point travels by the same offset, so nothing turns - the
+    /// shape, its moments and the direction of its principal axes are exactly what they were - and
+    /// the tessellation's density edits travel with it, so a mesh already shown stays registered on
+    /// the outline. Any edit of the draft puts the axes gizmo away, because it describes the
+    /// section as it was.
+    pub(crate) fn center_on_centroid(&mut self) -> Option<DVec2> {
+        let centroid = self.report()?.measurements?.centroid();
+        if centroid.length() <= CENTRED_TOLERANCE {
+            return None;
+        }
+        let by = -centroid;
+        let changed = match &mut self.draft {
+            Some(draft) => draft.translate(by),
             None => false,
         };
         if changed {
             self.refresh_outline();
             self.axes = false;
         }
+        changed.then_some(by)
     }
 
     /// Removes the points `points` and the lines `lines` (draft indices) from the draft (`delete`
@@ -2090,11 +2429,13 @@ impl SectionView {
     }
 
     /// Appends the edge that closes the contour and ends the chain the user was drawing, so the
-    /// next click starts a new one instead of chording the closed outline.
-    pub(crate) fn close_contour(&mut self, start: DVec2, end: DVec2) {
-        self.push_line(start, end);
+    /// next click starts a new one instead of chording the closed outline. Answers the splits
+    /// resolving the draft's intersections made, like [`Self::push_line`].
+    pub(crate) fn close_contour(&mut self, start: DVec2, end: DVec2) -> Vec<Split> {
+        let splits = self.push_line(start, end);
         self.tool.first = None;
         self.tool.restart_fields();
+        splits
     }
 
     /// Reads the draft: its closed loops, the inside of the section and the mesh of its material.
@@ -2372,8 +2713,12 @@ impl SectionView {
     }
 }
 
-/// The circle a closed loop is made of, when it is one: two half-turn arcs on the same circle
-/// running the same way round - the loop a circle of the draft becomes.
+/// The circle a closed loop is made of, when it is one: the two half-turn arcs a circle of the
+/// draft becomes (`SectionDraft::circle_loop`), on the same circle, running the same way round
+/// and turning at the canonical vertices `centre + (r, 0)` and `centre - (r, 0)`.
+///
+/// A circle cut into two arcs at other points is a pair of arcs of the outline, not a circle: the
+/// two vertices are what the cut put there, so `section edit` brings them back.
 fn as_circle(contour: &Loop) -> Option<(DVec2, f64)> {
     let [first, second] = contour.edges.as_slice() else {
         return None;
@@ -2383,6 +2728,9 @@ fn as_circle(contour: &Loop) -> Option<(DVec2, f64)> {
         return None;
     }
     if first.from.distance(second.to) > 1e-9 || first.to.distance(second.from) > 1e-9 {
+        return None;
+    }
+    if first.from.distance(a.center + DVec2::new(a.radius, 0.0)) > 1e-9 {
         return None;
     }
     Some((a.center, a.radius))
@@ -2509,6 +2857,62 @@ fn edge_distance_points(
     (distance * MM_PER_M) as f32 * view.zoom()
 }
 
+/// The point a radius edit measures its radius from, in the section plane (SI metres): the centre
+/// of a circle, the corner a fillet rounds off, or the centre of the circle any other arc edge
+/// runs on. `None` when the draft no longer holds that circle or arc edge.
+fn radius_anchor(draft: &SectionDraft, target: RadiusTarget) -> Option<DVec2> {
+    match target {
+        RadiusTarget::Circle(id) => draft
+            .circles()
+            .get(id)
+            .map(|circle| draft.circle_center(*circle)),
+        RadiusTarget::Line(id) => draft.radius_origin(id),
+    }
+}
+
+/// The circle or arc edge a radius edit would change under a screen point, at the 3D view's own
+/// pick radius: a circle's centre, a circle's circumference, or the curve of an arc edge. The
+/// nearest of them wins; `None` when the pointer is on neither.
+///
+/// A circle is named by its index in the draft's circles, an arc edge by its index in the draft's
+/// lines. A straight line has no radius and is never a target; a circle segment the pointer is on
+/// is - its radius changes about its own centre.
+fn radius_target_at(
+    draft: &SectionDraft,
+    view: &View2d,
+    centre: egui::Pos2,
+    pointer: egui::Pos2,
+) -> Option<RadiusTarget> {
+    let at = view.section(pointer, centre) / MM_PER_M;
+    let mut best: Option<(f32, RadiusTarget)> = None;
+    let mut consider = |distance: f32, target: RadiusTarget| {
+        if distance <= PICK_RADIUS && best.is_none_or(|(nearest, _)| distance < nearest) {
+            best = Some((distance, target));
+        }
+    };
+    for (index, circle) in draft.circles().iter().enumerate() {
+        let center = draft.circle_center(*circle);
+        consider(
+            view.screen(center * MM_PER_M, centre).distance(pointer),
+            RadiusTarget::Circle(index),
+        );
+        consider(
+            ((at.distance(center) - circle.radius).abs() * MM_PER_M) as f32 * view.zoom(),
+            RadiusTarget::Circle(index),
+        );
+    }
+    for (index, line) in draft.lines().iter().enumerate() {
+        if line.arc.is_none() {
+            continue;
+        }
+        consider(
+            edge_distance_points(draft, view, centre, *line, pointer),
+            RadiusTarget::Line(index),
+        );
+    }
+    best.map(|(_, target)| target)
+}
+
 /// The nearest draft point within `within` metres that is not in `moved`.
 fn nearest_point_excluding(
     draft: &SectionDraft,
@@ -2542,7 +2946,10 @@ fn attached_lines(draft: &SectionDraft, moved: &[usize]) -> Vec<usize> {
 ///
 /// The predicates are the 3D selection window's own (`point_in_rect`, `segment_meets_rect`,
 /// `point_in_polygon`, `segment_meets_polygon`), applied to the draft projected on the canvas - so
-/// "leftwards is a crossing selection" means the same thing in both views.
+/// "leftwards is a crossing selection" means the same thing in both views. An edge is tested on
+/// the **curve the user sees**: a straight edge is its one segment, an arc edge is sampled the
+/// way it is painted, so a circle segment is covered by the box on its arc and never on its
+/// chord.
 fn covered(
     draft: &SectionDraft,
     view: &View2d,
@@ -2577,14 +2984,30 @@ fn covered(
     }
     for (id, line) in draft.lines().iter().enumerate() {
         let (start, end) = draft.line_points(*line);
-        let a = to_vec(view.screen(start * MM_PER_M, centre));
-        let b = to_vec(view.screen(end * MM_PER_M, centre));
-        let inside = match (rect, mode) {
-            (Some((min, max)), SectionSelectMode::Crossing) => segment_meets_rect(a, b, min, max),
-            (Some((min, max)), SectionSelectMode::Window) => {
-                point_in_rect(a, min, max) && point_in_rect(b, min, max)
+        let curve: Vec<Vec2> = match line.arc {
+            None => vec![
+                to_vec(view.screen(start * MM_PER_M, centre)),
+                to_vec(view.screen(end * MM_PER_M, centre)),
+            ],
+            Some(arc) => {
+                let screen_radius = (arc.radius * MM_PER_M) as f32 * view.zoom();
+                let steps = arc_steps(arc, start, end, screen_radius);
+                arc_points(arc, start, end, steps)
+                    .into_iter()
+                    .map(|point| to_vec(view.screen(point * MM_PER_M, centre)))
+                    .collect()
             }
-            (None, _) => segment_meets_polygon(a, b, &path),
+        };
+        let inside = match (rect, mode) {
+            (Some((min, max)), SectionSelectMode::Crossing) => curve
+                .windows(2)
+                .any(|pair| segment_meets_rect(pair[0], pair[1], min, max)),
+            (Some((min, max)), SectionSelectMode::Window) => {
+                curve.iter().all(|point| point_in_rect(*point, min, max))
+            }
+            (None, _) => curve
+                .windows(2)
+                .any(|pair| segment_meets_polygon(pair[0], pair[1], &path)),
         };
         if inside {
             lines.push(id);
@@ -2852,6 +3275,8 @@ pub(crate) fn section_view(
         band,
         grab,
         move_origin,
+        radius: radius_edit,
+        menu_radius,
         cursor,
         gizmo_hovered,
         flight,
@@ -2874,6 +3299,7 @@ pub(crate) fn section_view(
     let circle_mode = armed == Some(SectionTool::Circle);
     let fillet_mode = armed == Some(SectionTool::Fillet);
     let mesh_mode = armed == Some(SectionTool::Mesh);
+    let radius_mode = radius_edit.is_some();
     // The menu opened last frame owns the pointer this frame: the click that dismisses it must
     // not also place a point, pan the view or start a drag.
     let menu_was_open = *menu_open;
@@ -2936,6 +3362,12 @@ pub(crate) fn section_view(
             let raw = view.section(position, centre);
             origin.capture(draft, raw, modes);
             *cursor = Some(origin.aim(raw, modes));
+        }
+    } else if radius_mode {
+        // The radius edit reads the pointer itself: the crosshair stands on it, and the `Radius`
+        // field is the distance from the curve's centre to it - nothing snaps.
+        if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
+            *cursor = Some(view.section(position, centre));
         }
     } else if fillet_mode {
         // The fillet in hand reads the pointer itself: the crosshair stands on it in every step -
@@ -3169,6 +3601,43 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
+    // The radius edit in hand: the `Radius` field takes the keystrokes, and `Enter`, `,`/`Tab`
+    // after a typed number or a click sets the radius of the curve it was armed on - one
+    // `section radius circle|line <id> <radius>` line. A target the draft no longer holds drops
+    // the edit.
+    let mut placed_radius = None;
+    if radius_edit
+        .as_ref()
+        .is_some_and(|edit| radius_anchor(draft, edit.target).is_none())
+    {
+        *radius_edit = None;
+        redraw.write(RequestRedraw);
+    }
+    if let Some(edit) = radius_edit.as_mut()
+        && !owns_keyboard
+        && let Some(live) = *cursor
+        && let Some(center) = radius_anchor(draft, edit.target)
+    {
+        let distance = live.distance(center * MM_PER_M);
+        let mut validate = false;
+        for key in frame_keys.iter() {
+            if let FrameKey::Stroke(stroke) = *key {
+                validate |= edit.apply(stroke);
+            }
+        }
+        if over && response.clicked() && !on_gizmo && !menu_was_open {
+            validate = true;
+        }
+        if validate {
+            placed_radius = edit.command(distance);
+        }
+    }
+    if let Some(line) = placed_radius {
+        *radius_edit = None;
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+
     // The move's origin pick: the fields and the click take the one point the move measures from.
     // `Enter`, a left click or `,` on the last field takes it, and the move then starts from that
     // point on the picked geometry - exactly as a click on a picked object starts it.
@@ -3211,8 +3680,8 @@ pub(crate) fn section_view(
     // next click lands it (the 3D view's own move gesture). Every gesture ends as the
     // `section select …` / `section move by …` line the user could have typed, so the pointer and
     // the console mean the same thing.
-    if armed.is_some() {
-        // A tool owns the canvas: the highlight and the select gestures go.
+    if armed.is_some() || radius_mode {
+        // A tool or the radius edit owns the canvas: the highlight and the select gestures go.
         let had_band = band.take().is_some();
         let had_grab = grab.take().is_some();
         let had_hover = !hover.is_empty();
@@ -3470,6 +3939,25 @@ pub(crate) fn section_view(
         paint_mesh(&painter, view, centre, mesh, *scene.display);
     }
     paint_draft(&painter, view, centre, draft, *scene.display);
+    // The radius edit in hand: the curve at the radius its `Radius` field reads, as a ghost over
+    // the one the draft holds.
+    if let Some(edit) = radius_edit.as_ref()
+        && let Some(center) = radius_anchor(draft, edit.target)
+    {
+        let live = cursor.map_or(0.0, |live| live.distance(center * MM_PER_M));
+        if let Some(radius) = edit.radius(live) {
+            paint_radius_ghost(
+                &painter,
+                view,
+                centre,
+                draft,
+                edit.target,
+                radius / MM_PER_M,
+                *scene.display,
+                scene.beams.ghost_opacity(),
+            );
+        }
+    }
     if fillet_mode {
         // The corner in hand: the lines of the corner wear the 3D view's own pick colours, the one
         // under the crosshair the hover pair, and the corner the gesture would make is drawn as a
@@ -3588,7 +4076,7 @@ pub(crate) fn section_view(
     // The crosshair, its fields and the capture rings belong to the creation tool in hand or to
     // the move's origin pick: with neither the canvas is in its selection mode and nothing of
     // them is painted.
-    if armed.is_some() || move_origin.is_some() {
+    if armed.is_some() || move_origin.is_some() || radius_mode {
         let origin = move_origin.as_ref();
         // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
         // tool otherwise. None while only the move's origin pick is active.
@@ -3665,6 +4153,12 @@ pub(crate) fn section_view(
             paint_crosshair(&painter, at, *scene.cursor);
             let fields = if let Some(origin) = origin {
                 Fields::Origin(origin)
+            } else if let Some(edit) = radius_edit.as_ref() {
+                // The live radius of the edit: the distance from the curve's centre to the
+                // crosshair, in millimetres.
+                let distance = radius_anchor(draft, edit.target)
+                    .map(|center| live.distance(center * MM_PER_M));
+                Fields::Radius(edit, distance)
             } else if circle_mode {
                 Fields::Circle(&*circle)
             } else if fillet_mode {
@@ -3718,38 +4212,74 @@ pub(crate) fn section_view(
     }
 
     // The right-click menu: with something picked it offers the graphical move and the deletion of
-    // the pick; with nothing picked it offers `Close contour` and `Finish section`. Each item is
-    // the command line the user could type; the pointer is not read while it is up.
-    let open = section_menu(
+    // the pick; with nothing picked it offers `Close contour` and `Finish section`. Over a circle,
+    // a circle's centre or an arc edge - a fillet or a circle segment - it offers `Radius`, which
+    // arms the radius edit of that curve; every shape - in the selection mode, with a pick or
+    // without, and whichever tool is in hand - carries `Center on CoG`, which acts on the whole
+    // draft and is enabled while a closed contour encloses an area to take a centroid of. Each
+    // item is the command line the user could type; the pointer is not read while it is up -
+    // what the click opened the menu on is kept for as long as it stays open.
+    if response.secondary_clicked() {
+        *menu_radius = pointer
+            .filter(|_| over && !on_gizmo)
+            .and_then(|at| radius_target_at(draft, view, centre, at));
+    }
+    let (open, command) = section_menu(
         &ctx,
         &response,
         *scene.menu,
         *scene.language,
-        !picked.is_empty(),
-        &mut requests,
-        &mut redraw,
+        SectionMenuState {
+            selected: !picked.is_empty(),
+            centrable: SectionReport::of(draft).measurements.is_some(),
+            radius: *menu_radius,
+        },
     );
+    if let Some(line) = command {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+    if !open {
+        *menu_radius = None;
+    }
     if open != menu_was_open {
         redraw.write(RequestRedraw);
     }
     *menu_open = open;
 }
 
-/// Shows the canvas' right-click menu and answers whether it is open.
+/// What the canvas' right-click menu offers this frame: whether something is picked, whether the
+/// draft encloses an area to take a centroid of, and which circle or arc edge the click that
+/// opened it landed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SectionMenuState {
+    /// Whether a point or line of the draft is picked.
+    selected: bool,
+    /// Whether a closed contour encloses an area (`Center on CoG` is enabled).
+    centrable: bool,
+    /// The circle or arc edge under the click (`Radius` item), if any.
+    radius: Option<RadiusTarget>,
+}
+
+/// Shows the canvas' right-click menu and answers whether it is open and the command line an item
+/// asked for, if any.
 ///
-/// `Close contour` queues its `section close` line and `Finish section` its `section finish` one -
-/// the menu never does the work itself, exactly like every other menu of the shell. The popup is
-/// drawn from the **global** style, so the user's menu colour, transparency and font size are
-/// swapped in for its duration only; the orientation gizmo's menu gets the same treatment.
+/// `Close contour` asks for `section close` and `Finish section` for `section finish`; `Move` and
+/// `Delete` act on the pick; `Radius` asks for the radius edit of the circle or arc the click
+/// landed on (`section radius circle|line <id>`). `Center on CoG` is on **every** shape of the
+/// menu - picked or not, in the selection mode or with a tool in hand - since it moves the whole
+/// section, and is inert while `state.centrable` is false; it asks for `section center cog`. The
+/// menu never does the work itself, exactly like every other menu of the shell: the caller writes
+/// the line as a `CommandRequest`. The popup is drawn from the **global** style, so the user's
+/// menu colour, transparency and font size are swapped in for its duration only; the orientation
+/// gizmo's menu gets the same treatment.
 fn section_menu(
     ctx: &egui::Context,
     response: &egui::Response,
     menu: MenuSettings,
     language: Language,
-    selected: bool,
-    requests: &mut MessageWriter<CommandRequest>,
-    redraw: &mut MessageWriter<RequestRedraw>,
-) -> bool {
+    state: SectionMenuState,
+) -> (bool, Option<String>) {
     let mut command = None;
     if response.context_menu_opened() || response.secondary_clicked() {
         let previous = ctx.global_style();
@@ -3757,33 +4287,45 @@ fn section_menu(
         ctx.set_style_of(theme, context_menu_style(&previous, menu));
         let t = language.translations();
         let _ = response.context_menu(|ui| {
-            if selected {
+            if state.selected {
                 if ui.button(t.menu_node_move).clicked() {
-                    command = Some(SECTION_MOVE_COMMAND);
+                    command = Some(SECTION_MOVE_COMMAND.to_owned());
                     ui.close();
                 }
                 if ui.button(t.menu_node_delete).clicked() {
-                    command = Some(DELETE_COMMAND);
+                    command = Some(DELETE_COMMAND.to_owned());
                     ui.close();
                 }
             } else {
                 if ui.button(t.section_menu_close_contour).clicked() {
-                    command = Some(SECTION_CLOSE_COMMAND);
+                    command = Some(SECTION_CLOSE_COMMAND.to_owned());
                     ui.close();
                 }
                 if ui.button(t.section_menu_finish).clicked() {
-                    command = Some(SECTION_FINISH_COMMAND);
+                    command = Some(SECTION_FINISH_COMMAND.to_owned());
                     ui.close();
                 }
+            }
+            // The radius edit belongs to the curve the click landed on, and the centring to the
+            // whole section rather than the pick: they are on every menu.
+            ui.separator();
+            if let Some(target) = state.radius
+                && ui.button(t.section_menu_radius).clicked()
+            {
+                command = Some(section_radius_edit_command(target));
+                ui.close();
+            }
+            if ui
+                .add_enabled(state.centrable, egui::Button::new(t.section_center_cog))
+                .clicked()
+            {
+                command = Some(SECTION_CENTER_COMMAND.to_owned());
+                ui.close();
             }
         });
         ctx.set_style_of(theme, previous);
     }
-    if let Some(line) = command {
-        requests.write(CommandRequest::new(line));
-        redraw.write(RequestRedraw);
-    }
-    response.context_menu_opened()
+    (response.context_menu_opened(), command)
 }
 
 /// Draws the section plane's gizmo and routes its pointer to the canvas view.
@@ -4134,6 +4676,53 @@ fn paint_circle_ghost(
     painter.circle_stroke(at, screen_radius, stroke);
 }
 
+/// Paints the ghost of the curve a radius edit in hand would make, at the radius `radius` (in
+/// metres): the circle about its centre, or the arc the radius gives an arc edge - a fillet
+/// re-cut at its corner, a circle segment scaled about its centre - what the `section radius …`
+/// line validated will set.
+#[allow(clippy::too_many_arguments)]
+fn paint_radius_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    draft: &SectionDraft,
+    target: RadiusTarget,
+    radius: f64,
+    display: SectionDisplay,
+    alpha: f32,
+) {
+    let stroke = egui::Stroke::new(
+        display.line_width(),
+        display.line_color().gamma_multiply(alpha),
+    );
+    match target {
+        RadiusTarget::Circle(id) => {
+            let Some(circle) = draft.circles().get(id) else {
+                return;
+            };
+            let center = draft.circle_center(*circle) * MM_PER_M;
+            let screen_radius = (radius * MM_PER_M) as f32 * view.zoom();
+            if screen_radius > 0.0 {
+                painter.circle_stroke(view.screen(center, centre), screen_radius, stroke);
+            }
+        }
+        RadiusTarget::Line(id) => {
+            let Ok(plan) = draft.radius_plan(id, radius) else {
+                return;
+            };
+            paint_edge(
+                painter,
+                view,
+                centre,
+                plan.first,
+                plan.second,
+                Some(plan.arc),
+                stroke,
+            );
+        }
+    }
+}
+
 /// How the fields of the block are drawn: the crosshair's span, colours and plates, and the names
 /// of the `From start`, `Radius` and `Distance` rows and of the two line prompts.
 #[derive(Debug, Clone, Copy)]
@@ -4144,8 +4733,8 @@ struct FieldStyle<'a> {
     colors: GuiColors,
     /// The name of the captured edge's one field, already translated (`From start`).
     from_start: &'a str,
-    /// The name of the circle tool's radius field and of the fillet tool's size, already
-    /// translated (`Radius`).
+    /// The name of the circle tool's radius field, the fillet tool's size and the radius edit's
+    /// `Radius` field, already translated (`Radius`).
     radius: &'a str,
     /// The name of the chamfer tool's size field, already translated (`Distance`).
     distance: &'a str,
@@ -4168,6 +4757,9 @@ enum Fields<'a> {
     /// The fillet tool: the prompt of the line it asks for, or its one `Radius`/`Distance` field
     /// with the live distance from the corner to the crosshair, in millimetres.
     Fillet(&'a FilletTool, Option<f64>),
+    /// The radius edit in hand: its one `Radius` field with the live distance from the curve's
+    /// centre to the crosshair, in millimetres.
+    Radius(&'a RadiusEdit, Option<f64>),
     /// The move's origin pick: the prompt `Select Origin` and the live `Y`/`Z` coordinates.
     Origin(&'a SectionOrigin),
 }
@@ -4456,7 +5048,9 @@ fn paint_move_fields(
 /// This is the section editor's twin of the 3D crosshair's block: `Y` and `Z` in millimetres
 /// while nothing is locked, one field labelled `+Y`/`-Y`/`+Z`/`-Z` while `snap ortho` confines the
 /// edge, one `From start` field while `snap beam` captured a drawn line or circle, and one
-/// `Radius` field while the circle tool reads the radius of the centre it holds.
+/// `Radius` field while the circle tool reads the radius of the centre it holds or the radius
+/// edit reads it from a circle's centre, a fillet's corner or the centre of the circle a circle
+/// segment runs on.
 fn paint_fields(
     ctx: &egui::Context,
     area: egui::Rect,
@@ -4470,19 +5064,19 @@ fn paint_fields(
     // The `Radius` row of the circle's second step; every other step is the point block.
     let radius = match fields {
         Fields::Circle(circle) => circle.radius_step().map(|center| center.distance(live)),
-        Fields::Line(_) | Fields::Fillet(..) | Fields::Origin(_) => None,
+        Fields::Line(_) | Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => None,
     };
     let tool = match fields {
         Fields::Line(tool) => Some(tool),
         Fields::Circle(circle) => Some(&circle.pick),
-        Fields::Fillet(..) | Fields::Origin(_) => None,
+        Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => None,
     };
     let ortho = tool.and_then(|tool| tool.ortho_row(live));
-    // The fillet tool's block is always one row (a prompt or its size); the origin pick's is the
-    // prompt and its two coordinates.
+    // The fillet tool's block is always one row (a prompt or its size), the radius edit's is its
+    // one `Radius` field, and the origin pick's is the prompt and its two coordinates.
     let rows = match (fields, tool) {
         (Fields::Origin(..), _) => ORIGIN_ROWS,
-        (Fields::Fillet(..), None) => ONE_ROW,
+        (Fields::Fillet(..), None) | (Fields::Radius(..), None) => ONE_ROW,
         (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
         _ => FIELD_ROWS,
     };
@@ -4530,6 +5124,19 @@ fn paint_fields(
                         );
                     }
                 }
+                return;
+            }
+            if let Fields::Radius(edit, distance) = fields {
+                // One field, named `Radius`: the distance from the curve's centre to the
+                // crosshair while nothing is typed, and what the user typed once something is.
+                row(
+                    ui,
+                    style.radius,
+                    &edit.field,
+                    distance.unwrap_or(0.0),
+                    display,
+                    colors,
+                );
                 return;
             }
             let Some(tool) = tool else {
@@ -4751,6 +5358,7 @@ fn paint_axes(painter: &egui::Painter, view: &View2d, centre: egui::Pos2, min: D
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SplitKind;
 
     /// The centre of the test pane.
     fn centre() -> egui::Pos2 {
@@ -5155,7 +5763,209 @@ mod tests {
         assert_eq!(SECTION_CLOSE_COMMAND, "section close");
         assert_eq!(SECTION_FINISH_COMMAND, "section finish");
         assert_eq!(SECTION_MOVE_COMMAND, "section move");
+        assert_eq!(SECTION_CENTER_COMMAND, "section center cog");
         assert_eq!(DELETE_COMMAND, "delete");
+    }
+
+    /// The canvas widget of the editor in a headless pass: the same `interact` the section view
+    /// makes, over the rectangle the test's pointer clicks in.
+    fn headless_canvas(ui: &mut egui::Ui) -> egui::Response {
+        ui.interact(
+            egui::Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(390.0, 290.0)),
+            egui::Id::new("test_section_canvas"),
+            egui::Sense::click_and_drag(),
+        )
+    }
+
+    /// The text labels of one headless egui pass, each with the rectangle it took.
+    fn painted_text(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One headless pass with the canvas' right-click menu in `state`, `events` feeding the
+    /// pointer: answers the labels the pass painted and the command the menu asked for.
+    fn menu_pass(
+        ctx: &egui::Context,
+        input: &mut egui::RawInput,
+        events: Vec<egui::Event>,
+        state: SectionMenuState,
+    ) -> (Vec<(String, egui::Rect)>, Option<String>) {
+        input.events = events;
+        let mut asked = None;
+        let mut output = ctx.run_ui(input.clone(), |ui| {
+            let response = headless_canvas(ui);
+            let (_open, command) = section_menu(
+                ui.ctx(),
+                &response,
+                MenuSettings::default(),
+                Language::English,
+                state,
+            );
+            asked = command;
+        });
+        output.textures_delta.clear();
+        (painted_text(&output), asked)
+    }
+
+    /// The labels of a headless canvas' right-click menu for `state`, opened by a real secondary
+    /// click on the canvas.
+    fn menu_labels(state: SectionMenuState) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(100.0, 100.0);
+        let modifiers = egui::Modifiers::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        // Hover, the right press and its release, then one pass with the menu open.
+        let mut labels = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers,
+            }],
+            Vec::new(),
+        ] {
+            let (painted, _) = menu_pass(&ctx, &mut input, events, state);
+            labels = painted.into_iter().map(|(text, _)| text).collect();
+        }
+        labels
+    }
+
+    #[test]
+    fn the_context_menu_always_offers_center_on_cog() {
+        let t = Language::English.translations();
+        for state in [
+            SectionMenuState {
+                selected: false,
+                centrable: true,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: true,
+                centrable: true,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: false,
+                centrable: false,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: true,
+                centrable: false,
+                radius: None,
+            },
+        ] {
+            let labels = menu_labels(state);
+            // The pick shapes the menu...
+            let (present, absent) = if state.selected {
+                (
+                    [t.menu_node_move, t.menu_node_delete],
+                    [t.section_menu_close_contour, t.section_menu_finish],
+                )
+            } else {
+                (
+                    [t.section_menu_close_contour, t.section_menu_finish],
+                    [t.menu_node_move, t.menu_node_delete],
+                )
+            };
+            for item in present {
+                assert!(
+                    labels.iter().any(|label| label == item),
+                    "`{item}` is not painted in {state:?}: {labels:?}"
+                );
+            }
+            for item in absent {
+                assert!(
+                    !labels.iter().any(|label| label == item),
+                    "`{item}` is painted in {state:?}: {labels:?}"
+                );
+            }
+            // ... and `Center on CoG` is on every shape of it, enabled or not.
+            assert!(
+                labels.iter().any(|label| label == t.section_center_cog),
+                "`{}` is not painted in {state:?}: {labels:?}",
+                t.section_center_cog
+            );
+        }
+    }
+
+    #[test]
+    fn the_center_item_queues_section_center_cog() {
+        let t = Language::English.translations();
+        let ctx = egui::Context::default();
+        let at = egui::pos2(100.0, 100.0);
+        let modifiers = egui::Modifiers::default();
+        let state = SectionMenuState {
+            selected: true,
+            centrable: true,
+            radius: None,
+        };
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+        menu_pass(&ctx, &mut input, vec![egui::Event::PointerMoved(at)], state);
+        menu_pass(&ctx, &mut input, vec![button(at, secondary, true)], state);
+        let (_, asked) = menu_pass(&ctx, &mut input, vec![button(at, secondary, false)], state);
+        assert_eq!(asked, None, "opening the menu asks for nothing");
+        let (labels, _) = menu_pass(&ctx, &mut input, Vec::new(), state);
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == t.section_center_cog)
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Center on CoG");
+        // A left click on the item asks for the line the user could have typed.
+        menu_pass(
+            &ctx,
+            &mut input,
+            vec![egui::Event::PointerMoved(target)],
+            state,
+        );
+        menu_pass(&ctx, &mut input, vec![button(target, primary, true)], state);
+        let (_, asked) = menu_pass(
+            &ctx,
+            &mut input,
+            vec![button(target, primary, false)],
+            state,
+        );
+        assert_eq!(asked.as_deref(), Some(SECTION_CENTER_COMMAND));
     }
 
     #[test]
@@ -5398,6 +6208,103 @@ mod tests {
         assert!(!view.cancel_line());
     }
 
+    #[test]
+    fn centering_the_view_moves_the_whole_section_onto_its_centroid() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.draft = Some(corner_draft());
+        // A 100 mm right triangle: its centroid sits at (33.33, 33.33) mm - off the origin.
+        let measurements = view
+            .report()
+            .and_then(|report| report.measurements)
+            .expect("the triangle encloses an area");
+        let units = measurements.units();
+        let centroid = measurements.centroid();
+        assert!((centroid.x - 0.1 / 3.0).abs() < 1e-12, "{centroid:?}");
+        assert!((centroid.y - 0.1 / 3.0).abs() < 1e-12, "{centroid:?}");
+        let (area, iy, iz, alpha) = (
+            measurements.area(units),
+            measurements.iy(units),
+            measurements.iz(units),
+            measurements.angle_degrees(),
+        );
+        view.set_axes(true);
+
+        // The centroid lands on the origin: every point moved by the same offset.
+        let by = view
+            .center_on_centroid()
+            .expect("the centroid was off the origin");
+        assert!((by + centroid).abs().max_element() < 1e-12, "{by:?}");
+        let centered = view
+            .report()
+            .and_then(|report| report.measurements)
+            .expect("the section still encloses an area");
+        assert!(
+            centered.centroid().length() < 1e-12,
+            "{:?}",
+            centered.centroid()
+        );
+        // A translation, not a turn: the area, the moments and the axes angle are what they were.
+        assert!((centered.area(units) - area).abs() < 1e-9);
+        assert!((centered.iy(units) - iy).abs() < 1e-6);
+        assert!((centered.iz(units) - iz).abs() < 1e-6);
+        assert!((centered.angle_degrees() - alpha).abs() < 1e-9);
+        // An edit of the draft puts the axes gizmo away.
+        assert!(!view.axes_shown());
+
+        // A second press has nothing left to move.
+        assert_eq!(view.center_on_centroid(), None);
+
+        // A draft with no closed contour has nothing to take a centroid of.
+        let mut open = SectionView::default();
+        open.open("Open".to_owned());
+        open.push_point(DVec2::ZERO);
+        assert_eq!(open.center_on_centroid(), None);
+        // And so has a view with no draft at all.
+        assert_eq!(SectionView::default().center_on_centroid(), None);
+    }
+
+    #[test]
+    fn a_draft_state_restores_the_outline_and_rebuilds_its_mesh() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // A 100 mm square, closed, with a 20 mm mesh built on it.
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.0, 0.1),
+        ];
+        for index in 0..4 {
+            view.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        view.set_mesh_size(0.02).expect("the size is taken");
+        view.generate_mesh().expect("the square meshes");
+        let saved = view.draft_state().expect("a draft is open");
+        assert!(view.tessellation().is_some());
+
+        // Edits after the snapshot: a moved corner, the mesh cleared and the axes armed.
+        view.move_points(&[2], DVec2::new(0.05, 0.0));
+        view.clear_mesh();
+        view.set_axes(true);
+        assert!(view.tessellation().is_none());
+        assert_ne!(view.draft_state(), Some(saved.clone()));
+
+        // Restoring brings the outline, the settings, the fill and the mesh back - and the axes
+        // gizmo, which described the edited outline, goes away.
+        assert!(view.restore_draft(&saved));
+        assert_eq!(view.draft_state(), Some(saved.clone()));
+        assert!(view.tessellation().is_some(), "the mesh is rebuilt");
+        assert!(view.fill.is_some());
+        assert!(!view.axes_shown());
+
+        // Nothing to restore into without a draft: the editor does not open one from the
+        // history.
+        let mut empty = SectionView::default();
+        assert!(!empty.restore_draft(&saved));
+        assert!(empty.draft.is_none());
+    }
+
     /// A draft holding a closed right-angle corner `(0, 100) -> (0, 0) -> (100, 0) -> (0, 100)`
     /// millimetres: lines 0 and 1 meet at the origin.
     fn corner_draft() -> SectionDraft {
@@ -5559,6 +6466,38 @@ mod tests {
         );
         assert!(view.tool.first.is_none());
         assert_eq!(view.tool.fields, fresh());
+    }
+
+    #[test]
+    fn deleting_a_line_and_closing_puts_it_back_between_its_two_open_ends() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.0, 0.1),
+        ];
+        for index in 0..4 {
+            view.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        assert!(view.fill.is_some(), "the square is a closed contour");
+
+        // Delete the second edge: the highlight goes, and closing joins the two points that edge
+        // left open - not a corner the remaining chain still meets two lines on.
+        view.remove(&BTreeSet::new(), &BTreeSet::from([1]));
+        assert!(view.fill.is_none());
+        assert_eq!(
+            view.closing_line(),
+            Some(ContourClose::Line {
+                start: corners[1],
+                end: corners[2],
+            })
+        );
+        view.close_contour(corners[1], corners[2]);
+        assert_eq!(view.draft().map(|draft| draft.lines().len()), Some(4));
+        assert!(view.fill.is_some(), "the square is whole again");
+        assert_eq!(view.closing_line(), Some(ContourClose::AlreadyClosed));
     }
 
     #[test]
@@ -6650,5 +7589,662 @@ mod tests {
             "a loaded section opens in selection mode"
         );
         assert_eq!(reopened.line_count(), 4);
+    }
+
+    #[test]
+    fn a_point_placed_on_a_line_splits_it_and_drops_the_pick() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]));
+        let splits = view.push_point(DVec2::new(0.05, 0.0));
+        assert_eq!(
+            splits,
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Point
+            }]
+        );
+        assert_eq!(view.line_count(), 2);
+        assert_eq!(view.point_count(), 3);
+        assert!(view.selection().is_empty(), "a split renumbers the lines");
+    }
+
+    #[test]
+    fn a_line_crossing_another_splits_both_lines() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        let splits = view.push_line(DVec2::new(0.05, -0.05), DVec2::new(0.05, 0.05));
+        assert_eq!(
+            splits,
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Crossing
+            }]
+        );
+        assert_eq!(view.line_count(), 4);
+        assert_eq!(view.point_count(), 5);
+        // The crossing is a junction: no closed contour, and the finish names it.
+        assert!(view.fill.is_none());
+        assert_eq!(view.finish(), Err(DraftError::Junction));
+    }
+
+    #[test]
+    fn a_point_on_an_edge_keeps_the_closed_contour_whole() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        for (start, end) in [
+            (DVec2::ZERO, DVec2::new(0.1, 0.0)),
+            (DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1)),
+            (DVec2::new(0.1, 0.1), DVec2::new(0.0, 0.1)),
+            (DVec2::new(0.0, 0.1), DVec2::ZERO),
+        ] {
+            view.push_line(start, end);
+        }
+        assert_eq!(view.line_count(), 4);
+        assert_eq!(view.push_point(DVec2::new(0.05, 0.0)).len(), 1);
+        assert_eq!(view.line_count(), 5);
+        assert!(
+            view.fill.is_some(),
+            "the split edge is still the closed square"
+        );
+        let summary = view.finish().expect("the split square meshes");
+        assert!((summary.area - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_move_that_drags_a_line_across_another_splits_both() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.push_line(DVec2::new(0.05, 0.05), DVec2::new(0.05, 0.15));
+        view.set_selection(BTreeSet::from([2, 3]), BTreeSet::new());
+        let moved = view.moved_points();
+        let splits = view.move_points(&moved, DVec2::new(0.0, -0.1));
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].kind, SplitKind::Crossing);
+        assert!(
+            splits[0].at.distance(DVec2::new(0.05, 0.0)) < 1e-12,
+            "the lines cross at (0.05, 0), got {:?}",
+            splits[0].at
+        );
+        assert_eq!(view.line_count(), 4);
+        assert_eq!(view.point_count(), 5);
+        assert!(view.selection().is_empty(), "the split renumbers the lines");
+    }
+
+    #[test]
+    fn restoring_a_draft_never_re_splits_it() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // A draft that crosses itself, built raw: the snapshot restores it exactly as it was.
+        let draft = view.draft.as_mut().expect("a draft is open");
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.05, -0.05), DVec2::new(0.05, 0.05));
+        let state = view.draft_state().expect("a draft is open");
+        view.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.1, 0.1));
+        assert_ne!(view.draft_state().expect("a draft is open"), state);
+        assert!(view.restore_draft(&state));
+        assert_eq!(
+            view.line_count(),
+            2,
+            "the restore is exact, not re-resolved"
+        );
+    }
+
+    #[test]
+    fn a_circle_cuts_the_line_it_crosses_and_two_circles_cut_each_other() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        // A circle drawn across the line cuts the line at its circumference and is cut into two
+        // arcs itself, between the two crossings: the pieces a click or a box can select.
+        let splits = view.push_circle(DVec2::new(0.05, 0.0), 0.02);
+        assert_eq!(
+            splits.iter().map(|split| split.kind).collect::<Vec<_>>(),
+            [
+                SplitKind::Circle,
+                SplitKind::Circle,
+                SplitKind::CircleCut(2)
+            ]
+        );
+        assert_eq!(view.line_count(), 5, "three line pieces and two arcs");
+        assert!(view.draft().expect("a draft is open").circles().is_empty());
+        // Two circles crossing cut each other into arcs: neither stays a circle.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_circle(DVec2::new(0.05, 0.0), 0.02);
+        let splits = view.push_circle(DVec2::new(0.08, 0.0), 0.02);
+        assert!(
+            splits
+                .iter()
+                .any(|split| matches!(split.kind, SplitKind::Circles(_))),
+            "the circle crossing is reported: {splits:?}"
+        );
+        assert!(view.draft().expect("a draft is open").circles().is_empty());
+    }
+
+    #[test]
+    fn the_radius_edit_arms_on_a_circle_or_fillet_and_escapes_through_its_own_line() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        // A circle is armed by its index, and the creation tool in hand goes down with it.
+        assert_eq!(view.arm_radius(RadiusTarget::Circle(0)), Ok(()));
+        assert!(view.editing_radius());
+        assert_eq!(view.armed(), None);
+        assert_eq!(view.escape_command().as_deref(), Some(SECTION_RADIUS_OFF));
+        // The `Radius` field reads the live distance from the centre until something is typed,
+        // and the edit ends as the line the console could have taken.
+        let mut edit = RadiusEdit::new(RadiusTarget::Circle(0));
+        assert_eq!(edit.radius(12.5), Some(12.5));
+        assert_eq!(
+            edit.command(12.5).as_deref(),
+            Some("section radius circle 1 12.5")
+        );
+        assert!(!edit.apply(Stroke::Type('3')));
+        assert!(!edit.apply(Stroke::Type('0')));
+        assert_eq!(edit.radius(12.5), Some(30.0));
+        assert_eq!(
+            edit.command(12.5).as_deref(),
+            Some("section radius circle 1 30")
+        );
+        // `,`/`Tab` after a typed number validates, `Enter` always does, and a typed zero is no
+        // radius at all.
+        assert!(edit.apply(Stroke::Next));
+        assert!(edit.apply(Stroke::Place));
+        let mut zero = RadiusEdit::new(RadiusTarget::Line(4));
+        zero.apply(Stroke::Type('0'));
+        assert_eq!(zero.radius(12.5), None);
+        assert_eq!(zero.command(12.5), None);
+        // Putting the edit down leaves the selection mode, and nothing is left to escape.
+        assert!(view.clear_radius());
+        assert!(!view.editing_radius());
+        assert_eq!(view.escape_command(), None);
+        assert!(!view.clear_radius());
+        // A circle or arc the draft does not hold is missing.
+        assert_eq!(
+            view.arm_radius(RadiusTarget::Circle(1)),
+            Err(RadiusError::Missing)
+        );
+        assert_eq!(
+            view.arm_radius(RadiusTarget::Line(0)),
+            Err(RadiusError::Missing)
+        );
+    }
+
+    #[test]
+    fn setting_a_radius_sets_a_circle_and_refillets_a_fillet() {
+        // A circle: the radius changes about its centre, and the edit in hand drops.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        view.arm_radius(RadiusTarget::Circle(0))
+            .expect("the circle is there");
+        assert_eq!(
+            view.set_radius(RadiusTarget::Circle(0), 0.03),
+            Ok(Vec::new())
+        );
+        assert_eq!(view.draft().expect("a draft").circles()[0].radius, 0.03);
+        assert!(
+            !view.editing_radius(),
+            "an outline edit drops the edit in hand"
+        );
+        // The radius it holds already changes nothing; a zero radius and a missing circle are
+        // refused.
+        assert_eq!(
+            view.set_radius(RadiusTarget::Circle(0), 0.03),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            view.set_radius(RadiusTarget::Circle(0), 0.0),
+            Err(RadiusError::NotPositive)
+        );
+        assert_eq!(
+            view.set_radius(RadiusTarget::Circle(1), 0.02),
+            Err(RadiusError::Missing)
+        );
+
+        // A filleted corner: the arc edge is re-filleted between its two lines, so the rounded
+        // contour is still one closed loop, highlighted and ready to finish.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.draft = Some(corner_draft());
+        view.round_corner(0, 1, 0.02, FilletMethod::Fillet)
+            .expect("a 20 mm fillet fits");
+        assert_eq!(view.arm_radius(RadiusTarget::Line(3)), Ok(()));
+        assert_eq!(view.set_radius(RadiusTarget::Line(3), 0.01), Ok(Vec::new()));
+        let draft = view.draft().expect("a draft is open");
+        let arc = draft.lines()[3].arc.expect("the fillet is still an arc");
+        assert!((arc.radius - 0.01).abs() < 1e-12);
+        assert!(view.fill.is_some(), "the re-filleted contour is closed");
+        assert!(view.finish().is_ok());
+        // A radius too large for the fillet's two lines is refused and leaves the draft alone.
+        assert_eq!(
+            view.set_radius(RadiusTarget::Line(3), 0.2),
+            Err(RadiusError::TooLarge)
+        );
+        assert_eq!(
+            view.draft().expect("a draft").lines()[3]
+                .arc
+                .expect("an arc")
+                .radius,
+            0.01
+        );
+        // A straight line is no arc to re-radius.
+        assert_eq!(
+            view.arm_radius(RadiusTarget::Line(0)),
+            Err(RadiusError::NotAnArc)
+        );
+    }
+
+    #[test]
+    fn the_radius_target_is_the_circle_or_fillet_under_the_pointer() {
+        let mut draft = corner_draft();
+        draft
+            .round_corner(0, 1, 0.02, CornerKind::Fillet)
+            .expect("a 20 mm fillet fits");
+        draft.push_circle(DVec2::new(0.06, 0.06), 0.01);
+        let view = View2d::default();
+        let centre = centre();
+        let at = |mm: (f64, f64)| view.screen(DVec2::new(mm.0, mm.1), centre);
+        // The circle's centre and its circumference both name the circle, and the fillet's curve
+        // names its arc edge.
+        assert_eq!(
+            radius_target_at(&draft, &view, centre, at((60.0, 60.0))),
+            Some(RadiusTarget::Circle(0))
+        );
+        assert_eq!(
+            radius_target_at(&draft, &view, centre, at((70.0, 60.0))),
+            Some(RadiusTarget::Circle(0))
+        );
+        assert_eq!(
+            radius_target_at(&draft, &view, centre, at((5.858, 5.858))),
+            Some(RadiusTarget::Line(3))
+        );
+        // A straight line and the empty canvas name nothing.
+        assert_eq!(
+            radius_target_at(&draft, &view, centre, at((50.0, 0.0))),
+            None
+        );
+        assert_eq!(
+            radius_target_at(&draft, &view, centre, at((200.0, 200.0))),
+            None
+        );
+    }
+
+    #[test]
+    fn the_context_menu_offers_radius_over_a_circle_or_fillet_and_queues_its_edit() {
+        let t = Language::English.translations();
+        let state = SectionMenuState {
+            selected: false,
+            centrable: false,
+            radius: Some(RadiusTarget::Line(3)),
+        };
+        let labels = menu_labels(state);
+        assert!(
+            labels.iter().any(|label| label == t.section_menu_radius),
+            "`Radius` is not painted: {labels:?}"
+        );
+        // Without a circle or fillet arc under the click the item is not there at all.
+        let plain = SectionMenuState {
+            radius: None,
+            ..state
+        };
+        assert!(
+            !menu_labels(plain)
+                .iter()
+                .any(|label| label == t.section_menu_radius),
+            "a menu with nothing to edit offers no Radius"
+        );
+
+        // A left click on the item asks for the radius edit of that curve.
+        let ctx = egui::Context::default();
+        let at = egui::pos2(100.0, 100.0);
+        let modifiers = egui::Modifiers::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+        menu_pass(&ctx, &mut input, vec![egui::Event::PointerMoved(at)], state);
+        menu_pass(&ctx, &mut input, vec![button(at, secondary, true)], state);
+        let (_, asked) = menu_pass(&ctx, &mut input, vec![button(at, secondary, false)], state);
+        assert_eq!(asked, None, "opening the menu asks for nothing");
+        let (labels, _) = menu_pass(&ctx, &mut input, Vec::new(), state);
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == t.section_menu_radius)
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Radius");
+        menu_pass(
+            &ctx,
+            &mut input,
+            vec![egui::Event::PointerMoved(target)],
+            state,
+        );
+        menu_pass(&ctx, &mut input, vec![button(target, primary, true)], state);
+        let (_, asked) = menu_pass(
+            &ctx,
+            &mut input,
+            vec![button(target, primary, false)],
+            state,
+        );
+        assert_eq!(asked.as_deref(), Some("section radius line 4"));
+    }
+    #[test]
+    fn a_lone_circle_segment_is_radius_editable_and_keeps_its_angles() {
+        // Two crossing circles cut into arcs; delete every arc but one of the first circle's, so
+        // the remaining arc is a circle segment with free ends.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_circle(DVec2::new(0.05, 0.0), 0.03);
+        view.push_circle(DVec2::new(0.07, 0.0), 0.03);
+        let draft = view.draft().expect("a draft is open");
+        assert!(draft.circles().is_empty(), "the circles cut each other");
+        let segment = draft
+            .lines()
+            .iter()
+            .position(|line| {
+                line.arc
+                    .is_some_and(|arc| arc.center.distance(DVec2::new(0.05, 0.0)) <= 1e-9)
+            })
+            .expect("an arc of the first circle");
+        let others: BTreeSet<usize> = (0..draft.lines().len())
+            .filter(|id| *id != segment)
+            .collect();
+        view.remove(&BTreeSet::new(), &others);
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.lines().len(), 1);
+        let edge = draft.lines()[0];
+        let arc = edge.arc.expect("the segment is an arc");
+        assert_eq!(draft.fillet_corner(0), None, "a segment is no fillet");
+        // The pointer on the arc's curve targets the arc edge, and its radius is measured from
+        // the circle's own centre.
+        let screen = View2d::default();
+        let centre = centre();
+        let (from, to) = draft.line_points(edge);
+        let middle = arc_points(arc, from, to, 2)[1];
+        assert_eq!(
+            radius_target_at(
+                draft,
+                &screen,
+                centre,
+                screen.screen(middle * MM_PER_M, centre)
+            ),
+            Some(RadiusTarget::Line(0))
+        );
+        assert_eq!(
+            radius_anchor(draft, RadiusTarget::Line(0)),
+            Some(arc.center)
+        );
+        assert_eq!(view.arm_radius(RadiusTarget::Line(0)), Ok(()));
+        // The radius edit scales the segment about its centre: the arc keeps its start and end
+        // angles.
+        let angle = |point: DVec2| (point.y - arc.center.y).atan2(point.x - arc.center.x);
+        let (from_angle, to_angle) = (angle(from), angle(to));
+        assert_eq!(view.set_radius(RadiusTarget::Line(0), 0.05), Ok(Vec::new()));
+        let draft = view.draft().expect("a draft is open");
+        let edge = draft.lines()[0];
+        let arc = edge.arc.expect("still an arc");
+        assert!((arc.radius - 0.05).abs() < 1e-12);
+        assert_eq!(arc.center, DVec2::new(0.05, 0.0));
+        let (from, to) = draft.line_points(edge);
+        assert!((angle(from) - from_angle).abs() < 1e-12);
+        assert!((angle(to) - to_angle).abs() < 1e-12);
+        assert!((from.distance(arc.center) - 0.05).abs() < 1e-12);
+        assert!((to.distance(arc.center) - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_box_and_a_lasso_cover_an_arc_edge_on_its_curve() {
+        // A semicircle above the x axis: from (0, 0) to (100, 0) through (50, 50).
+        let arc = DraftArc {
+            center: DVec2::new(0.05, 0.0),
+            radius: 0.05,
+            ccw: false,
+        };
+        let mut draft = SectionDraft::new("A".to_owned());
+        draft.push_edge(DVec2::ZERO, DVec2::new(0.1, 0.0), Some(arc));
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        // A leftwards crossing box over the top of the arc: it touches the curve, nowhere near
+        // the chord.
+        let crossing = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(60.0, 60.0), centre),
+            current: view.screen(DVec2::new(40.0, 40.0), centre),
+        };
+        let (points, lines) = covered(&draft, &view, centre, &crossing);
+        assert_eq!(lines, vec![0], "the box covers the arc on its curve");
+        assert!(points.is_empty(), "{points:?}");
+        // A rightwards enclosing box must hold the whole curve: one round the top of the arc
+        // leaves its ends out, so nothing is covered.
+        let top = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(20.0, 20.0), centre),
+            current: view.screen(DVec2::new(80.0, 60.0), centre),
+        };
+        let (points, lines) = covered(&draft, &view, centre, &top);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(points.is_empty(), "{points:?}");
+        let whole = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(-10.0, -10.0), centre),
+            current: view.screen(DVec2::new(110.0, 60.0), centre),
+        };
+        let (points, lines) = covered(&draft, &view, centre, &whole);
+        assert_eq!(lines, vec![0]);
+        assert_eq!(points, vec![0, 1]);
+        // A lasso round the top of the arc covers the arc edge alone.
+        let lasso = SectionBand::Lasso {
+            points: [
+                view.screen(DVec2::new(40.0, 48.0), centre),
+                view.screen(DVec2::new(60.0, 48.0), centre),
+                view.screen(DVec2::new(50.0, 60.0), centre),
+            ]
+            .to_vec(),
+        };
+        let (points, lines) = covered(&draft, &view, centre, &lasso);
+        assert_eq!(lines, vec![0]);
+        assert!(points.is_empty(), "{points:?}");
+    }
+    #[test]
+    fn the_context_menu_delete_item_queues_delete_when_something_is_picked() {
+        let t = Language::English.translations();
+        let state = SectionMenuState {
+            selected: true,
+            centrable: false,
+            radius: None,
+        };
+        // With something picked the menu offers `Move` and `Delete`, whatever the pointer is on.
+        let labels = menu_labels(state);
+        assert!(
+            labels.iter().any(|label| label == t.menu_node_delete),
+            "`Delete` is not painted: {labels:?}"
+        );
+        let ctx = egui::Context::default();
+        let at = egui::pos2(100.0, 100.0);
+        let modifiers = egui::Modifiers::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+        menu_pass(&ctx, &mut input, vec![egui::Event::PointerMoved(at)], state);
+        menu_pass(&ctx, &mut input, vec![button(at, secondary, true)], state);
+        let (_, asked) = menu_pass(&ctx, &mut input, vec![button(at, secondary, false)], state);
+        assert_eq!(asked, None, "opening the menu asks for nothing");
+        let (labels, _) = menu_pass(&ctx, &mut input, Vec::new(), state);
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == t.menu_node_delete)
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Delete");
+        menu_pass(
+            &ctx,
+            &mut input,
+            vec![egui::Event::PointerMoved(target)],
+            state,
+        );
+        menu_pass(&ctx, &mut input, vec![button(target, primary, true)], state);
+        let (_, asked) = menu_pass(
+            &ctx,
+            &mut input,
+            vec![button(target, primary, false)],
+            state,
+        );
+        assert_eq!(asked.as_deref(), Some(DELETE_COMMAND));
+    }
+    #[test]
+    fn a_line_through_a_circle_leaves_selectable_arcs() {
+        // A circle, then a line crossing it twice: the circle becomes two arc edges between the
+        // crossings, and each arc is picked, deleted and re-radiused like any other edge.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        let draft = view.draft().expect("a draft is open");
+        let arcs: Vec<usize> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(arcs.len(), 2, "the circle is cut into two arcs");
+        assert!(draft.circles().is_empty());
+        // A pointer on the bulge of either arc picks that arc edge and is a radius target.
+        let screen = View2d::default();
+        let centre = centre();
+        for id in &arcs {
+            let line = draft.lines()[*id];
+            let value = line.arc.expect("an arc edge");
+            let (from, to) = draft.line_points(line);
+            let middle = arc_points(value, from, to, 2)[1];
+            let pointer = screen.screen(middle * MM_PER_M, centre);
+            assert_eq!(
+                pick_draft(draft, &screen, centre, pointer),
+                SectionPick {
+                    point: None,
+                    line: Some(*id)
+                }
+            );
+            assert_eq!(
+                radius_target_at(draft, &screen, centre, pointer),
+                Some(RadiusTarget::Line(*id))
+            );
+        }
+        // Deleting one arc leaves the other one; its two ends travel with it when it is moved.
+        let removed = arcs[1];
+        view.remove(&BTreeSet::new(), &BTreeSet::from([removed]));
+        assert_eq!(view.line_count(), 4, "three line pieces and the arc left");
+        let segment = view
+            .draft()
+            .expect("a draft is open")
+            .lines()
+            .iter()
+            .position(|line| line.arc.is_some())
+            .expect("the arc left");
+        view.set_selection(BTreeSet::new(), BTreeSet::from([segment]));
+        let moved = view.moved_points();
+        let edge = view.draft().expect("a draft").lines()[segment];
+        assert!(
+            moved.contains(&edge.start) && moved.contains(&edge.end),
+            "a picked arc carries both of its ends"
+        );
+        // The radius edit scales the arc about its centre: its start and end angles stay.
+        let arc = edge.arc.expect("an arc");
+        let (from, to) = view.draft().expect("a draft").line_points(edge);
+        let angle = |point: DVec2| (point.y - arc.center.y).atan2(point.x - arc.center.x);
+        let (from_angle, to_angle) = (angle(from), angle(to));
+        assert_eq!(view.arm_radius(RadiusTarget::Line(segment)), Ok(()));
+        assert_eq!(
+            view.set_radius(RadiusTarget::Line(segment), 0.03),
+            Ok(Vec::new())
+        );
+        let draft = view.draft().expect("a draft is open");
+        let scaled = draft.lines()[segment].arc.expect("still an arc");
+        assert!((scaled.radius - 0.03).abs() < 1e-12);
+        assert_eq!(scaled.center, DVec2::new(0.05, 0.05));
+        let (from, to) = draft.line_points(draft.lines()[segment]);
+        assert!((angle(from) - from_angle).abs() < 1e-12);
+        assert!((angle(to) - to_angle).abs() < 1e-12);
+    }
+    #[test]
+    fn a_radius_edit_of_a_cut_circle_leaves_both_arcs_pickable() {
+        // A circle and a line crossing it twice: two arcs and a chord. Changing the radius of
+        // one arc changes the radius of the circle it runs on, so both arcs stay on their own
+        // circle - no arc is drawn kinked with an end off it - and both are still picked on
+        // their curve and named by the radius edit.
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        let arcs: Vec<usize> = view
+            .draft()
+            .expect("a draft is open")
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(arcs.len(), 2, "the circle is cut into two arcs");
+        assert_eq!(
+            view.set_radius(RadiusTarget::Line(arcs[0]), 0.03),
+            Ok(Vec::new())
+        );
+        let draft = view.draft().expect("a draft is open");
+        let screen = View2d::default();
+        let centre = centre();
+        for id in &arcs {
+            let line = draft.lines()[*id];
+            let arc = line.arc.expect("still an arc");
+            assert!(
+                (arc.radius - 0.03).abs() < 1e-12,
+                "arc {id} has radius {}",
+                arc.radius
+            );
+            let (from, to) = draft.line_points(line);
+            for end in [from, to] {
+                assert!((end.distance(arc.center) - arc.radius).abs() <= 1e-6);
+            }
+            let middle = arc_points(arc, from, to, 4)[2];
+            let pointer = screen.screen(middle * MM_PER_M, centre);
+            assert_eq!(
+                pick_draft(draft, &screen, centre, pointer),
+                SectionPick {
+                    point: None,
+                    line: Some(*id)
+                }
+            );
+            assert_eq!(
+                radius_target_at(draft, &screen, centre, pointer),
+                Some(RadiusTarget::Line(*id))
+            );
+        }
     }
 }

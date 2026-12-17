@@ -294,8 +294,8 @@ fn escape_tool(
     // both down and leaves the editor in its selection mode; the 3D view keeps its `select clear`
     // fallback for a press with no tool armed.
     if matches!(section.pane, PaneSlot::At(_)) {
-        if let Some(tool) = section.armed() {
-            requests.write(CommandRequest::new(tool.off_command()));
+        if let Some(line) = section.escape_command() {
+            requests.write(CommandRequest::new(line));
         }
         return;
     }

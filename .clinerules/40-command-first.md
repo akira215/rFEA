@@ -17,6 +17,14 @@ afterwards. A widget never implements behaviour of its own.
   `ModelEdit` plus the line it printed, which `undo` echoes. `dispatch_commands` applies it through
   `Model::apply` and records it on the undo history in the same step, and `run_line` refuses a model
   effect from a `Scope::View` verb, so no change can escape the history.
+- **Section-draft edits are recorded too.** The custom-section editor's draft is transient (not in
+  the model until `section save`), yet every edit of it - a line, point, circle, fillet/chamfer,
+  close, move, `delete`, `section center cog`, and the mesh size/generate/clear/density edits -
+  goes on the same undo history through `record_draft_change` in `dispatch_commands`: the draft's
+  state before and after the edit (`DraftState`) and the line the command printed. `undo`/`redo`
+  restore the draft through `SectionView::restore_draft`; a command that changed nothing records
+  nothing, opening another draft forgets its edits (`History::forget_draft`), and a view effect
+  (selection, tool in hand, `section axes`, `section mesh show`) is never recorded.
 - **Every command is typeable.** Verb, arguments and defaults must be usable from the console
   prompt. If a feature cannot be expressed as a command line, the design is wrong - fix the
   design, never add a GUI-only path.

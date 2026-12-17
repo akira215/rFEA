@@ -13,11 +13,14 @@
 - **`docs/commands.md` is authoritative:** it lists every command, its arguments and its GUI
   binding, and must be updated in the same change as the code. A unit test fails when the file and
   `CommandRegistry` disagree.
-- **Undo/redo covers the model, never the view (STRICT):** every action that changes the model -
-  creating or editing geometry, adding a support, changing a section, adding a load, … - is recorded
-  on the undo stack (`Edit ▸ Undo` = `undo`, `Edit ▸ Redo` = `redo`); a view-only action (camera,
-  projection, grid display, panel layout, colours, fonts, language, dialogs) never is. See
-  `memory-bank/systemPatterns.md` -> *Undo/redo is for the model, never for the view*.
+- **Undo/redo covers changes, never the view (STRICT):** every action that changes the geometry -
+  the model (creating or editing nodes, members, groups, sections, …) **or the transient
+  custom-section draft being edited** (lines, points, circles, fillets, moves, deletions,
+  `Center on CoG`, the draft's mesh edits) - is recorded on the undo stack (`Edit ▸ Undo` = `undo`,
+  `Edit ▸ Redo` = `redo`); a view-only action (camera, projection, grid display, panel layout,
+  colours, fonts, language, dialogs, and in the section editor the selection, the tool in hand,
+  `section axes`, `section mesh show`) never is. See `memory-bank/systemPatterns.md` ->
+  *Undo/redo is for changes (the model and the section draft), never for the view*.
 - **The project document is versioned (STRICT):** `file open|save|save as` read and write one
   `.rfea` TOML file holding the model, the current group, the project units, the grid's
   project-level fields and the reserved sections of the features still to come (`sections`,

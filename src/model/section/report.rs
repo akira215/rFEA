@@ -23,6 +23,13 @@ use super::region::Regions;
 /// in centimetres (a 300 mm beam answers `cm²` and `cm⁴`): either way the number stays readable.
 const CENTIMETRE_THRESHOLD: f64 = 0.05;
 
+/// Distance from the origin, in metres, below which the centroid of a section counts as centred
+/// (`section center cog`).
+///
+/// A nanometre - the distance within which the draft merges two points - so centring a section
+/// that only floats a rounding error off the origin is the no-op the console says it is.
+pub(crate) const CENTRED_TOLERANCE: f64 = 1e-9;
+
 /// Which read-out family the properties of a section are printed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SectionUnits {
@@ -202,6 +209,11 @@ impl SectionMeasurements {
     /// The read-out family this section is printed in: millimetres or centimetres, by its size.
     pub(crate) fn units(&self) -> SectionUnits {
         SectionUnits::of(self.extent)
+    }
+
+    /// The centroid, in the section plane (SI metres).
+    pub(crate) fn centroid(&self) -> DVec2 {
+        self.centroid
     }
 
     /// The centroid, in millimetres (`Y`, `Z`).

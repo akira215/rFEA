@@ -36,6 +36,7 @@ use crate::i18n::{Language, Translations};
 use crate::model::Model;
 use crate::viewport::{MoveTool, Selection};
 
+use super::section_name_dialog::SectionNameDialog;
 use super::section_view::{SectionView, SectionWarning};
 use super::tiles::PaneSlot;
 
@@ -315,6 +316,8 @@ pub(crate) struct StatusBarData<'w> {
     move_tool: Res<'w, MoveTool>,
     /// The section editor: which tool is in its hand, and whether it is the view in front.
     section: Res<'w, SectionView>,
+    /// The Custom section name dialog: the warning its last `OK`/`Enter` raised, if any.
+    section_name: Res<'w, SectionNameDialog>,
     /// What is selected, which the left edge counts.
     selection: Res<'w, Selection>,
     /// The display units of the project, printed on the right edge.
@@ -355,11 +358,15 @@ pub(crate) fn status_bar(
     let section = SectionFront {
         active: matches!(data.section.pane, PaneSlot::At(_)),
         tool: data.section.armed(),
+        radius: data.section.editing_radius(),
         mesh_method: data.section.mesh_method(),
         warning: data.section.warning(),
     };
     // A move in flight - in either view, origin pick included - names itself.
     let moving = data.move_tool.is_grab() || data.move_tool.is_origin() || data.section.moving();
+    // The name dialog's warning, if it raised one: the dialog is modal, so it reads over whatever
+    // view is in front.
+    let name_warning = data.section_name.warning(t);
 
     let (lines, bar) = draw_status_bar(
         &ctx,
@@ -368,6 +375,7 @@ pub(crate) fn status_bar(
         *data.tool,
         *data.beam_tool,
         section,
+        name_warning,
         moving,
         data.selection.node_count(),
         data.selection.beam_count(),
@@ -394,6 +402,23 @@ pub(crate) fn status_bar(
     capture.capture(hovered);
 }
 
+/// The warning the bar prints on its left edge: the name dialog's while the dialog raised one -
+/// it is modal, so it reads over whatever view is in front - else the section editor's while the
+/// editor is the view in front.
+fn bar_warning(
+    section: SectionFront,
+    dialog_warning: Option<&'static str>,
+    t: &Translations,
+) -> Option<&'static str> {
+    dialog_warning.or_else(|| {
+        section
+            .active
+            .then_some(section.warning)
+            .flatten()
+            .map(|warning| t.section_warning(warning))
+    })
+}
+
 /// The line the bar shows on its left edge: the tool in the user's hand, the move in flight, or
 /// `Select` while neither is - the mode of the pointer when no tool is.
 ///
@@ -410,6 +435,11 @@ fn tool_readout(
     t: &Translations,
 ) -> &'static str {
     if section.active {
+        // The radius edit in hand is a gesture of its own: the creation tool is down while it
+        // reads the `Radius` field.
+        if section.radius {
+            return t.status_editing_radius;
+        }
         return match section.tool {
             Some(SectionTool::Point) => t.status_creating_point,
             Some(SectionTool::Circle) => t.status_creating_circle,
@@ -452,6 +482,8 @@ pub(crate) struct SectionFront {
     pub(crate) active: bool,
     /// The creation tool in its hand, `None` in its selection mode.
     pub(crate) tool: Option<SectionTool>,
+    /// Whether a radius edit is in its hand (`section radius circle|line <id>`).
+    pub(crate) radius: bool,
     /// What the mesh tool does when it is the tool in hand (`refine` a node or add one).
     pub(crate) mesh_method: MeshMethod,
     /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
@@ -507,6 +539,7 @@ fn draw_status_bar(
     tool: NodeTool,
     beam_tool: BeamTool,
     section: SectionFront,
+    dialog_warning: Option<&'static str>,
     moving: bool,
     nodes: usize,
     beams: usize,
@@ -565,15 +598,15 @@ fn draw_status_bar(
                         egui::Label::new(tool_readout(tool, beam_tool, section, moving, t))
                             .selectable(false),
                     );
-                    // The warning the editor raised - a fillet corner that cannot be made - beside
-                    // the tool it belongs to, and only while the editor is the view in front.
-                    if section.active
-                        && let Some(warning) = section.warning
-                    {
+                    // The warning on the bar, beside the tool read-out: the name dialog's while
+                    // the dialog raised one (it is modal, so it reads over whatever view is in
+                    // front), else the section editor's - a fillet corner that cannot be made -
+                    // and only while the editor is the view in front.
+                    if let Some(warning) = bar_warning(section, dialog_warning, t) {
                         ui.add_space(ICON_SPACING * 1.5);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(t.section_warning(warning))
+                                egui::RichText::new(warning)
                                     .color(chrome::warning(colors.background_frame)),
                             )
                             .selectable(false),
@@ -1066,6 +1099,7 @@ mod tests {
                 tool,
                 BeamTool::default(),
                 SectionFront::default(),
+                None,
                 false,
                 selected,
                 0,
@@ -1090,9 +1124,13 @@ mod tests {
         (hit, strip, shapes)
     }
 
-    /// One headless pass of the bar with the section editor in front: its tool in hand and the
-    /// warning it raised.
-    fn pass_section(ctx: &egui::Context, front: SectionFront) -> Vec<egui::Shape> {
+    /// One headless pass of the bar with the section editor in front - its tool in hand and the
+    /// warning it raised - and the warning the name dialog may have raised.
+    fn pass_section(
+        ctx: &egui::Context,
+        front: SectionFront,
+        dialog_warning: Option<&'static str>,
+    ) -> Vec<egui::Shape> {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             ..Default::default()
@@ -1107,6 +1145,7 @@ mod tests {
                 NodeTool::default(),
                 BeamTool::default(),
                 front,
+                dialog_warning,
                 false,
                 0,
                 0,
@@ -1140,7 +1179,7 @@ mod tests {
         };
         // The warning sits beside `Creating Fillet` while the editor is the view in front, to the
         // right of the tool it belongs to.
-        let shown = captions(&pass_section(&ctx, front(true)));
+        let shown = captions(&pass_section(&ctx, front(true), None));
         let tool = shown
             .iter()
             .find(|(text, _)| text == "Creating Fillet")
@@ -1154,7 +1193,7 @@ mod tests {
         assert!(warning.x > tool.x, "the warning sits after the tool");
 
         // Behind the 3D view neither the editor's tool nor its warning is shown.
-        let hidden = captions(&pass_section(&ctx, front(false)));
+        let hidden = captions(&pass_section(&ctx, front(false), None));
         assert!(
             !hidden
                 .iter()
@@ -1162,6 +1201,45 @@ mod tests {
             "{hidden:?}"
         );
         assert!(!hidden.iter().any(|(text, _)| text == "Creating Fillet"));
+    }
+
+    #[test]
+    fn the_name_dialog_warning_is_printed_on_the_bar() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let has = |shapes: &[egui::Shape], text: &str| {
+            captions(shapes).iter().any(|(shown, _)| shown == text)
+        };
+        // The name dialog is modal: its warning is shown even with no section editor in front ...
+        let shown = pass_section(
+            &ctx,
+            SectionFront::default(),
+            Some(t.section_warning_no_name),
+        );
+        assert!(
+            has(&shown, t.section_warning_no_name),
+            "{:?}",
+            captions(&shown)
+        );
+        // ... and not while the dialog raised none.
+        let hidden = pass_section(&ctx, SectionFront::default(), None);
+        assert!(!has(&hidden, t.section_warning_no_name));
+
+        // The dialog is on top of everything, so its warning wins over the editor's while both
+        // are raised.
+        let front = SectionFront {
+            active: true,
+            tool: Some(SectionTool::Fillet),
+            warning: Some(SectionWarning::NoIntersection),
+            ..SectionFront::default()
+        };
+        let both = pass_section(&ctx, front, Some(t.section_warning_no_quote));
+        assert!(
+            has(&both, t.section_warning_no_quote),
+            "{:?}",
+            captions(&both)
+        );
+        assert!(!has(&both, t.section_warning_no_intersection));
     }
 
     /// The text the bar painted, with the position each line starts at.

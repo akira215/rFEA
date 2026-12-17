@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bevy::math::DVec2;
 use bevy::prelude::*;
 
 use super::{CircleMethod, CommandError, Effect, FilletMethod, MeshMethod, SectionTool};
@@ -91,7 +92,7 @@ impl SettingsPaths<'_> {
 /// validate and phrase a line is copied here: whether a draft is open, how large it is (the
 /// command line names its points and lines **1-based**), what the user picked, which points a move
 /// would translate, and which creation tool is in hand.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct SectionSnapshot {
     /// Whether a custom-section draft is open.
     pub(crate) open: bool,
@@ -101,6 +102,11 @@ pub(crate) struct SectionSnapshot {
     pub(crate) points: usize,
     /// How many lines the draft holds.
     pub(crate) lines: usize,
+    /// How many circles the draft holds (`section radius circle <id>`).
+    pub(crate) circles: usize,
+    /// The lines that are arc edges (fillets and circle segments), as indices into the draft's
+    /// lines (`section radius line <id>`).
+    pub(crate) arcs: Vec<usize>,
     /// The picked points and lines, as indices into the draft.
     pub(crate) selection: SectionSelection,
     /// The points a move of that selection translates: the picked points and both ends of every
@@ -123,6 +129,9 @@ pub(crate) struct SectionSnapshot {
     pub(crate) mesh_shown: bool,
     /// The construction method the mesh tool holds (`section tool mesh refine|node`).
     pub(crate) mesh_method: MeshMethod,
+    /// The centroid of the closed contour of the draft, in the section plane (SI metres), `None`
+    /// while no closed loop encloses an area - what `section center cog` moves onto the origin.
+    pub(crate) centroid: Option<DVec2>,
 }
 
 /// Read-only view of the application state a command may inspect while it runs.

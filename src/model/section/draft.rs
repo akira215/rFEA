@@ -199,17 +199,30 @@ impl CurveSnap {
 /// What closing the drawn contour would do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ContourClose {
-    /// The line that closes the chain: from the last point drawn back to its open start.
+    /// The line that closes the chain: between the two **open ends** of the chain the last line
+    /// belongs to - the points that meet one line.
     Line {
-        /// Where the closing line starts, in the section plane (SI metres).
+        /// Where the closing line starts, in the section plane (SI metres) - the open end the
+        /// last line's end leads to.
         start: DVec2,
-        /// The open start it closes onto.
+        /// The open end it closes onto - the one the last line's start leads to.
         end: DVec2,
     },
     /// Every point of the outline meets two lines: the contour is closed already.
     AlreadyClosed,
     /// Nothing to close: no chain, a single line, or a junction where no single contour starts.
     Nothing,
+}
+
+/// How a walk along the chain of a line ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainWalk {
+    /// The point that meets one line - an open end of the chain.
+    Open(usize),
+    /// The walk came back to the line it started from: a closed loop with no open end.
+    Closed,
+    /// The walk ran into a point that is no plain corner of one chain (three lines or more).
+    Junction,
 }
 
 /// How a corner of the draft is rounded off: an arc tangent to both lines, or a straight cut.
@@ -263,12 +276,116 @@ pub(crate) enum CornerError {
     TooLarge,
 }
 
+/// Why the radius of a circle or an arc edge cannot be set to the value asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum RadiusError {
+    /// The draft holds no circle or line with that index.
+    #[error("the draft holds no such circle or arc edge")]
+    Missing,
+    /// The line is no arc edge: a straight line has no radius of its own.
+    #[error("the line is not an arc - only a circle or an arc edge has a radius")]
+    NotAnArc,
+    /// The radius is not a positive length.
+    #[error("the radius must be greater than zero")]
+    NotPositive,
+    /// The two lines the fillet joins are collinear (or double back): there is no corner.
+    #[error("the two lines of the fillet are collinear - there is no corner")]
+    NoCorner,
+    /// The radius does not fit: a tangent point would pass the far end of a line.
+    #[error("the radius is too large for the two lines of the fillet")]
+    TooLarge,
+}
+
+/// The two straight lines a fillet arc joins, extended to the corner they meet at.
+///
+/// A radius measures its tangent points from the corner along the two lines, so the corner and
+/// each line's far end are all the geometry a new radius needs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FilletSides {
+    /// The point the two lines meet at when extended - the corner the arc rounds off.
+    corner: DVec2,
+    /// The far end of the line that ends at the arc's start - the end away from the arc.
+    first_far: DVec2,
+    /// The far end of the line that ends at the arc's end.
+    second_far: DVec2,
+}
+
+/// The arc a radius makes of one arc edge: where the arc's two ends go - the tangent points of a
+/// fillet re-cut at its corner, or the scaled ends of any other arc - and the arc joining them.
+/// What [`SectionDraft::set_arc_radius`] applies and the radius edit in hand previews.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ArcPlan {
+    /// Where the end at the arc's start goes, in metres (the first tangent point of a fillet).
+    pub(crate) first: DVec2,
+    /// Where the end at the arc's end goes.
+    pub(crate) second: DVec2,
+    /// The arc joining the two ends.
+    pub(crate) arc: DraftArc,
+}
+
 /// Two points are the same when they are within a nanometre of each other.
 ///
 /// The draft keeps its points in metres; a value that went through a typed millimetre coordinate
 /// can move the last bit, and a line drawn onto a point a fraction of a nanometre away still meets
 /// it, so the draft resolves a point by this tolerance and never stores two of them.
 const SAME_POINT: f64 = 1e-9;
+
+/// How far a point, or a crossing, may miss an edge - a straight line, the arc of a fillet or the
+/// circumference of a circle - and still count as touching it, in metres: one micrometre, the
+/// draft's twin of the model's [`ON_BEAM_TOLERANCE`]. A point placed by the canvas lands on a
+/// snapped coordinate (a click on the line itself when `snap beam` captures it, a typed value
+/// that names a coordinate of the line), so the tolerance only has to absorb the rounding of a
+/// typed millimetre value.
+///
+/// It is also the cut-off of a tangency: two curves that meet within it - a line tangent to a
+/// circle or to an arc, two circles that touch - share no crossing, so nothing is split.
+///
+/// [`ON_BEAM_TOLERANCE`]: crate::model::ON_BEAM_TOLERANCE
+const ON_LINE_TOLERANCE: f64 = 1e-6;
+
+/// How parallel two straight lines may be and still count as parallel: the sine of the angle
+/// between them, the model's `CROSSING_SINE` for the draft's lines. Parallel and collinear lines
+/// share no single crossing - a point on one of them cuts it by the point rule.
+const CROSSING_SINE: f64 = 1e-9;
+
+/// How many times [`SectionDraft::resolve_intersections`] repeats its rules before it stops.
+///
+/// Every split spends a defect without creating one of the same kind, so an outline the editor
+/// can draw converges long before this; the cap is what makes an endless loop impossible even for
+/// one that does not.
+const MAX_SPLIT_PASSES: usize = 16;
+
+/// How many splits one resolution makes before it stops: the second cap, for the same reason -
+/// far more than an outline the editor can hold ever needs.
+const MAX_SPLITS: usize = 4096;
+
+/// What one split [`SectionDraft::resolve_intersections`] made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SplitKind {
+    /// A point the draft already held lay on an edge and cut it in two.
+    Point,
+    /// Two edges crossed and both were split at a new point.
+    Crossing,
+    /// An edge crossed a circle and was split at its circumference.
+    Circle,
+    /// Two circles crossed and were cut into arc edges at two new points, the second of which
+    /// this carries.
+    Circles(DVec2),
+    /// A circle was cut into this many arc edges at the points on its circumference - the
+    /// crossings of the edges through it, or points of the draft lying on it.
+    CircleCut(usize),
+}
+
+/// One split [`SectionDraft::resolve_intersections`] made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Split {
+    /// Where the split happened, in the section plane (SI metres): the point an edge was cut at,
+    /// the first of the two points two crossing circles were cut at, or the first point on a
+    /// circle that was cut into arcs.
+    pub(crate) at: DVec2,
+    /// What kind of split it was, for the console.
+    pub(crate) kind: SplitKind,
+}
 
 /// The draft of a custom section: the name it will be saved under, the **points** placed in the
 /// section plane so far, the **lines** that run between them, and the **circles** centred on them.
@@ -443,11 +560,376 @@ impl SectionDraft {
         Some(circle)
     }
 
+    /// Resolves the intersections of the draft's edges - straight lines and the arcs of fillets -
+    /// and of its circles: the twin of the model's geometry cleaner.
+    ///
+    /// 1. **A point that lies on an edge splits it.** Every point of the draft strictly inside a
+    ///    straight line or an arc (within [`ON_LINE_TOLERANCE`] of the curve and that far from
+    ///    either end) cuts the edge in two at the point: `start -> point` keeps the edge's index,
+    ///    its direction and its arc, and `point -> end` follows it directly. A point placed on a
+    ///    line or an arc therefore becomes a corner of the outline, and an edge drawn onto a
+    ///    point is cut there instead of passing beside it. A circle's centre that no edge uses is
+    ///    not a contour vertex and cuts nothing.
+    /// 2. **Two edges that cross get a point where they meet.** Both are cut at a new point at
+    ///    the crossing - a strict crossing of the two interiors, away from either end, neither
+    ///    sharing an end, tangent, parallel nor on the same circle (those share a stretch instead,
+    ///    and rule 1 cuts them where a point of the draft touches them).
+    /// 3. **Circles.** An edge that crosses a circle's circumference is cut at a new point there,
+    ///    and a circle that holds **two or more points on its circumference** - the crossings of
+    ///    the edges through it, or points of the draft lying on it - is **cut into arc edges**
+    ///    between them, in the order they run round it, on its own centre and radius; its centre
+    ///    point goes when nothing else uses it. A circle nothing crosses twice stays a circle.
+    ///    Two circles that cross cut each other the same way: both are cut into arcs between the
+    ///    two points they meet at.
+    ///
+    /// The rules repeat until none changes anything, because one feeds the other: a crossing's
+    /// new point can cut a third edge, a cut leaves halves a later crossing divides again, and a
+    /// circle turned into arcs is split at every other point that already lay on its
+    /// circumference.
+    ///
+    /// This is a **pass** over the draft, like the model's cleaner over the structure: the raw
+    /// edit primitives ([`Self::push_line`], [`Self::push_point`], [`Self::apply_corner`]) never
+    /// run it, so a stored section read back ([`Self::push_edge`], [`Self::push_circle`]) is not
+    /// re-cut, and an undo restores the snapshots it saved. The editor runs it after the edits
+    /// that change the outline and prints what it answers.
+    pub(crate) fn resolve_intersections(&mut self) -> Vec<Split> {
+        let mut splits = Vec::new();
+        for _ in 0..MAX_SPLIT_PASSES {
+            let mut changed = false;
+            while splits.len() < MAX_SPLITS {
+                let Some((line, point)) = self.point_on_an_edge() else {
+                    break;
+                };
+                if !self.split_line_at(line, point) {
+                    break;
+                }
+                splits.push(Split {
+                    at: self.points[point],
+                    kind: SplitKind::Point,
+                });
+                changed = true;
+            }
+            while splits.len() < MAX_SPLITS {
+                let Some((first, second, crossing)) = self.crossing_edges() else {
+                    break;
+                };
+                let point = self.push_point(crossing);
+                let at = self.points[point];
+                // The later line first: inserting the first line's second half shifts the lines
+                // behind it, never the ones before it.
+                if !(self.split_line_at(second, point) && self.split_line_at(first, point)) {
+                    break;
+                }
+                splits.push(Split {
+                    at,
+                    kind: SplitKind::Crossing,
+                });
+                changed = true;
+            }
+            while splits.len() < MAX_SPLITS {
+                let Some((line, crossing)) = self.edge_crossing_circle() else {
+                    break;
+                };
+                let point = self.push_point(crossing);
+                let at = self.points[point];
+                if !self.split_line_at(line, point) {
+                    break;
+                }
+                splits.push(Split {
+                    at,
+                    kind: SplitKind::Circle,
+                });
+                changed = true;
+            }
+            while splits.len() < MAX_SPLITS {
+                let Some((first, second, first_at, second_at)) = self.crossing_circles() else {
+                    break;
+                };
+                // The later circle first: removing the first one shifts the circles behind it.
+                if !(self.cut_circle(second, first_at, second_at)
+                    && self.cut_circle(first, first_at, second_at))
+                {
+                    break;
+                }
+                splits.push(Split {
+                    at: first_at,
+                    kind: SplitKind::Circles(second_at),
+                });
+                changed = true;
+            }
+            while splits.len() < MAX_SPLITS {
+                // A circle the edges through it (or points lying on it) meet at two points or
+                // more is cut into arcs there - the arc of a cut circle a click can select.
+                let Some((circle, points)) = self.circle_with_points() else {
+                    break;
+                };
+                let at = self.points[points[0]];
+                let count = points.len();
+                if !self.cut_circle_at(circle, &points) {
+                    break;
+                }
+                splits.push(Split {
+                    at,
+                    kind: SplitKind::CircleCut(count),
+                });
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        splits
+    }
+
+    /// The first edge of the draft and the point of the draft that lies strictly inside it, in
+    /// edge then point order: a straight line or an arc.
+    ///
+    /// A circle's centre no edge uses is not a contour vertex, so it is not a point the outline
+    /// is cut at: a circle centred on an edge leaves the edge whole.
+    fn point_on_an_edge(&self) -> Option<(usize, usize)> {
+        for (index, line) in self.lines.iter().enumerate() {
+            let (start, end) = self.line_points(*line);
+            for (id, point) in self.points.iter().enumerate() {
+                if id == line.start || id == line.end {
+                    continue;
+                }
+                if self.degree(id) == 0 && self.is_circle_center(id) {
+                    continue;
+                }
+                let inside = match line.arc {
+                    None => on_open_segment(start, end, *point),
+                    Some(arc) => point_on_open_arc(arc, start, end, *point),
+                };
+                if inside {
+                    return Some((index, id));
+                }
+            }
+        }
+        None
+    }
+
+    /// The first pair of edges that cross strictly inside both without sharing an endpoint, with
+    /// the point they cross at, in edge order.
+    fn crossing_edges(&self) -> Option<(usize, usize, DVec2)> {
+        for (first_index, first) in self.lines.iter().enumerate() {
+            for (offset, second) in self.lines[first_index + 1..].iter().enumerate() {
+                // Edges that share an end meet there, not strictly inside: the check of each
+                // curve excludes its own ends, and two curves that cross twice (two arcs or a
+                // line and a circle) still find the other crossing - the halves a first cut
+                // left share the point it was cut at.
+                if let Some(at) = self.edge_crossing(*first, *second) {
+                    return Some((first_index, first_index + 1 + offset, at));
+                }
+            }
+        }
+        None
+    }
+
+    /// The first crossing of the two edges, or `None` when their interiors do not cross: they are
+    /// apart, parallel, on the same circle or tangent.
+    fn edge_crossing(&self, first: DraftLine, second: DraftLine) -> Option<DVec2> {
+        let (a1, a2) = self.line_points(first);
+        let (b1, b2) = self.line_points(second);
+        match (first.arc, second.arc) {
+            (None, None) => crossing_point(a1, a2, b1, b2),
+            (None, Some(arc)) => segment_circle(a1, a2, arc.center, arc.radius)
+                .into_iter()
+                .find(|point| point_on_open_arc(arc, b1, b2, *point)),
+            (Some(arc), None) => segment_circle(b1, b2, arc.center, arc.radius)
+                .into_iter()
+                .find(|point| point_on_open_arc(arc, a1, a2, *point)),
+            (Some(a), Some(b)) => circle_circle(a.center, a.radius, b.center, b.radius)
+                .into_iter()
+                .flatten()
+                .find(|point| {
+                    point_on_open_arc(a, a1, a2, *point) && point_on_open_arc(b, b1, b2, *point)
+                }),
+        }
+    }
+
+    /// The first edge that crosses the circumference of a circle of the draft, with the point it
+    /// crosses at: the edge in edge order and the circle in creation order.
+    ///
+    /// An edge that lies on the circle itself (an arc of the same centre and radius) shares the
+    /// whole circle with it and crosses nothing.
+    fn edge_crossing_circle(&self) -> Option<(usize, DVec2)> {
+        for (index, line) in self.lines.iter().enumerate() {
+            let (start, end) = self.line_points(*line);
+            for circle in &self.circles {
+                let center = self.circle_center(*circle);
+                let crossing = match line.arc {
+                    None => segment_circle(start, end, center, circle.radius)
+                        .into_iter()
+                        .next(),
+                    Some(arc) => {
+                        if same_circle(arc, center, circle.radius) {
+                            continue;
+                        }
+                        circle_circle(arc.center, arc.radius, center, circle.radius)
+                            .into_iter()
+                            .flatten()
+                            .find(|point| point_on_open_arc(arc, start, end, *point))
+                    }
+                };
+                if let Some(at) = crossing {
+                    return Some((index, at));
+                }
+            }
+        }
+        None
+    }
+
+    /// The first pair of circles that cross, with the two points they cross at: the circles in
+    /// index order.
+    fn crossing_circles(&self) -> Option<(usize, usize, DVec2, DVec2)> {
+        for (first_index, first) in self.circles.iter().enumerate() {
+            let first_center = self.circle_center(*first);
+            for (offset, second) in self.circles[first_index + 1..].iter().enumerate() {
+                let second_center = self.circle_center(*second);
+                if let Some([first_at, second_at]) =
+                    circle_circle(first_center, first.radius, second_center, second.radius)
+                {
+                    return Some((first_index, first_index + 1 + offset, first_at, second_at));
+                }
+            }
+        }
+        None
+    }
+
+    /// The first circle that holds at least two points of the draft on its circumference, with
+    /// the circle's index and those points' ids in the order they run round it - by angle about
+    /// its centre, so the arcs between them are counter-clockwise.
+    ///
+    /// A point that is only a circle's centre is not a contour vertex and does not count, the
+    /// point rule's own exception; two points closer than [`ON_LINE_TOLERANCE`] along the circle
+    /// are one cut, never a sliver of an arc.
+    fn circle_with_points(&self) -> Option<(usize, Vec<usize>)> {
+        for (index, circle) in self.circles.iter().enumerate() {
+            let center = self.circle_center(*circle);
+            let mut around: Vec<(f64, usize)> = self
+                .points
+                .iter()
+                .enumerate()
+                .filter(|(id, point)| {
+                    ((**point - center).length() - circle.radius).abs() <= ON_LINE_TOLERANCE
+                        && !(self.degree(*id) == 0 && self.is_circle_center(*id))
+                })
+                .map(|(id, point)| ((point.y - center.y).atan2(point.x - center.x), id))
+                .collect();
+            if around.len() < 2 {
+                continue;
+            }
+            around.sort_by(|left, right| left.0.total_cmp(&right.0));
+            let mut points: Vec<usize> = Vec::with_capacity(around.len());
+            for (_, id) in around {
+                let apart = points.last().is_none_or(|last| {
+                    (self.points[*last] - self.points[id]).length() > ON_LINE_TOLERANCE
+                });
+                if apart {
+                    points.push(id);
+                }
+            }
+            if points.len() > 2
+                && (self.points[points[0]] - self.points[points[points.len() - 1]]).length()
+                    <= ON_LINE_TOLERANCE
+            {
+                points.pop();
+            }
+            if points.len() >= 2 {
+                return Some((index, points));
+            }
+        }
+        None
+    }
+
+    /// Cuts the circle with index `circle` into arc edges between the points `points` the draft
+    /// already holds (their ids, in the order they run round it): one arc from each point to the
+    /// next and the last back to the first, all counter-clockwise on the circle's own centre and
+    /// radius, so together they are the whole circle. The circle leaves the draft, and its centre
+    /// point is deleted when no edge and no other circle uses it. Answers whether the circle was
+    /// cut.
+    fn cut_circle_at(&mut self, circle: usize, points: &[usize]) -> bool {
+        let ends: Vec<DVec2> = points
+            .iter()
+            .filter_map(|id| self.points.get(*id).copied())
+            .collect();
+        if ends.len() != points.len() {
+            return false;
+        }
+        self.cut_circle_through(circle, &ends)
+    }
+
+    /// The same cut of the circle with index `circle` between points given as positions in the
+    /// section plane - a crossing circle's two points, which the cut itself adds to the draft.
+    fn cut_circle_through(&mut self, circle: usize, points: &[DVec2]) -> bool {
+        if points.len() < 2 {
+            return false;
+        }
+        let Some(target) = self.circles.get(circle).copied() else {
+            return false;
+        };
+        let center = self.points[target.center];
+        let arc = DraftArc {
+            center,
+            radius: target.radius,
+            ccw: true,
+        };
+        self.circles.remove(circle);
+        for (index, start) in points.iter().enumerate() {
+            let end = points[(index + 1) % points.len()];
+            let _ = self.push_edge(*start, end, Some(arc));
+        }
+        if self.degree(target.center) == 0 && !self.is_circle_center(target.center) {
+            self.remove(&BTreeSet::from([target.center]), &BTreeSet::new());
+        }
+        true
+    }
+
+    /// Cuts the circle with index `circle` into two arc edges between `first` and `second` - the
+    /// two points a crossing circle meets it at: one arc runs from `first` to `second` and the
+    /// other back, both counter-clockwise on the circle's own centre and radius, so together they
+    /// are the whole circle. The circle leaves the draft, and its centre point is deleted when no
+    /// edge and no other circle uses it. Answers whether the circle was cut.
+    fn cut_circle(&mut self, circle: usize, first: DVec2, second: DVec2) -> bool {
+        if first.distance(second) <= ON_LINE_TOLERANCE {
+            return false;
+        }
+        self.cut_circle_through(circle, &[first, second])
+    }
+
+    /// Splits the line with index `line` at the point with id `point`, which must lie strictly
+    /// inside it: the line keeps its index, its direction and its arc as `start -> point`, and
+    /// the second half `point -> end` follows it directly in the drawing order. Answers whether
+    /// the line was split - a point that is an end of the line, or a line the draft does not
+    /// hold, changes nothing.
+    fn split_line_at(&mut self, line: usize, point: usize) -> bool {
+        let Some(edge) = self.lines.get(line).copied() else {
+            return false;
+        };
+        if edge.start == point || edge.end == point {
+            return false;
+        }
+        self.lines[line] = DraftLine {
+            start: edge.start,
+            end: point,
+            arc: edge.arc,
+        };
+        self.lines.insert(
+            line + 1,
+            DraftLine {
+                start: point,
+                end: edge.end,
+                arc: edge.arc,
+            },
+        );
+        true
+    }
+
     /// The point two lines of the draft share, if they meet at one.
     ///
     /// The corner of a fillet or a chamfer: two lines that end at one point of the draft. Lines
-    /// that do not meet at a point of the draft have no corner - the draft never crosses lines
-    /// without a point, and a fillet cuts at the point the two lines really share.
+    /// that do not meet at a point of the draft have no corner - [`Self::resolve_intersections`]
+    /// gives every crossing a point, and a fillet cuts at the point the two lines really share.
     pub(crate) fn shared_point(&self, first: usize, second: usize) -> Option<usize> {
         let a = self.lines.get(first)?;
         let b = self.lines.get(second)?;
@@ -658,6 +1140,260 @@ impl SectionDraft {
         moved
     }
 
+    /// Sets the radius of the circle with index `circle`, keeping its centre point where it is;
+    /// answers whether the radius changed the circle.
+    ///
+    /// A radius within [`SAME_POINT`] of the one it holds is the same radius: the circle is not
+    /// touched and nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// [`RadiusError::Missing`] when the draft holds no such circle, [`RadiusError::NotPositive`]
+    /// for a radius that is not a positive length.
+    pub(crate) fn set_circle_radius(
+        &mut self,
+        circle: usize,
+        radius: f64,
+    ) -> Result<bool, RadiusError> {
+        if !(radius.is_finite() && radius > SAME_POINT) {
+            return Err(RadiusError::NotPositive);
+        }
+        let Some(target) = self.circles.get_mut(circle) else {
+            return Err(RadiusError::Missing);
+        };
+        if (target.radius - radius).abs() <= SAME_POINT {
+            return Ok(false);
+        }
+        target.radius = radius;
+        Ok(true)
+    }
+
+    /// Sets the radius of the arc edge with index `line` to `radius`, in the section plane (SI
+    /// metres), and answers whether the radius changed it.
+    ///
+    /// Two shapes of arc edge, two constructions - both keep the **start and end angles** of the
+    /// arc, so its sweep stays what it was:
+    ///
+    /// - a **fillet** between two straight lines ([`Self::fillet_corner`]) is **re-cut at its
+    ///   corner**: both ends move along their lines to the new tangent points, and the arc takes
+    ///   the centre, radius and turn the fillet `radius` makes there - the lines stay on their
+    ///   lines, shortened or lengthened;
+    /// - **any other arc edge** runs on a circle of its own: the **circle** takes the new radius.
+    ///   Every arc edge on it (the other pieces of a cut circle) takes it too, and every point
+    ///   on it moves along its ray from the centre by the same factor
+    ///   (`point' = centre + (point - centre) * radius / radius_before`). The arcs keep their
+    ///   angles, the lines that end at those points follow, and no arc is left with an end off
+    ///   its circle.
+    ///
+    /// An arc on **another** circle that shares one of the points that moved has an end off its
+    /// circle now: it is straightened into its chord, the rule a single moved end of an arc
+    /// follows ([`Self::move_points`]).
+    ///
+    /// # Errors
+    ///
+    /// [`RadiusError::Missing`] when the draft holds no such edge, [`RadiusError::NotAnArc`] for
+    /// a straight line, [`RadiusError::NotPositive`] for a radius that is not a positive length,
+    /// and [`RadiusError::NoCorner`] / [`RadiusError::TooLarge`] when the radius does not fit the
+    /// two lines of a fillet. The draft is untouched then.
+    pub(crate) fn set_arc_radius(&mut self, line: usize, radius: f64) -> Result<bool, RadiusError> {
+        let plan = self.radius_plan(line, radius)?;
+        let Some(edge) = self.lines.get(line).copied() else {
+            return Err(RadiusError::Missing);
+        };
+        let Some(old) = edge.arc else {
+            return Err(RadiusError::Missing);
+        };
+        let unchanged = (self.points[edge.start] - plan.first).length() <= SAME_POINT
+            && (self.points[edge.end] - plan.second).length() <= SAME_POINT
+            && (old.radius - plan.arc.radius).abs() <= SAME_POINT
+            && (old.center - plan.arc.center).length() <= SAME_POINT;
+        if unchanged {
+            return Ok(false);
+        }
+        if self.fillet_sides(line).is_some() {
+            // A fillet is re-cut at its corner: its two ends move along its lines to the new
+            // tangent points and the arc takes the new centre, radius and turn.
+            self.points[edge.start] = plan.first;
+            self.points[edge.end] = plan.second;
+            self.lines[line].arc = Some(plan.arc);
+            self.straighten_other_arcs(&[edge.start, edge.end], line, None);
+            return Ok(true);
+        }
+        // Any other arc edge runs on a circle: that whole circle takes the new radius. Every
+        // point on it moves along its ray from the centre by the same factor - the arc's own
+        // ends and the ends of every line or other arc that meets it there - and every arc edge
+        // on the circle takes the new radius, so the arcs all keep their start and end angles
+        // and every end stays on its circle.
+        let factor = plan.arc.radius / old.radius;
+        for id in 0..self.points.len() {
+            let offset = self.points[id] - old.center;
+            if (offset.length() - old.radius).abs() <= ON_LINE_TOLERANCE {
+                self.points[id] = old.center + offset * factor;
+            }
+        }
+        for index in 0..self.lines.len() {
+            let Some(arc) = self.lines[index].arc else {
+                continue;
+            };
+            if same_circle(arc, old.center, old.radius) {
+                self.lines[index].arc = Some(DraftArc {
+                    radius: plan.arc.radius,
+                    ..arc
+                });
+            }
+        }
+        // An arc on another circle that shared a moved point is no arc on its circle any more:
+        // it is straightened into its chord, as a single moved end of an arc is by a move.
+        self.straighten_other_arcs(
+            &[edge.start, edge.end],
+            line,
+            Some((old.center, plan.arc.radius)),
+        );
+        Ok(true)
+    }
+
+    /// Straightens into its chord every arc edge but `edited` that uses one of the points
+    /// `points`, except the arcs of the circle `kept` (the circle this very edit landed on, whose
+    /// arcs were fitted to it): an arc that shares a point that moved has lost an end off its own
+    /// circle, and the rule a single moved end of an arc follows ([`Self::move_points`]) turns it
+    /// into its chord.
+    fn straighten_other_arcs(
+        &mut self,
+        points: &[usize],
+        edited: usize,
+        kept: Option<(DVec2, f64)>,
+    ) {
+        for (index, line) in self.lines.iter_mut().enumerate() {
+            if index == edited || line.arc.is_none() {
+                continue;
+            }
+            if !(points.contains(&line.start) || points.contains(&line.end)) {
+                continue;
+            }
+            let kept = kept.is_some_and(|(center, radius)| {
+                line.arc.is_some_and(|arc| same_circle(arc, center, radius))
+            });
+            if !kept {
+                line.arc = None;
+            }
+        }
+    }
+
+    /// The arc the radius edit of the edge `line` would draw at `radius`, in metres: the fillet
+    /// re-cut at its corner, or any other arc edge scaled about its centre - the ghost of the
+    /// radius edit in hand, and exactly what [`Self::set_arc_radius`] applies.
+    ///
+    /// # Errors
+    ///
+    /// [`RadiusError`] as [`Self::set_arc_radius`] lists it.
+    pub(crate) fn radius_plan(&self, line: usize, radius: f64) -> Result<ArcPlan, RadiusError> {
+        if !(radius.is_finite() && radius > SAME_POINT) {
+            return Err(RadiusError::NotPositive);
+        }
+        let Some(edge) = self.lines.get(line).copied() else {
+            return Err(RadiusError::Missing);
+        };
+        let arc = edge
+            .arc
+            .filter(|arc| arc.radius > SAME_POINT)
+            .ok_or(RadiusError::NotAnArc)?;
+        if let Some(sides) = self.fillet_sides(line) {
+            return fillet_plan(sides, radius);
+        }
+        let scale = radius / arc.radius;
+        let (first, second) = self.line_points(edge);
+        Ok(ArcPlan {
+            first: arc.center + (first - arc.center) * scale,
+            second: arc.center + (second - arc.center) * scale,
+            arc: DraftArc { radius, ..arc },
+        })
+    }
+
+    /// The corner the fillet arc edge with index `line` rounds off: the point the two **straight
+    /// lines** ending at its two ends meet at when extended; `None` when the edge is not a fillet
+    /// between two straight lines - a line that is no arc edge, an arc with a free end, a
+    /// junction or an arc edge beside it, the same line at both ends, two lines that run
+    /// parallel, or an arc that does not run between the corner and the far ends of its lines.
+    pub(crate) fn fillet_corner(&self, line: usize) -> Option<DVec2> {
+        self.fillet_sides(line).map(|sides| sides.corner)
+    }
+
+    /// The point the radius of the arc edge with index `line` is measured from: the corner a
+    /// fillet rounds off ([`Self::fillet_corner`]), or the centre of the circle any other arc
+    /// edge runs on. `None` when the line is no arc edge.
+    pub(crate) fn radius_origin(&self, line: usize) -> Option<DVec2> {
+        let edge = self.lines.get(line)?;
+        let arc = edge.arc?;
+        Some(self.fillet_corner(line).unwrap_or(arc.center))
+    }
+
+    /// The two straight lines the fillet arc edge with index `line` joins, extended to the corner
+    /// they meet at, or `None` when the edge is no fillet between two straight lines.
+    fn fillet_sides(&self, line: usize) -> Option<FilletSides> {
+        let edge = self.lines.get(line).copied()?;
+        edge.arc?;
+        let neighbour = |point: usize| -> Option<(usize, DraftLine)> {
+            let mut around = self.lines.iter().enumerate().filter(|(index, other)| {
+                *index != line && (other.start == point || other.end == point)
+            });
+            let (index, first) = around.next()?;
+            // A junction is no plain corner of a fillet.
+            if around.next().is_some() {
+                return None;
+            }
+            // The other edge has to be a straight line.
+            first.arc.is_none().then_some((index, *first))
+        };
+        let (first_index, first) = neighbour(edge.start)?;
+        let (second_index, second) = neighbour(edge.end)?;
+        if first_index == second_index {
+            return None;
+        }
+        let far = |line: &DraftLine, at: usize| {
+            if line.start == at {
+                line.end
+            } else {
+                line.start
+            }
+        };
+        let first_at = self.points[edge.start];
+        let second_at = self.points[edge.end];
+        let first_far = self.points[far(&first, edge.start)];
+        let second_far = self.points[far(&second, edge.end)];
+        let corner = line_intersection(first_at, first_far, second_at, second_far)?;
+        // Both ends of the arc lie between the corner and the far ends of their lines: an arc
+        // that bulges the other way is no fillet of that corner.
+        let between = |at: DVec2, far: DVec2| {
+            let to_at = at - corner;
+            let to_far = far - corner;
+            let length = to_far.length();
+            length > SAME_POINT && to_at.dot(to_far) > 0.0 && to_at.length() < length - SAME_POINT
+        };
+        if !between(first_at, first_far) || !between(second_at, second_far) {
+            return None;
+        }
+        Some(FilletSides {
+            corner,
+            first_far,
+            second_far,
+        })
+    }
+
+    /// Translates the **whole** draft by `by`, in the section plane; answers whether anything moved.
+    ///
+    /// A rigid translation - every point, every arc edge's centre and every circle's centre move
+    /// together, nothing turns - and the tessellation settings travel with it, so a mesh already
+    /// shown keeps its local density on the material it was placed on. It is what
+    /// `section center cog` applies to put the centroid of the section on the origin.
+    pub(crate) fn translate(&mut self, by: DVec2) -> bool {
+        let all: Vec<usize> = (0..self.points.len()).collect();
+        let moved = self.move_points(&all, by);
+        if moved {
+            self.tessellation.translate(by);
+        }
+        moved
+    }
+
     /// Removes the points `points` and the lines `lines` (draft indices) from the draft; answers
     /// whether anything went.
     ///
@@ -802,33 +1538,73 @@ impl SectionDraft {
 
     /// The line that would close the contour, or why there is none.
     ///
-    /// The walk starts at the last point drawn and goes **back** along the chain it belongs to:
-    /// the point before it, then the one before that, while each meets two lines. The first point
-    /// that meets **one** line is the open start, and the closing line runs from the last point to
-    /// it. A contour that meets two lines everywhere is closed already, and a junction (three or
-    /// more) is not a single contour, so neither is closed. A single line is not closed either:
-    /// the line back would be the line itself.
+    /// The closing line connects the two **open ends** of the chain the last drawn line belongs
+    /// to: the points that meet **one** line. The walk is the chain itself, not the drawing
+    /// order: from each end of the last line it goes on along the one other line meeting the
+    /// point it reached, while every point on the way meets two lines. So a line deleted from a
+    /// closed contour is put back between the two points it left open, whichever line that was -
+    /// the last line's end is no end of the chain any more when a line after it was deleted.
+    ///
+    /// The edge runs from the open end the last line's **end** leads to back to the one its
+    /// **start** leads to: the direction a chain drawn in order closes in. A loop with no open
+    /// end is closed already; a junction (three or more lines) is not a single contour, so
+    /// nothing is closed; a single line is not closed either, because the line back would be the
+    /// line itself.
     pub(crate) fn closing_line(&self) -> ContourClose {
-        let Some(last) = self.lines.last() else {
-            return ContourClose::Nothing;
-        };
         if self.lines.len() < 2 {
             return ContourClose::Nothing;
         }
-        for line in self.lines.iter().rev() {
-            match self.degree(line.start) {
-                1 => {
-                    return ContourClose::Line {
-                        start: self.points[last.end],
-                        end: self.points[line.start],
-                    };
-                }
-                2 => continue,
-                // A junction, or a point the walk cannot leave: no single contour to close.
-                _ => return ContourClose::Nothing,
-            }
+        let last = self.lines.len() - 1;
+        let line = self.lines[last];
+        match (
+            self.chain_walk(last, line.end),
+            self.chain_walk(last, line.start),
+        ) {
+            (ChainWalk::Open(start), ChainWalk::Open(end)) => ContourClose::Line {
+                start: self.points[start],
+                end: self.points[end],
+            },
+            (ChainWalk::Closed, ChainWalk::Closed) => ContourClose::AlreadyClosed,
+            _ => ContourClose::Nothing,
         }
-        ContourClose::AlreadyClosed
+    }
+
+    /// Follows the chain the line `from_line` belongs to out of `point` (one end of that line),
+    /// answering how the walk ended.
+    ///
+    /// Every point on the way meets two lines, so there is exactly one line to go on along: the
+    /// one other than the line the walk arrived on. A point meeting **one** line is an open end;
+    /// a junction stops the walk, since the lines there are not one contour; and a walk that
+    /// comes round to the line it started from is a closed loop with no open end to close.
+    fn chain_walk(&self, from_line: usize, point: usize) -> ChainWalk {
+        let mut through = from_line;
+        let mut at = point;
+        loop {
+            match self.degree(at) {
+                1 => return ChainWalk::Open(at),
+                2 => {}
+                _ => return ChainWalk::Junction,
+            }
+            let Some(next) =
+                self.lines.iter().enumerate().position(|(index, line)| {
+                    index != through && (line.start == at || line.end == at)
+                })
+            else {
+                // Two lines meet the point and the one arrived on is both of them: a line folded
+                // back onto itself is no chain to walk.
+                return ChainWalk::Junction;
+            };
+            if next == from_line {
+                return ChainWalk::Closed;
+            }
+            let line = self.lines[next];
+            at = if line.start == at {
+                line.end
+            } else {
+                line.start
+            };
+            through = next;
+        }
     }
 
     /// How many drawn lines meet the point with id `point`.
@@ -859,8 +1635,10 @@ impl SectionDraft {
     /// dangling line attached keeps both its loop and its lines; a point met by more than two
     /// lines is a junction and the lines through it are not one contour, so they come off too
     /// and the peel repeats. What is left has every point met by exactly two lines and walks
-    /// into loops - the same walk [`Self::loops`] does, with the same "a loop needs three
-    /// lines" rule. Every **circle** is a closed loop of its own and is always included; its
+    /// into loops - the same walk [`Self::loops`] does, with the same rule that a loop of two
+    /// straight lines is none (two arcs, or an arc and a chord, between the same two points
+    /// enclose a lens or a circle and are one). Every **circle** is a closed loop of its own and
+    /// is always included; its
     /// centre is a point of the draft but never a vertex of the contour, so a centre no line
     /// uses is not an open end. `open` reports whether anything was left out (or whether a
     /// point no line uses and no circle is centred on is still in the draft).
@@ -939,8 +1717,11 @@ impl SectionDraft {
                 from = next;
                 current = following;
             }
-            if !walked || corners.len() < 3 {
-                // A two-line loop walks out and back and encloses nothing: not a contour.
+            let curved = walked_edges.iter().any(|(line, _)| line.arc.is_some());
+            if !walked || (corners.len() < 3 && !curved) {
+                // A two-line loop of straight lines walks out and back and encloses nothing: not
+                // a contour. Two arcs - or an arc and a chord - between the same two points
+                // enclose a lens or a circle, so they are one.
                 open = true;
                 continue;
             }
@@ -1000,8 +1781,10 @@ impl SectionDraft {
     /// own.
     ///
     /// Every point has to join exactly **two** lines - an open chain has an end joining one, a
-    /// point with no line joins none, a junction three - and a loop needs three lines, because a
-    /// two-line loop walks out and back. A circle's centre no line uses is not a loose point: the
+    /// point with no line joins none, a junction three - and a loop of two **straight** lines is
+    /// none, because it walks out and back (two arcs, or an arc and a chord, between the same two
+    /// points enclose a lens or a circle and are a loop). A circle's centre no line uses is not a
+    /// loose point: the
     /// centre is not a vertex of the contour, the circle is a closed loop by itself. The loops are
     /// found by walking the unused line at each point, so the order the lines were drawn in does
     /// not matter.
@@ -1073,7 +1856,8 @@ impl SectionDraft {
                 from = next;
                 current = following;
             }
-            if corners.len() < 3 {
+            let curved = walked_edges.iter().any(|(line, _)| line.arc.is_some());
+            if corners.len() < 3 && !curved {
                 return Err(DraftError::TooFewEdges);
             }
             loops.push(loop_from(points, &corners, &walked_edges));
@@ -1134,7 +1918,7 @@ pub(crate) struct ClosedLoops {
     /// The closed loops, in the order their lines were drawn.
     pub(crate) loops: Vec<Loop>,
     /// Whether the draft holds anything outside those loops: a free end, a loose point, a
-    /// junction, or a loop of fewer than three lines.
+    /// junction, or a loop of fewer than three **straight** lines.
     pub(crate) open: bool,
 }
 
@@ -1192,7 +1976,7 @@ pub(crate) enum DraftError {
     /// A point joins more than two lines.
     #[error("a point of the contour joins more than two lines")]
     Junction,
-    /// A loop of one or two lines: it walks out and back and encloses nothing.
+    /// A loop of one or two straight lines: it walks out and back and encloses nothing.
     #[error("a line of the contour joins a point to itself")]
     TooFewEdges,
     /// The loops do not enclose a well-defined inside.
@@ -1367,6 +2151,197 @@ fn arc_along(arc: DraftArc, from: DVec2, to: DVec2, point: DVec2) -> f64 {
     arc.radius * along.min(arc_turn(arc, from, to).abs())
 }
 
+/// Whether `point` lies strictly inside the arc `arc` from `from` to `to`: on its circle within
+/// [`ON_LINE_TOLERANCE`], inside its sweep and more than that tolerance from either end.
+fn point_on_open_arc(arc: DraftArc, from: DVec2, to: DVec2, point: DVec2) -> bool {
+    if arc.radius <= ON_LINE_TOLERANCE
+        || point.distance(from) <= ON_LINE_TOLERANCE
+        || point.distance(to) <= ON_LINE_TOLERANCE
+    {
+        return false;
+    }
+    if ((point - arc.center).length() - arc.radius).abs() > ON_LINE_TOLERANCE {
+        return false;
+    }
+    let sweep = arc.radius * arc_turn(arc, from, to).abs();
+    let along = arc_along(arc, from, to, point);
+    along > ON_LINE_TOLERANCE && along < sweep - ON_LINE_TOLERANCE
+}
+
+/// Whether two circles are the same circle: the same centre within [`ON_LINE_TOLERANCE`] and the
+/// same radius.
+fn same_circle(arc: DraftArc, center: DVec2, radius: f64) -> bool {
+    arc.center.distance(center) <= ON_LINE_TOLERANCE
+        && (arc.radius - radius).abs() <= ON_LINE_TOLERANCE
+}
+
+/// The points where the segment from `a1` to `a2` crosses the circle, strictly inside the
+/// segment and never a tangency: at most two, in the order the segment meets them.
+///
+/// A line that misses the circle, or only touches it - two crossings closer than
+/// [`ON_LINE_TOLERANCE`] - answers none, and so does a crossing at an end of the segment: an end
+/// on the circle is a point of the draft, and the point rule cuts there.
+fn segment_circle(a1: DVec2, a2: DVec2, center: DVec2, radius: f64) -> Vec<DVec2> {
+    let along = a2 - a1;
+    let length = along.length();
+    if length <= ON_LINE_TOLERANCE || !length.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
+    let to_center = center - a1;
+    let foot = to_center.dot(along) / length;
+    let height = (to_center.perp_dot(along) / length).abs();
+    let half_chord_squared = radius * radius - height * height;
+    if half_chord_squared <= ON_LINE_TOLERANCE * ON_LINE_TOLERANCE {
+        return Vec::new();
+    }
+    let half_chord = half_chord_squared.sqrt();
+    let direction = along / length;
+    [foot - half_chord, foot + half_chord]
+        .into_iter()
+        .filter(|at| *at > ON_LINE_TOLERANCE && *at < length - ON_LINE_TOLERANCE)
+        .map(|at| a1 + direction * at)
+        .collect()
+}
+
+/// The two points two circles cross at, when they cross transversally.
+///
+/// `None` when the circles are apart, one inside the other, concentric (one circle, or no
+/// meeting) or tangent: two points closer than [`ON_LINE_TOLERANCE`] are a touch, not a crossing.
+fn circle_circle(c1: DVec2, r1: f64, c2: DVec2, r2: f64) -> Option<[DVec2; 2]> {
+    let offset = c2 - c1;
+    let distance = offset.length();
+    if distance <= ON_LINE_TOLERANCE || !distance.is_finite() || r1 <= 0.0 || r2 <= 0.0 {
+        return None;
+    }
+    if distance > r1 + r2 + ON_LINE_TOLERANCE || distance < (r1 - r2).abs() - ON_LINE_TOLERANCE {
+        return None;
+    }
+    let along = (r1 * r1 - r2 * r2 + distance * distance) / (2.0 * distance);
+    let height_squared = r1 * r1 - along * along;
+    if height_squared <= ON_LINE_TOLERANCE * ON_LINE_TOLERANCE {
+        return None;
+    }
+    let height = height_squared.sqrt();
+    let unit = offset / distance;
+    let base = c1 + unit * along;
+    let across = DVec2::new(-unit.y, unit.x) * height;
+    Some([base - across, base + across])
+}
+
+/// Whether `point` lies strictly inside the straight segment from `start` to `end`: within
+/// [`ON_LINE_TOLERANCE`] of the line and more than that tolerance away from either end.
+fn on_open_segment(start: DVec2, end: DVec2, point: DVec2) -> bool {
+    let along = end - start;
+    let length_squared = along.length_squared();
+    if length_squared <= f64::EPSILON || !length_squared.is_finite() {
+        return false;
+    }
+    let fraction = (point - start).dot(along) / length_squared;
+    if !(fraction > 0.0 && fraction < 1.0) {
+        return false;
+    }
+    let closest = start + along * fraction;
+    (point - closest).length() <= ON_LINE_TOLERANCE
+        && (point - start).length() > ON_LINE_TOLERANCE
+        && (point - end).length() > ON_LINE_TOLERANCE
+}
+
+/// The point two straight segments cross at, when their interiors meet strictly.
+///
+/// The 2D twin of the model's `Beam::crossing`: only a point strictly inside both, at least
+/// [`ON_LINE_TOLERANCE`] from every end, and never on parallel or collinear lines - those share
+/// no single crossing. The answer is halfway between the two points the lines come closest at,
+/// so neither line is bent by more than half the tolerance they were matched within.
+fn crossing_point(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> Option<DVec2> {
+    let first = a2 - a1;
+    let second = b2 - b1;
+    let first_length = first.length();
+    let second_length = second.length();
+    if first_length <= ON_LINE_TOLERANCE || second_length <= ON_LINE_TOLERANCE {
+        return None;
+    }
+    let denominator = first.perp_dot(second);
+    if denominator.abs() <= CROSSING_SINE * first_length * second_length {
+        return None;
+    }
+    let offset = b1 - a1;
+    let along_first = offset.perp_dot(second) / denominator;
+    let along_second = offset.perp_dot(first) / denominator;
+    let interior = |along: f64, length: f64| {
+        along * length > ON_LINE_TOLERANCE && (1.0 - along) * length > ON_LINE_TOLERANCE
+    };
+    if !interior(along_first, first_length) || !interior(along_second, second_length) {
+        return None;
+    }
+    let on_first = a1 + first * along_first;
+    let on_second = b1 + second * along_second;
+    if (on_first - on_second).length() > ON_LINE_TOLERANCE {
+        return None;
+    }
+    Some((on_first + on_second) * 0.5)
+}
+
+/// The fillet `radius` makes at the corner `sides` describes: the tangent points on the two lines
+/// and the arc joining them - the same construction a corner of two lines is rounded off with
+/// ([`SectionDraft::corner`]), measured from the corner the lines meet at rather than from a
+/// point they share.
+fn fillet_plan(sides: FilletSides, radius: f64) -> Result<ArcPlan, RadiusError> {
+    if !(radius.is_finite() && radius > SAME_POINT) {
+        return Err(RadiusError::NotPositive);
+    }
+    let first = sides.first_far - sides.corner;
+    let second = sides.second_far - sides.corner;
+    let (la, lb) = (first.length(), second.length());
+    if la <= SAME_POINT || lb <= SAME_POINT {
+        return Err(RadiusError::NoCorner);
+    }
+    let (ua, ub) = (first / la, second / lb);
+    // The interior angle at the corner: a straight line (`π`) or a fold-back (`0`) makes none.
+    let theta = ua.dot(ub).clamp(-1.0, 1.0).acos();
+    if theta <= 1e-6 || std::f64::consts::PI - theta <= 1e-6 {
+        return Err(RadiusError::NoCorner);
+    }
+    let half = theta * 0.5;
+    let (sin, cos) = half.sin_cos();
+    let trim = radius * cos / sin;
+    if trim <= SAME_POINT {
+        return Err(RadiusError::NotPositive);
+    }
+    if trim >= la - SAME_POINT || trim >= lb - SAME_POINT {
+        return Err(RadiusError::TooLarge);
+    }
+    let first_end = sides.corner + ua * trim;
+    let second_end = sides.corner + ub * trim;
+    // The two directions never cancel: the corner angle stays clear of a straight line, so
+    // `ua + ub` has a length.
+    let bisector = (ua + ub).try_normalize().unwrap_or(ua);
+    let center = sides.corner + bisector * (radius / sin);
+    let ccw = (first_end - center).perp_dot(second_end - center) > 0.0;
+    Ok(ArcPlan {
+        first: first_end,
+        second: second_end,
+        arc: DraftArc {
+            center,
+            radius,
+            ccw,
+        },
+    })
+}
+
+/// The point the infinite lines through `a1`-`a2` and `b1`-`b2` meet at, or `None` when either
+/// has no direction or the two run parallel.
+fn line_intersection(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> Option<DVec2> {
+    let first = a2 - a1;
+    let second = b2 - b1;
+    let (first_length, second_length) = (first.length(), second.length());
+    let denominator = first.perp_dot(second);
+    if denominator.abs() <= CROSSING_SINE * first_length * second_length || denominator == 0.0 {
+        return None;
+    }
+    let along = (b1 - a1).perp_dot(second) / denominator;
+    Some(a1 + first * along)
+}
+
 /// The point of the line from `start` to `end` closest to `point`, and how far apart they are.
 fn closest_on_segment(start: DVec2, end: DVec2, point: DVec2) -> (DVec2, f64) {
     let along = end - start;
@@ -1514,6 +2489,59 @@ mod tests {
         let hub_id = junction.point_id(hub).expect("the hub is a point");
         assert_eq!(junction.degree(hub_id), 3);
         assert_eq!(junction.closing_line(), ContourClose::Nothing);
+    }
+
+    #[test]
+    fn closing_after_a_deleted_line_joins_the_two_open_ends() {
+        // A 100 x 100 mm square drawn as one chain, closed by its fourth line.
+        let corners = [
+            DVec2::ZERO,
+            DVec2::new(100.0, 0.0),
+            DVec2::new(100.0, 100.0),
+            DVec2::new(0.0, 100.0),
+        ];
+        let square = || {
+            let mut draft = SectionDraft::new("Q".to_owned());
+            for index in 0..4 {
+                draft.push_line(corners[index], corners[(index + 1) % 4]);
+            }
+            draft
+        };
+        assert_eq!(square().closing_line(), ContourClose::AlreadyClosed);
+
+        // Deleting any one line leaves exactly two open ends - the line's own two points - and
+        // closing puts that line back, in its own direction, wherever it sat in the chain. A
+        // line of the middle leaves the last line ending on a corner that joins two lines: the
+        // closing line must still join the two open ends, not that corner.
+        for deleted in 0..4 {
+            let mut draft = square();
+            assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([deleted])));
+            let open: Vec<usize> = draft
+                .degrees()
+                .iter()
+                .enumerate()
+                .filter_map(|(point, degree)| (*degree == 1).then_some(point))
+                .collect();
+            assert_eq!(open.len(), 2, "line {deleted}: {open:?}");
+            assert_eq!(
+                draft.closing_line(),
+                ContourClose::Line {
+                    start: corners[deleted],
+                    end: corners[(deleted + 1) % 4],
+                },
+                "line {deleted}"
+            );
+            // Closing with that line makes the square whole again.
+            if let ContourClose::Line { start, end } = draft.closing_line() {
+                draft.push_line(start, end);
+            }
+            assert_eq!(
+                draft.closing_line(),
+                ContourClose::AlreadyClosed,
+                "line {deleted} closed the square"
+            );
+            assert!(!draft.closed_loops().open, "line {deleted}");
+        }
     }
 
     #[test]
@@ -2056,6 +3084,65 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_draft_translates_rigidly_with_its_density_edits() {
+        let mut draft = corner();
+        draft
+            .round_corner(0, 1, 0.02, CornerKind::Fillet)
+            .expect("the fillet fits");
+        draft.tessellation_mut().set_size(0.004);
+        draft
+            .tessellation_mut()
+            .refine_node(DVec2::new(0.01, 0.01), None);
+        draft
+            .tessellation_mut()
+            .add_node(DVec2::new(0.03, 0.03), None);
+        let before: Vec<DVec2> = draft.points().to_vec();
+        let arc = draft.lines()[3].arc.expect("an arc edge");
+
+        let by = DVec2::new(-0.012, 0.034);
+        assert!(draft.translate(by));
+
+        // Every point travelled by the very same offset - a translation, not a turn ...
+        for (old, new) in before.iter().zip(draft.points()) {
+            assert!(
+                ((*new - *old) - by).abs().max_element() < 1e-12,
+                "{old:?} -> {new:?} is not a move by {by:?}"
+            );
+        }
+        // ... the arc edge is still an arc, on its translated centre, with its radius and turn ...
+        let moved = draft.lines()[3].arc.expect("still an arc");
+        assert!((moved.center - (arc.center + by)).abs().max_element() < 1e-12);
+        assert_eq!(moved.radius, arc.radius);
+        assert_eq!(moved.ccw, arc.ccw);
+        // ... and the tessellation's density edits travelled with the material they refine.
+        let settings = draft.tessellation();
+        assert!(
+            (settings.sites[0].at - (DVec2::new(0.01, 0.01) + by))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        assert!(
+            (settings.sites[1].at - (DVec2::new(0.03, 0.03) + by))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        for (fixed, anchor) in settings
+            .fixed
+            .iter()
+            .zip([DVec2::new(0.01, 0.01), DVec2::new(0.03, 0.03)])
+        {
+            assert!((*fixed - (anchor + by)).abs().max_element() < 1e-12);
+        }
+        assert_eq!(settings.fixed.len(), 2);
+        assert_eq!(settings.size, 0.004);
+
+        // An empty draft has nothing to move.
+        assert!(!SectionDraft::new("Empty".to_owned()).translate(by));
+    }
+
+    #[test]
     fn snapping_reads_the_arc_edge_on_its_curve() {
         let mut draft = corner();
         draft
@@ -2141,5 +3228,837 @@ mod tests {
                 "a chord stands {sagitta} points off its circle"
             );
         }
+    }
+
+    /// The right-angle corner of [`corner`], rounded off with a 20 mm fillet arc.
+    fn filleted() -> SectionDraft {
+        let mut draft = corner();
+        draft
+            .round_corner(0, 1, 0.02, CornerKind::Fillet)
+            .expect("a 20 mm fillet fits 100 mm lines");
+        draft
+    }
+
+    #[test]
+    fn a_point_placed_on_a_line_splits_it_in_two() {
+        let mut draft = SectionDraft::new("P".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        assert!(
+            draft.resolve_intersections().is_empty(),
+            "a plain square has no intersection"
+        );
+        let id = draft.push_point(DVec2::new(0.05, 0.0));
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Point
+            }]
+        );
+        // The bottom edge became two lines that share the new point; it is a corner now.
+        assert_eq!(draft.lines().len(), 5);
+        assert_eq!(draft.points().len(), 5);
+        assert_eq!(draft.degree(id), 2);
+        assert_eq!(
+            draft.lines(),
+            [
+                DraftLine::new(0, id),
+                DraftLine::new(id, 1),
+                DraftLine::new(1, 2),
+                DraftLine::new(2, 3),
+                DraftLine::new(3, 0),
+            ]
+        );
+        let closed = draft.closed_loops();
+        assert!(!closed.open, "the split contour is still closed");
+        assert_eq!(closed.loops.len(), 1);
+        assert!((closed.loops[0].signed_area().abs() - 0.01).abs() < 1e-12);
+        // Resolving again changes nothing: the point is an end of both halves.
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_point_off_a_line_or_at_its_end_splits_nothing() {
+        // Ten micrometres beside the line is not on it.
+        let mut beside = SectionDraft::new("B".to_owned());
+        beside.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        beside.push_point(DVec2::new(0.05, 1e-5));
+        assert!(beside.resolve_intersections().is_empty());
+        assert_eq!(beside.lines().len(), 1);
+
+        // Half a micrometre beside it is within the tolerance, so the line is cut there.
+        let mut near = SectionDraft::new("N".to_owned());
+        near.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        near.push_point(DVec2::new(0.05, 5e-7));
+        assert_eq!(near.resolve_intersections().len(), 1);
+        assert_eq!(near.lines().len(), 2);
+
+        // Half a micrometre from the start, and a point past the far end: neither is inside.
+        let mut draft = SectionDraft::new("E".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_point(DVec2::new(5e-7, 0.0));
+        draft.push_point(DVec2::new(0.15, 0.0));
+        assert!(draft.resolve_intersections().is_empty());
+        assert_eq!(draft.lines().len(), 1);
+        assert_eq!(draft.points().len(), 4);
+    }
+
+    #[test]
+    fn a_line_drawn_through_a_point_of_the_draft_is_cut_at_it() {
+        let mut draft = SectionDraft::new("L".to_owned());
+        let id = draft.push_point(DVec2::new(0.05, 0.0));
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Point
+            }]
+        );
+        assert_eq!(
+            draft.lines(),
+            [DraftLine::new(1, id), DraftLine::new(id, 2)]
+        );
+        assert_eq!(draft.degree(id), 2, "the point is a corner of the chain");
+    }
+
+    #[test]
+    fn a_line_ending_on_another_line_cuts_that_line() {
+        let mut draft = SectionDraft::new("T".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.05, 0.0), DVec2::new(0.05, 0.05));
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Point
+            }]
+        );
+        let joint = draft
+            .point_id(DVec2::new(0.05, 0.0))
+            .expect("the joint is a point");
+        assert_eq!(
+            draft.lines(),
+            [
+                DraftLine::new(0, joint),
+                DraftLine::new(joint, 1),
+                DraftLine::new(joint, 3),
+            ]
+        );
+        assert_eq!(draft.degree(joint), 3, "the upright line meets both halves");
+    }
+
+    #[test]
+    fn two_crossing_lines_get_a_point_where_they_meet() {
+        let mut draft = SectionDraft::new("X".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.05, -0.05), DVec2::new(0.05, 0.05));
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: DVec2::new(0.05, 0.0),
+                kind: SplitKind::Crossing
+            }]
+        );
+        // Four halves meeting at the new point: a junction of degree four.
+        assert_eq!(draft.lines().len(), 4);
+        assert_eq!(draft.points().len(), 5);
+        let crossing = draft
+            .point_id(DVec2::new(0.05, 0.0))
+            .expect("the crossing is a point");
+        assert_eq!(draft.degree(crossing), 4);
+        assert_eq!(
+            draft.lines(),
+            [
+                DraftLine::new(0, crossing),
+                DraftLine::new(crossing, 1),
+                DraftLine::new(2, crossing),
+                DraftLine::new(crossing, 3),
+            ]
+        );
+        // A crossing is a junction: the draft can no longer finish it as one contour.
+        assert_eq!(draft.loops(), Err(DraftError::Junction));
+        assert!(draft.closed_loops().open);
+        // And nothing is left to resolve.
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_line_crossing_two_lines_is_split_at_both_crossings() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.1, 0.1));
+        draft.push_line(DVec2::new(0.05, -0.05), DVec2::new(0.05, 0.15));
+        let splits = draft.resolve_intersections();
+        assert_eq!(
+            splits,
+            [
+                Split {
+                    at: DVec2::new(0.05, 0.0),
+                    kind: SplitKind::Crossing
+                },
+                Split {
+                    at: DVec2::new(0.05, 0.1),
+                    kind: SplitKind::Crossing
+                },
+            ]
+        );
+        // The upright line is now three pieces, the two horizontals two each.
+        assert_eq!(draft.lines().len(), 7);
+        assert_eq!(draft.points().len(), 8);
+        for at in [DVec2::new(0.05, 0.0), DVec2::new(0.05, 0.1)] {
+            let crossing = draft.point_id(at).expect("the crossing is a point");
+            assert_eq!(draft.degree(crossing), 4);
+        }
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn parallel_lines_share_no_crossing() {
+        let mut draft = SectionDraft::new("P".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        assert!(draft.resolve_intersections().is_empty());
+        assert_eq!(draft.lines().len(), 2);
+        assert_eq!(draft.points().len(), 4);
+    }
+
+    #[test]
+    fn a_point_on_an_arc_splits_the_arc_in_two() {
+        let mut draft = filleted();
+        let arc_line = draft.lines()[3];
+        let arc = arc_line.arc.expect("the fillet edge is an arc");
+        let middle = draft.line_middle(arc_line);
+        let id = draft.push_point(middle);
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: middle,
+                kind: SplitKind::Point
+            }]
+        );
+        // The arc became two arcs on its own circle, sharing the new point.
+        assert_eq!(draft.lines().len(), 5);
+        assert_eq!(draft.points().len(), 5);
+        assert_eq!(draft.degree(id), 2);
+        assert_eq!(
+            draft.lines()[3],
+            DraftLine {
+                start: arc_line.start,
+                end: id,
+                arc: Some(arc),
+            }
+        );
+        assert_eq!(
+            draft.lines()[4],
+            DraftLine {
+                start: id,
+                end: arc_line.end,
+                arc: Some(arc),
+            }
+        );
+        // The rounded contour is still one closed loop of the same area, and it finishes.
+        let closed = draft.closed_loops();
+        assert!(!closed.open, "the split contour is still closed");
+        assert_eq!(closed.loops.len(), 1);
+        let expected = 0.0046 + 0.0001 * std::f64::consts::PI;
+        assert!((closed.loops[0].signed_area().abs() - expected).abs() < 1e-9);
+        assert!(draft.finish().is_ok());
+        // Resolving again changes nothing: the point is an end of both arcs.
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_line_ending_on_an_arc_cuts_the_arc() {
+        let mut draft = filleted();
+        let arc_line = draft.lines()[3];
+        let middle = draft.line_middle(arc_line);
+        draft.push_line(middle, DVec2::new(0.02, 0.01));
+        assert_eq!(
+            draft.resolve_intersections(),
+            [Split {
+                at: middle,
+                kind: SplitKind::Point
+            }]
+        );
+        let joint = draft.point_id(middle).expect("the joint is a point");
+        assert_eq!(draft.lines().len(), 6);
+        assert_eq!(draft.degree(joint), 3, "the new line meets both arc halves");
+        assert_eq!(
+            draft.lines()[3],
+            DraftLine {
+                start: arc_line.start,
+                end: joint,
+                arc: arc_line.arc,
+            }
+        );
+        assert_eq!(
+            draft.lines()[4],
+            DraftLine {
+                start: joint,
+                end: arc_line.end,
+                arc: arc_line.arc,
+            }
+        );
+    }
+
+    #[test]
+    fn a_line_crossing_a_fillet_arc_splits_both() {
+        let mut draft = filleted();
+        let arc_line = draft.lines()[3];
+        let middle = draft.line_middle(arc_line);
+        // A horizontal line through the middle of the arc, inside the rounded corner.
+        draft.push_line(DVec2::new(-0.01, middle.y), DVec2::new(0.01, middle.y));
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].kind, SplitKind::Crossing);
+        assert!(
+            splits[0].at.distance(middle) < 1e-9,
+            "the crossing is the arc's middle, got {:?}",
+            splits[0].at
+        );
+        // Both edges are cut in two at the new point: four halves meet there.
+        let crossing = draft.point_id(middle).expect("the crossing is a point");
+        assert_eq!(draft.degree(crossing), 4);
+        assert_eq!(draft.lines().len(), 7);
+        assert_eq!(draft.points().len(), 7);
+        assert_eq!(
+            draft.lines()[3],
+            DraftLine {
+                start: arc_line.start,
+                end: crossing,
+                arc: arc_line.arc,
+            }
+        );
+        assert_eq!(
+            draft.lines()[4],
+            DraftLine {
+                start: crossing,
+                end: arc_line.end,
+                arc: arc_line.arc,
+            }
+        );
+        // The crossing is a junction: the draft can no longer finish it as one contour.
+        assert_eq!(draft.loops(), Err(DraftError::Junction));
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    /// Two arcs that cross: the upper half of the circle at the origin and the lower half of the
+    /// circle 100 mm above it, both of radius 100 mm - they meet at two points.
+    fn crossing_arcs() -> SectionDraft {
+        let mut draft = SectionDraft::new("A".to_owned());
+        let upper = DraftArc {
+            center: DVec2::ZERO,
+            radius: 0.1,
+            ccw: true,
+        };
+        let lower = DraftArc {
+            center: DVec2::new(0.0, 0.1),
+            radius: 0.1,
+            ccw: true,
+        };
+        draft.push_edge(DVec2::new(0.1, 0.0), DVec2::new(-0.1, 0.0), Some(upper));
+        draft.push_edge(DVec2::new(-0.1, 0.1), DVec2::new(0.1, 0.1), Some(lower));
+        draft
+    }
+
+    #[test]
+    fn two_crossing_arcs_split_both() {
+        let mut draft = crossing_arcs();
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 2, "both crossings are cut: {splits:?}");
+        assert!(splits.iter().all(|split| split.kind == SplitKind::Crossing));
+        // Each arc is in three pieces: the two crossings cut both, one after the other.
+        assert_eq!(draft.lines().len(), 6);
+        assert_eq!(draft.points().len(), 6);
+        assert!(draft.lines().iter().all(|line| line.arc.is_some()));
+        for at in [
+            DVec2::new(-0.08660254037844387, 0.05),
+            DVec2::new(0.08660254037844387, 0.05),
+        ] {
+            let crossing = draft.point_id(at).expect("the crossing is a point");
+            assert_eq!(draft.degree(crossing), 4);
+        }
+        // Four arcs meet at each crossing: a junction the finish refuses.
+        assert_eq!(draft.loops(), Err(DraftError::Junction));
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_line_crossing_a_circle_cuts_the_circle_into_arcs() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 3, "two crossings and the cut: {splits:?}");
+        assert_eq!(splits[0].kind, SplitKind::Circle);
+        assert!(splits[0].at.distance(DVec2::new(0.03, 0.05)) < 1e-12);
+        assert_eq!(splits[1].kind, SplitKind::Circle);
+        assert!(splits[1].at.distance(DVec2::new(0.07, 0.05)) < 1e-12);
+        assert_eq!(splits[2].kind, SplitKind::CircleCut(2));
+        assert!(splits[2].at.distance(DVec2::new(0.07, 0.05)) < 1e-12);
+        // The line is in three pieces and the circle is cut into two arcs between the two
+        // crossings, on its own centre and radius; its centre point went with it.
+        assert_eq!(draft.lines().len(), 5);
+        assert!(draft.circles().is_empty());
+        assert_eq!(draft.point_id(DVec2::new(0.05, 0.05)), None);
+        assert_eq!(draft.points().len(), 4);
+        let arcs: Vec<_> = draft
+            .lines()
+            .iter()
+            .filter(|line| line.arc.is_some())
+            .copied()
+            .collect();
+        assert_eq!(arcs.len(), 2, "the cut circle is two arcs");
+        for line in arcs {
+            let arc = line.arc.expect("an arc edge");
+            assert_eq!(arc.center, DVec2::new(0.05, 0.05));
+            assert!((arc.radius - 0.02).abs() < 1e-12);
+            assert!(arc.ccw);
+        }
+        // The arcs and the two line pieces meet at the crossings: a junction the finish refuses,
+        // and each arc is an edge of its own a click or a box can pick.
+        for at in [DVec2::new(0.03, 0.05), DVec2::new(0.07, 0.05)] {
+            let cut = draft.point_id(at).expect("the cut is a point");
+            assert_eq!(draft.degree(cut), 4);
+        }
+        assert_eq!(draft.loops(), Err(DraftError::Junction));
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn an_arc_crossing_a_circle_cuts_the_circle_into_arcs() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        let arc = DraftArc {
+            center: DVec2::ZERO,
+            radius: 0.1,
+            ccw: true,
+        };
+        let circle = DraftArc {
+            center: DVec2::new(0.06, 0.06),
+            radius: 0.05,
+            ccw: true,
+        };
+        draft.push_edge(DVec2::new(0.1, 0.0), DVec2::new(0.0, 0.1), Some(arc));
+        draft.push_circle(DVec2::new(0.06, 0.06), 0.05);
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 3, "two crossings and the cut: {splits:?}");
+        assert!(
+            splits[..2]
+                .iter()
+                .all(|split| split.kind == SplitKind::Circle)
+        );
+        assert_eq!(splits[2].kind, SplitKind::CircleCut(2));
+        for split in &splits[..2] {
+            assert!(
+                (split.at.distance(DVec2::new(0.06, 0.06)) - 0.05).abs() < 1e-12,
+                "a crossing lies on the circle: {:?}",
+                split.at
+            );
+            assert!(
+                (split.at.length() - 0.1).abs() < 1e-12,
+                "and on the arc's circle"
+            );
+        }
+        // The arc is in three pieces on its own circle, and the circle is cut into two arcs of
+        // its own between the crossings.
+        assert_eq!(draft.lines().len(), 5);
+        assert!(draft.circles().is_empty());
+        let pieces = draft.lines().iter().filter(|line| line.arc == Some(arc));
+        assert_eq!(pieces.count(), 3, "the drawn arc's three pieces");
+        let cut = draft.lines().iter().filter(|line| line.arc == Some(circle));
+        assert_eq!(cut.count(), 2, "the circle's two arcs");
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_tangent_line_or_circle_crosses_nothing() {
+        // A line tangent to a circle: one touch, no crossing.
+        let mut draft = SectionDraft::new("T".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        draft.push_line(DVec2::new(0.0, 0.07), DVec2::new(0.1, 0.07));
+        assert!(draft.resolve_intersections().is_empty());
+        assert_eq!(draft.lines().len(), 1);
+        assert_eq!(draft.points().len(), 3);
+
+        // Two circles that touch, and one apart from both: nothing is cut.
+        let mut circles = SectionDraft::new("C".to_owned());
+        circles.push_circle(DVec2::new(0.0, 0.0), 0.05);
+        circles.push_circle(DVec2::new(0.1, 0.0), 0.05);
+        circles.push_circle(DVec2::new(0.3, 0.0), 0.05);
+        assert!(circles.resolve_intersections().is_empty());
+        assert_eq!(circles.circles().len(), 3);
+        assert_eq!(circles.points().len(), 3);
+        assert!(circles.lines().is_empty());
+    }
+
+    #[test]
+    fn a_circle_centred_on_a_line_splits_the_line_at_its_circumference() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.0, 0.1));
+        draft.push_circle(DVec2::new(0.0, 0.05), 0.02);
+        // The centre is not a contour vertex and cuts nothing, but the circumference the line
+        // crosses twice does: the line is in three pieces and the circle is cut into two arcs.
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 3, "two crossings and the cut: {splits:?}");
+        assert_eq!(splits[0].kind, SplitKind::Circle);
+        assert!(splits[0].at.distance(DVec2::new(0.0, 0.03)) < 1e-12);
+        assert_eq!(splits[1].kind, SplitKind::Circle);
+        assert!(splits[1].at.distance(DVec2::new(0.0, 0.07)) < 1e-12);
+        assert_eq!(splits[2].kind, SplitKind::CircleCut(2));
+        assert_eq!(draft.lines().len(), 5);
+        assert!(draft.circles().is_empty());
+        assert_eq!(draft.degrees(), [1, 1, 4, 4]);
+    }
+
+    #[test]
+    fn two_crossing_circles_are_cut_into_arcs() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.03);
+        draft.push_circle(DVec2::new(0.08, 0.05), 0.03);
+        let splits = draft.resolve_intersections();
+        assert_eq!(splits.len(), 1);
+        let SplitKind::Circles(other) = splits[0].kind else {
+            panic!("a circle crossing, got {:?}", splits[0].kind);
+        };
+        let height = (0.03_f64.powi(2) - 0.015_f64.powi(2)).sqrt();
+        let [low, high] = [
+            DVec2::new(0.065, 0.05 - height),
+            DVec2::new(0.065, 0.05 + height),
+        ];
+        assert!(
+            splits[0].at.distance(low) < 1e-12 && other.distance(high) < 1e-12,
+            "the crossings are ({}, {}) and ({}, {})",
+            splits[0].at.x,
+            splits[0].at.y,
+            other.x,
+            other.y
+        );
+        // Both circles are gone, each cut into two arcs between the crossings; their centre
+        // points went with them.
+        assert!(draft.circles().is_empty());
+        assert_eq!(draft.lines().len(), 4);
+        assert_eq!(draft.points().len(), 2);
+        for centre in [DVec2::new(0.05, 0.05), DVec2::new(0.08, 0.05)] {
+            let around: Vec<_> = draft
+                .lines()
+                .iter()
+                .filter(|line| line.arc.is_some_and(|arc| arc.center == centre))
+                .copied()
+                .collect();
+            assert_eq!(around.len(), 2, "two arcs on the circle at {centre:?}");
+            let mut swept = 0.0;
+            for line in around {
+                let arc = line.arc.expect("an arc edge");
+                assert!((arc.radius - 0.03).abs() < 1e-12);
+                assert!(arc.ccw, "both arcs run counter-clockwise");
+                let (start, end) = draft.line_points(line);
+                swept += arc_turn(arc, start, end).abs();
+            }
+            assert!(
+                (swept - std::f64::consts::TAU).abs() < 1e-12,
+                "the two arcs are the whole circle"
+            );
+        }
+        for point in 0..draft.points().len() {
+            assert_eq!(draft.degree(point), 4);
+        }
+        assert_eq!(draft.loops(), Err(DraftError::Junction));
+        assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn a_point_on_a_cut_circle_becomes_a_vertex_of_its_arcs() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.03);
+        draft.push_circle(DVec2::new(0.08, 0.05), 0.03);
+        let top = DVec2::new(0.05, 0.08);
+        draft.push_point(top);
+        let splits = draft.resolve_intersections();
+        // The circles are cut first, then the point that lay on the new arc cuts it.
+        assert_eq!(
+            splits.len(),
+            2,
+            "a circle cut and a point on an arc: {splits:?}"
+        );
+        assert!(matches!(splits[0].kind, SplitKind::Circles(_)));
+        assert_eq!(
+            splits[1],
+            Split {
+                at: top,
+                kind: SplitKind::Point
+            }
+        );
+        assert_eq!(draft.lines().len(), 5);
+        assert!(draft.lines().iter().all(|line| line.arc.is_some()));
+        let vertex = draft.point_id(top).expect("the point stays");
+        assert_eq!(draft.degree(vertex), 2, "it is a corner of the arcs now");
+    }
+
+    #[test]
+    fn two_arcs_between_two_points_are_a_closed_loop() {
+        // Two complementary arcs of one circle: the whole circle in two edges.
+        let mut draft = SectionDraft::new("L".to_owned());
+        let arc = DraftArc {
+            center: DVec2::new(0.05, 0.05),
+            radius: 0.02,
+            ccw: true,
+        };
+        let right = DVec2::new(0.07, 0.05);
+        let left = DVec2::new(0.03, 0.05);
+        draft.push_edge(right, left, Some(arc));
+        draft.push_edge(left, right, Some(arc));
+        let loops = draft.loops().expect("two arcs are a loop");
+        assert_eq!(loops.len(), 1);
+        let circle = std::f64::consts::PI * 0.02 * 0.02;
+        assert!(
+            (loops[0].signed_area().abs() - circle).abs() < 1e-12,
+            "area {}",
+            loops[0].signed_area()
+        );
+        let closed = draft.closed_loops();
+        assert!(!closed.open);
+        assert_eq!(closed.loops.len(), 1);
+        assert!(draft.finish().is_ok());
+
+        // An arc and the chord between its ends: the semicircle above the diameter.
+        let mut segment = SectionDraft::new("S".to_owned());
+        segment.push_edge(left, right, Some(arc));
+        segment.push_line(right, left);
+        let loops = segment.loops().expect("an arc and a chord are a loop");
+        assert!(
+            (loops[0].signed_area().abs() - circle * 0.5).abs() < 1e-12,
+            "area {}",
+            loops[0].signed_area()
+        );
+        assert!(!segment.closed_loops().open);
+        assert!(segment.finish().is_ok());
+
+        // Two straight lines between the same two points still enclose nothing.
+        let mut back_and_forth = SectionDraft::new("B".to_owned());
+        back_and_forth.push_line(right, left);
+        back_and_forth.push_line(left, right);
+        assert_eq!(back_and_forth.loops(), Err(DraftError::TooFewEdges));
+        assert!(back_and_forth.closed_loops().open);
+    }
+
+    #[test]
+    fn a_circle_keeps_its_centre_when_its_radius_is_set() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        assert_eq!(draft.set_circle_radius(0, 0.03), Ok(true));
+        let circle = draft.circles()[0];
+        assert_eq!(circle.radius, 0.03);
+        assert_eq!(draft.circle_center(circle), DVec2::new(0.05, 0.05));
+        // The radius it already holds and a radius that is no length change nothing; a circle
+        // the draft does not hold is missing.
+        assert_eq!(draft.set_circle_radius(0, 0.03), Ok(false));
+        assert_eq!(
+            draft.set_circle_radius(0, 0.0),
+            Err(RadiusError::NotPositive)
+        );
+        assert_eq!(
+            draft.set_circle_radius(0, -0.01),
+            Err(RadiusError::NotPositive)
+        );
+        assert_eq!(draft.set_circle_radius(1, 0.03), Err(RadiusError::Missing));
+        assert_eq!(draft.circles()[0].radius, 0.03);
+    }
+
+    #[test]
+    fn a_fillet_radius_refillets_the_corner_between_its_two_lines() {
+        let mut draft = filleted();
+        // The fillet is the arc edge, and the corner it rounds off is the origin its two lines
+        // meet at.
+        let before = draft.closed_loops().loops[0].signed_area().abs();
+        let corner = draft.fillet_corner(3).expect("the fillet is an arc edge");
+        assert!(corner.abs().max_element() < 1e-12, "corner {corner:?}");
+        assert_eq!(draft.fillet_corner(0), None, "a straight line is no fillet");
+        // A 10 mm fillet: the ends move to the new tangent points on the two axes, and the arc
+        // takes the new centre and radius.
+        assert_eq!(draft.set_arc_radius(3, 0.01), Ok(true));
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("still an arc");
+        assert!((arc.radius - 0.01).abs() < 1e-12);
+        assert!((arc.center - DVec2::new(0.01, 0.01)).abs().max_element() < 1e-12);
+        assert!(arc.ccw);
+        assert!(
+            (draft.points()[edge.start] - DVec2::new(0.0, 0.01))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        assert!(
+            (draft.points()[edge.end] - DVec2::new(0.01, 0.0))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        // The lines stay on the axes, and the rounded contour is still one closed loop whose
+        // area is the right triangle, less the corner cut, plus the smaller quarter disc.
+        let closed = draft.closed_loops();
+        assert!(!closed.open);
+        assert_eq!(closed.loops.len(), 1);
+        let expected = 0.005 - 0.0001 + 0.000025 * std::f64::consts::PI;
+        assert!(
+            (closed.loops[0].signed_area().abs() - expected).abs() < 1e-12,
+            "area {}",
+            closed.loops[0].signed_area()
+        );
+        assert!(closed.loops[0].signed_area().abs() > before);
+        assert!(draft.finish().is_ok());
+        // The same radius again is no change; a radius too large for the two 100 mm lines, a
+        // radius that is no length and a straight line are refused, and the fillet is left alone.
+        assert_eq!(draft.set_arc_radius(3, 0.01), Ok(false));
+        assert_eq!(draft.set_arc_radius(3, 0.2), Err(RadiusError::TooLarge));
+        assert_eq!(draft.set_arc_radius(3, 0.0), Err(RadiusError::NotPositive));
+        assert_eq!(draft.set_arc_radius(0, 0.01), Err(RadiusError::NotAnArc));
+        assert_eq!(draft.set_arc_radius(9, 0.01), Err(RadiusError::Missing));
+        assert_eq!(draft.lines()[3].arc.expect("untouched").radius, 0.01);
+    }
+
+    #[test]
+    fn a_circle_segment_keeps_its_angles_when_its_radius_is_set() {
+        // Two crossing circles cut into arcs on their own centres.
+        let mut draft = SectionDraft::new("S".to_owned());
+        let (first_center, second_center) = (DVec2::new(0.05, 0.0), DVec2::new(0.07, 0.0));
+        draft.push_circle(first_center, 0.03);
+        draft.push_circle(second_center, 0.03);
+        draft.resolve_intersections();
+        assert!(
+            draft.circles().is_empty(),
+            "the circles cut each other into arcs"
+        );
+        let arcs_on = |draft: &SectionDraft, center: DVec2| -> Vec<usize> {
+            draft
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    line.arc
+                        .is_some_and(|arc| arc.center.distance(center) <= 1e-9)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let first = arcs_on(&draft, first_center);
+        assert_eq!(first.len(), 2, "each circle is two arcs");
+        // Delete one arc: the other is a **circle segment** with free ends - no fillet, its
+        // radius measured from the circle's own centre.
+        draft.remove(&BTreeSet::new(), &BTreeSet::from([first[1]]));
+        let segment = first[0];
+        let edge = draft.lines()[segment];
+        let arc = edge.arc.expect("the segment is an arc");
+        assert_eq!(arc.center, first_center);
+        assert_eq!(draft.fillet_corner(segment), None);
+        assert_eq!(draft.radius_origin(segment), Some(first_center));
+        let angle = |point: DVec2| (point.y - arc.center.y).atan2(point.x - arc.center.x);
+        let (from, to) = draft.line_points(edge);
+        let (from_angle, to_angle) = (angle(from), angle(to));
+
+        // The radius changes about the centre: both ends move along their rays from it, so the
+        // arc keeps its start and end angles.
+        assert_eq!(draft.set_arc_radius(segment, 0.045), Ok(true));
+        let edge = draft.lines()[segment];
+        let arc = edge.arc.expect("still an arc");
+        assert!((arc.radius - 0.045).abs() < 1e-12);
+        assert_eq!(arc.center, first_center);
+        let (from, to) = draft.line_points(edge);
+        assert!((angle(from) - from_angle).abs() < 1e-12);
+        assert!((angle(to) - to_angle).abs() < 1e-12);
+        assert!((from.distance(arc.center) - 0.045).abs() < 1e-12);
+        assert!((to.distance(arc.center) - 0.045).abs() < 1e-12);
+        // The same radius again is no change, and the plan of the edit is exactly the arc set.
+        assert_eq!(draft.set_arc_radius(segment, 0.045), Ok(false));
+        let plan = draft
+            .radius_plan(segment, 0.045)
+            .expect("the plan of the edit");
+        assert!((plan.arc.radius - 0.045).abs() < 1e-12);
+    }
+
+    /// Every arc edge of `draft` has both of its ends on its own circle.
+    fn arcs_hold_their_ends(draft: &SectionDraft) -> bool {
+        draft.lines().iter().all(|line| {
+            let Some(arc) = line.arc else {
+                return true;
+            };
+            let (from, to) = draft.line_points(*line);
+            let near =
+                |point: DVec2| (point.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE;
+            near(from) && near(to)
+        })
+    }
+
+    #[test]
+    fn a_radius_edit_of_a_cut_circle_scales_the_whole_circle() {
+        // A circle cut into two arcs by a line crossing it twice: the line's middle piece is the
+        // chord between the two crossings, and both arcs end at those crossings.
+        let mut draft = SectionDraft::new("O".to_owned());
+        let center = DVec2::new(0.05, 0.05);
+        draft.push_circle(center, 0.02);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        draft.resolve_intersections();
+        assert!(draft.circles().is_empty());
+        assert_eq!(draft.lines().len(), 5, "three line pieces and two arcs");
+        let arcs: Vec<usize> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs_hold_their_ends(&draft));
+        let angle = |point: DVec2| (point.y - center.y).atan2(point.x - center.x);
+        let angles: Vec<[f64; 2]> = arcs
+            .iter()
+            .map(|id| {
+                let (from, to) = draft.line_points(draft.lines()[*id]);
+                [angle(from), angle(to)]
+            })
+            .collect();
+
+        // One arc takes a bigger radius: the circle it runs on does, so **both** arcs take the
+        // new radius about the same centre and both crossings - the chord's ends too - move
+        // along their rays from it. Every arc keeps its start and end angles, and no arc is left
+        // with an end off its circle.
+        assert_eq!(draft.set_arc_radius(arcs[0], 0.03), Ok(true));
+        for id in &arcs {
+            let arc = draft.lines()[*id].arc.expect("an arc edge");
+            assert_eq!(arc.center, center);
+            assert!(
+                (arc.radius - 0.03).abs() < 1e-12,
+                "arc {id} has radius {}",
+                arc.radius
+            );
+        }
+        for (id, [from_angle, to_angle]) in arcs.iter().zip(&angles) {
+            let (from, to) = draft.line_points(draft.lines()[*id]);
+            assert!((angle(from) - from_angle).abs() < 1e-12);
+            assert!((angle(to) - to_angle).abs() < 1e-12);
+            assert!((from.distance(center) - 0.03).abs() < 1e-12);
+            assert!((to.distance(center) - 0.03).abs() < 1e-12);
+        }
+        assert!(
+            arcs_hold_their_ends(&draft),
+            "every arc still ends on its own circle"
+        );
+        // The lines that ended at the crossings followed them: the chord runs between the two
+        // new crossings, and resolving finds nothing more to cut.
+        let chord = draft.lines()[1];
+        assert!(chord.arc.is_none());
+        assert!(
+            (draft.points()[chord.start] - DVec2::new(0.02, 0.05))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        assert!(
+            (draft.points()[chord.end] - DVec2::new(0.08, 0.05))
+                .abs()
+                .max_element()
+                < 1e-12
+        );
+        assert!(draft.resolve_intersections().is_empty());
     }
 }
