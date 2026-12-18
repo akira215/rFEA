@@ -28,17 +28,19 @@ use crate::app::settings::{
     BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
     GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX,
     NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_LINE_WIDTH_MAX,
-    SECTION_LINE_WIDTH_MIN, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SIDEBAR_MAX_FRACTION,
-    SIDEBAR_WIDTH_MIN, SectionDisplay, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
+    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX,
+    SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN,
+    SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN,
+    SectionDisplay, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod, SectionMethod,
-    SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command, beam_highlight_color_command,
-    beam_middle_size_command, beam_size_command, beam_snap_size_command, beam_width_command,
-    node_color_command, node_ghost_opacity_command, node_hover_color_command,
-    node_hover_diameter_command, node_selection_color_command, node_selection_diameter_command,
-    node_size_command, section_fill_color_command, section_fill_opacity_command,
+    ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod,
+    SectionMethod, SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command,
+    beam_highlight_color_command, beam_middle_size_command, beam_size_command,
+    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_opacity_command,
+    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
+    node_selection_diameter_command, node_size_command, section_fill_color_command,
+    section_fill_opacity_command, section_handle_color_command, section_handle_size_command,
     section_line_color_command, section_line_width_command, section_mesh_color_command,
     section_mesh_size_command, section_point_color_command, section_point_size_command,
     section_ring_color_command, section_ring_diameter_command, sidebar_tab_command,
@@ -476,6 +478,10 @@ struct SectionStyleDrafts {
     fill_opacity: Option<f32>,
     /// Colour the tessellation of the section is painted with.
     mesh_color: Option<egui::Color32>,
+    /// Size of an arc edge's handles, in millimetres.
+    handle_size: Option<f32>,
+    /// Colour every arc edge's handles are painted with.
+    handle_color: Option<egui::Color32>,
     /// Target edge length of the tessellation in flight, in millimetres - the `Tessellation`
     /// frame's `Size:` field while it is dragged or typed in.
     mesh_size: Option<f32>,
@@ -1404,11 +1410,13 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
         }
         for tool in SectionTool::ALL {
             // Each icon is a read-out of the tool in the editor's hand, and a click flips it:
-            // `section tool <name> toggle` - the circle opens its method menu instead, and so
-            // does the fillet, whose menu picks the corner it makes.
+            // `section tool <name> toggle` - the circle and the arc open their method menus
+            // instead, and so does the fillet, whose menu picks the corner it makes.
             let on = ui.is_enabled() && armed == Some(tool);
             if tool == SectionTool::Circle {
                 section_circle_icon(ui, on, t, colors, menu, commands);
+            } else if tool == SectionTool::Arc {
+                section_arc_icon(ui, on, t, colors, menu, commands);
             } else if tool == SectionTool::Fillet {
                 section_fillet_icon(ui, on, t, colors, menu, commands);
             } else if section_tool_icon(ui, tool, on, t, colors) {
@@ -1622,6 +1630,40 @@ fn section_style_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
             pane.commands,
         );
     });
+
+    // The handles of an arc edge: their size in millimetres and their colour.
+    let handle_width = row_width(
+        ui,
+        [t.sections_frame_size, t.sections_frame_color],
+        [field_width(ui, WIDEST_SECTION_SIZE), swatch_width(ui)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.sections_frame_handle);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        handle_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.section_style.handle_size,
+                display.handle_size(),
+                section_handle_size_control(t.sections_frame_size),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.section_style.handle_color,
+                display.handle_color(),
+                t.sections_frame_color,
+                section_handle_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
 }
 
 /// The `Opacity:` field of the section fill row: `0 … 1`, in hundredths, with no unit.
@@ -1660,6 +1702,19 @@ fn section_line_width_control(label: &'static str) -> NumberControl<'static> {
         max: SECTION_LINE_WIDTH_MAX,
         decimals: 1,
         command: section_line_width_command,
+    }
+}
+
+/// The `Size:` field of the section handle row: millimetres, `0 … 20`.
+fn section_handle_size_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: SECTION_SIZE_UNIT,
+        step: SECTION_SIZE_STEP,
+        min: SECTION_HANDLE_SIZE_MIN,
+        max: SECTION_HANDLE_SIZE_MAX,
+        decimals: 1,
+        command: section_handle_size_command,
     }
 }
 
@@ -2606,6 +2661,44 @@ fn section_circle_icon(
     }
 }
 
+/// Draws the **arc** control of the `Geometry` frame: a click opens the menu of its three
+/// construction methods, each queueing its `section tool arc <method>` line.
+///
+/// The menu is the same contextual-menu look as the circle's method menu, opened by the click.
+fn section_arc_icon(
+    ui: &mut egui::Ui,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+    menu: MenuSettings,
+    commands: &mut Vec<String>,
+) {
+    let tool = SectionTool::Arc;
+    let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
+        paint_section_tool_icon(painter, tool, glyph, color);
+    });
+    if !enabled {
+        return;
+    }
+    let response = response.on_hover_text(t.section_tool(tool));
+    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let popup = egui::Popup::menu(&response)
+        .style(style.clone())
+        .frame(egui::Frame::menu(&style));
+    let mut chosen = None;
+    popup.show(|ui| {
+        for method in ArcMethod::ALL {
+            if ui.button(t.arc_method(method)).clicked() {
+                chosen = Some(method);
+                ui.close();
+            }
+        }
+    });
+    if let Some(method) = chosen {
+        commands.push(method.command());
+    }
+}
+
 /// Draws the **fillet** control of the `Geometry` frame: a click opens the menu of the two corners
 /// it can make, each queueing its `section tool fillet <corner>` line.
 ///
@@ -2698,7 +2791,10 @@ fn paint_center_cog_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui
 /// Paints the glyph of one drawing tool of the section editor inside `glyph`, in `color`.
 ///
 /// The same plain painter primitives as [`paint_frame_icon`]: a point, an edge, the same edge
-/// dashed (it guides without being part of the outline), a circle, and the ray that measures one.
+/// dashed (it guides without being part of the outline), a rectangle, a circle, an arc and a
+/// rounded corner. `point` reads **fractions** of the box (`0`…`1`), never the pixel coordinates
+/// it answers - every corner of every glyph is stated as a fraction so the stroke stays inside
+/// the icon.
 fn paint_section_tool_icon(
     painter: &egui::Painter,
     tool: SectionTool,
@@ -2744,9 +2840,48 @@ fn paint_section_tool_icon(
                 painter.line_segment([at(from), at(to)], stroke);
             }
         }
+        SectionTool::Rectangle => {
+            // A rectangle: its outline, with the two opposite corners it is drawn from marked.
+            // Every corner is placed from its fraction of the box - `point` reads fractions, never
+            // the pixel coordinates it answers.
+            let corners = [
+                point(0.14, 0.86),
+                point(0.86, 0.86),
+                point(0.86, 0.14),
+                point(0.14, 0.14),
+            ];
+            for index in 0..corners.len() {
+                painter.line_segment(
+                    [corners[index], corners[(index + 1) % corners.len()]],
+                    stroke,
+                );
+            }
+            for corner in [corners[0], corners[2]] {
+                painter.circle_filled(corner, dot * 1.3, color);
+            }
+        }
         SectionTool::Circle => {
             // A circle: one closed edge.
             painter.circle_stroke(glyph.center(), glyph.width() * 0.36, stroke);
+        }
+        SectionTool::Arc => {
+            // An arc: a quarter of a circle with its two ends marked - an open circle edge.
+            let center = point(0.86, 0.86);
+            let radius = glyph.width() * 0.72;
+            let steps = 10;
+            let mut previous = None;
+            for step in 0..=steps {
+                let angle =
+                    std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+                let at = center + egui::vec2(angle.cos() * radius, -angle.sin() * radius);
+                if let Some(from) = previous {
+                    painter.line_segment([from, at], stroke);
+                }
+                previous = Some(at);
+            }
+            for end in [point(0.14, 0.86), point(0.86, 0.14)] {
+                painter.circle_filled(end, dot * 1.3, color);
+            }
         }
         SectionTool::Fillet => {
             // A fillet: an upright edge and a level edge meeting at a rounded corner - the two
@@ -3825,6 +3960,11 @@ mod tests {
                 String::new(),
                 t.sections_frame_mesh.to_owned(),
                 t.sections_frame_color.to_owned(),
+                t.sections_frame_handle.to_owned(),
+                t.sections_frame_size.to_owned(),
+                "2.5".to_owned(),
+                SECTION_SIZE_UNIT.to_owned(),
+                t.sections_frame_color.to_owned(),
                 t.section_frame_tessellation.to_owned(),
                 // The `Tessellation` frame: the target edge length field (value and unit painted
                 // apart) and the five buttons of the mesh, with no read-out while it holds none.
@@ -4831,7 +4971,7 @@ mod tests {
     fn a_section_tool_icon_queues_its_line() {
         let mut row = SectionToolRow::new(true);
         row.frame(Vec::new());
-        // Six icons on one row: the select cursor first, then the five creation tools in
+        // Seven icons on one row: the select cursor first, then the six creation tools in
         // `SectionTool::ALL` order.
         let icons = 1 + SectionTool::ALL.len();
         assert!(
@@ -4848,10 +4988,13 @@ mod tests {
         row.click(0);
         assert_eq!(row.commands, ["section tool select"]);
 
-        // Every other icon flips the tool it stands for; the circle and the fillet open their
-        // menus instead.
+        // Every other icon flips the tool it stands for; the circle, the arc and the fillet open
+        // their menus instead.
         for (offset, tool) in SectionTool::ALL.into_iter().enumerate() {
-            if matches!(tool, SectionTool::Circle | SectionTool::Fillet) {
+            if matches!(
+                tool,
+                SectionTool::Circle | SectionTool::Arc | SectionTool::Fillet
+            ) {
                 continue;
             }
             row.commands.clear();
@@ -4883,6 +5026,93 @@ mod tests {
             // The menu closed with the pick; open it again for the next method.
             row.click(circle);
         }
+    }
+
+    #[test]
+    fn the_arc_icon_opens_the_menu_of_its_three_methods() {
+        let mut row = SectionToolRow::new(true);
+        row.frame(Vec::new());
+        let arc = 1 + SectionTool::ALL
+            .iter()
+            .position(|tool| *tool == SectionTool::Arc)
+            .expect("the arc is a tool");
+        let t = Language::default().translations();
+        row.click(arc);
+        for method in ArcMethod::ALL {
+            // A click on the arc icon opens the menu and queues nothing by itself; the frame
+            // after it paints the three method labels of the menu.
+            let item = row
+                .settle_text(t.arc_method(method))
+                .unwrap_or_else(|| panic!("{method:?} is not on the menu: {:?}", row.texts));
+            row.commands.clear();
+            row.click_at(item);
+            row.frame(Vec::new());
+            assert_eq!(row.commands, [method.command()], "{method:?}");
+            // The menu closed with the pick; open it again for the next method.
+            row.click(arc);
+        }
+    }
+
+    #[test]
+    fn every_section_tool_glyph_is_painted_inside_its_box() {
+        // A glyph lives inside the icon's square: a stroke outside it lands on the neighbouring
+        // icons (the rectangle's corners once went far out because they were run through
+        // `point()` as if they were fractions).
+        let ctx = egui::Context::default();
+        let glyph = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(24.0, 24.0));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let painter = ui.painter().clone();
+            for tool in SectionTool::ALL {
+                paint_section_tool_icon(&painter, tool, glyph, egui::Color32::WHITE);
+            }
+        });
+        let bounds = glyph.expand(1.0);
+        fn check(shape: &egui::Shape, bounds: egui::Rect, outside: &mut Vec<String>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    for point in points {
+                        if !bounds.contains(*point) {
+                            outside.push(format!("a stroke point {point:?} is outside {bounds:?}"));
+                        }
+                    }
+                }
+                egui::Shape::Circle(circle) => {
+                    let reach = circle.radius + circle.stroke.width;
+                    let corner = egui::vec2(reach, reach);
+                    if !(bounds.contains(circle.center + corner)
+                        && bounds.contains(circle.center - corner))
+                    {
+                        outside.push(format!(
+                            "a circle at {:?} reaches outside {bounds:?}",
+                            circle.center
+                        ));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        check(shape, bounds, outside);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut outside = Vec::new();
+        for clipped in &output.shapes {
+            check(&clipped.shape, bounds, &mut outside);
+        }
+        // The frame's texture delta is cleared before the output is dropped (a dropped delta is
+        // a debug assertion in `epaint`), and the output goes before the assertion so a failure
+        // is a plain test failure rather than a crash while unwinding.
+        output.textures_delta.clear();
+        drop(output);
+        assert!(outside.is_empty(), "{outside:#?}");
     }
 
     #[test]

@@ -28,6 +28,8 @@ toggle-node-snap = "F3"
 toggle-middle-snap = "F4"
 # snap beam toggle
 toggle-beam-snap = "F5"
+# snap tangent toggle
+toggle-tangent-snap = "F6"
 # model node tool toggle
 node-tool = "N"
 # model beam tool toggle

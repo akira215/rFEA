@@ -35,7 +35,9 @@ use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_length, format_number};
-use crate::model::{BeamId, GroupId, Model, ModelEdit, SectionId, Split, SplitKind};
+use crate::model::{
+    ArcHandle, BeamId, DraftArc, GroupId, Model, ModelEdit, SectionId, Split, SplitKind,
+};
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
@@ -442,6 +444,32 @@ pub(crate) enum Effect {
         /// The offset, in the section plane (SI metres).
         by: DVec2,
     },
+    /// Move one handle of an arc edge to a point (`section arc line <id> middle|center <y> <z>`).
+    SectionArcHandle {
+        /// The arc edge, as an index into the draft's lines.
+        line: usize,
+        /// Which handle of the arc edge.
+        handle: ArcHandle,
+        /// Where the handle lands, in the section plane (SI metres).
+        at: DVec2,
+    },
+    /// Append one **arc edge** to the custom-section draft (`section arc …`).
+    SectionArcAdd {
+        /// Where the arc starts, in the section plane (SI metres).
+        start: DVec2,
+        /// Where the arc ends, in the section plane (SI metres).
+        end: DVec2,
+        /// The circle the arc runs on.
+        arc: DraftArc,
+    },
+    /// Append the **rectangle** two opposite corners span to the custom-section draft
+    /// (`section rectangle <y1> <z1> <y2> <z2>`).
+    SectionRectangle {
+        /// The low corner `(min y, min z)`, in the section plane (SI metres).
+        first: DVec2,
+        /// The high corner `(max y, max z)`, in the section plane (SI metres).
+        second: DVec2,
+    },
     /// Arm the graphical move of the section draft: the crosshair asks for its origin point.
     SectionArmMove,
     /// Translate the whole draft so the centroid of its closed contour lands on the origin
@@ -458,6 +486,8 @@ pub(crate) enum Effect {
     SectionTool(Option<SectionTool>),
     /// Choose the construction method of the section editor's circle tool (`section tool circle …`).
     SectionCircleMethod(CircleMethod),
+    /// Choose the construction method of the section editor's arc tool (`section tool arc …`).
+    SectionArcMethod(ArcMethod),
     /// Choose the corner the section editor's fillet tool makes (`section tool fillet …`).
     SectionFilletMethod(FilletMethod),
     /// Append one **circle** to the custom-section draft (`section circle …`).
@@ -910,9 +940,30 @@ pub(crate) fn section_mesh_color_command(color: bevy_egui::egui::Color32) -> Str
     )
 }
 
+/// The command that sets the size the handles of an arc edge are drawn with, in millimetres.
+pub(crate) fn section_handle_size_command(size: f32) -> String {
+    format!("sections handle size {}", tenths(size))
+}
+
+/// The command that paints the handles of an arc edge with `color`.
+pub(crate) fn section_handle_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections handle color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
 /// The command that would restore the tessellation's colour.
 pub(crate) fn section_mesh_commands(display: SectionDisplay) -> [String; 1] {
     [section_mesh_color_command(display.mesh_color())]
+}
+
+/// The commands that would restore the handles of an arc edge: their size, then their colour.
+pub(crate) fn section_handle_commands(display: SectionDisplay) -> [String; 2] {
+    [
+        section_handle_size_command(display.handle_size()),
+        section_handle_color_command(display.handle_color()),
+    ]
 }
 
 /// The commands that would restore the point marker of the section editor: its size, then its
@@ -952,16 +1003,17 @@ pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 2] {
 }
 
 /// The commands that would restore `display`: the point marker, the line, the ring of an open
-/// point, the highlight of a closed contour, then the tessellation's colour.
+/// point, the highlight of a closed contour, the tessellation's colour, then the arc handles.
 ///
 /// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
 /// exact commands that reproduce what the section editor draws.
-pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 9] {
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 11] {
     let [point_size, point_color] = section_point_commands(display);
     let [line_width, line_color] = section_line_commands(display);
     let [ring_diameter, ring_color] = section_ring_commands(display);
     let [fill_color, fill_opacity] = section_fill_commands(display);
     let [mesh_color] = section_mesh_commands(display);
+    let [handle_size, handle_color] = section_handle_commands(display);
     [
         point_size,
         point_color,
@@ -972,6 +1024,8 @@ pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 9] {
         fill_color,
         fill_opacity,
         mesh_color,
+        handle_size,
+        handle_color,
     ]
 }
 
@@ -1208,6 +1262,108 @@ pub(crate) fn section_move_command(by: DVec2) -> String {
     format!("section move by {} {}", mm(by.x), mm(by.y))
 }
 
+/// The command that moves one handle of the section draft's arc edge `line` (0-based) to `at`,
+/// in millimetres: the line the canvas' handle drag queues.
+pub(crate) fn section_arc_handle_command(line: usize, handle: ArcHandle, at: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section arc line {} {} {} {}",
+        line + 1,
+        handle.name(),
+        mm(at.x),
+        mm(at.y)
+    )
+}
+
+/// The `section arc 3points <y1> <z1> <y2> <z2> <y3> <z3>` line of one arc edge, in millimetres:
+/// its start, a point on the arc and its end.
+pub(crate) fn section_arc_points_command(points: [DVec2; 3]) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section arc 3points {} {} {} {} {} {}",
+        mm(points[0].x),
+        mm(points[0].y),
+        mm(points[1].x),
+        mm(points[1].y),
+        mm(points[2].x),
+        mm(points[2].y)
+    )
+}
+
+/// The `section arc start center end <y1> <z1> <y2> <z2> <y3> <z3>` line of one arc edge, in
+/// millimetres: its start, the centre of its circle and the picked end (projected onto the
+/// circle when the command runs).
+pub(crate) fn section_arc_center_end_command(start: DVec2, center: DVec2, end: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section arc start center end {} {} {} {} {} {}",
+        mm(start.x),
+        mm(start.y),
+        mm(center.x),
+        mm(center.y),
+        mm(end.x),
+        mm(end.y)
+    )
+}
+
+/// The `section arc start center angle <y1> <z1> <y2> <z2> <angle>` line of one arc edge, in
+/// millimetres and **degrees**: its start, the centre of its circle and the signed sweep
+/// (positive counter-clockwise, negative clockwise).
+pub(crate) fn section_arc_center_angle_command(
+    start: DVec2,
+    center: DVec2,
+    degrees: f64,
+) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section arc start center angle {} {} {} {} {}",
+        mm(start.x),
+        mm(start.y),
+        mm(center.x),
+        mm(center.y),
+        format_number(degrees)
+    )
+}
+
+/// The `section rectangle <y1> <z1> <y2> <z2>` line of one rectangle, in millimetres: its two
+/// opposite corners, normalised to the low corner `(min Y, min Z)` then the high one
+/// `(max Y, max Z)` - the line the canvas' rectangle tool queues and the command prints back.
+pub(crate) fn section_rectangle_command(first: DVec2, second: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    let (y0, y1) = if first.x <= second.x {
+        (first.x, second.x)
+    } else {
+        (second.x, first.x)
+    };
+    let (z0, z1) = if first.y <= second.y {
+        (first.y, second.y)
+    } else {
+        (second.y, first.y)
+    };
+    format!(
+        "section rectangle {} {} {} {}",
+        mm(y0),
+        mm(z0),
+        mm(y1),
+        mm(z1)
+    )
+}
+
 /// The line that arms or puts down `tool`; `armed` is the state it prints.
 pub(crate) fn section_tool_command(tool: SectionTool, armed: bool) -> String {
     let state = if armed { "on" } else { "off" };
@@ -1280,12 +1436,13 @@ pub(crate) enum RadiusTarget {
     Line(usize),
 }
 
-/// The five drawing tools of the section editor - the icons of the `Geometry` frame.
+/// The seven drawing tools of the section editor - the icons of the `Geometry` frame.
 ///
 /// Every tool is a command line (`section tool <name>`), so the `Geometry` frame and the console
 /// mean the same thing: a click queues the line the user could have typed. `point`, `line`,
-/// `circle` and `fillet` are the tools the canvas draws with; `construction` answers with what it
-/// will draw (`CommandError::Unavailable`, which the console prints) until its phase lands.
+/// `rectangle`, `circle`, `arc` and `fillet` are the tools the canvas draws with; `construction`
+/// answers with what it will draw (`CommandError::Unavailable`, which the console prints) until
+/// its phase lands.
 ///
 /// The first tool is **`point`**, never `node`: a node belongs to the 3D view's model, while the
 /// section editor places **points** of its draft (`section point <y> <z>`).
@@ -1297,8 +1454,12 @@ pub(crate) enum SectionTool {
     Line,
     /// Draws an edge that guides the outline without being part of it.
     Construction,
+    /// Draws a rectangle from two opposite corners (`section rectangle`).
+    Rectangle,
     /// Draws a circular edge.
     Circle,
+    /// Draws an arc edge - a part of a circle.
+    Arc,
     /// Rounds a corner of the outline off - an arc (fillet) or a straight cut (chamfer).
     Fillet,
     /// Refines a node of the tessellation or adds one (`section tool mesh refine|node`).
@@ -1309,11 +1470,13 @@ impl SectionTool {
     /// Every tool, in the order the `Geometry` frame draws them.
     ///
     /// The mesh tool is not one of them: its two methods fill the `Tessellation` frame instead.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Point,
         Self::Line,
         Self::Construction,
+        Self::Rectangle,
         Self::Circle,
+        Self::Arc,
         Self::Fillet,
     ];
 
@@ -1323,7 +1486,9 @@ impl SectionTool {
             Self::Point => "point",
             Self::Line => "line",
             Self::Construction => "construction",
+            Self::Rectangle => "rectangle",
             Self::Circle => "circle",
+            Self::Arc => "arc",
             Self::Fillet => "fillet",
             Self::Mesh => "mesh",
         }
@@ -1398,6 +1563,62 @@ pub(crate) fn section_circle_tool_command(method: CircleMethod, armed: bool) -> 
         format!("section tool circle {}", method.name())
     } else {
         "section tool circle off".to_owned()
+    }
+}
+
+/// The three ways the arc tool builds an arc - the menu the `Arc` icon opens.
+///
+/// Every method is a command line (`section tool arc 3points`, `… start-center-end`,
+/// `… start-center-angle`), so the menu and the console mean the same thing: a click queues the
+/// line the user could have typed. Whichever method is armed, the canvas walks the user through
+/// the points (or the angle) it needs and the finished arc leaves as one `section arc …` line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ArcMethod {
+    /// Three points the arc runs through: its start, a point on the arc, its end.
+    #[default]
+    ThreePoints,
+    /// The start point, the centre of the circle, and a point on the end's ray from the centre
+    /// (the arc sweeps counter-clockwise from the start to the end's ray).
+    StartCenterEnd,
+    /// The start point, the centre of the circle, and the included angle - degrees, positive
+    /// counter-clockwise and negative clockwise.
+    StartCenterAngle,
+}
+
+impl ArcMethod {
+    /// Every method, in the order the `Arc` icon's menu lists them.
+    pub(crate) const ALL: [Self; 3] = [
+        Self::ThreePoints,
+        Self::StartCenterEnd,
+        Self::StartCenterAngle,
+    ];
+
+    /// The `section tool arc` argument that names this method.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::ThreePoints => "3points",
+            Self::StartCenterEnd => "start-center-end",
+            Self::StartCenterAngle => "start-center-angle",
+        }
+    }
+
+    /// The method `text` names, or `None` when it names no method.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.name() == text)
+    }
+
+    /// The line that arms the arc tool with this method - the `Arc` icon's menu items.
+    pub(crate) fn command(self) -> String {
+        format!("section tool arc {}", self.name())
+    }
+}
+
+/// The line that arms the arc tool with `method`, or puts it down when `armed` is false.
+pub(crate) fn section_arc_tool_command(method: ArcMethod, armed: bool) -> String {
+    if armed {
+        format!("section tool arc {}", method.name())
+    } else {
+        "section tool arc off".to_owned()
     }
 }
 
@@ -1880,7 +2101,7 @@ pub(crate) fn snap_node_radius_command(radius: f32) -> String {
 /// Like [`grid_commands`], these are the lines the console prints and the commands the
 /// status bar's icons and the radius popup queue, so the log always contains the exact
 /// lines that reproduce the modes.
-pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 6] {
+pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 7] {
     let snap = snap.clamped();
     [
         format!("snap grid {}", if snap.grid { "on" } else { "off" }),
@@ -1888,6 +2109,7 @@ pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 6] {
         snap_node_radius_command(snap.node_radius()),
         format!("snap middle {}", if snap.middle { "on" } else { "off" }),
         format!("snap beam {}", if snap.beam { "on" } else { "off" }),
+        format!("snap tangent {}", if snap.tangent { "on" } else { "off" }),
         format!("snap ortho {}", if snap.ortho { "on" } else { "off" }),
     ]
 }
@@ -2088,6 +2310,7 @@ pub(crate) fn dispatch_commands(
                 front: targets.section_view.is_front(),
                 tool: targets.section_view.armed(),
                 circle_method: targets.section_view.circle_method(),
+                arc_method: targets.section_view.arc_method(),
                 fillet_method: targets.section_view.fillet_method(),
                 axes: targets.section_view.axes_shown(),
                 mesh: targets.section_view.tessellation().is_some(),
@@ -2444,6 +2667,38 @@ pub(crate) fn dispatch_commands(
                     lines.extend(split_lines(&splits));
                     redraw.write(RequestRedraw);
                 }
+                Effect::SectionArcHandle { line, handle, at } => {
+                    match record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.set_arc_handle(line, handle, at),
+                    ) {
+                        Ok(splits) => lines.extend(split_lines(&splits)),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionArcAdd { start, end, arc } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.push_arc(start, end, arc),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionRectangle { first, second } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.push_rectangle(first, second),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
                 Effect::SectionArmMove => {
                     targets.section_view.arm_move_origin();
                     redraw.write(RequestRedraw);
@@ -2489,6 +2744,10 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::SectionCircleMethod(method) => {
                     targets.section_view.set_circle_method(method);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionArcMethod(method) => {
+                    targets.section_view.set_arc_method(method);
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionFilletMethod(method) => {
@@ -4126,6 +4385,7 @@ mod tests {
                 "snap node radius 12",
                 "snap middle off",
                 "snap beam off",
+                "snap tangent off",
                 "snap ortho off"
             ],
             "the snapping modes and the ortho lock start switched off"
@@ -4135,6 +4395,7 @@ mod tests {
             node: true,
             middle: true,
             beam: true,
+            tangent: true,
             ortho: true,
             radius: 24.0,
         };
@@ -4146,6 +4407,7 @@ mod tests {
                 "snap node radius 24",
                 "snap middle on",
                 "snap beam on",
+                "snap tangent on",
                 "snap ortho on"
             ]
         );
@@ -4630,6 +4892,7 @@ mod tests {
                 front,
                 tool: view.armed(),
                 circle_method: view.circle_method(),
+                arc_method: view.arc_method(),
                 fillet_method: view.fillet_method(),
                 axes: view.axes_shown(),
                 mesh: view.tessellation().is_some(),
@@ -4724,6 +4987,26 @@ mod tests {
                     record_draft_change(view, history, label, |view| view.move_points(&points, by));
                 lines.extend(split_lines(&splits));
             }
+            Effect::SectionArcHandle { line, handle, at } => {
+                match record_draft_change(view, history, label, |view| {
+                    view.set_arc_handle(line, handle, at)
+                }) {
+                    Ok(splits) => lines.extend(split_lines(&splits)),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionArcAdd { start, end, arc } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.push_arc(start, end, arc)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionRectangle { first, second } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.push_rectangle(first, second)
+                });
+                lines.extend(split_lines(&splits));
+            }
             Effect::SectionCenter => {
                 let moved =
                     record_draft_change(view, history, label, |view| view.center_on_centroid());
@@ -4763,6 +5046,9 @@ mod tests {
                 }
             }
             Effect::SectionTool(tool) => view.set_tool(tool),
+            Effect::SectionCircleMethod(method) => view.set_circle_method(method),
+            Effect::SectionArcMethod(method) => view.set_arc_method(method),
+            Effect::SectionFilletMethod(method) => view.set_fillet_method(method),
             Effect::SectionAxes(on) => view.set_axes(on),
             Effect::SectionMeshSize(size) => {
                 let meshed =
@@ -5008,6 +5294,97 @@ mod tests {
         );
         assert_eq!(lines[0].text, "undid 1 line removed");
         assert_eq!(view.line_count(), 4);
+    }
+
+    #[test]
+    fn a_section_move_by_refits_an_arc_end_and_undo_puts_the_circle_back() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        // A circle cut into two arcs by a line through it.
+        dispatch_section(
+            "section circle center 50 50 30",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section line 0 50 100 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let arcs = |view: &SectionView| -> Vec<usize> {
+            view.draft()
+                .expect("a draft")
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.arc.is_some())
+                .map(|(index, _)| index)
+                .collect()
+        };
+        assert_eq!(
+            arcs(&view).len(),
+            2,
+            "the line cut the circle into two arcs"
+        );
+        let crossing = DVec2::new(0.02, 0.05);
+        let id = view
+            .draft()
+            .expect("a draft")
+            .point_id(crossing)
+            .expect("the crossing is a point");
+
+        // The move the canvas' gesture queues when the crossing node is dragged: the node lands
+        // where it was moved and both arcs are refitted - none becomes a straight line.
+        dispatch_section(
+            &format!("section select point {}", id + 1),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section move by -10 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let draft = view.draft().expect("a draft");
+        assert!(
+            (draft.points()[id] - DVec2::new(0.01, 0.07)).length() < 1e-12,
+            "the node landed where it was moved"
+        );
+        for index in arcs(&view) {
+            let line = draft.lines()[index];
+            let arc = line.arc.expect("still an arc");
+            let (from, to) = draft.line_points(line);
+            for end in [from, to] {
+                assert!(
+                    (end.distance(arc.center) - arc.radius).abs() < 1e-6,
+                    "arc {index} ends on its own circle"
+                );
+            }
+        }
+        // One undo takes the whole move back: the circle and the line are as they were.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid 1 point moved by (-10, 20)");
+        let draft = view.draft().expect("a draft");
+        assert!((draft.points()[id] - crossing).length() < 1e-12);
+        for index in arcs(&view) {
+            let arc = draft.lines()[index].arc.expect("an arc");
+            assert!((arc.center - DVec2::new(0.05, 0.05)).abs().max_element() < 1e-9);
+            assert!((arc.radius - 0.03).abs() < 1e-9);
+        }
     }
 
     #[test]
@@ -5613,5 +5990,346 @@ mod tests {
                 .abs()
                 < 1e-12
         );
+    }
+
+    #[test]
+    fn a_section_arc_handle_command_moves_the_middle_or_the_centre_of_an_arc() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        // A circle cut into two arcs by a line through it.
+        dispatch_section(
+            "section circle center 50 50 30",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section line 0 50 100 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let arcs = |view: &SectionView| -> Vec<usize> {
+            view.draft()
+                .expect("a draft")
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.arc.is_some())
+                .map(|(index, _)| index)
+                .collect()
+        };
+        assert_eq!(
+            arcs(&view).len(),
+            2,
+            "the line cut the circle into two arcs"
+        );
+        let upper = {
+            let draft = view.draft().expect("a draft");
+            arcs(&view)
+                .into_iter()
+                .find(|id| draft.line_middle(draft.lines()[*id]).y > 0.05)
+                .expect("the upper arc")
+        };
+        let id = upper + 1;
+
+        // The middle handle: the edge becomes the circle through its two ends and the point, and
+        // the command prints its canonical line as one undo entry.
+        let (from, to) = {
+            let draft = view.draft().expect("a draft");
+            let edge = draft.lines()[upper];
+            draft.line_points(edge)
+        };
+        let lines = dispatch_section(
+            &format!("section arc line {id} middle 50 90"),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(lines[1].kind, LogKind::Output);
+        assert_eq!(lines[1].text, format!("section arc line {id} middle 50 90"));
+        let target = DVec2::new(0.05, 0.09);
+        {
+            let draft = view.draft().expect("a draft");
+            let edge = draft.lines()[upper];
+            let arc = edge.arc.expect("the edge stays an arc");
+            assert!(
+                (arc.center.distance(target) - arc.radius).abs() < 1e-6,
+                "the new middle lies on the arc's circle"
+            );
+            assert_eq!(
+                draft.line_points(edge),
+                (from, to),
+                "the ends stay where they were"
+            );
+        }
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            format!("undid section arc line {id} middle 50 90")
+        );
+        {
+            let arc = view.draft().expect("a draft").lines()[upper]
+                .arc
+                .expect("an arc");
+            assert!((arc.center - DVec2::new(0.05, 0.05)).abs().max_element() < 1e-9);
+            assert!((arc.radius - 0.03).abs() < 1e-9);
+        }
+
+        // The centre handle of either arc translates the whole circle: both arcs keep their
+        // radius and both crossings move with it, and the line that ended there follows.
+        let lines = dispatch_section(
+            &format!("section arc line {id} center 60 50"),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, format!("section arc line {id} center 60 50"));
+        {
+            let draft = view.draft().expect("a draft");
+            assert!(
+                draft
+                    .point_id(DVec2::new(0.03, 0.05))
+                    .is_some_and(|crossing| {
+                        (draft.points()[crossing] - DVec2::new(0.03, 0.05)).length() < 1e-9
+                    }),
+                "the crossing moved with the circle"
+            );
+            for arc_id in arcs(&view) {
+                let arc = draft.lines()[arc_id].arc.expect("still an arc");
+                assert!((arc.center - DVec2::new(0.06, 0.05)).abs().max_element() < 1e-9);
+                assert!((arc.radius - 0.03).abs() < 1e-9);
+            }
+        }
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            format!("undid section arc line {id} center 60 50")
+        );
+
+        // A straight line has no handle; an id the draft does not hold and a bad coordinate are
+        // errors too.
+        let straight = (0..view.line_count())
+            .find(|line| view.draft().expect("a draft").lines()[*line].arc.is_none())
+            .expect("a straight line");
+        let refused = dispatch_section(
+            &format!("section arc line {} middle 10 10", straight + 1),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+        let refused = dispatch_section(
+            "section arc line 9 middle 10 10",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+        let refused = dispatch_section(
+            &format!("section arc line {id} middle x 10"),
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(refused.last().map(|line| line.kind), Some(LogKind::Error));
+    }
+
+    #[test]
+    fn a_section_arc_command_adds_one_arc_edge_and_is_undone_and_redone() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        // Three points: the upper half of the circle of radius 50 about (50, 50) - its two ends
+        // become points of the draft, the middle point does not.
+        let lines = dispatch_section(
+            "section arc 3points 100 50 50 100 0 50",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(lines[1].kind, LogKind::Output);
+        assert_eq!(lines[1].text, "section arc (100, 50) -> (0, 50) R 50 added");
+        {
+            let draft = view.draft().expect("a draft");
+            assert_eq!(draft.lines().len(), 1);
+            assert_eq!(draft.points().len(), 2, "the ends are the draft's points");
+            let arc = draft.lines()[0].arc.expect("an arc edge");
+            assert!((arc.center - DVec2::new(0.05, 0.05)).abs().max_element() < 1e-9);
+            assert!((arc.radius - 0.05).abs() < 1e-9);
+            assert!(arc.ccw, "the middle point is on the upper arc");
+        }
+        // One undo entry takes the whole edge back and the redo brings it back.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            "undid section arc (100, 50) -> (0, 50) R 50 added"
+        );
+        assert_eq!(view.line_count(), 0);
+        assert_eq!(view.point_count(), 0);
+        let mut redone = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut redone),
+            Undone::Draft
+        );
+        assert_eq!(
+            redone[0].text,
+            "redid section arc (100, 50) -> (0, 50) R 50 added"
+        );
+        assert_eq!(view.line_count(), 1);
+
+        // Start, centre, angle: a second arc sweeping the other half of the same circle from the
+        // top - its ends land on the first arc (at the top, and at the first arc's own end), so
+        // the resolution cuts both arcs at the points that lie on them.
+        dispatch_section(
+            "section arc start center angle 50 100 50 50 180",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        {
+            let draft = view.draft().expect("a draft");
+            assert_eq!(draft.points().len(), 4);
+            assert_eq!(
+                draft.lines().len(),
+                4,
+                "both arcs were cut at the shared points"
+            );
+            assert!(draft.lines().iter().all(|line| line.arc.is_some()));
+            assert!(draft.point_id(DVec2::new(0.05, 0.1)).is_some());
+            assert!(draft.point_id(DVec2::new(0.05, 0.0)).is_some());
+        }
+
+        // The arc tool and its method arm through the same two effects the console prints.
+        dispatch_section(
+            "section tool arc start-center-end",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.armed(), Some(SectionTool::Arc));
+        assert_eq!(view.arc_method(), ArcMethod::StartCenterEnd);
+    }
+
+    #[test]
+    fn a_section_rectangle_command_adds_four_edges_as_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        // Two opposite corners in millimetres, given high corner first: four lines, four points,
+        // one undo entry, and the canonical line the tool would have queued.
+        let lines = dispatch_section(
+            "section rectangle 100 50 0 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[0].kind, LogKind::Input);
+        assert_eq!(lines[1].kind, LogKind::Output);
+        assert_eq!(lines[1].text, "section rectangle (0, 0) -> (100, 50) added");
+        {
+            let draft = view.draft().expect("a draft");
+            assert_eq!(draft.lines().len(), 4);
+            assert_eq!(draft.points().len(), 4);
+            assert!(draft.lines().iter().all(|line| line.arc.is_none()));
+            for corner in [
+                DVec2::ZERO,
+                DVec2::new(0.1, 0.0),
+                DVec2::new(0.1, 0.05),
+                DVec2::new(0.0, 0.05),
+            ] {
+                assert!(draft.point_id(corner).is_some(), "{corner:?} is a point");
+            }
+            assert!(
+                view.report()
+                    .and_then(|report| report.measurements)
+                    .is_some(),
+                "a closed rectangle encloses material"
+            );
+        }
+        // One undo entry takes the whole rectangle back, and the redo brings it back.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            "undid section rectangle (0, 0) -> (100, 50) added"
+        );
+        assert_eq!(view.line_count(), 0);
+        assert_eq!(view.point_count(), 0);
+        let mut redone = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut redone),
+            Undone::Draft
+        );
+        assert_eq!(
+            redone[0].text,
+            "redid section rectangle (0, 0) -> (100, 50) added"
+        );
+        assert_eq!(view.line_count(), 4);
+
+        // A rectangle drawn across an existing line is one edit: the line is cut at the two
+        // crossings, the rectangle's two sides are cut there too, and the crossings become
+        // points of the draft (3 pieces of the line + 4 sides, 2 of them in two = 9 lines).
+        let mut fresh = SectionView::default();
+        fresh.open("Cross".to_owned());
+        let mut fresh_history = History::default();
+        dispatch_section(
+            "section line -50 25 150 25",
+            &mut fresh,
+            &mut fresh_history,
+            &model,
+            true,
+        );
+        assert_eq!(fresh.line_count(), 1);
+        dispatch_section(
+            "section rectangle 0 0 100 50",
+            &mut fresh,
+            &mut fresh_history,
+            &model,
+            true,
+        );
+        {
+            let draft = fresh.draft().expect("a draft");
+            assert_eq!(draft.lines().len(), 9, "both sides and the line were split");
+            assert_eq!(draft.points().len(), 8, "the two crossings became points");
+            for crossing in [DVec2::new(0.0, 0.025), DVec2::new(0.1, 0.025)] {
+                assert!(
+                    draft.point_id(crossing).is_some(),
+                    "{crossing:?} is a point"
+                );
+            }
+        }
     }
 }

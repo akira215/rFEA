@@ -42,19 +42,23 @@ use crate::app::settings::{
     SnapSettings,
 };
 use crate::command::{
-    CircleMethod, CommandRequest, FilletMethod, MeshMethod, RadiusTarget, SECTION_RADIUS_OFF,
-    SectionTool, section_circle_center_command, section_circle_diameter_command,
-    section_circle_points_command, section_fillet_command, section_line_command,
-    section_mesh_add_command, section_mesh_refine_command, section_move_command,
-    section_point_command, section_radius_command, section_radius_edit_command,
+    ArcMethod, CircleMethod, CommandRequest, FilletMethod, MeshMethod, RadiusTarget,
+    SECTION_RADIUS_OFF, SectionTool, section_arc_center_angle_command,
+    section_arc_center_end_command, section_arc_handle_command, section_arc_points_command,
+    section_circle_center_command, section_circle_diameter_command, section_circle_points_command,
+    section_fillet_command, section_line_command, section_mesh_add_command,
+    section_mesh_refine_command, section_move_command, section_point_command,
+    section_radius_command, section_radius_edit_command, section_rectangle_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
-    CENTRED_TOLERANCE, ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap,
-    DraftArc, DraftError, DraftLine, Loop, MeshSummary, RadiusError, Section, SectionDraft,
-    SectionError, SectionId, SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation,
-    TessellationError, TessellationSummary, arc_points, arc_steps, circumcircle,
+    ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, Corner,
+    CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Loop, MeshSummary,
+    RadiusError, Section, SectionDraft, SectionError, SectionId, SectionMeasurements, SectionMesh,
+    SectionReport, Split, Tessellation, TessellationError, TessellationSummary,
+    arc_by_center_angle, arc_by_center_end, arc_points, arc_steps, arc_through, circumcircle,
+    rectangle_corners,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -166,6 +170,12 @@ const AXIS_Z_COLOR: egui::Color32 = super::gizmo::frame_color(2);
 ///
 /// Thin: the ring marks a point the outline still lacks, it is not an object of its own.
 const RING_STROKE: f32 = 1.0;
+
+/// Stroke width of the cross a **centre** handle is drawn with, in points.
+///
+/// Thin, like the open-point ring: the handle is a control mark of the arc, not an object of the
+/// outline.
+const HANDLE_STROKE: f32 = 1.5;
 
 /// Radius around the pointer a draft point or line is picked at, in points.
 ///
@@ -303,6 +313,9 @@ struct Modes {
     middle: bool,
     /// `snap beam`: capture a point along a drawn edge - the 2D "line lock".
     line: bool,
+    /// `snap tangent`: capture the tangent point of the circle or arc edge under the pointer,
+    /// measured from the line's first point.
+    tangent: bool,
     /// `snap ortho`: confine the far end to one axis through the first point.
     ortho: bool,
     /// `snap grid`: put the free coordinates on the 10 mm lattice.
@@ -326,6 +339,7 @@ fn drawing_modes(snap: &SnapSettings, radius: f64, axis_lock: bool) -> Modes {
         node: snap.node,
         middle: snap.middle,
         line: snap.beam,
+        tangent: snap.tangent,
         ortho: snap.ortho && axis_lock,
         grid: snap.grid,
         radius,
@@ -474,6 +488,15 @@ fn parse_degrees(text: &str) -> Option<f64> {
     parse_angle(AngleUnit::Degree, text)
 }
 
+/// A typed **sweep** is a number of degrees, kept in degrees: the arc tool's `Angle` field shows
+/// and returns degrees, the `θ` of the move block is the radians [`parse_degrees`] reads.
+fn parse_sweep(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+}
+
 /// Whether a frame's mouse input **lands** the move in hand: a press of the primary button after
 /// the press that grabbed the object.
 ///
@@ -505,6 +528,9 @@ struct LineTool {
     middle: Option<DVec2>,
     /// The point of a drawn line or circle circumference `snap beam` captured this frame.
     line: Option<CurveSnap>,
+    /// The tangent point of a drawn circle or arc edge `snap tangent` captured this frame, in
+    /// millimetres: the point the edge drawn from `first` touches the curve at.
+    tangent: Option<DVec2>,
     /// Whether the ortho lock was on when the entry started, so a change of mode restarts it.
     ortho: bool,
 }
@@ -519,6 +545,7 @@ impl Default for LineTool {
             node: None,
             middle: None,
             line: None,
+            tangent: None,
             ortho: false,
         }
     }
@@ -552,7 +579,10 @@ impl LineTool {
 
     /// Whether an object snap holds the pointer this frame.
     fn captured(&self) -> bool {
-        self.node.is_some() || self.middle.is_some() || self.line.is_some()
+        self.node.is_some()
+            || self.middle.is_some()
+            || self.line.is_some()
+            || self.tangent.is_some()
     }
 
     /// Whether nothing is locked, so a snapping capture may take the pointer.
@@ -579,31 +609,40 @@ impl LineTool {
 
     /// Captures the drawn edge the pointer is near, into the marks the aim and the block read.
     ///
-    /// The order is the 3D one: an **end** wins over a middle and a middle over a whole edge - that
-    /// is the precision the user sees on screen - and an **object snap wins over the ortho lock**,
-    /// which only says which line the pointer runs along when nothing is under it. A **locked
-    /// field** still owns its coordinate, so nothing is captured while one is typed in: what the
-    /// user typed is what the point will use. The radius is the node snapping's own, in points,
-    /// brought into millimetres with the zoom.
+    /// The order is the 3D one: an **end** wins over a middle, a middle over the tangent point of a
+    /// curve and a tangent point over a whole edge (that is the precision the user sees on
+    /// screen), and an **object snap wins over the ortho lock**, which only says which line the pointer
+    /// runs along when nothing is under it. The tangent capture is the edge in hand's own: the
+    /// tangent point is measured from its first point, so nothing is captured before one is placed.
+    /// A **locked field** still owns its coordinate, so nothing is captured while one is typed in:
+    /// what the user typed is what the point will use. The radius is the node snapping's own, in
+    /// points, brought into millimetres with the zoom.
     fn capture(&mut self, draft: &SectionDraft, raw: DVec2, modes: Modes) {
         let was = self.captured();
         self.node = None;
         self.middle = None;
         self.line = None;
+        self.tangent = None;
         if self.is_free() {
             let radius = modes.radius / MM_PER_M;
             let point = raw / MM_PER_M;
             if modes.node {
-                self.node = draft
-                    .nearest_endpoint(point, radius)
-                    .map(|end| end * MM_PER_M);
+                self.node = draft.nearest_node(point, radius).map(|end| end * MM_PER_M);
             }
             if modes.middle && self.node.is_none() {
                 self.middle = draft
                     .nearest_middle(point, radius)
                     .map(|middle| middle * MM_PER_M);
             }
-            if modes.line && self.node.is_none() && self.middle.is_none() {
+            if modes.tangent && self.node.is_none() && self.middle.is_none() {
+                self.tangent = self.first.and_then(|first| {
+                    draft
+                        .nearest_tangent(first / MM_PER_M, point, radius)
+                        .map(|at| at * MM_PER_M)
+                });
+            }
+            if modes.line && self.node.is_none() && self.middle.is_none() && self.tangent.is_none()
+            {
                 self.line = draft.nearest_curve(point, radius).map(captured_curve);
             }
         }
@@ -619,8 +658,8 @@ impl LineTool {
     ///
     /// A locked field pins its coordinate and leaves the other to the pointer; the ortho lock
     /// keeps the point on its axis, on the side the field names and never behind the first point;
-    /// a captured middle or edge is the point itself; `snap grid` rounds only the coordinates the
-    /// user has not locked, and never a captured point.
+    /// a captured middle, tangent point or edge is the point itself; `snap grid` rounds only the
+    /// coordinates the user has not locked, and never a captured point.
     fn aim(&self, raw: DVec2, modes: Modes) -> DVec2 {
         if let Some(origin) = self.ortho_origin() {
             let unit = direction_unit(self.direction);
@@ -637,6 +676,9 @@ impl LineTool {
         }
         if let Some(middle) = self.middle {
             return middle;
+        }
+        if let Some(tangent) = self.tangent {
+            return tangent;
         }
         if let Some(line) = self.line {
             return line.point();
@@ -913,6 +955,255 @@ impl CircleTool {
     }
 }
 
+/// The arc in hand: the construction method, the points picked so far and the `Angle` field.
+///
+/// The twin of `CircleTool`: every clicked point is picked with the point block (`Y`, `Z`,
+/// `snap node`, `snap middle`, `snap beam`, `snap grid`) and kept in the tool, not the draft -
+/// the finished arc leaves as **one** `section arc …` line when its last step is validated.
+/// `3points` takes its start, a point the arc runs through and its end; `start-center-end`
+/// takes the start, the centre of the circle and an end pick that is projected onto the circle
+/// along its ray; `start-center-angle` takes the start, the centre and a sweep whose block is
+/// the single `Angle` field: the sweep is typed there (degrees, positive counter-clockwise,
+/// negative clockwise) or clicked on the view - the live value is the counter-clockwise sweep
+/// from the start ray to the crosshair ray.
+#[derive(Debug, Clone, PartialEq)]
+struct ArcTool {
+    /// The construction method of the arc being drawn.
+    method: ArcMethod,
+    /// The points picked so far, in millimetres: the start and the point on the arc of a
+    /// three-point arc, the start and the centre of the other two methods.
+    points: Vec<DVec2>,
+    /// The `Angle` field of the start-centre-angle method's last step.
+    angle: Axis,
+    /// The point picking every point step shares: the `Y`/`Z` fields, the locks and the captures,
+    /// driven like the line tool's first point. Its `first` is the centre of the start-centre
+    /// methods, so the ortho axis runs through the centre.
+    pick: LineTool,
+}
+
+/// The counter-clockwise sweep, in degrees, from the ray `start` about `center` to the ray of
+/// `live` - the value the `Angle` field shows live while nothing is typed. Zero while the
+/// crosshair stands on the centre or on the start ray (no arc).
+fn live_sweep(start: DVec2, center: DVec2, live: DVec2) -> f64 {
+    let arm = start - center;
+    let lead = live - center;
+    if arm.length_squared() <= 0.0 || lead.length_squared() <= 0.0 {
+        return 0.0;
+    }
+    let delta = lead.y.atan2(lead.x) - arm.y.atan2(arm.x);
+    delta.rem_euclid(std::f64::consts::TAU).to_degrees()
+}
+
+impl ArcTool {
+    /// The arc tool of `method`, with nothing picked and the `Angle` field empty.
+    fn new(method: ArcMethod) -> Self {
+        Self {
+            method,
+            points: Vec::new(),
+            angle: Axis::Entering(None),
+            pick: LineTool::default(),
+        }
+    }
+
+    /// Drops the picks and the typed angle, keeping the method: the next arc starts over.
+    fn restart(&mut self) {
+        self.points.clear();
+        self.angle = Axis::Entering(None);
+        self.pick = LineTool::default();
+    }
+
+    /// Changes the method and drops the arc in hand; the method it already holds is left alone.
+    fn set_method(&mut self, method: ArcMethod) {
+        if self.method != method {
+            self.method = method;
+            self.restart();
+        }
+    }
+
+    /// The start and the centre of the arc in hand, while its `Angle` step is the one being
+    /// taken.
+    fn angle_step(&self) -> Option<(DVec2, DVec2)> {
+        match (self.method, self.points.as_slice()) {
+            (ArcMethod::StartCenterAngle, &[start, center]) => Some((start, center)),
+            _ => None,
+        }
+    }
+
+    /// Whether the tool holds something `Esc` has to drop.
+    fn is_busy(&self) -> bool {
+        !self.points.is_empty() || self.angle != Axis::Entering(None) || self.pick.is_busy()
+    }
+
+    /// The sweep, in radians, the `Angle` field of the start-centre-angle method holds: the
+    /// typed angle (degrees, signed) or the live counter-clockwise sweep from the start ray to
+    /// the crosshair ray - `None` when it makes no arc (zero, or a whole turn or more either
+    /// way).
+    fn typed_sweep(&self, live: DVec2) -> Option<f64> {
+        let (start, center) = self.angle_step()?;
+        let degrees = self
+            .angle
+            .parsed(live_sweep(start, center, live), parse_sweep)?;
+        (degrees.is_finite() && degrees != 0.0 && degrees.abs() < 360.0)
+            .then(|| degrees.to_radians())
+    }
+
+    /// The ghost arc the step in hand would add at the crosshair `live` (millimetres): its
+    /// start, its end and the circle it runs on, or `None` while no arc is defined yet.
+    ///
+    /// Every method previews the arc its next click completes: the arc through the first two
+    /// points and the crosshair, the arc about the centre to the crosshair's ray, or the arc the
+    /// `Angle` field gives about the centre.
+    fn ghost(&self, live: DVec2) -> Option<(DVec2, DVec2, DraftArc)> {
+        match (self.method, self.points.as_slice()) {
+            (ArcMethod::ThreePoints, &[start, middle]) => {
+                arc_through(start, middle, live).map(|arc| (start, live, arc))
+            }
+            (ArcMethod::StartCenterEnd, &[start, center]) => {
+                arc_by_center_end(start, center, live).map(|(end, arc)| (start, end, arc))
+            }
+            (ArcMethod::StartCenterAngle, &[start, center]) => {
+                let sweep = self.typed_sweep(live)?;
+                arc_by_center_angle(start, center, sweep).map(|(end, arc)| (start, end, arc))
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies one validated step at the crosshair `live` (millimetres): picks the point the
+    /// step asks for, or finishes the arc.
+    ///
+    /// Answers the `section arc …` line when the arc is complete - the gesture then starts over
+    /// for another arc - and `None` while it is still being drawn, or when the step makes no arc
+    /// (a point on the point before it, three points on one line, an end on the start's ray, a
+    /// zero sweep): the picks stay, so the next click can complete it.
+    fn place(&mut self, live: DVec2) -> Option<String> {
+        if let Some((start, center)) = self.angle_step() {
+            let degrees = self
+                .angle
+                .parsed(live_sweep(start, center, live), parse_sweep)?;
+            arc_by_center_angle(start, center, degrees.to_radians())?;
+            self.restart();
+            return Some(section_arc_center_angle_command(start, center, degrees));
+        }
+        let point = self.pick.point(live)?;
+        self.pick.restart_fields();
+        let count = self.points.len();
+        let distinct = self
+            .points
+            .iter()
+            .all(|picked| picked.distance(point) > 1e-9);
+        match (self.method, count) {
+            (ArcMethod::ThreePoints, count) if count < 2 => {
+                if !distinct {
+                    return None;
+                }
+                self.points.push(point);
+                None
+            }
+            (ArcMethod::ThreePoints, _) => {
+                if !distinct {
+                    return None;
+                }
+                let [start, middle] = [self.points[0], self.points[1]];
+                arc_through(start, middle, point)?;
+                let line = section_arc_points_command([start, middle, point]);
+                self.restart();
+                Some(line)
+            }
+            (ArcMethod::StartCenterEnd | ArcMethod::StartCenterAngle, 0) => {
+                self.points.push(point);
+                None
+            }
+            (ArcMethod::StartCenterEnd | ArcMethod::StartCenterAngle, 1) => {
+                if !distinct {
+                    return None;
+                }
+                self.points.push(point);
+                // The last step reads the ortho axis through the centre, like the circle's
+                // radius step reads it through its centre.
+                self.pick.first = Some(point);
+                self.angle = Axis::Entering(None);
+                None
+            }
+            (ArcMethod::StartCenterEnd, _) => {
+                if !distinct {
+                    return None;
+                }
+                let [start, center] = [self.points[0], self.points[1]];
+                arc_by_center_end(start, center, point)?;
+                let line = section_arc_center_end_command(start, center, point);
+                self.restart();
+                Some(line)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The rectangle in hand: the first corner and the shared point picker.
+///
+/// The two corners are the rectangle's **opposite corners**, picked like any other point - the
+/// `Y`/`Z` fields, the locks and the captures of `LineTool` - and the finished rectangle leaves
+/// as **one** `section rectangle …` line: the four edges and their corners in one command. A
+/// second corner on the first corner's `Y` or `Z` makes no rectangle: the first corner stays in
+/// hand and the next click can complete it.
+#[derive(Debug, Clone, PartialEq)]
+struct RectangleTool {
+    /// The first corner picked, in millimetres, while the second is awaited.
+    first: Option<DVec2>,
+    /// The point picking every corner: the `Y`/`Z` fields, the locks and the captures, driven
+    /// like the line tool's first point.
+    pick: LineTool,
+}
+
+impl RectangleTool {
+    /// The rectangle tool, with no corner picked.
+    fn new() -> Self {
+        Self {
+            first: None,
+            pick: LineTool::default(),
+        }
+    }
+
+    /// Drops the corner and the typed fields: the next rectangle starts over.
+    fn restart(&mut self) {
+        self.first = None;
+        self.pick = LineTool::default();
+    }
+
+    /// Whether the tool holds something `Esc` has to drop.
+    fn is_busy(&self) -> bool {
+        self.first.is_some() || self.pick.is_busy()
+    }
+
+    /// The ghost rectangle the second corner `live` would make, in millimetres: its four corners
+    /// in order round it, or `None` while no corner is picked or the crosshair stands on the
+    /// first corner's `Y` or `Z` (a zero width or height).
+    fn ghost(&self, live: DVec2) -> Option<[DVec2; 4]> {
+        rectangle_corners(self.first?, live)
+    }
+
+    /// Applies one validated step at the crosshair `live` (millimetres): picks the first corner,
+    /// or completes the rectangle.
+    ///
+    /// Answers the `section rectangle …` line when the rectangle is complete - the gesture then
+    /// starts over for another rectangle - and `None` while the first corner is still awaited or
+    /// when the second corner makes no rectangle (it lands on the first corner's `Y` or `Z`): the
+    /// first corner stays, so the next click can complete it.
+    fn place(&mut self, live: DVec2) -> Option<String> {
+        let point = self.pick.point(live)?;
+        self.pick.restart_fields();
+        let Some(first) = self.first else {
+            self.first = Some(point);
+            return None;
+        };
+        rectangle_corners(first, point)?;
+        let line = section_rectangle_command(first, point);
+        self.restart();
+        Some(line)
+    }
+}
+
 /// The step a `SectionTool::Fillet` gesture is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilletStage {
@@ -1174,22 +1465,26 @@ impl SectionSelection {
     }
 }
 
-/// What the pointer is on in the canvas: a draft point, or the line under it when no point wins.
+/// What the pointer is on in the canvas: a draft point, a handle of an arc edge, or the line
+/// under it when neither wins.
 ///
 /// The 2D twin of [`crate::viewport::Selection`]'s pick: a point always wins over the line that
-/// runs through it, because a point is the handle every line hangs from.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// runs through it, because a point is the handle every line hangs from - and the handles of an
+/// arc edge win over the edge they belong to, since they are the marks the pointer grabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct SectionPick {
     /// The point under the pointer, if any.
     pub(crate) point: Option<usize>,
-    /// The line under it, while no point is.
+    /// The handle of an arc edge under it, while no point is.
+    pub(crate) handle: Option<ArcHandleSpot>,
+    /// The line under it, while no point and no handle is.
     pub(crate) line: Option<usize>,
 }
 
 impl SectionPick {
     /// Whether the pointer is on nothing of the draft.
     pub(crate) fn is_empty(self) -> bool {
-        self.point.is_none() && self.line.is_none()
+        self.point.is_none() && self.handle.is_none() && self.line.is_none()
     }
 
     /// Whether the object the pick names is in `selection`.
@@ -1325,14 +1620,20 @@ pub(crate) enum FrameKey {
     Mode(VectorMode),
 }
 
-/// What the user grabbed for a move: a point, a line grabbed by its middle, or the origin the
-/// context menu's `Move` picked.
+/// What the user grabbed for a move: a point, a line grabbed by its middle, a handle of an arc
+/// edge, or the origin the context menu's `Move` picked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SectionPivot {
     /// The clicked point, grabbed at its position.
     Point(usize),
     /// The clicked line, grabbed at its middle; the moved set carries both its ends.
     Line(usize),
+    /// The middle handle of the arc edge with this line index: the edge is refitted through its
+    /// two ends and the handle's landing point.
+    ArcMiddle(usize),
+    /// The centre handle of the circle the arc edge with this line index runs on: the whole
+    /// circle translates.
+    ArcCenter(usize),
     /// An origin the user picked: the gesture is valid while the selection still picks objects.
     Origin,
 }
@@ -1389,9 +1690,7 @@ impl SectionOrigin {
         let radius = modes.radius / MM_PER_M;
         let point = raw / MM_PER_M;
         if modes.node {
-            self.node = draft
-                .nearest_endpoint(point, radius)
-                .map(|end| end * MM_PER_M);
+            self.node = draft.nearest_node(point, radius).map(|end| end * MM_PER_M);
         }
         if modes.middle && self.node.is_none() {
             self.middle = draft
@@ -1711,6 +2010,10 @@ pub(crate) struct SectionView {
     tool: LineTool,
     /// The circle in hand and the construction method of the circle tool.
     circle: CircleTool,
+    /// The arc in hand and the construction method of the arc tool.
+    arc: ArcTool,
+    /// The rectangle in hand and its first corner.
+    rectangle: RectangleTool,
     /// The fillet or chamfer in hand, and the corner it makes.
     fillet: FilletTool,
     /// The warning the fillet tool raised, which the status bar shows until the next canvas
@@ -1768,6 +2071,8 @@ impl Default for SectionView {
             tool_kind: Some(SectionTool::Line),
             tool: LineTool::default(),
             circle: CircleTool::new(CircleMethod::default()),
+            arc: ArcTool::new(ArcMethod::default()),
+            rectangle: RectangleTool::new(),
             fillet: FilletTool::new(FilletMethod::default()),
             warning: None,
             selection: SectionSelection::default(),
@@ -1904,6 +2209,51 @@ impl SectionView {
         splits
     }
 
+    /// Appends one **rectangle** to the draft, in the section plane (SI metres): the four straight
+    /// edges joining the corners two opposite corners `first` and `second` span (`section
+    /// rectangle …`).
+    ///
+    /// Every corner resolves to a point of the draft, like a line's; the rectangle is one outline
+    /// edit - the intersections are resolved afterwards (a rectangle drawn across other edges cuts
+    /// them and is cut by them, and an existing point on one of its sides splits that side), the
+    /// highlight follows and the axes gizmo goes. Answers the splits the resolution made, for the
+    /// console; a degenerate pair of opposite corners adds nothing.
+    pub(crate) fn push_rectangle(&mut self, first: DVec2, second: DVec2) -> Vec<Split> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.push_rectangle(first, second),
+            None => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
+    }
+
+    /// Appends one **arc edge** to the draft, in the section plane (SI metres): the edge from
+    /// `start` to `end` on the circle `arc` (`section arc …`).
+    ///
+    /// Both ends resolve to points of the draft, like a line's; the centre of the circle and the
+    /// middle point of a three-point arc are not points of the draft. The outline edit is a
+    /// line's: the intersections are resolved afterwards (the arc can cross a line, an arc or a
+    /// circle, and a point on it splits it), the highlight follows and the axes gizmo goes.
+    /// Answers the splits the resolution made, for the console.
+    pub(crate) fn push_arc(&mut self, start: DVec2, end: DVec2, arc: DraftArc) -> Vec<Split> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.push_edge(start, end, Some(arc)).is_some(),
+            None => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
+    }
+
     /// Resolves the intersections of the draft's edges - straight lines and the arcs of fillets -
     /// and of its circles after an outline edit ([`SectionDraft::resolve_intersections`]): a
     /// point that lies on an edge splits it, two edges that cross get a point where they meet and
@@ -2001,12 +2351,18 @@ impl SectionView {
         true
     }
 
-    /// Drops the line, circle or fillet corner in hand (the picks, the typed fields); answers
-    /// whether there was anything to drop.
+    /// Drops the line, circle, arc or fillet corner in hand (the picks, the typed fields);
+    /// answers whether there was anything to drop.
     pub(crate) fn cancel_line(&mut self) -> bool {
-        let busy = self.tool.is_busy() || self.circle.is_busy() || self.fillet.is_busy();
+        let busy = self.tool.is_busy()
+            || self.circle.is_busy()
+            || self.arc.is_busy()
+            || self.rectangle.is_busy()
+            || self.fillet.is_busy();
         self.tool = LineTool::default();
         self.circle.restart();
+        self.arc.restart();
+        self.rectangle.restart();
         self.fillet.restart();
         busy
     }
@@ -2034,6 +2390,21 @@ impl SectionView {
     /// The corner the fillet tool makes (`section tool fillet …`).
     pub(crate) fn fillet_method(&self) -> FilletMethod {
         self.fillet.method
+    }
+
+    /// The construction method of the arc tool (`section tool arc …`).
+    pub(crate) fn arc_method(&self) -> ArcMethod {
+        self.arc.method
+    }
+
+    /// Chooses the arc tool's construction method, dropping any arc in hand when it changes.
+    pub(crate) fn set_arc_method(&mut self, method: ArcMethod) {
+        if self.arc.method != method {
+            self.arc.set_method(method);
+            // The crosshair belongs to the gesture that was dropped: it stands where the pointer
+            // is next, never where the old arc left it.
+            self.cursor = None;
+        }
     }
 
     /// Chooses the fillet tool's corner, dropping any corner in hand when it changes; a corner
@@ -2234,6 +2605,37 @@ impl SectionView {
         if !changed {
             return Ok(Vec::new());
         }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        Ok(splits)
+    }
+
+    /// Moves one **handle** of the arc edge `line` to `at` (`section arc line <id> middle|center
+    /// <y> <z>`), in the section plane (SI metres): the middle handle refits the edge through
+    /// its two ends and `at`, the centre handle translates the whole circle. The edit is an
+    /// outline edit - the radius edit in hand drops, the draft's intersections are resolved (the
+    /// moved curve can cross another edge), the highlight follows and the axes gizmo goes.
+    /// Answers the splits the resolution made, for the console.
+    ///
+    /// # Errors
+    ///
+    /// [`ArcHandleError`]: `Missing` when the draft holds no such line, `NotAnArc` for a straight
+    /// line. The draft is untouched then.
+    pub(crate) fn set_arc_handle(
+        &mut self,
+        line: usize,
+        handle: ArcHandle,
+        at: DVec2,
+    ) -> Result<Vec<Split>, ArcHandleError> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.set_arc_handle(line, handle, at)?,
+            None => return Err(ArcHandleError::Missing),
+        };
+        if !changed {
+            return Ok(Vec::new());
+        }
+        self.radius = None;
         let splits = self.resolve_intersections();
         self.refresh_outline();
         self.axes = false;
@@ -2793,10 +3195,11 @@ impl RollFlight {
     }
 }
 
-/// The draft point or line under a screen point, at the 3D view's own pick radius.
+/// The draft point, arc handle or line under a screen point, at the 3D view's own pick radius.
 ///
-/// A point always wins over the line that runs through it: a point is the handle every line hangs
-/// from, exactly as a node wins over a beam in 3D.
+/// A point always wins over the line that runs through it - a point is the handle every line
+/// hangs from, exactly as a node wins over a beam in 3D - and an arc edge's **handle** wins over
+/// the edge itself, since the handle is the mark the pointer grabs.
 fn pick_draft(
     draft: &SectionDraft,
     view: &View2d,
@@ -2811,11 +3214,24 @@ fn pick_draft(
             best = distance;
             pick = SectionPick {
                 point: Some(id),
-                line: None,
+                ..SectionPick::default()
             };
         }
     }
     if pick.point.is_some() {
+        return pick;
+    }
+    for spot in draft.arc_handles() {
+        let distance = view.screen(spot.at * MM_PER_M, centre).distance(pointer);
+        if distance <= best {
+            best = distance;
+            pick = SectionPick {
+                handle: Some(spot),
+                ..SectionPick::default()
+            };
+        }
+    }
+    if pick.handle.is_some() {
         return pick;
     }
     pick.line = pick_line(draft, view, centre, pointer);
@@ -2913,22 +3329,80 @@ fn radius_target_at(
     best.map(|(_, target)| target)
 }
 
-/// The nearest draft point within `within` metres that is not in `moved`.
-fn nearest_point_excluding(
+/// The nearest **snap node** - a draft point or an arc handle - within `within` metres that the
+/// move does not carry: the points `moved` and the handles `own` (as `(line, handle)`) are
+/// skipped, a draft point winning a tie.
+fn nearest_node_excluding(
     draft: &SectionDraft,
     point: DVec2,
     within: f64,
     moved: &[usize],
-) -> Option<usize> {
-    draft
+    own: &[(usize, ArcHandle)],
+) -> Option<DVec2> {
+    let mut best = draft
         .points()
         .iter()
         .enumerate()
         .filter(|(id, _)| !moved.contains(id))
-        .map(|(id, at)| (id, at.distance(point)))
+        .map(|(_, at)| (*at, at.distance(point)))
         .filter(|(_, distance)| *distance <= within)
-        .min_by(|(_, left), (_, right)| left.total_cmp(right))
-        .map(|(id, _)| id)
+        .min_by(|(_, left), (_, right)| left.total_cmp(right));
+    for spot in draft.arc_handles() {
+        if own.contains(&(spot.line, spot.handle)) {
+            continue;
+        }
+        let distance = spot.at.distance(point);
+        if distance > within {
+            continue;
+        }
+        if best.is_none_or(|(_, nearest)| distance < nearest) {
+            best = Some((spot.at, distance));
+        }
+    }
+    best.map(|(at, _)| at)
+}
+
+/// What a move in hand carries, so the gesture never captures its own geometry: the point ids it
+/// moves and the handles of the arc edges that travel with it.
+///
+/// A point or line move carries the picked points and both ends of every picked line; a **middle**
+/// handle move carries no point, but leaves the edge's two ends under the pointer; a **centre**
+/// handle move carries every point on the circle and every handle of the arcs on it.
+fn move_exclusions(
+    draft: &SectionDraft,
+    pivot: SectionPivot,
+    picked: &SectionSelection,
+) -> (Vec<usize>, Vec<(usize, ArcHandle)>) {
+    let mut handles: Vec<(usize, ArcHandle)> = Vec::new();
+    let points = match pivot {
+        SectionPivot::Point(_) | SectionPivot::Line(_) | SectionPivot::Origin => {
+            let moved = picked.moved(draft);
+            for id in attached_lines(draft, &moved) {
+                if draft.lines()[id].arc.is_some() {
+                    handles.push((id, ArcHandle::Middle));
+                    handles.push((id, ArcHandle::Center));
+                }
+            }
+            moved
+        }
+        SectionPivot::ArcMiddle(line) => {
+            handles.push((line, ArcHandle::Middle));
+            draft
+                .lines()
+                .get(line)
+                .map(|edge| vec![edge.start, edge.end])
+                .unwrap_or_default()
+        }
+        SectionPivot::ArcCenter(line) => {
+            let (points, lines) = draft.arc_circle_geometry(line);
+            for id in lines {
+                handles.push((id, ArcHandle::Middle));
+                handles.push((id, ArcHandle::Center));
+            }
+            points
+        }
+    };
+    (points, handles)
 }
 
 /// The lines that hang from a moved point, so a move never captures geometry it carries.
@@ -3082,8 +3556,9 @@ fn pick_section_axis(offset: Vec2, view: &View2d) -> Option<AxisDirection> {
 /// **is** the section plane: nothing is held at a height and there is no `X` to move along. The axis
 /// is picked every frame while `snap ortho` is on, so a capture that ends leaves the move on the axis
 /// the pointer is on.
-/// `moved` is the set that travels with the gesture: neither its points nor the lines that hang from
-/// them may be captured, because both leave from under the pointer.
+/// `moved` is the set of points that travels with the gesture and `own` the handles it carries:
+/// none of them, nor the lines that hang from the moved points, may be captured, because they
+/// leave from under the pointer.
 #[allow(clippy::too_many_arguments)]
 fn aim_move(
     movement: &mut SectionMove,
@@ -3094,6 +3569,7 @@ fn aim_move(
     draft: &SectionDraft,
     modes: Modes,
     moved: &[usize],
+    own: &[(usize, ArcHandle)],
 ) {
     // The ortho axis follows the pointer all through the move, captured or not: it is what the
     // gesture falls back on the moment the pointer leaves the object it was on.
@@ -3103,10 +3579,15 @@ fn aim_move(
         movement.axis = pick_section_axis(offset, view).unwrap_or(movement.axis);
     }
     if modes.node
-        && let Some(id) =
-            nearest_point_excluding(draft, pointer / MM_PER_M, modes.radius / MM_PER_M, moved)
+        && let Some(at) = nearest_node_excluding(
+            draft,
+            pointer / MM_PER_M,
+            modes.radius / MM_PER_M,
+            moved,
+            own,
+        )
     {
-        movement.target = draft.points()[id] * MM_PER_M;
+        movement.target = at * MM_PER_M;
         movement.capture = Some(movement.target);
         movement.mode = SectionMoveMode::Snapped;
         return;
@@ -3268,6 +3749,8 @@ pub(crate) fn section_view(
         tool_kind,
         tool,
         circle,
+        arc,
+        rectangle,
         fillet,
         warning,
         selection: picked,
@@ -3296,7 +3779,9 @@ pub(crate) fn section_view(
     let armed = *tool_kind;
     let line_mode = armed == Some(SectionTool::Line);
     let point_mode = armed == Some(SectionTool::Point);
+    let rectangle_mode = armed == Some(SectionTool::Rectangle);
     let circle_mode = armed == Some(SectionTool::Circle);
+    let arc_mode = armed == Some(SectionTool::Arc);
     let fillet_mode = armed == Some(SectionTool::Fillet);
     let mesh_mode = armed == Some(SectionTool::Mesh);
     let radius_mode = radius_edit.is_some();
@@ -3341,8 +3826,11 @@ pub(crate) fn section_view(
     // locks. The pointer is read in the pane and never on the gizmo, which owns its own square.
     // The locks are `drawing_modes`' - every tool that places a point snaps to drawn points, to
     // lines and to their middles; only the tools that hold an origin read `snap ortho`: the line
-    // tool (its first point) and the circle's radius step (its centre).
-    let axis_lock = line_mode || (circle_mode && circle.radius_step().is_some());
+    // tool (its first point), the circle's radius step (its centre) and the arc's last step (the
+    // centre of a start-centre arc).
+    let axis_lock = line_mode
+        || (circle_mode && circle.radius_step().is_some())
+        || (arc_mode && arc.pick.first.is_some());
     let modes = drawing_modes(
         &scene.snap,
         (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
@@ -3407,12 +3895,28 @@ pub(crate) fn section_view(
             *cursor = Some(node.unwrap_or(raw));
         }
     } else if armed.is_some() {
-        // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
-        // tool otherwise.
+        // The gesture in hand: the circle's picks when the circle tool is armed, the arc's when
+        // the arc tool is, the rectangle's when the rectangle tool is, the line/point tool
+        // otherwise.
         let gesture = if circle_mode {
             &mut circle.pick
+        } else if arc_mode {
+            &mut arc.pick
+        } else if rectangle_mode {
+            &mut rectangle.pick
         } else {
             &mut *tool
+        };
+        // `snap tangent` belongs to the line tool: the edge in hand has a first point to be
+        // tangent from, while a rectangle corner, a circle's centre and an arc's picks are no
+        // edge tangent to another curve - they read the same modes without it.
+        let modes = if line_mode {
+            modes
+        } else {
+            Modes {
+                tangent: false,
+                ..modes
+            }
         };
         gesture.hand(modes);
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
@@ -3431,19 +3935,27 @@ pub(crate) fn section_view(
         }
     }
 
-    // The typed fields and the mouse place the point or finish the circle: one `section line …`
-    // line per edge, one `section point …` line per point and one `section circle …` line per
-    // circle, the very lines a user can type. The keys are the block's while the pointer is on
-    // the canvas or an entry is open, and are left alone while a dialog owns the keyboard.
+    // The typed fields and the mouse place the point or finish the circle, the arc or the
+    // rectangle: one `section line …` line per edge, one `section point …` line per point, one
+    // `section circle …` line per circle, one `section arc …` line per arc and one `section
+    // rectangle …` line per rectangle, the very lines a user can type. The keys are the block's
+    // while the pointer is on the canvas or an entry is open, and are left alone while a dialog
+    // owns the keyboard.
     let mut placed = None;
     let mut placed_point = None;
     let mut placed_circle = None;
+    let mut placed_arc = None;
+    let mut placed_rectangle = None;
     if armed.is_some()
         && !fillet_mode
         && !mesh_mode
         && let Some(live) = *cursor
         && !owns_keyboard
-        && ((over && !on_gizmo && !menu_was_open) || tool.is_busy() || circle.is_busy())
+        && ((over && !on_gizmo && !menu_was_open)
+            || tool.is_busy()
+            || circle.is_busy()
+            || arc.is_busy()
+            || rectangle.is_busy())
     {
         let mut validate = false;
         for key in frame_keys.iter() {
@@ -3459,6 +3971,15 @@ pub(crate) fn section_view(
                     Stroke::Next => {}
                 },
                 Some(SectionTool::Circle) => validate |= circle.pick.apply(stroke, live),
+                Some(SectionTool::Arc) if arc.angle_step().is_some() => match stroke {
+                    // The one `Angle` field takes the keystrokes; `Enter` or a click adds the
+                    // arc with the typed sweep, or with the crosshair's sweep.
+                    Stroke::Place => validate = true,
+                    Stroke::Type(_) | Stroke::Erase => edit_field(&mut arc.angle, stroke),
+                    Stroke::Next => {}
+                },
+                Some(SectionTool::Arc) => validate |= arc.pick.apply(stroke, live),
+                Some(SectionTool::Rectangle) => validate |= rectangle.pick.apply(stroke, live),
                 _ => validate |= tool.apply(stroke, live),
             }
         }
@@ -3468,9 +3989,12 @@ pub(crate) fn section_view(
         if validate {
             // What each tool places is its own gesture: the point tool places one point and keeps
             // its fields (a locked coordinate stays locked), the line tool chains an edge, the
-            // circle tool picks its next point or completes the circle.
+            // circle, the arc and the rectangle tools pick their next point or complete the
+            // curve.
             match armed {
                 Some(SectionTool::Circle) => placed_circle = circle.place(live),
+                Some(SectionTool::Arc) => placed_arc = arc.place(live),
+                Some(SectionTool::Rectangle) => placed_rectangle = rectangle.place(live),
                 _ if point_mode => placed_point = tool.point(live),
                 _ => placed = tool.point(live),
             }
@@ -3498,6 +4022,14 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
     if let Some(line) = placed_circle {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+    if let Some(line) = placed_arc {
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+    if let Some(line) = placed_rectangle {
         requests.write(CommandRequest::new(line));
         redraw.write(RequestRedraw);
     }
@@ -3727,16 +4259,20 @@ pub(crate) fn section_view(
             let exists = match running.pivot {
                 SectionPivot::Point(id) => id < draft.points().len(),
                 SectionPivot::Line(id) => id < draft.lines().len(),
+                SectionPivot::ArcMiddle(line) | SectionPivot::ArcCenter(line) => draft
+                    .lines()
+                    .get(line)
+                    .is_some_and(|edge| edge.arc.is_some()),
                 SectionPivot::Origin => !picked.is_empty(),
             };
             if !exists {
                 *grab = None;
                 redraw.write(RequestRedraw);
             } else {
-                let moved = picked.moved(draft);
+                let (moved, own) = move_exclusions(draft, running.pivot, picked);
                 if let Some(at) = here {
                     let raw = view.section(at, centre);
-                    aim_move(running, at, raw, view, centre, draft, modes, &moved);
+                    aim_move(running, at, raw, view, centre, draft, modes, &moved, &own);
                 }
                 running.seed();
                 let live = MoveLive::of(running);
@@ -3768,11 +4304,27 @@ pub(crate) fn section_view(
                 running.fresh = false;
                 if apply {
                     // `section_move_command` takes the offset in **millimetres**, the unit the
-                    // block reads and the command line prints: the delta is already in it.
+                    // block reads and the command line prints: the delta is already in it. A
+                    // handle move names the handle's landing point instead - the absolute
+                    // coordinates of `origin + delta`, the very numbers the block's `Y`/`Z`
+                    // fields show in absolute mode.
                     if let Some(delta) = running.delta(&live)
                         && delta != DVec2::ZERO
                     {
-                        requests.write(CommandRequest::new(section_move_command(delta)));
+                        let line = match running.pivot {
+                            SectionPivot::ArcMiddle(line) => section_arc_handle_command(
+                                line,
+                                ArcHandle::Middle,
+                                running.origin + delta,
+                            ),
+                            SectionPivot::ArcCenter(line) => section_arc_handle_command(
+                                line,
+                                ArcHandle::Center,
+                                running.origin + delta,
+                            ),
+                            _ => section_move_command(delta),
+                        };
+                        requests.write(CommandRequest::new(line));
                     }
                     *grab = None;
                 }
@@ -3868,18 +4420,27 @@ pub(crate) fn section_view(
                     && let Some(at) = here
                 {
                     let pick = pick_draft(draft, view, centre, at);
-                    // A press on a **picked** object grabs it: the click starts the move, and the
-                    // pointer carries it with the button up until the next click lands it. A drag
-                    // grabs it on the same press and gets there the same way.
-                    let pivot = match pick {
-                        SectionPick {
-                            point: Some(id), ..
-                        } if pick.is_picked(picked) => Some(SectionPivot::Point(id)),
-                        SectionPick {
-                            point: None,
-                            line: Some(id),
-                        } if pick.is_picked(picked) => Some(SectionPivot::Line(id)),
-                        _ => None,
+                    // A press on a **handle** grabs it at once - it is not a selectable object,
+                    // its hover ring is all the selection it needs. A press on a **picked**
+                    // object grabs it too: the click starts the move, and the pointer carries it
+                    // with the button up until the next click lands it. A drag grabs it on the
+                    // same press and gets there the same way.
+                    let pivot = match pick.handle {
+                        Some(spot) => Some(match spot.handle {
+                            ArcHandle::Middle => SectionPivot::ArcMiddle(spot.line),
+                            ArcHandle::Center => SectionPivot::ArcCenter(spot.line),
+                        }),
+                        None => match pick {
+                            SectionPick {
+                                point: Some(id), ..
+                            } if pick.is_picked(picked) => Some(SectionPivot::Point(id)),
+                            SectionPick {
+                                point: None,
+                                line: Some(id),
+                                ..
+                            } if pick.is_picked(picked) => Some(SectionPivot::Line(id)),
+                            _ => None,
+                        },
                     };
                     let origin = match pivot {
                         Some(SectionPivot::Point(id)) => draft.points().get(id).copied(),
@@ -3887,6 +4448,12 @@ pub(crate) fn section_view(
                             let (start, end) = draft.line_points(*line);
                             (start + end) * 0.5
                         }),
+                        Some(SectionPivot::ArcMiddle(line)) => {
+                            draft.arc_handle_position(line, ArcHandle::Middle)
+                        }
+                        Some(SectionPivot::ArcCenter(line)) => {
+                            draft.arc_handle_position(line, ArcHandle::Center)
+                        }
                         // An origin-picked move is never started by a click on an object.
                         Some(SectionPivot::Origin) | None => None,
                     };
@@ -4040,6 +4607,17 @@ pub(crate) fn section_view(
                 *scene.display,
                 true,
             );
+            // A hovered arc handle wears the same ring a hovered draft point does: it is the
+            // mark the next press grabs.
+            if let Some(spot) = hover.handle {
+                let extra = scene.nodes.hover_diameter();
+                let radius = scene.display.handle_size() * 0.5 * view.zoom() + extra * 0.5;
+                painter.circle_stroke(
+                    view.screen(spot.at * MM_PER_M, centre),
+                    radius,
+                    egui::Stroke::new(RING_STROKE, scene.nodes.hover_color()),
+                );
+            }
         }
         if let Some(running) = band.as_ref() {
             let (points, lines) = covered(draft, view, centre, running);
@@ -4078,10 +4656,15 @@ pub(crate) fn section_view(
     // them is painted.
     if armed.is_some() || move_origin.is_some() || radius_mode {
         let origin = move_origin.as_ref();
-        // The gesture in hand: the circle's picks when the circle tool is armed, the line/point
-        // tool otherwise. None while only the move's origin pick is active.
+        // The gesture in hand: the circle's picks when the circle tool is armed, the arc's when
+        // the arc tool is, the rectangle's when the rectangle tool is, the line/point tool
+        // otherwise. None while only the move's origin pick is active.
         let gesture = if circle_mode {
             Some(&circle.pick)
+        } else if arc_mode {
+            Some(&arc.pick)
+        } else if rectangle_mode {
+            Some(&rectangle.pick)
         } else if armed.is_some() {
             Some(&*tool)
         } else {
@@ -4126,10 +4709,66 @@ pub(crate) fn section_view(
                     }
                 }
             }
+            if arc_mode {
+                // The ghost arc follows the crosshair - the arc the next validated step would
+                // add - at the ghost transparency, with the points it is built on marked.
+                if let Some((start, end, shape)) = cursor.as_ref().and_then(|live| arc.ghost(*live))
+                {
+                    paint_arc_ghost(
+                        &painter,
+                        view,
+                        centre,
+                        start,
+                        end,
+                        shape,
+                        line_ghost_stroke(*scene.display, *scene.beams),
+                    );
+                }
+                let marker = scene.display.point_size() * 0.5 * view.zoom();
+                if marker > 0.0 {
+                    let alpha = scene.nodes.ghost_opacity();
+                    for point in &arc.points {
+                        painter.circle_filled(
+                            view.screen(*point, centre),
+                            marker,
+                            scene.display.point_color().gamma_multiply(alpha),
+                        );
+                    }
+                }
+            }
+            if rectangle_mode {
+                // The ghost rectangle follows the crosshair - the rectangle the next validated
+                // step would add - at the ghost transparency, with its first corner marked.
+                if let Some(corners) = cursor.as_ref().and_then(|live| rectangle.ghost(*live)) {
+                    paint_rectangle_ghost(
+                        &painter,
+                        view,
+                        centre,
+                        corners,
+                        line_ghost_stroke(*scene.display, *scene.beams),
+                    );
+                }
+                let marker = scene.display.point_size() * 0.5 * view.zoom();
+                if marker > 0.0
+                    && let Some(first) = rectangle.first
+                {
+                    let alpha = scene.nodes.ghost_opacity();
+                    painter.circle_filled(
+                        view.screen(first, centre),
+                        marker,
+                        scene.display.point_color().gamma_multiply(alpha),
+                    );
+                }
+            }
             // The points the snapping locks captured wear a ring, so the user sees why the
             // crosshair jumped - the 2D answer to the ring and the triangle of the 3D overlay.
             for captured in [gesture.node, gesture.middle].into_iter().flatten() {
                 paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
+            }
+            if let Some(tangent) = gesture.tangent {
+                // The tangent capture wears its own mark - a circle with a line touching it at
+                // 45 degrees, the status bar's `Tangent` icon at the capture ring's size.
+                paint_tangent_capture(&painter, view.screen(tangent, centre), *scene.cursor);
             }
             if let Some(line) = gesture.line {
                 paint_capture(&painter, view.screen(line.point(), centre), *scene.cursor);
@@ -4159,8 +4798,18 @@ pub(crate) fn section_view(
                 let distance = radius_anchor(draft, edit.target)
                     .map(|center| live.distance(center * MM_PER_M));
                 Fields::Radius(edit, distance)
+            } else if rectangle_mode {
+                Fields::Rectangle(&*rectangle)
             } else if circle_mode {
                 Fields::Circle(&*circle)
+            } else if arc_mode {
+                // The live sweep of the start-centre-angle method: the counter-clockwise angle
+                // from the start ray to the crosshair ray about the centre, in degrees - what
+                // the `Angle` field reads until one is typed.
+                let sweep = arc
+                    .angle_step()
+                    .map(|(start, center)| live_sweep(start, center, live));
+                Fields::Arc(&*arc, sweep)
             } else if fillet_mode {
                 // The live size of the corner: the distance from the corner point to the crosshair,
                 // in millimetres - what the `Radius` or `Distance` field reads until one is typed.
@@ -4186,6 +4835,7 @@ pub(crate) fn section_view(
                     colors: *scene.colors,
                     from_start: t.cursor_from_start,
                     radius: t.cursor_radius,
+                    angle: t.cursor_angle,
                     distance: t.cursor_distance,
                     select_first: t.cursor_select_first_line,
                     select_second: t.cursor_select_second_line,
@@ -4401,6 +5051,17 @@ fn paint_capture(painter: &egui::Painter, at: egui::Pos2, display: CursorDisplay
     painter.circle_stroke(at, CAPTURE_RING, egui::Stroke::new(1.4, display.color()));
 }
 
+/// Marks the tangent point `snap tangent` captured: a circle with a line touching it at 45
+/// degrees, in the crosshair colour - the status bar's `Tangent` icon at the capture ring's size.
+fn paint_tangent_capture(painter: &egui::Painter, at: egui::Pos2, display: CursorDisplay) {
+    super::snap_glyph::paint_tangent_glyph(
+        painter,
+        at,
+        CAPTURE_RING,
+        egui::Stroke::new(1.4, display.color()),
+    );
+}
+
 /// Highlights the material the closed loops of the draft enclose: translucent triangles over the
 /// grid, in the user's fill colour at the user's fill transparency, so the outline, its holes and
 /// the islands inside them read at a glance.
@@ -4542,6 +5203,20 @@ fn paint_draft(
         painter.circle_stroke(view.screen(center * MM_PER_M, centre), radius, stroke);
     }
 
+    // The handles of the arc edges: the middle of each arc and the centre of its circle, drawn
+    // under the draft points so a point on top of one wins the pointer like it wins the eye.
+    for spot in draft.arc_handles() {
+        paint_handle(
+            painter,
+            view,
+            centre,
+            spot.handle,
+            spot.at,
+            display.handle_size(),
+            display.handle_color(),
+        );
+    }
+
     let marker_radius = display.point_size() * 0.5 * view.zoom();
     let ring_radius = marker_radius + display.ring_diameter() * 0.5;
     let ring = egui::Stroke::new(RING_STROKE, display.ring_color());
@@ -4552,6 +5227,51 @@ fn paint_draft(
         }
         if draft.rings_open(id, degree) {
             painter.circle_stroke(at, ring_radius, ring);
+        }
+    }
+}
+
+/// Paints one handle of an arc edge at `size` (millimetres, a world size) in `color`: the
+/// **middle** handle as a filled diamond and the **centre** handle as a thin cross - so neither
+/// reads as a draft point's marker, a filled disc.
+fn paint_handle(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    handle: ArcHandle,
+    at: DVec2,
+    size: f32,
+    color: egui::Color32,
+) {
+    let at = view.screen(at * MM_PER_M, centre);
+    let half = size * 0.5 * view.zoom();
+    if half <= 0.0 {
+        return;
+    }
+    match handle {
+        ArcHandle::Middle => {
+            let corners = vec![
+                egui::pos2(at.x, at.y - half),
+                egui::pos2(at.x + half, at.y),
+                egui::pos2(at.x, at.y + half),
+                egui::pos2(at.x - half, at.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                corners,
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        ArcHandle::Center => {
+            let stroke = egui::Stroke::new(HANDLE_STROKE, color);
+            painter.line_segment(
+                [egui::pos2(at.x - half, at.y), egui::pos2(at.x + half, at.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(at.x, at.y - half), egui::pos2(at.x, at.y + half)],
+                stroke,
+            );
         }
     }
 }
@@ -4676,6 +5396,61 @@ fn paint_circle_ghost(
     painter.circle_stroke(at, screen_radius, stroke);
 }
 
+/// Paints the ghost rectangle the rectangle tool is drawing, at `stroke`: the four corners
+/// `corners` - the tool's **millimetres**, in order round the rectangle - joined by their four
+/// sides. `view.screen` reads millimetres, the unit the tool works in, so nothing is scaled here.
+fn paint_rectangle_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    corners: [DVec2; 4],
+    stroke: egui::Stroke,
+) {
+    for index in 0..corners.len() {
+        painter.line_segment(
+            [
+                view.screen(corners[index], centre),
+                view.screen(corners[(index + 1) % corners.len()], centre),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// Paints the ghost arc the arc tool is drawing, at `stroke`.
+///
+/// The tool keeps its points and its circle in **millimetres**, like every point it reads;
+/// [`paint_edge`] reads **metres** (the draft's own unit), so the two ends and the circle are
+/// scaled together here - the ghost is the very edge the validated `section arc …` line appends,
+/// never the ends of one unit on the circle of another.
+fn paint_arc_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    start: DVec2,
+    end: DVec2,
+    arc: DraftArc,
+    stroke: egui::Stroke,
+) {
+    let (start, end, arc) = arc_ghost_metres(start, end, arc);
+    paint_edge(painter, view, centre, start, end, Some(arc), stroke);
+}
+
+/// The ghost arc of the arc tool in the metres [`paint_edge`] reads: its two ends and its circle
+/// scaled together from the millimetres the tool works in. Both ends sit on the scaled circle
+/// (`|end - center| == radius`), so the painted arc ends exactly where the edge will.
+fn arc_ghost_metres(start: DVec2, end: DVec2, arc: DraftArc) -> (DVec2, DVec2, DraftArc) {
+    (
+        start / MM_PER_M,
+        end / MM_PER_M,
+        DraftArc {
+            center: arc.center / MM_PER_M,
+            radius: arc.radius / MM_PER_M,
+            ccw: arc.ccw,
+        },
+    )
+}
+
 /// Paints the ghost of the curve a radius edit in hand would make, at the radius `radius` (in
 /// metres): the circle about its centre, or the arc the radius gives an arc edge - a fillet
 /// re-cut at its corner, a circle segment scaled about its centre - what the `section radius …`
@@ -4724,7 +5499,7 @@ fn paint_radius_ghost(
 }
 
 /// How the fields of the block are drawn: the crosshair's span, colours and plates, and the names
-/// of the `From start`, `Radius` and `Distance` rows and of the two line prompts.
+/// of the `From start`, `Radius`, `Angle` and `Distance` rows and of the two line prompts.
 #[derive(Debug, Clone, Copy)]
 struct FieldStyle<'a> {
     /// The span, colour, text and plate settings of the crosshair.
@@ -4736,6 +5511,8 @@ struct FieldStyle<'a> {
     /// The name of the circle tool's radius field, the fillet tool's size and the radius edit's
     /// `Radius` field, already translated (`Radius`).
     radius: &'a str,
+    /// The name of the arc tool's sweep field, already translated (`Angle`).
+    angle: &'a str,
     /// The name of the chamfer tool's size field, already translated (`Distance`).
     distance: &'a str,
     /// The prompt of the fillet tool's first step, already translated (`Select 1st line`).
@@ -4751,9 +5528,16 @@ struct FieldStyle<'a> {
 enum Fields<'a> {
     /// The line or point tool: `Y`/`Z`, the ortho axis distance or `From start`.
     Line(&'a LineTool),
+    /// The rectangle tool: `Y`/`Z` for the two opposite corners, `From start` on a dragged edge's
+    /// capture - the ordinary point block.
+    Rectangle(&'a RectangleTool),
     /// The circle tool: `Y`/`Z` while it picks a point, or the one `Radius` field of the
     /// centre+radius method's second step.
     Circle(&'a CircleTool),
+    /// The arc tool: `Y`/`Z` while it picks a point, or the one `Angle` field of the
+    /// start-centre-angle method's last step with the live sweep from the start ray to the
+    /// crosshair ray, in degrees.
+    Arc(&'a ArcTool, Option<f64>),
     /// The fillet tool: the prompt of the line it asks for, or its one `Radius`/`Distance` field
     /// with the live distance from the corner to the crosshair, in millimetres.
     Fillet(&'a FilletTool, Option<f64>),
@@ -4868,6 +5652,12 @@ fn paint_band(painter: &egui::Painter, band: &SectionBand, style: SelectionWindo
 
 /// Paints the moved geometry where the gesture would take it, at the ghost transparency the 3D
 /// node tool previews its marker with.
+///
+/// The geometry is the **plan** the command applies: a point or line move through
+/// [`SectionDraft::move_plan`] (an arc edge carried whole translates, one whose end moved is
+/// refitted through its old midpoint), an arc handle through [`SectionDraft::arc_handle_plan`]
+/// (the edge refitted through its two ends and the handle's target, or the whole circle
+/// translated), with the handle itself drawn at its target.
 #[allow(clippy::too_many_arguments)]
 fn paint_move_ghost(
     painter: &egui::Painter,
@@ -4883,44 +5673,56 @@ fn paint_move_ghost(
         return;
     };
     let alpha = nodes.ghost_opacity();
-    let moved = picked.moved(draft);
     let shift = delta / MM_PER_M;
-    let endpoint = |id: usize, point: DVec2| {
-        if moved.contains(&id) {
-            point + shift
-        } else {
-            point
+    let target = (movement.origin + delta) / MM_PER_M;
+    let (points, arcs, handle) = match movement.pivot {
+        SectionPivot::ArcMiddle(line) => {
+            let Ok(plan) = draft.arc_handle_plan(line, ArcHandle::Middle, target) else {
+                return;
+            };
+            (plan.points, plan.arcs, Some(ArcHandle::Middle))
         }
+        SectionPivot::ArcCenter(line) => {
+            let Ok(plan) = draft.arc_handle_plan(line, ArcHandle::Center, target) else {
+                return;
+            };
+            (plan.points, plan.arcs, Some(ArcHandle::Center))
+        }
+        _ => {
+            let moved = picked.moved(draft);
+            let plan = draft.move_plan(&moved, shift);
+            (plan.points, plan.arcs, None)
+        }
+    };
+    let at = |id: usize, point: DVec2| -> DVec2 {
+        points
+            .iter()
+            .find(|(moved, _)| *moved == id)
+            .map_or(point, |(_, at)| *at)
+    };
+    let arc_of = |index: usize, before: Option<DraftArc>| -> Option<DraftArc> {
+        arcs.iter()
+            .find(|(line, _)| *line == index)
+            .map_or(before, |(_, after)| *after)
     };
     let line_color = display.line_color().gamma_multiply(alpha);
     let stroke = egui::Stroke::new(display.line_width(), line_color);
-    for line in draft.lines() {
+    for (index, line) in draft.lines().iter().enumerate() {
         let (start, end) = draft.line_points(*line);
-        let carried = (moved.contains(&line.start), moved.contains(&line.end));
-        // An arc edge follows its own ends the way the move will: carried whole it keeps its
-        // arc, translated; a single end left behind straightens the edge into its chord.
-        let arc = match (line.arc, carried) {
-            (Some(arc), (true, true)) => Some(DraftArc {
-                center: arc.center + shift,
-                ..arc
-            }),
-            (Some(_), (true, false) | (false, true)) => None,
-            (arc, _) => arc,
-        };
         paint_edge(
             painter,
             view,
             centre,
-            endpoint(line.start, start),
-            endpoint(line.end, end),
-            arc,
+            at(line.start, start),
+            at(line.end, end),
+            arc_of(index, line.arc),
             stroke,
         );
     }
     for circle in draft.circles() {
         // A moved centre carries its circle along, at the ghost transparency.
         let center = draft.circle_center(*circle)
-            + if moved.contains(&circle.center) {
+            + if points.iter().any(|(id, _)| *id == circle.center) {
                 shift
             } else {
                 DVec2::ZERO
@@ -4933,17 +5735,25 @@ fn paint_move_ghost(
         );
     }
     let radius = display.point_size() * 0.5 * view.zoom();
-    for id in &moved {
-        let Some(point) = draft.points().get(*id) else {
-            continue;
-        };
-        if radius > 0.0 {
+    if radius > 0.0 {
+        for (_, at) in &points {
             painter.circle_filled(
-                view.screen((*point + shift) * MM_PER_M, centre),
+                view.screen(*at * MM_PER_M, centre),
                 radius,
                 display.point_color().gamma_multiply(alpha),
             );
         }
+    }
+    if let Some(handle) = handle {
+        paint_handle(
+            painter,
+            view,
+            centre,
+            handle,
+            target,
+            display.handle_size(),
+            display.handle_color().gamma_multiply(alpha),
+        );
     }
 }
 
@@ -5047,10 +5857,11 @@ fn paint_move_fields(
 ///
 /// This is the section editor's twin of the 3D crosshair's block: `Y` and `Z` in millimetres
 /// while nothing is locked, one field labelled `+Y`/`-Y`/`+Z`/`-Z` while `snap ortho` confines the
-/// edge, one `From start` field while `snap beam` captured a drawn line or circle, and one
-/// `Radius` field while the circle tool reads the radius of the centre it holds or the radius
-/// edit reads it from a circle's centre, a fillet's corner or the centre of the circle a circle
-/// segment runs on.
+/// edge, one `From start` field while `snap beam` captured a drawn line or circle, one `Radius`
+/// field while the circle tool reads the radius of the centre it holds or the radius edit reads
+/// it from a circle's centre, a fillet's corner or the centre of the circle a circle segment
+/// runs on, and one `Angle` field while the arc tool's start-centre-angle method reads the sweep
+/// about the centre.
 fn paint_fields(
     ctx: &egui::Context,
     area: egui::Rect,
@@ -5064,18 +5875,29 @@ fn paint_fields(
     // The `Radius` row of the circle's second step; every other step is the point block.
     let radius = match fields {
         Fields::Circle(circle) => circle.radius_step().map(|center| center.distance(live)),
-        Fields::Line(_) | Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => None,
+        Fields::Line(_)
+        | Fields::Rectangle(_)
+        | Fields::Arc(..)
+        | Fields::Fillet(..)
+        | Fields::Radius(..)
+        | Fields::Origin(_) => None,
     };
     let tool = match fields {
         Fields::Line(tool) => Some(tool),
+        Fields::Rectangle(rectangle) => Some(&rectangle.pick),
         Fields::Circle(circle) => Some(&circle.pick),
-        Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => None,
+        Fields::Arc(arc, None) => Some(&arc.pick),
+        Fields::Arc(_, Some(_)) | Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => {
+            None
+        }
     };
     let ortho = tool.and_then(|tool| tool.ortho_row(live));
     // The fillet tool's block is always one row (a prompt or its size), the radius edit's is its
-    // one `Radius` field, and the origin pick's is the prompt and its two coordinates.
+    // one `Radius` field, the arc tool's angle step its one `Angle` field, and the origin pick's
+    // is the prompt and its two coordinates.
     let rows = match (fields, tool) {
         (Fields::Origin(..), _) => ORIGIN_ROWS,
+        (Fields::Arc(_, Some(_)), _) => ONE_ROW,
         (Fields::Fillet(..), None) | (Fields::Radius(..), None) => ONE_ROW,
         (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
         _ => FIELD_ROWS,
@@ -5137,6 +5959,15 @@ fn paint_fields(
                     display,
                     colors,
                 );
+                return;
+            }
+            if let Fields::Arc(arc, sweep) = fields
+                && let Some(degrees) = sweep
+            {
+                // One field, named `Angle`: the counter-clockwise sweep from the start ray to the
+                // crosshair, in degrees, while nothing is typed - and what the user typed once
+                // something is. Every point step of the arc tool is the point block, below.
+                row(ui, style.angle, &arc.angle, degrees, display, colors);
                 return;
             }
             let Some(tool) = tool else {
@@ -5431,6 +6262,7 @@ mod tests {
             node: false,
             middle: false,
             line: false,
+            tangent: false,
             ortho: false,
             grid: false,
             radius: 0.0,
@@ -5626,6 +6458,7 @@ mod tests {
             node: true,
             middle: true,
             beam: true,
+            tangent: false,
             ortho: true,
             radius: 10.0,
         };
@@ -5694,6 +6527,159 @@ mod tests {
         tool.fields[0] = Axis::Locked(10.0);
         tool.capture(&draft, DVec2::new(100.0, 0.0), all);
         assert_eq!((tool.node, tool.middle, tool.line), (None, None, None));
+    }
+
+    #[test]
+    fn the_line_tool_captures_the_tangent_point_of_a_circle() {
+        // A circle of 10 mm about the origin and an edge in hand that starts 20 mm out on +Y.
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::ZERO, 0.01);
+        // The tangent points from `(20, 0)` sit at `(5, ±8.660)` millimetres.
+        let upper = DVec2::new(5.0, 10.0 * 3.0_f64.sqrt() / 2.0);
+        let mode = Modes {
+            tangent: true,
+            radius: 3.0,
+            ..modes()
+        };
+        let mut tool = LineTool {
+            first: Some(DVec2::new(20.0, 0.0)),
+            ..LineTool::default()
+        };
+
+        // The pointer near the top of the circle takes the upper tangent point, and the crosshair
+        // stands on it - the edge in hand would touch the circle instead of crossing it.
+        tool.capture(&draft, DVec2::new(5.0, 10.5), mode);
+        let tangent = tool.tangent.expect("the tangency is captured");
+        assert!((tangent - upper).abs().max_element() < 1e-9, "{tangent:?}");
+        assert!(tool.captured(), "a tangent capture is an object snap");
+        assert_eq!(
+            tool.line, None,
+            "the tangent point wins over the whole edge"
+        );
+        assert_eq!(tool.aim(DVec2::new(5.0, 10.5), mode), tangent);
+        assert_eq!(tool.point(tangent), Some(tangent));
+
+        // An object snap wins over the ortho lock: with both on, the crosshair still stands on
+        // the tangent point instead of on the axis through the first point.
+        let with_ortho = Modes {
+            ortho: true,
+            ..mode
+        };
+        tool.hand(with_ortho);
+        tool.capture(&draft, DVec2::new(5.0, 10.5), with_ortho);
+        assert_eq!(tool.aim(DVec2::new(5.0, 10.5), with_ortho), tangent);
+
+        // `snap tangent` off leaves the circle to the beam lock (its circumference).
+        let tangent_off = Modes {
+            tangent: false,
+            line: true,
+            ..mode
+        };
+        tool.capture(&draft, DVec2::new(5.0, 10.5), tangent_off);
+        assert_eq!(tool.tangent, None);
+        assert!(tool.line.is_some(), "snap beam takes the circle");
+    }
+
+    #[test]
+    fn the_tangent_capture_yields_to_nodes_and_middles() {
+        // The same circle, and a short edge whose middle and two ends sit right under the pointer
+        // at `(5, 10.5)` - so every capture is in reach at once.
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::ZERO, 0.01);
+        draft.push_line(DVec2::new(0.004, 0.0105), DVec2::new(0.006, 0.0105));
+        let pointer = DVec2::new(5.0, 10.5);
+        let mut tool = LineTool {
+            first: Some(DVec2::new(20.0, 0.0)),
+            ..LineTool::default()
+        };
+        let tangent = Modes {
+            tangent: true,
+            radius: 3.0,
+            ..modes()
+        };
+
+        // `snap tangent` alone captures the tangent point.
+        tool.capture(&draft, pointer, tangent);
+        assert!(tool.tangent.is_some());
+        assert_eq!((tool.node, tool.middle), (None, None));
+
+        // A middle under the pointer wins over the tangent point ...
+        let with_middle = Modes {
+            middle: true,
+            ..tangent
+        };
+        tool.capture(&draft, pointer, with_middle);
+        assert_eq!(tool.middle, Some(pointer));
+        assert_eq!(tool.tangent, None);
+
+        // ... and an end wins over both - the precision the user sees on screen.
+        let all = Modes {
+            node: true,
+            ..with_middle
+        };
+        tool.capture(&draft, pointer, all);
+        assert!(tool.node.is_some());
+        assert_eq!((tool.middle, tool.tangent), (None, None));
+    }
+
+    #[test]
+    fn the_tangent_capture_needs_a_first_point_and_a_free_field() {
+        let snap = SnapSettings {
+            tangent: true,
+            ..SnapSettings::default()
+        };
+        let mode = drawing_modes(&snap, 3.0, true);
+        assert!(mode.tangent, "the mode reads `snap tangent`");
+
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::ZERO, 0.01);
+        let pointer = DVec2::new(5.0, 10.5);
+
+        // Nothing is drawn yet: there is no first point to be tangent from.
+        let mut tool = LineTool::default();
+        tool.capture(&draft, pointer, mode);
+        assert_eq!(tool.tangent, None);
+
+        // A locked field still owns its coordinate, so the capture stays off.
+        tool.first = Some(DVec2::new(20.0, 0.0));
+        tool.fields[0] = Axis::Locked(5.0);
+        tool.capture(&draft, pointer, mode);
+        assert_eq!(
+            (tool.node, tool.middle, tool.tangent, tool.line),
+            (None, None, None, None)
+        );
+
+        // A line with no circle or arc edge in the draft has nothing to be tangent to.
+        let mut straight = SectionDraft::new("L".to_owned());
+        straight.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        let mut free = LineTool {
+            first: Some(DVec2::new(20.0, 0.0)),
+            ..LineTool::default()
+        };
+        free.capture(&straight, DVec2::new(20.0, 1.0), mode);
+        assert_eq!(free.tangent, None);
+    }
+
+    #[test]
+    fn the_tangent_capture_wears_the_tangent_glyph() {
+        // The canvas mark is the status bar's Tangent icon: a circle with a line touching it at
+        // 45 degrees, drawn at the captured point.
+        let at = egui::pos2(40.0, 50.0);
+        let display = CursorDisplay::default();
+        let shapes = painted(|ui| paint_tangent_capture(ui.painter(), at, display));
+        let circle = shapes.iter().find_map(|shape| match shape {
+            egui::Shape::Circle(circle) => Some((circle.center, circle.radius)),
+            _ => None,
+        });
+        let (center, radius) = circle.expect("the tangent mark draws its circle");
+        assert_eq!(center, at, "the circle is centred on the captured point");
+        assert!((radius - CAPTURE_RING).abs() < 1e-6, "{radius}");
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::LineSegment { .. })),
+            "the tangent mark draws its line"
+        );
     }
 
     #[test]
@@ -6123,6 +7109,301 @@ mod tests {
             Some("section circle 3points 0 0 100 0 0 100".to_owned())
         );
         assert!(!tool.is_busy());
+    }
+
+    #[test]
+    fn the_three_point_arc_previews_the_arc_through_its_middle_point() {
+        let mut tool = ArcTool::new(ArcMethod::ThreePoints);
+        // Before two points are picked there is no arc to preview.
+        assert!(!tool.is_busy());
+        assert_eq!(tool.ghost(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.ghost(DVec2::new(0.0, 100.0)), None);
+        assert_eq!(tool.place(DVec2::new(0.0, 100.0)), None);
+        assert_eq!(tool.points.len(), 2);
+        // A point on the point before it makes no arc: the step stays open.
+        assert_eq!(tool.place(DVec2::new(0.0, 100.0)), None);
+        assert_eq!(tool.points.len(), 2);
+        // The ghost arc runs from the start through the second point to the crosshair.
+        let (start, end, arc) = tool
+            .ghost(DVec2::new(-100.0, 0.0))
+            .expect("the ghost arc is defined");
+        assert_eq!(start, DVec2::new(100.0, 0.0));
+        assert_eq!(end, DVec2::new(-100.0, 0.0));
+        assert!(arc.ccw, "the middle point is on the counter-clockwise half");
+        assert!((arc.radius - 100.0).abs() < 1e-9);
+        // Three points on one line make no arc: no ghost, and the click adds nothing.
+        assert_eq!(tool.ghost(DVec2::new(200.0, -100.0)), None);
+        assert_eq!(tool.place(DVec2::new(200.0, -100.0)), None);
+        assert_eq!(tool.points.len(), 2);
+        // The third point completes the arc, which leaves as one line.
+        assert_eq!(
+            tool.place(DVec2::new(-100.0, 0.0)),
+            Some("section arc 3points 100 0 0 100 -100 0".to_owned())
+        );
+        assert!(!tool.is_busy());
+        assert_eq!(tool.ghost(DVec2::new(-100.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_start_centre_end_arc_projects_the_end_onto_the_circle() {
+        let mut tool = ArcTool::new(ArcMethod::StartCenterEnd);
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        // The centre must differ from the start.
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.points.len(), 1);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        assert_eq!(tool.points.len(), 2);
+        assert_eq!(
+            tool.pick.first,
+            Some(DVec2::ZERO),
+            "the ortho axis runs through the centre"
+        );
+        // The end pick stands beyond the circle: the ghost ends on the circle, on the pick's ray.
+        let (start, end, arc) = tool
+            .ghost(DVec2::new(0.0, 250.0))
+            .expect("the ghost arc is defined");
+        assert_eq!(start, DVec2::new(100.0, 0.0));
+        assert!(
+            (end - DVec2::new(0.0, 100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(arc.ccw);
+        // An end pick on the start ray makes no arc: no ghost, no line, the step stays open.
+        assert_eq!(tool.ghost(DVec2::new(250.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::new(250.0, 0.0)), None);
+        assert_eq!(tool.points.len(), 2);
+        // The line carries the pick; the command projects it onto the circle when it runs.
+        assert_eq!(
+            tool.place(DVec2::new(0.0, 250.0)),
+            Some("section arc start center end 100 0 0 0 0 250".to_owned())
+        );
+        assert!(!tool.is_busy());
+    }
+
+    #[test]
+    fn the_arc_ghost_is_scaled_to_the_unit_its_circle_is_in() {
+        // The tool works in millimetres and `paint_edge` reads metres: the ghost scales its ends
+        // and its circle together, so its ends sit on the circle it draws - the very arc the
+        // validated line appends.
+        let mut tool = ArcTool::new(ArcMethod::StartCenterEnd);
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        let (start, end, arc) = tool
+            .ghost(DVec2::new(0.0, 250.0))
+            .expect("the ghost arc is defined");
+        let (start, end, arc) = arc_ghost_metres(start, end, arc);
+        assert!(
+            (start.distance(arc.center) - arc.radius).abs() < 1e-12,
+            "{start:?} on {arc:?}"
+        );
+        assert!(
+            (end.distance(arc.center) - arc.radius).abs() < 1e-12,
+            "{end:?} on {arc:?}"
+        );
+        // The ends and the circle are the draft's own: 100 mm about the origin.
+        assert!((arc.radius - 0.1).abs() < 1e-12);
+        assert!(arc.center.length() < 1e-12);
+        assert!((start - DVec2::new(0.1, 0.0)).abs().max_element() < 1e-12);
+        assert!((end - DVec2::new(0.0, 0.1)).abs().max_element() < 1e-9);
+        // The three-point method scales the same way, and the arc through its middle point is the
+        // arc the ghost paints.
+        let mut three = ArcTool::new(ArcMethod::ThreePoints);
+        assert_eq!(three.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(three.place(DVec2::new(0.0, 100.0)), None);
+        let (start, end, arc) = three
+            .ghost(DVec2::new(-100.0, 0.0))
+            .expect("the ghost arc is defined");
+        let (start, end, arc) = arc_ghost_metres(start, end, arc);
+        assert!((start.distance(arc.center) - arc.radius).abs() < 1e-12);
+        assert!((end.distance(arc.center) - arc.radius).abs() < 1e-12);
+        assert!(arc.center.length() < 1e-9, "{:?}", arc.center);
+        assert!((arc.radius - 0.1).abs() < 1e-9);
+        let middle = arc_points(arc, start, end, 2)[1];
+        assert!(
+            (middle - DVec2::new(0.0, 0.1)).abs().max_element() < 1e-9,
+            "the painted arc runs through the point it was drawn through: {middle:?}"
+        );
+    }
+
+    #[test]
+    fn the_start_centre_angle_arc_reads_its_sweep_from_the_field_or_the_crosshair() {
+        let mut tool = ArcTool::new(ArcMethod::StartCenterAngle);
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        assert_eq!(
+            tool.angle_step(),
+            Some((DVec2::new(100.0, 0.0), DVec2::ZERO))
+        );
+        // The live sweep runs counter-clockwise from the start ray to the crosshair's ray.
+        let sweep = |live: DVec2| live_sweep(DVec2::new(100.0, 0.0), DVec2::ZERO, live);
+        assert!((sweep(DVec2::new(0.0, 50.0)) - 90.0).abs() < 1e-9);
+        assert!((sweep(DVec2::new(0.0, -50.0)) - 270.0).abs() < 1e-9);
+        assert_eq!(sweep(DVec2::ZERO), 0.0, "the centre is no direction");
+        // The ghost arc is the live sweep about the centre.
+        let (start, end, arc) = tool
+            .ghost(DVec2::new(0.0, 250.0))
+            .expect("the ghost arc is defined");
+        assert_eq!(start, DVec2::new(100.0, 0.0));
+        assert!(
+            (end - DVec2::new(0.0, 100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(arc.ccw);
+        // A typed sweep wins over the crosshair, signed: positive turns counter-clockwise,
+        // negative clockwise.
+        tool.angle = Axis::Entering(Some("-90".to_owned()));
+        let (_, end, arc) = tool
+            .ghost(DVec2::new(0.0, 250.0))
+            .expect("the typed arc is defined");
+        assert!(
+            (end - DVec2::new(0.0, -100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(!arc.ccw, "a negative sweep turns clockwise");
+        assert_eq!(
+            tool.place(DVec2::new(0.0, 250.0)),
+            Some("section arc start center angle 100 0 0 0 -90".to_owned())
+        );
+        assert!(!tool.is_busy());
+        // A zero sweep, a whole turn either way and a non-number make no arc: the entry stays
+        // open so the user can fix it.
+        assert_eq!(tool.place(DVec2::new(100.0, 0.0)), None);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        for text in ["0", "360", "-360", "ab"] {
+            tool.angle = Axis::Entering(Some(text.to_owned()));
+            assert_eq!(tool.place(DVec2::new(0.0, 250.0)), None, "{text}");
+            assert_eq!(tool.points.len(), 2, "{text}");
+            assert_eq!(
+                tool.angle_step(),
+                Some((DVec2::new(100.0, 0.0), DVec2::ZERO)),
+                "{text}"
+            );
+        }
+        // With nothing typed the crosshair's sweep completes the arc.
+        tool.angle = Axis::Entering(None);
+        assert_eq!(
+            tool.place(DVec2::new(0.0, 250.0)),
+            Some("section arc start center angle 100 0 0 0 90".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_view_holds_the_arc_method_and_appends_the_arc_to_the_draft() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        assert_eq!(view.arc_method(), ArcMethod::ThreePoints);
+        view.set_tool(Some(SectionTool::Arc));
+        assert_eq!(view.armed(), Some(SectionTool::Arc));
+
+        // Choosing another method drops the arc in hand; the method it already holds is kept.
+        view.arc.points = vec![DVec2::new(10.0, 20.0)];
+        view.set_arc_method(ArcMethod::StartCenterEnd);
+        assert_eq!(view.arc_method(), ArcMethod::StartCenterEnd);
+        assert!(view.arc.points.is_empty());
+
+        // A pushed arc becomes an arc edge with its two ends as points - the centre is not a
+        // point of the draft - and it is an arc edge of the draft.
+        let arc = DraftArc {
+            center: DVec2::ZERO,
+            radius: 0.1,
+            ccw: true,
+        };
+        view.push_arc(DVec2::new(0.1, 0.0), DVec2::new(0.0, 0.1), arc);
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.lines().len(), 1);
+        assert_eq!(draft.lines()[0].arc, Some(arc));
+        assert_eq!(draft.points().len(), 2);
+        assert_eq!(view.arc_lines(), [0]);
+
+        // An arc in hand is something `Esc` drops through the tool's own cancellation, like a
+        // circle's; the method survives the cancellation.
+        view.arc.points = vec![DVec2::ZERO, DVec2::new(100.0, 0.0)];
+        assert!(view.cancel_line());
+        assert!(view.arc.points.is_empty());
+        assert_eq!(view.arc_method(), ArcMethod::StartCenterEnd);
+        assert!(!view.cancel_line());
+    }
+
+    #[test]
+    fn the_rectangle_tool_previews_and_completes_its_rectangle_from_two_diagonal_corners() {
+        let mut tool = RectangleTool::new();
+        // Before a corner is picked there is no rectangle to preview.
+        assert!(!tool.is_busy());
+        assert_eq!(tool.ghost(DVec2::new(100.0, 50.0)), None);
+        // The first corner is kept in the tool - not yet a command.
+        assert_eq!(tool.place(DVec2::new(10.0, 20.0)), None);
+        assert!(tool.is_busy());
+        assert_eq!(tool.first, Some(DVec2::new(10.0, 20.0)));
+        // The ghost rectangle spans the first corner and the crosshair, whichever way round the
+        // crosshair stands: the low corner, +Y, the high corner, +Z.
+        assert_eq!(
+            tool.ghost(DVec2::new(110.0, 70.0)),
+            Some([
+                DVec2::new(10.0, 20.0),
+                DVec2::new(110.0, 20.0),
+                DVec2::new(110.0, 70.0),
+                DVec2::new(10.0, 70.0),
+            ])
+        );
+        assert_eq!(
+            tool.ghost(DVec2::new(0.0, 0.0)),
+            Some([
+                DVec2::new(0.0, 0.0),
+                DVec2::new(10.0, 0.0),
+                DVec2::new(10.0, 20.0),
+                DVec2::new(0.0, 20.0),
+            ])
+        );
+        // A second corner on the first corner's Y or Z makes no rectangle: no ghost, no line,
+        // and the first corner stays in hand.
+        assert_eq!(tool.ghost(DVec2::new(10.0, 70.0)), None);
+        assert_eq!(tool.place(DVec2::new(10.0, 70.0)), None);
+        assert_eq!(tool.place(DVec2::new(110.0, 20.0)), None);
+        assert_eq!(tool.first, Some(DVec2::new(10.0, 20.0)));
+        // The second corner completes the rectangle as one line, low corner first, and the
+        // gesture then starts over for another rectangle.
+        assert_eq!(
+            tool.place(DVec2::new(0.0, 0.0)),
+            Some("section rectangle 0 0 10 20".to_owned())
+        );
+        assert!(!tool.is_busy());
+        assert_eq!(tool.first, None);
+        assert_eq!(tool.ghost(DVec2::new(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_view_arms_the_rectangle_tool_and_appends_the_rectangle_to_the_draft() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.set_tool(Some(SectionTool::Rectangle));
+        assert_eq!(view.armed(), Some(SectionTool::Rectangle));
+
+        // A pushed rectangle becomes four straight lines and four points, and it highlights the
+        // draft: a closed rectangle encloses material.
+        view.push_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.05));
+        let draft = view.draft().expect("a draft is open");
+        assert_eq!(draft.lines().len(), 4);
+        assert_eq!(draft.points().len(), 4);
+        assert!(view.arc_lines().is_empty());
+        assert!(view.fill.is_some(), "a closed rectangle encloses material");
+
+        // The axes gizmo describes the section as it was: adding a rectangle puts it away.
+        view.set_axes(true);
+        view.push_rectangle(DVec2::new(0.2, 0.0), DVec2::new(0.3, 0.1));
+        assert!(!view.axes_shown());
+        assert_eq!(view.draft().expect("a draft is open").lines().len(), 8);
+
+        // A degenerate pair of corners adds nothing.
+        let splits = view.push_rectangle(DVec2::new(0.5, 0.0), DVec2::new(0.5, 0.1));
+        assert!(splits.is_empty());
+        assert_eq!(view.draft().expect("a draft is open").lines().len(), 8);
+
+        // A corner in hand is something `Esc` drops through the tool's own cancellation.
+        view.rectangle.first = Some(DVec2::ZERO);
+        assert!(view.cancel_line());
+        assert_eq!(view.rectangle.first, None);
+        assert!(!view.cancel_line());
     }
 
     #[test]
@@ -6677,6 +7958,7 @@ mod tests {
             &draft,
             modes(),
             &[0],
+            &[],
         );
         let live = MoveLive::of(&movement);
         let delta = movement
@@ -6859,6 +8141,7 @@ mod tests {
             pick_draft(&draft, &view, centre, middle),
             SectionPick {
                 point: None,
+                handle: None,
                 line: Some(0)
             }
         );
@@ -6867,6 +8150,7 @@ mod tests {
             pick_draft(&draft, &view, centre, corner),
             SectionPick {
                 point: Some(0),
+                handle: None,
                 line: None
             }
         );
@@ -6875,6 +8159,182 @@ mod tests {
         assert_eq!(
             pick_draft(&draft, &view, centre, far),
             SectionPick::default()
+        );
+    }
+
+    /// The right-angle corner of [`corner_draft`], rounded off with a 20 mm fillet arc (line 3).
+    fn fillet_draft() -> SectionDraft {
+        let mut draft = corner_draft();
+        draft
+            .round_corner(0, 1, 0.02, CornerKind::Fillet)
+            .expect("the fillet fits");
+        draft
+    }
+
+    #[test]
+    fn an_arc_handle_wins_over_the_arc_and_a_point_wins_over_the_handle() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let draft = fillet_draft();
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("an arc edge");
+
+        // The middle of the arc picks its middle handle, the circle's centre its centre handle.
+        let middle = draft.line_middle(edge);
+        assert_eq!(
+            pick_draft(
+                &draft,
+                &view,
+                centre,
+                view.screen(middle * MM_PER_M, centre)
+            ),
+            SectionPick {
+                point: None,
+                handle: Some(ArcHandleSpot {
+                    line: 3,
+                    handle: ArcHandle::Middle,
+                    at: middle
+                }),
+                line: None
+            }
+        );
+        assert_eq!(
+            pick_draft(
+                &draft,
+                &view,
+                centre,
+                view.screen(arc.center * MM_PER_M, centre)
+            ),
+            SectionPick {
+                point: None,
+                handle: Some(ArcHandleSpot {
+                    line: 3,
+                    handle: ArcHandle::Center,
+                    at: arc.center
+                }),
+                line: None
+            }
+        );
+
+        // Away from the handles the arc edge is still picked on its curve.
+        let on_curve = arc_points(arc, draft.points()[edge.start], draft.points()[edge.end], 4)[1];
+        assert_eq!(
+            pick_draft(
+                &draft,
+                &view,
+                centre,
+                view.screen(on_curve * MM_PER_M, centre)
+            )
+            .line,
+            Some(3)
+        );
+
+        // A draft point at the handle's place wins over the handle.
+        let mut with_point = draft.clone();
+        let id = with_point.push_point(middle);
+        let pick = pick_draft(
+            &with_point,
+            &view,
+            centre,
+            view.screen(middle * MM_PER_M, centre),
+        );
+        assert_eq!(pick.point, Some(id));
+        assert_eq!(pick.handle, None);
+    }
+
+    #[test]
+    fn a_handle_move_snaps_to_another_node_and_never_to_its_own_geometry() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let draft = fillet_draft();
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("an arc edge");
+        let middle = draft.line_middle(edge);
+        let picked = SectionSelection::default();
+        let modes = Modes {
+            node: true,
+            middle: false,
+            line: false,
+            tangent: false,
+            ortho: false,
+            grid: false,
+            radius: 5.0,
+        };
+
+        // The middle handle snaps to the circle's centre handle like a draft point.
+        let pivot = SectionPivot::ArcMiddle(3);
+        let (moved, own) = move_exclusions(&draft, pivot, &picked);
+        let mut movement = SectionMove::grab(pivot, middle * MM_PER_M);
+        let near_centre = (arc.center + DVec2::new(0.0002, 0.0)) * MM_PER_M;
+        aim_move(
+            &mut movement,
+            view.screen(near_centre, centre),
+            near_centre,
+            &view,
+            centre,
+            &draft,
+            modes,
+            &moved,
+            &own,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Snapped);
+        assert!((movement.target - arc.center * MM_PER_M).length() < 1e-9);
+
+        // It never snaps to its own handle or to the arc's two ends.
+        for own_geometry in [middle, draft.points()[edge.start], draft.points()[edge.end]] {
+            let mut movement = SectionMove::grab(pivot, middle * MM_PER_M);
+            let pointer = (own_geometry + DVec2::new(0.0002, 0.0)) * MM_PER_M;
+            aim_move(
+                &mut movement,
+                view.screen(pointer, centre),
+                pointer,
+                &view,
+                centre,
+                &draft,
+                modes,
+                &moved,
+                &own,
+            );
+            assert_eq!(
+                movement.mode,
+                SectionMoveMode::Free,
+                "{own_geometry:?} is the gesture's own geometry"
+            );
+        }
+
+        // The centre handle carries its whole circle: neither the arc it translates nor a point on
+        // that circle is a snap target.
+        let pivot = SectionPivot::ArcCenter(3);
+        let (moved, own) = move_exclusions(&draft, pivot, &picked);
+        for own_geometry in [middle, draft.points()[edge.start], arc.center] {
+            let mut movement = SectionMove::grab(pivot, arc.center * MM_PER_M);
+            let pointer = own_geometry * MM_PER_M;
+            aim_move(
+                &mut movement,
+                view.screen(pointer, centre),
+                pointer,
+                &view,
+                centre,
+                &draft,
+                modes,
+                &moved,
+                &own,
+            );
+            assert_eq!(
+                movement.mode,
+                SectionMoveMode::Free,
+                "{own_geometry:?} travels with the circle"
+            );
+        }
+
+        // The queued line names the handle's landing point in millimetres.
+        assert_eq!(
+            section_arc_handle_command(2, ArcHandle::Middle, DVec2::new(50.0, 90.0)),
+            "section arc line 3 middle 50 90"
+        );
+        assert_eq!(
+            section_arc_handle_command(2, ArcHandle::Center, DVec2::new(60.0, 50.0)),
+            "section arc line 3 center 60 50"
         );
     }
 
@@ -6973,6 +8433,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!((movement.target - DVec2::new(100.0, 0.0)).length() < 1e-9);
@@ -6988,6 +8449,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Axis);
         assert_eq!(movement.capture, None);
@@ -7198,6 +8660,7 @@ mod tests {
             node: true,
             middle: true,
             line: true,
+            tangent: false,
             ortho: false,
             grid: false,
             radius: 5.0,
@@ -7214,6 +8677,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!(
@@ -7239,6 +8703,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!(
@@ -7259,6 +8724,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Free);
         assert_eq!(movement.target, DVec2::new(20.0, -20.0));
@@ -7276,6 +8742,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!(movement.capture.is_some());
@@ -7291,6 +8758,7 @@ mod tests {
             &draft,
             modes,
             &[0],
+            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Axis);
         assert_eq!(movement.capture, None);
@@ -7335,6 +8803,7 @@ mod tests {
         // The 3D emphasis reads the hovered object, and a gesture is dropped without a command.
         view.hover = SectionPick {
             point: Some(0),
+            handle: None,
             line: None,
         };
         assert_eq!(view.hover().point, Some(0));
@@ -8143,12 +9612,13 @@ mod tests {
             let line = draft.lines()[*id];
             let value = line.arc.expect("an arc edge");
             let (from, to) = draft.line_points(line);
-            let middle = arc_points(value, from, to, 2)[1];
+            let middle = arc_points(value, from, to, 4)[1];
             let pointer = screen.screen(middle * MM_PER_M, centre);
             assert_eq!(
                 pick_draft(draft, &screen, centre, pointer),
                 SectionPick {
                     point: None,
+                    handle: None,
                     line: Some(*id)
                 }
             );
@@ -8232,12 +9702,13 @@ mod tests {
             for end in [from, to] {
                 assert!((end.distance(arc.center) - arc.radius).abs() <= 1e-6);
             }
-            let middle = arc_points(arc, from, to, 4)[2];
+            let middle = arc_points(arc, from, to, 4)[1];
             let pointer = screen.screen(middle * MM_PER_M, centre);
             assert_eq!(
                 pick_draft(draft, &screen, centre, pointer),
                 SectionPick {
                     point: None,
+                    handle: None,
                     line: Some(*id)
                 }
             );

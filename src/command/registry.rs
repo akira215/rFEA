@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use bevy::math::DVec2;
 use bevy::prelude::*;
 
-use super::{CircleMethod, CommandError, Effect, FilletMethod, MeshMethod, SectionTool};
+use super::{ArcMethod, CircleMethod, CommandError, Effect, FilletMethod, MeshMethod, SectionTool};
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
@@ -119,6 +119,8 @@ pub(crate) struct SectionSnapshot {
     pub(crate) tool: Option<SectionTool>,
     /// The construction method the circle tool holds.
     pub(crate) circle_method: CircleMethod,
+    /// The construction method the arc tool holds.
+    pub(crate) arc_method: ArcMethod,
     /// The corner the fillet tool holds.
     pub(crate) fillet_method: FilletMethod,
     /// Whether the section axes gizmo is shown (`section axes on`).

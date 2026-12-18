@@ -323,6 +323,94 @@ pub(crate) struct ArcPlan {
     pub(crate) arc: DraftArc,
 }
 
+/// What translating points of the draft does to its geometry, before anything changed: where
+/// every moved point lands and the arc of every arc edge afterwards.
+///
+/// The pure plan of the move - the canvas draws the ghost of exactly this and the command
+/// applies it - so the preview and the committed move can never disagree.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MovePlan {
+    /// The points that move, as ids into the draft, with where each lands in the plane (metres).
+    pub(crate) points: Vec<(usize, DVec2)>,
+    /// The arc of every arc edge after the move, in line order: its line index and the arc -
+    /// `None` when the edge is straightened into its chord (three points in line only).
+    pub(crate) arcs: Vec<(usize, Option<DraftArc>)>,
+}
+
+impl MovePlan {
+    /// The arc of the line with index `line` after the move once a move is applied to `before`:
+    /// the planned arc of an arc edge, the edge's own (straight) one otherwise.
+    #[cfg(test)]
+    pub(crate) fn arc_of(&self, line: usize, before: Option<DraftArc>) -> Option<DraftArc> {
+        self.arcs
+            .iter()
+            .find(|(index, _)| *index == line)
+            .map_or(before, |(_, after)| *after)
+    }
+}
+
+/// Which handle of an **arc edge** the user is dragging: the point half way along the arc or
+/// the centre of the circle the arc runs on.
+///
+/// A handle is **derived**, not a point of the draft: it has no id, it is not a vertex of the
+/// contour and it is never stored, so a section file and the undo history hold nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArcHandle {
+    /// The point half way along the arc ([`SectionDraft::line_middle`]): moving it makes the edge
+    /// the arc through its two ends and that point.
+    Middle,
+    /// The centre of the circle the arc runs on: moving it translates the whole circle.
+    Center,
+}
+
+impl ArcHandle {
+    /// The word a `section arc line <id> …` command names this handle with.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Middle => "middle",
+            Self::Center => "center",
+        }
+    }
+}
+
+/// One handle of the draft: the arc edge it belongs to, which handle it is and where it sits in
+/// the section plane (SI metres).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ArcHandleSpot {
+    /// Index of the arc edge in the draft's lines.
+    pub(crate) line: usize,
+    /// Which handle of that edge.
+    pub(crate) handle: ArcHandle,
+    /// Where the handle is, in metres.
+    pub(crate) at: DVec2,
+}
+
+/// What moving one handle of an arc edge does to the draft, before anything changed: where the
+/// moved points land and the arc of every affected line afterwards.
+///
+/// The pure plan of the handle move - the canvas draws the ghost of exactly this and the command
+/// applies it - like [`MovePlan`] for the points of the outline.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ArcHandlePlan {
+    /// The points that move, with where each lands (a centre handle moves the points on the
+    /// circle; a middle handle moves none).
+    pub(crate) points: Vec<(usize, DVec2)>,
+    /// The arc of every line the move changes: the refitted (or chorded) edge for a middle
+    /// handle, the translated circle and the refitted neighbours for a centre handle.
+    pub(crate) arcs: Vec<(usize, Option<DraftArc>)>,
+}
+
+/// Why a handle of an arc edge cannot be moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ArcHandleError {
+    /// The draft holds no line with that index.
+    #[error("the draft holds no such line")]
+    Missing,
+    /// The line is no arc edge: a straight line has neither a middle handle nor a centre.
+    #[error("the line is not an arc - only an arc edge has a middle and a centre")]
+    NotAnArc,
+}
+
 /// Two points are the same when they are within a nanometre of each other.
 ///
 /// The draft keeps its points in metres; a value that went through a typed millimetre coordinate
@@ -558,6 +646,24 @@ impl SectionDraft {
         let circle = DraftCircle { center, radius };
         self.circles.push(circle);
         Some(circle)
+    }
+
+    /// Appends the **rectangle** two opposite corners `first` and `second` span: four straight
+    /// edges joining its four corners, each corner a point of the draft (reused when the draft
+    /// already holds it, like any line's ends).
+    ///
+    /// Answers whether it added anything: two corners sharing a `Y` or a `Z` make no rectangle
+    /// (see [`rectangle_corners`]) and leave the draft untouched. The edges are not resolved
+    /// here - the editor resolves the draft's intersections after the edit, like every other
+    /// outline edit.
+    pub(crate) fn push_rectangle(&mut self, first: DVec2, second: DVec2) -> bool {
+        let Some(corners) = rectangle_corners(first, second) else {
+            return false;
+        };
+        for index in 0..corners.len() {
+            self.push_line(corners[index], corners[(index + 1) % corners.len()]);
+        }
+        true
     }
 
     /// Resolves the intersections of the draft's edges - straight lines and the arcs of fillets -
@@ -1104,40 +1210,283 @@ impl SectionDraft {
         self.points.iter().copied()
     }
 
+    /// What translating the points `points` by `by` does to the draft, in metres: where every
+    /// moved point lands and the arc of every arc edge afterwards - without changing anything.
+    ///
+    /// A point a line runs through carries the line with it - the endpoints *are* the geometry -
+    /// so moving the ends of a line moves the line. An **arc edge** follows its own ends in three
+    /// ways:
+    ///
+    /// - neither end moved: the arc stays;
+    /// - both ends moved by the same offset: the whole arc translates - its centre moves with
+    ///   them and its radius and turn are kept;
+    /// - **one end moved**: the edge is **refitted through its old midpoint** - the circle through
+    ///   the moved end, the end that stayed and the point half way along the old arc - so the
+    ///   bulge the edge had is kept and the moved end lands exactly where the move aims it. Every
+    ///   arc edge is its own piece, so a circle cut into arcs refits each piece through its own
+    ///   midpoint; and when the three points lie on one line (or two of them coincide) no circle
+    ///   passes through them and the edge becomes its straight chord.
+    ///
+    /// An index the draft does not hold is ignored.
+    pub(crate) fn move_plan(&self, points: &[usize], by: DVec2) -> MovePlan {
+        let set: BTreeSet<usize> = points
+            .iter()
+            .copied()
+            .filter(|id| *id < self.points.len())
+            .collect();
+        let moved: Vec<(usize, DVec2)> =
+            set.iter().map(|id| (*id, self.points[*id] + by)).collect();
+        let at = |id: usize| -> DVec2 {
+            if set.contains(&id) {
+                self.points[id] + by
+            } else {
+                self.points[id]
+            }
+        };
+        let arcs: Vec<(usize, Option<DraftArc>)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let arc = line.arc?;
+                let after = match (set.contains(&line.start), set.contains(&line.end)) {
+                    (false, false) => Some(arc),
+                    (true, true) => Some(DraftArc {
+                        center: arc.center + by,
+                        ..arc
+                    }),
+                    (true, false) | (false, true) => {
+                        // The midpoint is taken on the arc **as it was**: the refit keeps the
+                        // bulge the user sees.
+                        let (from, to) = self.line_points(*line);
+                        let middle = arc_point(arc, from, to, 0.5);
+                        refit_arc(at(line.start), at(line.end), middle)
+                    }
+                };
+                Some((index, after))
+            })
+            .collect();
+        MovePlan {
+            points: moved,
+            arcs,
+        }
+    }
+
+    /// Every handle of the draft, in line order: each arc edge's **middle** and, once per circle
+    /// (`same_circle`), the **centre** of the circle it runs on.
+    ///
+    /// A straight edge has none, and an arc edge of no radius has none either; a handle is derived
+    /// from the arc, so nothing of it is stored.
+    pub(crate) fn arc_handles(&self) -> Vec<ArcHandleSpot> {
+        let mut spots: Vec<ArcHandleSpot> = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let Some(arc) = line.arc else {
+                continue;
+            };
+            if arc.radius <= SAME_POINT {
+                continue;
+            }
+            let (from, to) = self.line_points(*line);
+            spots.push(ArcHandleSpot {
+                line: index,
+                handle: ArcHandle::Middle,
+                at: arc_point(arc, from, to, 0.5),
+            });
+            let shared = self.lines[..index].iter().any(|earlier| {
+                earlier
+                    .arc
+                    .is_some_and(|other| same_circle(other, arc.center, arc.radius))
+            });
+            if !shared {
+                spots.push(ArcHandleSpot {
+                    line: index,
+                    handle: ArcHandle::Center,
+                    at: arc.center,
+                });
+            }
+        }
+        spots
+    }
+
+    /// Where the handle `handle` of the arc edge `line` sits, in metres; `None` when the line is
+    /// no arc edge.
+    pub(crate) fn arc_handle_position(&self, line: usize, handle: ArcHandle) -> Option<DVec2> {
+        let edge = self.lines.get(line)?;
+        let arc = edge.arc?;
+        Some(match handle {
+            ArcHandle::Middle => self.line_middle(*edge),
+            ArcHandle::Center => arc.center,
+        })
+    }
+
+    /// The geometry a **centre-handle** move of the arc edge `line` carries: every point on the
+    /// circle's circumference (the cut points and the ends of the arcs on it) and every arc edge
+    /// on that circle (`same_circle`) - what translates together with the centre. Empty when the
+    /// line is no arc edge.
+    pub(crate) fn arc_circle_geometry(&self, line: usize) -> (Vec<usize>, Vec<usize>) {
+        let Some(arc) = self.lines.get(line).and_then(|edge| edge.arc) else {
+            return (Vec::new(), Vec::new());
+        };
+        let points = (0..self.points.len())
+            .filter(|id| {
+                ((self.points[*id] - arc.center).length() - arc.radius).abs() <= ON_LINE_TOLERANCE
+            })
+            .collect();
+        let lines = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                edge.arc
+                    .is_some_and(|other| same_circle(other, arc.center, arc.radius))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        (points, lines)
+    }
+
+    /// What moving the handle `handle` of the arc edge `line` to `at` (in the section plane, SI
+    /// metres) does to the draft, without changing anything.
+    ///
+    /// - The **middle** handle makes the edge the arc through its two ends and `at` - the circle
+    ///   of those three points, turned so `at` lies on the arc - and the ends stay where they
+    ///   are. When the three points lie on one line (or `at` is one of the ends) no circle passes
+    ///   through them and the edge becomes its straight chord.
+    /// - The **centre** handle translates the whole circle: every arc edge on it (`same_circle`)
+    ///   keeps its radius and turn, every point on its circumference moves with it - the cut
+    ///   points and the ends of the lines that meet them - and an arc on **another** circle that
+    ///   shared a moved point is refitted through its old midpoint.
+    ///
+    /// # Errors
+    ///
+    /// [`ArcHandleError::Missing`] when the draft holds no such line and
+    /// [`ArcHandleError::NotAnArc`] when the line is straight. The draft is untouched then.
+    pub(crate) fn arc_handle_plan(
+        &self,
+        line: usize,
+        handle: ArcHandle,
+        at: DVec2,
+    ) -> Result<ArcHandlePlan, ArcHandleError> {
+        let Some(edge) = self.lines.get(line).copied() else {
+            return Err(ArcHandleError::Missing);
+        };
+        let Some(arc) = edge.arc else {
+            return Err(ArcHandleError::NotAnArc);
+        };
+        match handle {
+            ArcHandle::Middle => {
+                let (from, to) = self.line_points(edge);
+                let after = refit_arc(from, to, at);
+                // A refit that rebuilds the very circle the edge runs on changes nothing.
+                let unchanged = after.is_some_and(|new| {
+                    same_circle(new, arc.center, arc.radius) && new.ccw == arc.ccw
+                });
+                Ok(if unchanged {
+                    ArcHandlePlan::default()
+                } else {
+                    ArcHandlePlan {
+                        points: Vec::new(),
+                        arcs: vec![(line, after)],
+                    }
+                })
+            }
+            ArcHandle::Center => {
+                let by = at - arc.center;
+                if by.length() <= SAME_POINT {
+                    return Ok(ArcHandlePlan::default());
+                }
+                let (circle_points, circle_lines) = self.arc_circle_geometry(line);
+                let set: BTreeSet<usize> = circle_points.iter().copied().collect();
+                let points: Vec<(usize, DVec2)> = circle_points
+                    .iter()
+                    .map(|id| (*id, self.points[*id] + by))
+                    .collect();
+                let at_point = |id: usize| -> DVec2 {
+                    if set.contains(&id) {
+                        self.points[id] + by
+                    } else {
+                        self.points[id]
+                    }
+                };
+                let mut arcs: Vec<(usize, Option<DraftArc>)> = Vec::new();
+                for (index, other) in self.lines.iter().enumerate() {
+                    let Some(other_arc) = other.arc else {
+                        continue;
+                    };
+                    if circle_lines.contains(&index) {
+                        arcs.push((
+                            index,
+                            Some(DraftArc {
+                                center: arc.center + by,
+                                ..other_arc
+                            }),
+                        ));
+                    } else if set.contains(&other.start) || set.contains(&other.end) {
+                        // An arc on another circle that shared a moved point has lost an end off
+                        // its own circle: it is refitted through its old midpoint.
+                        let middle = arc_point(
+                            other_arc,
+                            self.points[other.start],
+                            self.points[other.end],
+                            0.5,
+                        );
+                        arcs.push((
+                            index,
+                            refit_arc(at_point(other.start), at_point(other.end), middle),
+                        ));
+                    }
+                }
+                Ok(ArcHandlePlan { points, arcs })
+            }
+        }
+    }
+
+    /// Moves the handle `handle` of the arc edge `line` to `at` (in the section plane, SI
+    /// metres), as [`Self::arc_handle_plan`] plans it; answers whether the draft changed.
+    ///
+    /// # Errors
+    ///
+    /// [`ArcHandleError`] as [`Self::arc_handle_plan`] lists it. The draft is untouched then.
+    pub(crate) fn set_arc_handle(
+        &mut self,
+        line: usize,
+        handle: ArcHandle,
+        at: DVec2,
+    ) -> Result<bool, ArcHandleError> {
+        let plan = self.arc_handle_plan(line, handle, at)?;
+        if plan.points.is_empty() && plan.arcs.is_empty() {
+            return Ok(false);
+        }
+        for (id, point) in &plan.points {
+            self.points[*id] = *point;
+        }
+        for (index, arc) in &plan.arcs {
+            self.lines[*index].arc = *arc;
+        }
+        Ok(true)
+    }
+
     /// Translates the points `points` by `by`, in the section plane; answers whether one moved.
     ///
     /// A point a line runs through carries the line with it - the endpoints *are* the geometry - so
-    /// moving the ends of a line moves the line. An **arc edge** follows its own ends: both carried
-    /// by the same move take the arc's centre along, and an arc whose one end stayed behind has no
-    /// circle to run on any more, so the edge becomes the straight chord between its ends (which
-    /// keeps the contour closed and valid). An index the draft does not hold is ignored.
+    /// moving the ends of a line moves the line. An **arc edge** follows its own ends, as
+    /// [`Self::move_plan`] plans it: both ends carried by the same move take the arc's centre
+    /// along, and an arc whose **one** end moved is refitted through its old midpoint so the edge
+    /// stays an arc through the end that stayed while the moved end lands where it was aimed (an
+    /// exact degeneracy - three points on one line - straightens it into its chord). An index the
+    /// draft does not hold is ignored.
     pub(crate) fn move_points(&mut self, points: &[usize], by: DVec2) -> bool {
-        let mut moved = false;
-        for id in points {
-            if let Some(point) = self.points.get_mut(*id) {
-                *point += by;
-                moved = true;
-            }
+        let plan = self.move_plan(points, by);
+        if plan.points.is_empty() {
+            return false;
         }
-        if moved {
-            let set: BTreeSet<usize> = points.iter().copied().collect();
-            for line in &mut self.lines {
-                let Some(arc) = line.arc else {
-                    continue;
-                };
-                match (set.contains(&line.start), set.contains(&line.end)) {
-                    (true, true) => {
-                        line.arc = Some(DraftArc {
-                            center: arc.center + by,
-                            ..arc
-                        });
-                    }
-                    (true, false) | (false, true) => line.arc = None,
-                    (false, false) => {}
-                }
-            }
+        for (id, at) in &plan.points {
+            self.points[*id] = *at;
         }
-        moved
+        for (index, arc) in &plan.arcs {
+            self.lines[*index].arc = *arc;
+        }
+        true
     }
 
     /// Sets the radius of the circle with index `circle`, keeping its centre point where it is;
@@ -1186,8 +1535,9 @@ impl SectionDraft {
     ///   its circle.
     ///
     /// An arc on **another** circle that shares one of the points that moved has an end off its
-    /// circle now: it is straightened into its chord, the rule a single moved end of an arc
-    /// follows ([`Self::move_points`]).
+    /// circle now: it is **refitted through its old midpoint** - the circle through its new ends
+    /// and the point half way along the arc before the edit - the rule an arc edge follows when a
+    /// move carries one of its ends ([`Self::move_points`]).
     ///
     /// # Errors
     ///
@@ -1210,13 +1560,16 @@ impl SectionDraft {
         if unchanged {
             return Ok(false);
         }
+        // Every other arc that shares a point this edit moves is refitted through its own old
+        // midpoint, so the refit needs the points as they were before the edit.
+        let old_points = self.points.clone();
         if self.fillet_sides(line).is_some() {
             // A fillet is re-cut at its corner: its two ends move along its lines to the new
             // tangent points and the arc takes the new centre, radius and turn.
             self.points[edge.start] = plan.first;
             self.points[edge.end] = plan.second;
             self.lines[line].arc = Some(plan.arc);
-            self.straighten_other_arcs(&[edge.start, edge.end], line, None);
+            self.refit_other_arcs(&[edge.start, edge.end], line, None, &old_points);
             return Ok(true);
         }
         // Any other arc edge runs on a circle: that whole circle takes the new radius. Every
@@ -1225,10 +1578,12 @@ impl SectionDraft {
         // on the circle takes the new radius, so the arcs all keep their start and end angles
         // and every end stays on its circle.
         let factor = plan.arc.radius / old.radius;
+        let mut moved_points: Vec<usize> = Vec::new();
         for id in 0..self.points.len() {
             let offset = self.points[id] - old.center;
             if (offset.length() - old.radius).abs() <= ON_LINE_TOLERANCE {
                 self.points[id] = old.center + offset * factor;
+                moved_points.push(id);
             }
         }
         for index in 0..self.lines.len() {
@@ -1242,40 +1597,49 @@ impl SectionDraft {
                 });
             }
         }
-        // An arc on another circle that shared a moved point is no arc on its circle any more:
-        // it is straightened into its chord, as a single moved end of an arc is by a move.
-        self.straighten_other_arcs(
-            &[edge.start, edge.end],
+        // An arc on another circle that shared a moved point has lost an end off its own circle:
+        // it is refitted through its old midpoint, as a move of one end refits an arc edge.
+        self.refit_other_arcs(
+            &moved_points,
             line,
             Some((old.center, plan.arc.radius)),
+            &old_points,
         );
         Ok(true)
     }
 
-    /// Straightens into its chord every arc edge but `edited` that uses one of the points
-    /// `points`, except the arcs of the circle `kept` (the circle this very edit landed on, whose
-    /// arcs were fitted to it): an arc that shares a point that moved has lost an end off its own
-    /// circle, and the rule a single moved end of an arc follows ([`Self::move_points`]) turns it
-    /// into its chord.
-    fn straighten_other_arcs(
+    /// Refits every arc edge but `edited` that uses one of the points `points`, except the arcs
+    /// of the circle `kept` (the circle this very edit landed on, whose arcs were fitted to it):
+    /// an arc that shares a point this edit moved has lost an end off its own circle, so it is
+    /// **refitted through its old midpoint** - the rule an arc edge follows when a move carries
+    /// one of its ends ([`Self::move_points`]) - and only three points in line straighten it into
+    /// its chord. `old_points` are the draft's points before the edit, the ends the old midpoint
+    /// is measured between.
+    fn refit_other_arcs(
         &mut self,
         points: &[usize],
         edited: usize,
         kept: Option<(DVec2, f64)>,
+        old_points: &[DVec2],
     ) {
-        for (index, line) in self.lines.iter_mut().enumerate() {
-            if index == edited || line.arc.is_none() {
+        for index in 0..self.lines.len() {
+            if index == edited {
                 continue;
             }
+            let line = self.lines[index];
+            let Some(arc) = line.arc else {
+                continue;
+            };
             if !(points.contains(&line.start) || points.contains(&line.end)) {
                 continue;
             }
-            let kept = kept.is_some_and(|(center, radius)| {
-                line.arc.is_some_and(|arc| same_circle(arc, center, radius))
-            });
-            if !kept {
-                line.arc = None;
+            if kept.is_some_and(|(center, radius)| same_circle(arc, center, radius)) {
+                continue;
             }
+            let middle = arc_point(arc, old_points[line.start], old_points[line.end], 0.5);
+            let new_start = self.points[line.start];
+            let new_end = self.points[line.end];
+            self.lines[index].arc = refit_arc(new_start, new_end, middle);
         }
     }
 
@@ -1456,6 +1820,28 @@ impl SectionDraft {
             .map(|(end, _)| end)
     }
 
+    /// The **snap node** nearest to `point` within `within` metres: a point of the draft or a
+    /// handle of an arc edge, a point winning a tie.
+    ///
+    /// The handles are captured like points, so a line can start at the middle or the centre of
+    /// an arc - and a point placed on the middle of an arc splits the arc there, as any point on
+    /// an arc does.
+    pub(crate) fn nearest_node(&self, point: DVec2, within: f64) -> Option<DVec2> {
+        let mut best = self
+            .nearest_endpoint(point, within)
+            .map(|end| (end, end.distance(point)));
+        for spot in self.arc_handles() {
+            let distance = spot.at.distance(point);
+            if distance > within {
+                continue;
+            }
+            if best.is_none_or(|(_, nearest)| distance < nearest) {
+                best = Some((spot.at, distance));
+            }
+        }
+        best.map(|(at, _)| at)
+    }
+
     /// The middle of the drawn line nearest to `point`, if one lies within `within` metres.
     ///
     /// The 2D analogue of the 3D `snap middle`, which captures the midpoint of a member - and the
@@ -1534,6 +1920,53 @@ impl SectionDraft {
             }
         }
         best.map(|(_, snap)| snap)
+    }
+
+    /// The **tangent point** on a drawn circle or arc edge of a line drawn from `from`: the point
+    /// of the curve where a line through `from` touches it tangentially.
+    ///
+    /// This is the section editor's `snap tangent`: while an edge is being drawn (its first point
+    /// at `from`), a pointer `aim` within `within` metres of a circle's circumference or of an arc
+    /// edge captures that curve's tangent point nearest the pointer, so the edge lands touching
+    /// the curve instead of crossing it. A `from` inside a circle has no tangent from it; one on
+    /// the circle is its own tangent point. An arc edge offers only the tangent points that lie on
+    /// its own sweep - a tangent point on the rest of the circle is not a point of the edge.
+    pub(crate) fn nearest_tangent(&self, from: DVec2, aim: DVec2, within: f64) -> Option<DVec2> {
+        let mut best: Option<(f64, DVec2)> = None;
+        let mut consider = |candidate: DVec2| {
+            let distance = candidate.distance(aim);
+            if best.is_none_or(|(nearest, _)| distance < nearest) {
+                best = Some((distance, candidate));
+            }
+        };
+        for circle in &self.circles {
+            let center = self.circle_center(*circle);
+            if ((aim - center).length() - circle.radius).abs() > within {
+                continue;
+            }
+            for candidate in tangent_points(from, center, circle.radius) {
+                consider(candidate);
+            }
+        }
+        for line in &self.lines {
+            let Some(arc) = line.arc else {
+                continue;
+            };
+            let (start, end) = self.line_points(*line);
+            let (_, distance) = self.edge_closest(*line, aim);
+            if distance > within {
+                continue;
+            }
+            for candidate in tangent_points(from, arc.center, arc.radius) {
+                // Only a tangent point on the edge's own sweep is a point of the curve: the
+                // closest point of the arc to a candidate off the sweep is one of its ends.
+                let (on_arc, _) = closest_on_arc(arc, start, end, candidate);
+                if on_arc.distance(candidate) <= ON_LINE_TOLERANCE {
+                    consider(candidate);
+                }
+            }
+        }
+        best.map(|(_, at)| at)
     }
 
     /// The line that would close the contour, or why there is none.
@@ -2060,6 +2493,134 @@ fn arc_point(arc: DraftArc, from: DVec2, to: DVec2, fraction: f64) -> DVec2 {
     )
 }
 
+/// The arc edge running from `from` to `to` **refitted** through `middle` - the point half way
+/// along the edge before one of its ends moved: the circle through the three points, turned the
+/// way that puts `middle` on the arc again, so the bulge the edge had stays and the end that
+/// moved is exactly where it was aimed.
+///
+/// `None` when the three points lie on one line (or two of them coincide): no circle passes
+/// through them and the edge is straightened into its chord.
+fn refit_arc(from: DVec2, to: DVec2, middle: DVec2) -> Option<DraftArc> {
+    use std::f64::consts::TAU;
+    let (center, radius) = circumcircle(from, to, middle)?;
+    // Which way the arc through all three runs: the direction in which `middle` comes before
+    // `to`, measured from `from` around the new centre.
+    let angle = |point: DVec2| (point.y - center.y).atan2(point.x - center.x);
+    let start = angle(from);
+    let end = (angle(to) - start).rem_euclid(TAU);
+    let mid = (angle(middle) - start).rem_euclid(TAU);
+    Some(DraftArc {
+        center,
+        radius,
+        ccw: mid < end,
+    })
+}
+
+/// The arc edge running from `start` to `end` **through** `middle`: the circle of the three
+/// points, turned the way that puts `middle` on the arc.
+///
+/// The three-point construction of `section arc 3points` and of the canvas' three-point arc
+/// tool: `middle` is a point *on* the arc and never a point of the draft - the edge has only
+/// its two ends. `None` when the three points lie on one line (or two of them coincide).
+pub(crate) fn arc_through(start: DVec2, middle: DVec2, end: DVec2) -> Option<DraftArc> {
+    refit_arc(start, end, middle)
+}
+
+/// The arc edge a **start**, a **centre** and an **end** pick make: the circle of radius
+/// `|start - centre|` about the centre, swept counter-clockwise from the start ray to the
+/// end pick's ray - the end point is the end pick **projected onto the circle** along its ray,
+/// so the edge's ends sit on the arc whatever the pick was.
+///
+/// Answers the end point and the arc. `None` when the start or the end pick stands on the
+/// centre, or when the end ray is the start ray (a zero sweep).
+pub(crate) fn arc_by_center_end(
+    start: DVec2,
+    center: DVec2,
+    end: DVec2,
+) -> Option<(DVec2, DraftArc)> {
+    use std::f64::consts::TAU;
+    let radius = start.distance(center);
+    let lead = end.distance(center);
+    if radius <= 1e-12 || lead <= 1e-12 {
+        return None;
+    }
+    let end = center + (end - center) * (radius / lead);
+    let angle = |point: DVec2| (point.y - center.y).atan2(point.x - center.x);
+    let sweep = (angle(end) - angle(start)).rem_euclid(TAU);
+    if sweep <= 1e-12 || TAU - sweep <= 1e-12 {
+        return None;
+    }
+    Some((
+        end,
+        DraftArc {
+            center,
+            radius,
+            ccw: true,
+        },
+    ))
+}
+
+/// The arc edge a **start**, a **centre** and a **sweep** make: the circle of radius
+/// `|start - centre|` about the centre, turned by `angle` radians - positive counter-clockwise,
+/// negative clockwise - from the start point to the end point it computes.
+///
+/// Answers the end point and the arc. `None` when the start stands on the centre, or when the
+/// sweep is zero, not a number, or a whole turn (or more) either way.
+pub(crate) fn arc_by_center_angle(
+    start: DVec2,
+    center: DVec2,
+    angle: f64,
+) -> Option<(DVec2, DraftArc)> {
+    use std::f64::consts::TAU;
+    let radius = start.distance(center);
+    if radius <= 1e-12 || !angle.is_finite() || angle == 0.0 || angle.abs() >= TAU {
+        return None;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let arm = start - center;
+    let end = center + DVec2::new(arm.x * cos - arm.y * sin, arm.x * sin + arm.y * cos);
+    Some((
+        end,
+        DraftArc {
+            center,
+            radius,
+            ccw: angle > 0.0,
+        },
+    ))
+}
+
+/// The four corners of the rectangle two opposite corners `first` and `second` span, in order
+/// round it: the low corner `(min Y, min Z)`, `+Y`, the high corner, `+Z` - closing back on the
+/// low corner.
+///
+/// `None` when the two corners share a `Y` or a `Z` (a zero width or height makes no rectangle).
+/// Shared by `section rectangle`, the canvas' rectangle tool and its ghost, so the four points
+/// the command adds and the outline the pointer previews are the same corners.
+pub(crate) fn rectangle_corners(first: DVec2, second: DVec2) -> Option<[DVec2; 4]> {
+    let (y0, y1) = if first.x <= second.x {
+        (first.x, second.x)
+    } else {
+        (second.x, first.x)
+    };
+    let (z0, z1) = if first.y <= second.y {
+        (first.y, second.y)
+    } else {
+        (second.y, first.y)
+    };
+    if !(y0.is_finite() && y1.is_finite() && z0.is_finite() && z1.is_finite()) {
+        return None;
+    }
+    if y1 - y0 <= 1e-12 || z1 - z0 <= 1e-12 {
+        return None;
+    }
+    Some([
+        DVec2::new(y0, z0),
+        DVec2::new(y1, z0),
+        DVec2::new(y1, z1),
+        DVec2::new(y0, z1),
+    ])
+}
+
 /// Largest sagitta a chord of a painted arc may stand off its circle, in points.
 ///
 /// A fifth of a point is below what the eye resolves on screen, so a chord staying under it reads
@@ -2134,6 +2695,34 @@ fn closest_on_arc(arc: DraftArc, from: DVec2, to: DVec2, point: DVec2) -> (DVec2
         arc.center.y + arc.radius * at.sin(),
     );
     (closest, closest.distance(point))
+}
+
+/// The points of the circle (`center`, `radius`) where a line through `from` touches it
+/// tangentially, in metres.
+///
+/// Two points when `from` lies outside the circle - the foot of each tangent line is at `r²/d²`
+/// of the way from the centre to `from`, with a half-chord of `r·√(d² − r²)/d` either side of it,
+/// so both satisfy `CT = r` and `PT ⟂ CT` - the point itself when `from` lies on the circle
+/// (the tangent there is perpendicular to the radius), and **none** when it lies strictly inside:
+/// no line through a point inside a circle can miss it.
+fn tangent_points(from: DVec2, center: DVec2, radius: f64) -> Vec<DVec2> {
+    let offset = from - center;
+    let distance = offset.length();
+    if !(radius.is_finite() && radius > 0.0 && distance.is_finite()) {
+        return Vec::new();
+    }
+    if (distance - radius).abs() <= ON_LINE_TOLERANCE {
+        return vec![from];
+    }
+    if distance < radius {
+        return Vec::new();
+    }
+    let square = distance * distance;
+    let base = center + offset * (radius * radius / square);
+    let reach = (square - radius * radius).max(0.0).sqrt();
+    // The vector perpendicular to the centre-to-from ray, scaled to the half-chord.
+    let side = DVec2::new(-offset.y, offset.x) * (radius * reach / square);
+    vec![base + side, base - side]
 }
 
 /// The arc length from the start of `arc` (from `from` towards `to`) to `point`, in metres, never
@@ -2880,6 +3469,103 @@ mod tests {
         assert!(matches!(near_line, CurveSnap::Line { .. }));
     }
 
+    #[test]
+    fn the_tangent_snap_captures_the_tangent_point_of_a_circle() {
+        // A circle of 10 mm about the origin, and the line being drawn starts 20 mm away on +Y.
+        let center = DVec2::ZERO;
+        let radius = 0.01;
+        let from = DVec2::new(0.02, 0.0);
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(center, radius);
+
+        // From a point 2r away the tangent points sit at r/2 across and r·√3/2 up and down:
+        // `0.005, ±0.00866` metres.
+        let upper = DVec2::new(0.005, radius * 3.0_f64.sqrt() / 2.0);
+        let lower = DVec2::new(0.005, -radius * 3.0_f64.sqrt() / 2.0);
+
+        // The pointer near the top of the circle takes the upper tangent point ...
+        let snapped = draft
+            .nearest_tangent(from, DVec2::new(0.005, 0.0105), 0.003)
+            .expect("the circle is within reach");
+        assert!((snapped - upper).abs().max_element() < 1e-12, "{snapped:?}");
+        // ... and one near the bottom takes the lower one.
+        let underside = draft
+            .nearest_tangent(from, DVec2::new(0.005, -0.0105), 0.003)
+            .expect("the circle is within reach");
+        assert!(
+            (underside - lower).abs().max_element() < 1e-12,
+            "{underside:?}"
+        );
+
+        // Both are **tangent**: on the circle, and the radius there is perpendicular to the edge
+        // the line tool would draw from `from` to it.
+        for at in [snapped, underside] {
+            assert!(((at - center).length() - radius).abs() < 1e-12, "{at:?}");
+            assert!(
+                (at - center).dot(at - from).abs() < 1e-12,
+                "the edge would cross the circle instead of touching it: {at:?}"
+            );
+        }
+
+        // Out of reach of the circumference nothing is captured, and the snap only ever offers
+        // the tangent points - never the point of the circle under the pointer.
+        assert_eq!(
+            draft.nearest_tangent(from, DVec2::new(0.02, 0.0), 0.003),
+            None
+        );
+        assert_eq!(
+            draft.nearest_tangent(from, DVec2::new(-0.03, 0.0), 0.003),
+            None
+        );
+        // From inside the circle there is no tangent line at all.
+        assert_eq!(
+            draft.nearest_tangent(DVec2::new(0.002, 0.0), DVec2::new(0.01, 0.0), 0.003),
+            None
+        );
+        // From a point **on** the circle the tangent point is the point itself.
+        assert_eq!(
+            draft.nearest_tangent(DVec2::new(0.01, 0.0), DVec2::new(0.0105, 0.0005), 0.003),
+            Some(DVec2::new(0.01, 0.0))
+        );
+
+        // A straight line is no tangent target: only circles and arc edges are.
+        let mut straight = SectionDraft::new("L".to_owned());
+        straight.push_line(DVec2::ZERO, DVec2::new(0.05, 0.0));
+        assert_eq!(
+            straight.nearest_tangent(from, DVec2::new(0.02, 0.001), 0.003),
+            None
+        );
+    }
+
+    #[test]
+    fn the_tangent_snap_only_offers_points_that_lie_on_an_arc_edge() {
+        // A quarter arc of 10 mm about the origin, from `+Y` up to `+Z` (first quadrant).
+        let center = DVec2::ZERO;
+        let radius = 0.01;
+        let arc = DraftArc {
+            center,
+            radius,
+            ccw: true,
+        };
+        let mut draft = SectionDraft::new("A".to_owned());
+        draft.push_edge(DVec2::new(radius, 0.0), DVec2::new(0.0, radius), Some(arc));
+
+        // The tangent points from `from` (20 mm out on +Y) sit at `0.005, ±0.00866`: only the
+        // upper one lies on the quarter arc.
+        let from = DVec2::new(0.02, 0.0);
+        let upper = DVec2::new(0.005, radius * 3.0_f64.sqrt() / 2.0);
+        let snapped = draft
+            .nearest_tangent(from, DVec2::new(0.0095, 0.003), 0.003)
+            .expect("the arc is within reach");
+        assert!((snapped - upper).abs().max_element() < 1e-12, "{snapped:?}");
+
+        // From below the circle both tangent points lie off the arc: nothing is offered.
+        assert_eq!(
+            draft.nearest_tangent(DVec2::new(0.0, -0.02), DVec2::new(0.009, 0.004), 0.003),
+            None
+        );
+    }
+
     /// A closed right-angle corner, in metres: `(0, 100) -> (0, 0) -> (100, 0) -> (0, 100)`
     /// millimetres, so lines 0 and 1 meet at the origin.
     fn corner() -> SectionDraft {
@@ -3046,7 +3732,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_carries_an_arc_with_both_its_ends_and_straightens_it_with_one() {
+    fn a_move_carries_an_arc_with_both_its_ends_and_refits_it_through_its_middle_with_one() {
         let mut draft = corner();
         draft
             .round_corner(0, 1, 0.02, CornerKind::Fillet)
@@ -3073,14 +3759,220 @@ mod tests {
             "the moved contour is still closed"
         );
 
-        // One end left behind has no circle to run on: the edge is the straight chord between its
-        // ends, which keeps the contour closed and valid.
-        assert!(draft.move_points(&ids[..1], DVec2::new(0.0, -0.01)));
+        // One end moved: the edge is **refitted through its old midpoint** - it stays an arc, the
+        // moved end lands exactly where the move aimed it, the end that stayed stays, and the old
+        // midpoint sits on the new arc.
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("an arc edge");
+        let (from, to) = draft.line_points(edge);
+        let middle = arc_point(arc, from, to, 0.5);
+        let from_id = draft.point_id(from).expect("the start is a point");
+        let by = DVec2::new(0.0, -0.01);
+        assert!(draft.move_points(&[from_id], by));
+        let edge = draft.lines()[3];
+        let moved = edge.arc.expect("the half-moved arc is still an arc");
+        assert_ne!(moved.center, arc.center, "the circle was refitted");
         assert!(
-            draft.lines()[3].arc.is_none(),
-            "the half-moved arc is straight"
+            (draft.points()[edge.start] - (from + by)).length() < 1e-12,
+            "the moved end lands where the move aimed it"
         );
-        assert!(!draft.closed_loops().open);
+        assert_eq!(draft.points()[edge.end], to, "the end that stayed stays");
+        assert!(
+            (middle.distance(moved.center) - moved.radius).abs() <= ON_LINE_TOLERANCE,
+            "the refitted circle passes through the old midpoint"
+        );
+        assert!(
+            point_on_open_arc(
+                moved,
+                draft.points()[edge.start],
+                draft.points()[edge.end],
+                middle
+            ),
+            "the bulge the arc had is kept"
+        );
+        assert!(arcs_hold_their_ends(&draft));
+        assert!(
+            !draft.closed_loops().open,
+            "the refitted contour is still closed"
+        );
+    }
+
+    #[test]
+    fn moving_one_node_of_a_cut_circle_keeps_both_arcs_as_arcs() {
+        // A circle cut into two arcs by a line crossing it twice: the line's middle piece is the
+        // chord between the two crossings, and both arcs end at those crossings.
+        let mut draft = SectionDraft::new("O".to_owned());
+        let center = DVec2::new(0.05, 0.05);
+        draft.push_circle(center, 0.03);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        draft.resolve_intersections();
+        assert!(draft.circles().is_empty());
+        let arcs: Vec<usize> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(arcs.len(), 2, "the circle is cut into two arcs");
+        let middles: Vec<DVec2> = arcs
+            .iter()
+            .map(|id| draft.line_middle(draft.lines()[*id]))
+            .collect();
+
+        // Drag one crossing point: neither arc becomes a straight line. Each is refitted through
+        // its own old midpoint, the moved node lands where it was moved, and the chord that ends
+        // there follows it.
+        let crossing = DVec2::new(0.02, 0.05);
+        let id = draft
+            .point_id(crossing)
+            .expect("the left crossing is a point");
+        let by = DVec2::new(-0.01, 0.02);
+        assert!(draft.move_points(&[id], by));
+        assert!(
+            (draft.points()[id] - (crossing + by)).length() < 1e-12,
+            "the moved node lands where it was moved"
+        );
+        assert!(arcs_hold_their_ends(&draft));
+        for (index, middle) in arcs.iter().zip(&middles) {
+            let line = draft.lines()[*index];
+            let arc = line.arc.expect("the arc stays an arc");
+            assert!(
+                line.start == id || line.end == id,
+                "the arc still ends at the node that moved"
+            );
+            let (from, to) = draft.line_points(line);
+            assert!(
+                (middle.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE,
+                "the arc is refitted through its old midpoint"
+            );
+            assert!(
+                point_on_open_arc(arc, from, to, *middle),
+                "the bulge is kept"
+            );
+        }
+        // The cutting line still ends at the very point that moved.
+        assert!(
+            draft
+                .lines()
+                .iter()
+                .any(|line| line.arc.is_none() && (line.start == id || line.end == id)),
+            "the chord still ends at the crossing"
+        );
+    }
+
+    #[test]
+    fn moving_a_crossing_of_two_cut_circles_refits_every_arc() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.03);
+        draft.push_circle(DVec2::new(0.08, 0.05), 0.03);
+        draft.resolve_intersections();
+        assert_eq!(draft.lines().len(), 4, "two cut circles are four arcs");
+        assert!(draft.lines().iter().all(|line| line.arc.is_some()));
+        let middles: Vec<DVec2> = draft
+            .lines()
+            .iter()
+            .map(|line| draft.line_middle(*line))
+            .collect();
+
+        // A crossing belongs to the arcs of both circles: every arc with an end there refits
+        // through its own midpoint - nothing straightens and nothing is refused.
+        let crossing = draft.points()[0];
+        let by = DVec2::new(0.004, 0.006);
+        assert!(draft.move_points(&[0], by));
+        assert_eq!(draft.points()[0], crossing + by);
+        assert!(arcs_hold_their_ends(&draft));
+        for (index, middle) in middles.iter().enumerate() {
+            let line = draft.lines()[index];
+            let arc = line.arc.expect("every arc stays an arc");
+            let (from, to) = draft.line_points(line);
+            assert!(
+                (middle.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE,
+                "arc {index} is refitted through its old midpoint"
+            );
+            assert!(point_on_open_arc(arc, from, to, *middle));
+        }
+    }
+
+    #[test]
+    fn a_refit_whose_three_points_are_in_line_straightens_the_arc() {
+        let mut draft = SectionDraft::new("A".to_owned());
+        let arc = DraftArc {
+            center: DVec2::ZERO,
+            radius: 0.05,
+            ccw: true,
+        };
+        let start = DVec2::new(0.05, 0.0);
+        let end = DVec2::new(-0.05, 0.0);
+        draft.push_edge(start, end, Some(arc));
+        let id = draft.point_id(start).expect("the start is a point");
+        // The old arc's midpoint is (0, 50 mm): moving the start 100 mm up puts the start, the end
+        // and the midpoint on one line, where no circle passes through them.
+        let by = DVec2::new(0.0, 0.10);
+        assert!(draft.move_points(&[id], by));
+        assert_eq!(draft.points()[id], start + by);
+        assert!(
+            draft.lines()[0].arc.is_none(),
+            "three points in line leave no circle: the edge is its chord"
+        );
+    }
+
+    #[test]
+    fn moving_one_end_of_a_fillet_keeps_it_an_arc_and_its_line_follows() {
+        let mut draft = filleted();
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("the fillet is an arc edge");
+        let (from, to) = draft.line_points(edge);
+        let middle = arc_point(arc, from, to, 0.5);
+        let id = draft.point_id(from).expect("its start is a point");
+        let by = DVec2::new(-0.005, 0.005);
+        assert!(draft.move_points(&[id], by));
+        let edge = draft.lines()[3];
+        let refitted = edge.arc.expect("the fillet stays an arc");
+        assert_eq!(draft.points()[edge.start], from + by);
+        assert_eq!(draft.points()[edge.end], to);
+        assert!((middle.distance(refitted.center) - refitted.radius).abs() <= ON_LINE_TOLERANCE);
+        assert!(point_on_open_arc(
+            refitted,
+            draft.points()[edge.start],
+            draft.points()[edge.end],
+            middle
+        ));
+        // The straight line that ended at the moved point followed it.
+        let line = draft
+            .lines()
+            .iter()
+            .find(|line| line.arc.is_none() && line.end == edge.start)
+            .expect("a straight line ends at the arc's start");
+        assert_eq!(draft.points()[line.end], from + by);
+        assert!(arcs_hold_their_ends(&draft));
+    }
+
+    #[test]
+    fn the_move_plan_is_exactly_what_the_move_applies() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.03);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        draft.resolve_intersections();
+        let id = draft
+            .point_id(DVec2::new(0.02, 0.05))
+            .expect("a crossing is a point");
+        let by = DVec2::new(-0.01, 0.02);
+        let plan = draft.move_plan(&[id], by);
+        assert_eq!(plan.points, [(id, draft.points()[id] + by)]);
+        let planned: Vec<Option<DraftArc>> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .map(|(index, line)| plan.arc_of(index, line.arc))
+            .collect();
+        assert!(draft.move_points(&[id], by));
+        assert_eq!(draft.points()[id], plan.points[0].1);
+        let applied: Vec<Option<DraftArc>> = draft.lines().iter().map(|line| line.arc).collect();
+        assert_eq!(
+            applied, planned,
+            "the ghost draws exactly the geometry the move lands"
+        );
     }
 
     #[test]
@@ -3976,6 +4868,51 @@ mod tests {
         assert!((plan.arc.radius - 0.045).abs() < 1e-12);
     }
 
+    #[test]
+    fn a_radius_edit_refits_an_arc_on_another_circle_through_its_midpoint() {
+        // Two crossing circles cut into arcs: the arcs of the second circle share the crossing
+        // points of the first.
+        let mut draft = SectionDraft::new("S".to_owned());
+        let (first_center, second_center) = (DVec2::new(0.05, 0.0), DVec2::new(0.07, 0.0));
+        draft.push_circle(first_center, 0.03);
+        draft.push_circle(second_center, 0.03);
+        draft.resolve_intersections();
+        let arcs_on = |draft: &SectionDraft, center: DVec2| -> Vec<usize> {
+            draft
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    line.arc
+                        .is_some_and(|arc| arc.center.distance(center) <= 1e-9)
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let first = arcs_on(&draft, first_center);
+        let second = arcs_on(&draft, second_center);
+        assert_eq!(second.len(), 2);
+        let middles: Vec<DVec2> = second
+            .iter()
+            .map(|id| draft.line_middle(draft.lines()[*id]))
+            .collect();
+
+        // Scaling the first circle moves the crossing points: the second circle's arcs are
+        // refitted through their own old midpoints - they stay arcs and keep their bulge.
+        assert_eq!(draft.set_arc_radius(first[0], 0.045), Ok(true));
+        assert!(arcs_hold_their_ends(&draft));
+        for (id, middle) in second.iter().zip(&middles) {
+            let line = draft.lines()[*id];
+            let arc = line.arc.expect("the arc on the other circle stays an arc");
+            let (from, to) = draft.line_points(line);
+            assert!(
+                (middle.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE,
+                "the arc is refitted through its old midpoint"
+            );
+            assert!(point_on_open_arc(arc, from, to, *middle));
+        }
+    }
+
     /// Every arc edge of `draft` has both of its ends on its own circle.
     fn arcs_hold_their_ends(draft: &SectionDraft) -> bool {
         draft.lines().iter().all(|line| {
@@ -4060,5 +4997,364 @@ mod tests {
                 < 1e-12
         );
         assert!(draft.resolve_intersections().is_empty());
+    }
+
+    #[test]
+    fn arc_handles_are_a_middle_per_arc_and_a_centre_per_circle() {
+        // A straight line has no handle.
+        let mut plain = SectionDraft::new("P".to_owned());
+        plain.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        assert!(plain.arc_handles().is_empty());
+
+        // A cut circle: one middle per arc, one centre for the circle.
+        let mut draft = SectionDraft::new("O".to_owned());
+        let center = DVec2::new(0.05, 0.05);
+        draft.push_circle(center, 0.03);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        draft.resolve_intersections();
+        let spots = draft.arc_handles();
+        let middles = spots
+            .iter()
+            .filter(|spot| spot.handle == ArcHandle::Middle)
+            .count();
+        assert_eq!(middles, 2, "one middle per arc");
+        let centers: Vec<&ArcHandleSpot> = spots
+            .iter()
+            .filter(|spot| spot.handle == ArcHandle::Center)
+            .collect();
+        assert_eq!(centers.len(), 1, "one centre for the whole circle");
+        assert!((centers[0].at - center).length() < 1e-12);
+        for spot in &spots {
+            assert_eq!(
+                Some(spot.at),
+                draft.arc_handle_position(spot.line, spot.handle)
+            );
+        }
+
+        // A fillet: the middle of the arc and the centre of its circle.
+        let fillet = filleted();
+        let spots = fillet.arc_handles();
+        assert_eq!(spots.len(), 2);
+        let arc = fillet.lines()[3].arc.expect("an arc edge");
+        let middle = fillet.line_middle(fillet.lines()[3]);
+        assert!(spots.iter().any(
+            |spot| spot.handle == ArcHandle::Center && (spot.at - arc.center).length() < 1e-12
+        ));
+        assert!(
+            spots
+                .iter()
+                .any(|spot| spot.handle == ArcHandle::Middle
+                    && (spot.at - middle).length() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn moving_the_middle_handle_makes_the_arc_through_its_ends_and_the_new_point() {
+        let mut draft = filleted();
+        let line = 3;
+        let edge = draft.lines()[line];
+        let (from, to) = draft.line_points(edge);
+        let middle = draft.line_middle(edge);
+        let target = middle + DVec2::new(0.01, -0.005);
+        let plan = draft
+            .arc_handle_plan(line, ArcHandle::Middle, target)
+            .expect("a plan");
+        assert!(plan.points.is_empty(), "a middle handle moves no point");
+        assert_eq!(plan.arcs.len(), 1);
+        assert_eq!(plan.arcs[0].0, line);
+        let planned = plan.arcs[0].1.expect("an arc");
+        assert!(
+            draft
+                .set_arc_handle(line, ArcHandle::Middle, target)
+                .expect("the middle moved")
+        );
+        let edge = draft.lines()[line];
+        let arc = edge.arc.expect("the edge stays an arc");
+        assert_eq!(arc, planned, "the plan is what the command applies");
+        assert_eq!(
+            draft.line_points(edge),
+            (from, to),
+            "the ends stay where they are"
+        );
+        assert!(
+            (arc.center.distance(target) - arc.radius).abs() <= ON_LINE_TOLERANCE,
+            "the new middle lies on the new arc's circle"
+        );
+        assert!(point_on_open_arc(arc, from, to, target));
+        assert!(arcs_hold_their_ends(&draft));
+
+        // The same point again changes nothing.
+        assert!(
+            !draft
+                .set_arc_handle(line, ArcHandle::Middle, target)
+                .expect("no change")
+        );
+    }
+
+    #[test]
+    fn a_middle_moved_onto_the_line_of_the_ends_straightens_the_arc() {
+        let mut draft = SectionDraft::new("A".to_owned());
+        let arc = DraftArc {
+            center: DVec2::ZERO,
+            radius: 0.05,
+            ccw: true,
+        };
+        draft.push_edge(DVec2::new(0.05, 0.0), DVec2::new(-0.05, 0.0), Some(arc));
+        // The origin is on the line through the two ends, in the middle of the chord: no circle
+        // passes through the ends and that point.
+        assert!(
+            draft
+                .set_arc_handle(0, ArcHandle::Middle, DVec2::ZERO)
+                .expect("the middle moved")
+        );
+        assert!(
+            draft.lines()[0].arc.is_none(),
+            "the edge is its straight chord now"
+        );
+    }
+
+    #[test]
+    fn a_straight_line_and_a_missing_line_have_no_handle() {
+        let mut draft = SectionDraft::new("L".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        assert_eq!(
+            draft.arc_handle_plan(0, ArcHandle::Middle, DVec2::ZERO),
+            Err(ArcHandleError::NotAnArc)
+        );
+        assert_eq!(
+            draft.arc_handle_plan(9, ArcHandle::Center, DVec2::ZERO),
+            Err(ArcHandleError::Missing)
+        );
+        assert_eq!(
+            draft.set_arc_handle(0, ArcHandle::Center, DVec2::ZERO),
+            Err(ArcHandleError::NotAnArc)
+        );
+        assert_eq!(draft.arc_handle_position(0, ArcHandle::Middle), None);
+    }
+
+    #[test]
+    fn moving_the_centre_translates_the_whole_cut_circle() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        let center = DVec2::new(0.05, 0.05);
+        draft.push_circle(center, 0.03);
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.10, 0.05));
+        draft.resolve_intersections();
+        let arcs: Vec<usize> = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.arc.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(arcs.len(), 2);
+        let crossing = DVec2::new(0.02, 0.05);
+        let id = draft.point_id(crossing).expect("a crossing is a point");
+        let by = DVec2::new(0.01, -0.02);
+        let plan = draft
+            .arc_handle_plan(arcs[0], ArcHandle::Center, center + by)
+            .expect("a plan");
+        assert_eq!(plan.points.len(), 2, "both crossings move with the circle");
+        assert!(
+            plan.points
+                .iter()
+                .any(|(point, at)| *point == id
+                    && (*at - (draft.points()[id] + by)).length() < 1e-12)
+        );
+        assert!(
+            draft
+                .set_arc_handle(arcs[0], ArcHandle::Center, center + by)
+                .expect("the centre moved")
+        );
+        assert!((draft.points()[id] - (crossing + by)).length() < 1e-12);
+        for index in &arcs {
+            let line = draft.lines()[*index];
+            let arc = line.arc.expect("the circle is still a circle");
+            assert!((arc.center - (center + by)).abs().max_element() < 1e-12);
+            assert!((arc.radius - 0.03).abs() < 1e-12);
+            let (from, to) = draft.line_points(line);
+            assert!((from.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE);
+            assert!((to.distance(arc.center) - arc.radius).abs() <= ON_LINE_TOLERANCE);
+        }
+        assert!(arcs_hold_their_ends(&draft));
+        // The line that ended at the crossing followed it.
+        assert!(
+            draft
+                .lines()
+                .iter()
+                .any(|line| line.arc.is_none() && (line.start == id || line.end == id))
+        );
+        assert!(
+            !draft
+                .set_arc_handle(arcs[0], ArcHandle::Center, center + by)
+                .expect("no change")
+        );
+    }
+
+    #[test]
+    fn moving_a_fillet_centre_translates_the_arc_and_its_lines_follow() {
+        let mut draft = filleted();
+        let edge = draft.lines()[3];
+        let arc = edge.arc.expect("the fillet is an arc edge");
+        let (from, to) = draft.line_points(edge);
+        let by = DVec2::new(-0.01, 0.01);
+        assert!(
+            draft
+                .set_arc_handle(3, ArcHandle::Center, arc.center + by)
+                .expect("the centre moved")
+        );
+        let moved = draft.lines()[3].arc.expect("still an arc");
+        assert!((moved.center - (arc.center + by)).abs().max_element() < 1e-12);
+        assert_eq!(moved.radius, arc.radius);
+        assert_eq!(moved.ccw, arc.ccw);
+        let (new_from, new_to) = draft.line_points(draft.lines()[3]);
+        assert!((new_from - (from + by)).length() < 1e-12);
+        assert!((new_to - (to + by)).length() < 1e-12);
+        // The two straight lines still end at the moved tangent points.
+        let edge = draft.lines()[3];
+        assert!(
+            draft
+                .lines()
+                .iter()
+                .any(|line| line.arc.is_none() && line.end == edge.start)
+        );
+        assert!(
+            draft
+                .lines()
+                .iter()
+                .any(|line| line.arc.is_none() && line.start == edge.end)
+        );
+        assert!(arcs_hold_their_ends(&draft));
+    }
+
+    #[test]
+    fn a_handle_snaps_like_a_point_of_the_draft() {
+        let draft = filleted();
+        let arc = draft.lines()[3].arc.expect("an arc edge");
+        let middle = draft.line_middle(draft.lines()[3]);
+        assert_eq!(
+            draft.nearest_node(middle + DVec2::new(0.0001, 0.0), 1e-3),
+            Some(middle)
+        );
+        assert_eq!(
+            draft.nearest_node(arc.center + DVec2::new(0.0, 0.0001), 1e-3),
+            Some(arc.center)
+        );
+        // The nearest of a point and a handle wins, a point winning a tie.
+        let mut with_point = draft.clone();
+        let id = with_point.push_point(middle + DVec2::new(0.0004, 0.0));
+        let point = with_point.points()[id];
+        assert_eq!(with_point.nearest_node(point, 1e-3), Some(point));
+    }
+
+    #[test]
+    fn an_arc_runs_from_its_start_to_its_end_through_the_middle_point() {
+        // The upper half of the circle of radius 100 about the origin, in millimetres: the start
+        // at (100, 0), a point on the arc at (0, 100), the end at (-100, 0).
+        let start = DVec2::new(100.0, 0.0);
+        let end = DVec2::new(-100.0, 0.0);
+        let arc =
+            arc_through(start, DVec2::new(0.0, 100.0), end).expect("three points on a circle");
+        assert!(arc.center.length() < 1e-9, "{:?}", arc.center);
+        assert!((arc.radius - 100.0).abs() < 1e-9);
+        assert!(arc.ccw, "the middle point is on the counter-clockwise half");
+        // The other side of the same circle runs the other way.
+        let lower = arc_through(start, DVec2::new(0.0, -100.0), end).expect("an arc");
+        assert!(!lower.ccw);
+        assert!((lower.center - arc.center).abs().max_element() < 1e-9);
+        // Three points on one line, or two of them the same, make no arc.
+        assert!(arc_through(DVec2::ZERO, DVec2::new(1.0, 1.0), DVec2::new(2.0, 2.0)).is_none());
+        assert!(arc_through(start, start, end).is_none());
+    }
+
+    #[test]
+    fn a_start_centre_end_arc_sweeps_counter_clockwise_to_the_end_ray() {
+        let center = DVec2::ZERO;
+        let start = DVec2::new(100.0, 0.0);
+        // The end pick stands beyond the circle: it is projected onto it along its ray.
+        let (end, arc) =
+            arc_by_center_end(start, center, DVec2::new(0.0, 250.0)).expect("a quarter arc");
+        assert!(
+            (end - DVec2::new(0.0, 100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(arc.ccw);
+        assert!((arc.radius - 100.0).abs() < 1e-9);
+        assert!(arc.center.length() < 1e-9);
+        // An end on the start ray, an end on the centre and a start on the centre make no arc.
+        assert!(arc_by_center_end(start, center, DVec2::new(250.0, 0.0)).is_none());
+        assert!(arc_by_center_end(start, center, center).is_none());
+        assert!(arc_by_center_end(center, center, start).is_none());
+    }
+
+    #[test]
+    fn a_start_centre_angle_arc_turns_by_its_signed_sweep() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let center = DVec2::ZERO;
+        let start = DVec2::new(100.0, 0.0);
+        let (end, arc) = arc_by_center_angle(start, center, FRAC_PI_2).expect("a quarter arc");
+        assert!(
+            (end - DVec2::new(0.0, 100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(arc.ccw, "a positive sweep turns counter-clockwise");
+        let (end, arc) = arc_by_center_angle(start, center, -FRAC_PI_2).expect("a quarter arc");
+        assert!(
+            (end - DVec2::new(0.0, -100.0)).abs().max_element() < 1e-9,
+            "{end:?}"
+        );
+        assert!(!arc.ccw, "a negative sweep turns clockwise");
+        // A zero sweep, a whole turn either way and a start on the centre make no arc.
+        assert!(arc_by_center_angle(start, center, 0.0).is_none());
+        assert!(arc_by_center_angle(start, center, TAU).is_none());
+        assert!(arc_by_center_angle(start, center, -TAU).is_none());
+        assert!(arc_by_center_angle(center, center, FRAC_PI_2).is_none());
+    }
+
+    #[test]
+    fn a_rectangle_spans_its_two_opposite_corners() {
+        // Both corner orders give the same four corners, in order round the rectangle: the low
+        // corner, +Y, the high corner, +Z.
+        let corners = [
+            DVec2::new(10.0, 20.0),
+            DVec2::new(110.0, 20.0),
+            DVec2::new(110.0, 70.0),
+            DVec2::new(10.0, 70.0),
+        ];
+        assert_eq!(
+            rectangle_corners(DVec2::new(10.0, 20.0), DVec2::new(110.0, 70.0)),
+            Some(corners)
+        );
+        assert_eq!(
+            rectangle_corners(DVec2::new(110.0, 70.0), DVec2::new(10.0, 20.0)),
+            Some(corners)
+        );
+        // Two corners on one Y or one Z make no rectangle.
+        assert_eq!(
+            rectangle_corners(DVec2::new(10.0, 20.0), DVec2::new(10.0, 70.0)),
+            None
+        );
+        assert_eq!(
+            rectangle_corners(DVec2::new(10.0, 20.0), DVec2::new(110.0, 20.0)),
+            None
+        );
+        assert_eq!(
+            rectangle_corners(DVec2::new(10.0, 20.0), DVec2::new(10.0, 20.0)),
+            None
+        );
+
+        // A pushed rectangle is four lines and four points; the draft the rectangle started at
+        // reuses the corner it already holds, and a degenerate pair adds nothing.
+        let mut draft = SectionDraft::new("R".to_owned());
+        assert!(draft.push_rectangle(DVec2::new(10.0, 20.0), DVec2::new(110.0, 70.0)));
+        assert_eq!(draft.lines().len(), 4);
+        assert_eq!(draft.points(), corners);
+        assert!(draft.lines().iter().all(|line| line.arc.is_none()));
+        let before = draft.lines().len();
+        assert!(!draft.push_rectangle(DVec2::new(110.0, 20.0), DVec2::new(110.0, 70.0)));
+        assert_eq!(
+            draft.lines().len(),
+            before,
+            "a zero-width rectangle adds nothing"
+        );
     }
 }

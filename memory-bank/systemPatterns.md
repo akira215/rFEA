@@ -32,16 +32,18 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            the near-white 1.6 pt the editor has always drawn with), the ring
                            around a point fewer than two lines meet (extra diameter in points,
                            8 by default, thin and red), the fill of a closed contour (a bright
-                           green `#4CF050` = RGB 76 240 80 at `0.40` transparency) and the mesh
-                           colour (default the same bright green) -
+                           green `#4CF050` = RGB 76 240 80 at `0.40` transparency), the mesh
+                           colour (default the same bright green) and the arc handles (mm, a
+                           world size, amber `#F0B040` by default) -
                            `[section-editor]`,
-                           `sections point|line|ring|fill|mesh …`,
+                           `sections point|line|ring|fill|mesh|handle …`,
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
                            UnitSettings = project display units, SnapSettings (grid snapping, node
                            snapping with its capture radius, middle snapping and beam snapping of the two
-                           creation tools, and the ortho lock of the beam tool) and the two armed tools
+                           creation tools, tangent snapping of the section editor's line tool, and the
+                           ortho lock of the beam tool) and the two armed tools
                            NodeTool / BeamTool (the last three session-only, not persisted; both publish
                            the point the next click would use, the middle each captured (`middle`), the
                            member's point `snap beam` captured (`beam_snap`, a `BeamSnap` with the
@@ -67,7 +69,10 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            (`SectionMeshSize|Generate|Clear|Show|RefineNode|AddNode|RemoveNode`,
                            `SectionMeshMethod`, `SaveSection { name }` -> `Model::AddSection` with
                            the mesh, `EditSection(id)`, `SectionCenter` -> `center_on_centroid()`
-                           + the offset line); `ImportDrawing`/`ExportDrawing` read or
+                           + the offset line, `SectionArcHandle { line, handle, at }` -> the view's
+                           `set_arc_handle` + the split lines; `section_arc_handle_command` =
+                           `section arc line <id> middle|center <y> <z>` the canvas queues and
+                           `sections_commands` now prints eleven lines); `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
                            `OpenProject`/`SaveProject` read or write the `.rfea` project document
@@ -96,7 +101,9 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            group in one batch, `section list|properties|rename|delete` and
                            `section dialog` (Effect::OpenSectionDialog), `section save [<name>]` /
                            `section edit <id>`, `section center cog` (`center_section`: the whole
-                           draft onto its centroid, `Effect::SectionCenter`), `section mesh
+                           draft onto its centroid, `Effect::SectionCenter`), `section arc line
+                           <id> middle|center <y> <z>` (`section_arc`: one handle of an arc edge,
+                           validated against `SectionSnapshot::arcs`), `section mesh
                            size|generate|clear|show|refine|add|
                            remove node` and `section tool mesh [refine|node]`, and `model group section
                            <group> <section|none>` (the group record carries the section id) -
@@ -200,8 +207,25 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            (the sampled polyline the canvas paints; steps from the on-screen radius
                            so a chord's sagitta stays under `ARC_SAGITTA` = 0.2 pt, clamped
                            8..=256 - the fillet reads as a round arc at any zoom),
-                           `move_points` (both ends of an arc edge
-                           carry its centre; one end straightens the edge into its chord),
+                           `move_plan` -> `MovePlan { points, arcs }` / `move_points` (the pure
+                           plan the ghost draws and the move applies: both ends of an arc edge
+                           carry its centre; an arc whose **one** end moved is **refitted through
+                           its old midpoint** - `refit_arc`: `circumcircle` of the moved end, the
+                           end that stayed and the old middle, `ccw` the way that puts the middle
+                           on the arc - so it stays an arc; only three points in line straighten
+                           it into its chord),
+                           **the arc handles** (derived, never stored): `ArcHandle { Middle,
+                           Center }`, `arc_handles` -> `Vec<ArcHandleSpot { line, handle, at }>`
+                           (the middle of every arc edge, the centre once per circle
+                           `same_circle`), `arc_handle_position`, `arc_circle_geometry` (the
+                           points on the circle and the arc edges a centre move carries),
+                           `arc_handle_plan` -> `ArcHandlePlan { points, arcs }` / `set_arc_handle`
+                           (middle: the edge refitted through its ends and the point -
+                           `refit_arc`, a straight chord when the three points are in line;
+                           centre: the whole circle translates, other arcs refitted through their
+                           old midpoints), `ArcHandleError { Missing, NotAnArc }`, `nearest_node`
+                           (the `snap node` target: draft points and handles, a point winning a
+                           tie),
                            `translate` (the whole draft rigidly: every point and the tessellation
                            settings, for `section center cog`),
                            `closing_line` -> `ContourClose` for `section close` (joins the two
@@ -237,10 +261,10 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            gets it and every point on it scales along its ray from the centre
                            (`point' = centre + (point - centre) * r/r0`), so all arcs keep their
                            angles and no arc is left with an end off its circle;
-                           `straighten_other_arcs` turns any arc on *another* circle that shared
-                           a moved point into its chord, the `move_points` rule; invariant: an
-                           arc's ends always lie on its circle (`closest_on_arc`/`arc_points` rely
-                           on it); `ArcPlan { first, second, arc }`,
+                           `refit_other_arcs` refits any arc on *another* circle that shared a
+                           moved point through its old midpoint (`refit_arc`, the `move_points`
+                           rule); invariant: an arc's ends always lie on its circle
+                           (`closest_on_arc`/`arc_points` rely on it); `ArcPlan { first, second, arc }`,
                            `RadiusError::{Missing, NotAnArc, NotPositive, NoCorner, TooLarge}`),
                            `resolve_intersections` -> `Vec<Split { at, kind: SplitKind }>`
                            (the draft's twin of the model's cleaner, a pass the editor runs
@@ -372,6 +396,10 @@ src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSid
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
                            pane is the render camera's viewport); the 3D view and the section editor
                            are one tab group, the editor hidden until a draft opens
+src/ui/snap_glyph.rs       the snapping marks drawn in more than one place: `paint_tangent_glyph`
+                           (a circle of `radius` with its 45-degree tangent line, touching it at the
+                           upper-right diagonal point) - the status bar's `Tangent` icon and the
+                           section canvas' tangent capture mark are the same drawing at two sizes
 src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the tool in hand on its left
                            edge (`Select` / `Creating Node` / `Creating Beam` / `Moving`,
                            active_tool_text), the selection count beside it (`3 nodes`, `2 beams`,
@@ -381,12 +409,15 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            the
                            project's display units on its right edge (`Unit: m | deg | kN`) and the
                            icon-only controls after that one, laid out from the right edge (so `ALL` is
-                           the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`
-                           from the left) - StatusIcon::NodeSnap queues `snap node toggle` and opens the
+                           the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Tangent`, `Ortho`,
+                           `Grid` from the left) - StatusIcon::NodeSnap queues `snap node toggle` and
+                           opens the
                            radius popup on a right click (SnapPopup: position, value in flight, rect),
                            StatusIcon::MiddleSnap (a member with a triangle at its middle)
                            `snap middle toggle`, StatusIcon::BeamSnap (a member with an hourglass on it)
-                           `snap beam toggle`, StatusIcon::Ortho (the perpendicular-lines glyph)
+                           `snap beam toggle`, StatusIcon::TangentSnap (a circle with a line touching it
+                           at 45 degrees, `snap_glyph::paint_tangent_glyph`) `snap tangent toggle`,
+                           StatusIcon::Ortho (the perpendicular-lines glyph)
                            `snap ortho toggle`, StatusIcon::GridSnap (the lattice with its node ringed)
                            `snap grid toggle`; StatusBarData bundles the resources it reads, because a
                            Bevy system holds at most sixteen parameters. `SectionFront` carries
@@ -483,7 +514,11 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            draft, View2d focus/zoom/roll, the tool in hand - `tool_kind:
                            Option<SectionTool>`, `None` being the selection mode - the LineTool
                            (line/node gestures), the `CircleTool` (method, points picked so far,
-                           the `Radius` field, `pick: LineTool`), the picked `SectionSelection`,
+                           the `Radius` field, `pick: LineTool`), the `ArcTool` (the same with
+                           the `Angle` field for `start-center-angle`), the `RectangleTool`
+                           (`first: Option<DVec2>` + `pick: LineTool`, a ghost rectangle from
+                           `rectangle_corners`, one `section rectangle …` line), the picked
+                           `SectionSelection`,
                            the hover `SectionPick`, the
                            `SectionBand` (pressed/rectangle/lasso) and the `SectionMove` in
                            flight, the gizmo hover and the
@@ -504,8 +539,11 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            field locks, `Enter`/click places, lines chain; the 3D locks -
                            `snap ortho` (one `+Y`/`-Z` distance field on an axis through the first
                            point), `snap middle` and `snap beam` (the `From start` distance field on
-                           a captured line), `snap node` (the nearest point of the draft) and
-                           `snap grid`; every line is one `section line …` command, `Esc` drops the
+                           a captured line), `snap tangent` (the tangent point of the circle or arc
+                           edge under the pointer, measured from the line's first point and marked by
+                           `paint_tangent_capture` = `snap_glyph::paint_tangent_glyph`), `snap node`
+                           (the nearest point of the draft) and `snap grid`; every line is one
+                           `section line …` command, `Esc` drops the
                            line in hand (`cancel_line` via `escape_tool`); the right-click menu
                            (`section_menu`, the gizmo's context-menu style) offers `Move` ->
                            `section move` and `Delete` -> `delete` while something is picked, and
@@ -552,7 +590,20 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            with every lock, `diameter` = two points, `3points` = three points;
                            `ghost`/`typed_line`/`place` queue `section circle …` on the last step,
                            `paint_circle_ghost` + picked-point markers follow the crosshair at the
-                           ghost opacity, `circle_method`/`set_circle_method`), the line in hand
+                           ghost opacity, `circle_method`/`set_circle_method`); the **arc tool**
+                           (`ArcTool`: `3points` = start, a point on the arc, end, `start-center-end`
+                           = start, centre, an end pick projected onto the circle along its ray
+                           (counter-clockwise sweep), `start-center-angle` = start, centre, the one
+                           `Angle` field in degrees - live counter-clockwise sweep from the start
+                           ray to the crosshair, positive CCW / negative CW typed -
+                           `ghost`/`typed_sweep`/`place` queue `section arc …` on the last step,
+                           the ghost drawn by `paint_arc_ghost`/`arc_ghost_metres` on top of
+                           `paint_edge` (which reads **metres**; the tool works in millimetres, so
+                           ends and circle scale together - never one unit's ends on the other's
+                           circle), pure helpers
+                           `arc_through`/`arc_by_center_end`/`arc_by_center_angle` in `draft.rs`,
+                           `arc_method`/`set_arc_method`, `push_arc` -> `push_edge(.., Some(arc))`),
+                           the line in hand
                            drawn by `line_ghost_stroke` at the beams' ghost opacity, and
                            `remove`/`is_front` (`delete`, `SectionSnapshot::front`); the crosshair, its
                            fields and the capture rings only paint with a tool in hand (`cursor`
@@ -589,18 +640,20 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
-                           tab: `New Custom` queues `section custom` -> the name dialog, the five
+                           tab: `New Custom` queues `section custom` -> the name dialog, the seven
                            `section_tool_icon` buttons of `Geometry` queue `section tool
-                           point|line|construction|circle|fillet`, the **circle** icon opening the
-                           menu of its three methods and the **fillet** icon the menu of the two
-                           corners (`section_circle_icon`/`section_fillet_icon`, `egui::Popup::menu`),
+                           point|line|construction|rectangle|circle|arc|fillet`, the **circle**
+                           and the **arc** icons opening the menus of their three methods and
+                           the **fillet** icon the menu of the two corners
+                           (`section_circle_icon`/`section_arc_icon`/`section_fillet_icon`,
+                           `egui::Popup::menu`),
                            a second row holding the icon-only `Center on CoG` (`section_center_row`/
                            `section_center_icon`/`paint_center_cog_icon`: `section center cog`,
                            hover text `section_center_cog`, inert without a closed contour),
                            and its `Style` group -
                            `section_style_group` - edits `SectionDisplay`: the point, line,
-                           open-point ring, closed-contour fill and mesh rows queue
-                           `sections point|line|ring|fill|mesh …`;
+                           open-point ring, closed-contour fill, mesh and arc-handle rows queue
+                           `sections point|line|ring|fill|mesh|handle …`;
                            `section_properties_group` prints the read-only measurements with
                            `format_grouped` in tabulated label/number cells (`property_table`:
                            two columns when they fit, one column, or stacked), the
@@ -1087,6 +1140,20 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     the **snap handle** (an outlined hourglass - two closed-line triangles - `beams snap size`, `16` pt
     by default, node hover colour, drawn with the same thin `HANDLE_STROKE` line); no
     magnet follows it, because the crosshair already slides, and the middle capture wins over it.
+  - **tangent snapping is the section editor's line-tool lock** (`SnapSettings::tangent`,
+    `snap tangent`, the status bar's `Tangent` icon, `F6`, `src/ui/section_view.rs`,
+    `SectionDraft::nearest_tangent` + `tangent_points` in `src/model/section/draft.rs`): once the
+    line tool holds its first point, a pointer within the snap radius of a **circle's circumference**
+    or an **arc edge** captures the tangent point of that curve - the point where a line from the
+    first point touches it (`CT = r`, `PT ⟂ CT`; two points from outside the circle, the point
+    itself from on it, none from inside), the candidate nearest the pointer winning. An arc edge
+    offers only tangent points on its own sweep (`closest_on_arc` within `ON_LINE_TOLERANCE`). The
+    capture sits below `snap node` / `snap middle` and above `snap beam`; it is an object snap, so
+    it suspends `snap ortho`, and a locked field keeps it off. The canvas marks it with
+    `paint_tangent_capture` = `ui::snap_glyph::paint_tangent_glyph` at `CAPTURE_RING` in the cursor
+    colour - the same glyph as the status bar icon. The flag is inert in the 3D view,
+    the circle/arc/rectangle picks and the move blocks (`Modes::tangent` is cleared outside the line
+    tool's gesture).
   - **the graphical move is a gesture of the select tool** (`src/viewport/move_tool.rs`,
     `src/ui/move_block.rs`): a **press** on a node **that is in the selection**, or on a beam **of
     the selection** (no `Shift`/`Ctrl`/`Alt`, so the click that toggles and the navigation styles' own
@@ -1411,10 +1478,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   icon-only controls follow it (`Layout::right_to_left`) as buttons painted with primitives: a control
   whose mode is on is filled with the dialog colour (the open tab look), a hovered one takes it too, and
   its translated name is the hover text. `StatusIcon::ALL` is the placement order **from the right
-  edge**, so it is the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Ortho`, `Grid`, then
+  edge**, so it is the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Tangent`, `Ortho`,
+  `Grid`, then
   the units plate. `draw_status_bar` returns the *lines* a gesture queued - a
   `StatusIcon`'s command (`snap node toggle`, `snap middle toggle`, `snap beam toggle`,
-  `snap ortho toggle`, `snap grid toggle`), `units dialog`, or a
+  `snap tangent toggle`, `snap ortho toggle`, `snap grid toggle`), `units dialog`, or a
   `snap node radius <points>` released by the popup - never a behaviour, and the bar publishes
   `UiPointerCapture` like every other panel (the popup's own rect included), so the camera ignores the
   pointer over it. `status_icon` reports an `IconAction` (`None`/`Command`/`Settings(at)`): a **right
@@ -1468,14 +1536,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   that for a group of widgets, because it does not measure a nested `ui.horizontal`. The `Beams`,
   `Helpers` and `Settings` frames are still empty.
   **The `sections` pane has its own three frames** (`SectionFrame`/`SectionFrames`, the same
-  widget-owned transient): `Geometry`, `Tessellation` and `Properties`. `Geometry` is a row of five
-  icon-only tool
-  buttons in `SectionTool::ALL` order - point, line, construction, circle, fillet - each drawn by
-  `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its translated name as
-  hover text and its click queueing `section tool <name> toggle`; the **circle** icon opens a menu
-  of its three methods instead and the **fillet** icon (an `L` corner with a rounded turn) a menu
-  of its two corners (`Fillet`, `Chamfer`), each item queueing its
-  `section tool circle|fillet <word>` line; the icon of the tool in the
+  widget-owned transient): `Geometry`, `Tessellation` and `Properties`. `Geometry` is a row of
+  seven icon-only tool
+  buttons in `SectionTool::ALL` order - point, line, construction, rectangle, circle, arc, fillet -
+  each drawn by `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its
+  translated name as hover text and its click queueing `section tool <name> toggle`; the
+  **circle** and the **arc** icons open a menu of their three methods instead and the **fillet**
+  icon (an `L` corner with a rounded turn) a menu of its two corners (`Fillet`, `Chamfer`), each
+  item queueing its `section tool circle|arc|fillet <word>` line; the icon of the tool in the
   editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
   down is the canvas' selection mode. The row below the tools holds the icon-only **`Center on
   CoG`** (`section_center_row`/`section_center_icon`/`paint_center_cog_icon`: an origin cross
@@ -1748,7 +1816,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   is drawn as a ghost** (`line_ghost_stroke`: the draft line's width and colour at
   `BeamDisplay::ghost_opacity()`, like the 3D beam tool's ghost member; the circle ghost uses the
   same opacity, its picked-point markers `NodeDisplay::ghost_opacity()`). The selection mode is
-  the 2D twin of `select`: `pick_draft` gives the point or line under the pointer (a point wins),
+  the 2D twin of `select`: `pick_draft` gives the point, arc handle or line under the pointer (a
+  point wins, then a handle, then the line),
   `paint_picks` draws the pick in the `NodeDisplay`/`BeamDisplay` hover/selection colours, a click
   queues `section select point|line <id>` (`Shift` toggles), an empty-canvas click arms a
   `SectionBand::Rectangle` (leftwards crossing, rightwards enclosing - the `SelectionWindowDisplay`
@@ -1767,7 +1836,17 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `aim_move` reads the snaps in the 3D order (`snap ortho` owns the point, then a point, then a
   line's middle, then the free plane rounded by `snap grid`), excluding the moved geometry; the
   block asks `Dist`/`θ` (free), `ΔY`/`ΔZ` (captured) or one axis `Dist` (ortho), the geometry is
-  previewed at the ghost transparency, and the landing click queues one `section move by <dy>
+  previewed at the ghost transparency (`paint_move_ghost` draws `SectionDraft::move_plan`, the
+  very plan the move applies - an arc end moved refits its arc through the old midpoint). A press
+  on an **arc handle** grabs it at once (`SectionPivot::{ArcMiddle, ArcCenter}`, no selection
+  first; its hover ring is the feedback): `paint_move_ghost` draws `arc_handle_plan` and the
+  handle at its target, the landing queues `section_arc_handle_command` (`section arc line <id>
+  middle|center <y> <z>`), `move_exclusions` keeps the gesture's own points and handles off the
+  `snap node` captures (`nearest_node_excluding`), and `paint_draft` draws the handles
+  (`paint_handle`: a diamond at the arc middle, a cross at the circle centre, in the user's
+  `sections handle size|color`); `LineTool::capture` / `SectionOrigin::capture` use
+  `SectionDraft::nearest_node`, so `snap node` takes a handle like a draft point. The landing click
+  queues one `section move by <dy>
   <dz>`. The canvas context menu offers `Move` (`section move`, arming the `SectionOrigin` pick:
   `Select Origin` with live `Y`/`Z` fields, node/middle/beam/grid captures and typed locks, then
   `SectionMove::grab_origin` starts the move with `SectionPivot::Origin`) and `Delete` (`delete`)

@@ -28,8 +28,10 @@ use shapes::ShapeError;
 
 pub(crate) use contour::{ContourError, Contours, Edge, Loop};
 pub(crate) use draft::{
-    ContourClose, Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine,
-    RadiusError, SectionDraft, Split, SplitKind, arc_points, arc_steps, circumcircle,
+    ArcHandle, ArcHandleError, ArcHandleSpot, ContourClose, Corner, CornerError, CornerKind,
+    CurveSnap, DraftArc, DraftError, DraftLine, RadiusError, SectionDraft, Split, SplitKind,
+    arc_by_center_angle, arc_by_center_end, arc_points, arc_steps, arc_through, circumcircle,
+    rectangle_corners,
 };
 pub(crate) use mesh::{MeshSummary, SectionMesh};
 pub(crate) use properties::SectionProperties;

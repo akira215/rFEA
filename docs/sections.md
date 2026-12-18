@@ -82,6 +82,16 @@ warning on the status bar.
   holds one reuses it, which is what makes the command idempotent; the point is ringed as open
   until two lines meet it - and a point placed **on a line or a fillet arc** splits that edge in
   two with the new point in the middle (see *Points are first-class* below).
+- **The rectangle tool** (`section tool rectangle`) draws a rectangle from its two **opposite
+  corners**, each entered by the same mechanisms as any other point (`Y`/`Z` block, `snap node`,
+  `snap middle`, `snap beam`, `snap grid`). After the first corner a **ghost rectangle** follows
+  the crosshair - the four sides the second corner would close - and the second corner completes
+  it as one `section rectangle <y1> <z1> <y2> <z2>` line (millimetres, normalised to the low
+  corner then the high one): the four straight edges and their four corner points are one edit
+  and one undo entry, and the draft's intersections are resolved afterwards like every outline
+  edit. `snap ortho` is not applied to the second corner - a rectangle needs both its dimensions
+  free - and a corner on the first corner's `Y` or `Z` makes no rectangle, so the first corner
+  stays in hand. `Esc` queues `section tool rectangle off` and drops the corner in hand.
 - **The circle tool** (`section tool circle <method>`) draws a circle in one of three ways, picked
   from the context menu of the circle icon in the `Geometry` frame:
   - **`Center + Radius`** (`section tool circle center`): the **centre** is entered first, by the
@@ -106,6 +116,33 @@ warning on the status bar.
   closed loop of its own - the fill highlight, the `Section Properties` numbers and `section
   finish` all take it in, and a circle inside a closed loop is a hole. `Esc` queues `section tool
   circle off` and drops the circle in hand.
+- **The arc tool** (`section tool arc <method>`) draws an arc edge in one of three ways, picked
+  from the context menu of the arc icon in the `Geometry` frame (an open quarter circle with its
+  two ends marked):
+  - **`3 points`** (`section tool arc 3points`, the default): the **start**, a point the arc runs
+    **through** and the **end**, each entered by the same mechanisms as any other point (`Y`/`Z`
+    block, `snap node`, `snap middle`, `snap beam`, `snap grid`). The middle point is construction
+    input only: the edge has its two ends as points of the draft, never the middle one.
+  - **`Start, center, end`** (`section tool arc start-center-end`): the **start**, the **centre**
+    of the circle and an **end** pick. The radius is the distance from the start to the centre;
+    the end pick is **projected onto the circle along its ray** from the centre, and the arc
+    sweeps **counter-clockwise** from the start ray to that end ray - the ghost shows the sweep
+    while the pointer moves. The last step reads the snapping locks with the ortho axis running
+    through the centre.
+  - **`Start, center, angle`** (`section tool arc start-center-angle`): the **start**, the
+    **centre** and the swept angle. The block turns into the single **`Angle`** field, in
+    **degrees**: live as the counter-clockwise sweep from the start ray to the crosshair ray
+    about the centre, or typed - positive turns counter-clockwise, negative clockwise. `Enter`,
+    a click or a typed number validates it; zero and a whole turn or more either way make no arc.
+  While an arc is being drawn a **ghost arc** follows the crosshair (the arc through the two
+  points picked so far and the crosshair, the arc to the crosshair's ray about the centre, or the
+  arc the `Angle` field gives), with the points already picked marked at the ghost transparency.
+  The last validated step completes the arc as one `section arc …` line (`3points`,
+  `start center end`, `start center angle` - millimetres and degrees); the two ends become points
+  of the draft (the circle's centre does not: it is the arc's centre handle, picked once the edge
+  exists), a click and a typed line fail the same way, and the new edge resolves the draft's
+  intersections like every outline edit. `Esc` queues `section tool arc off` and drops the arc
+  in hand.
 - **The fillet tool** (`section tool fillet <fillet|chamfer>`, the `Fillet` icon's menu) rounds a
   corner of the outline off - with an **arc** tangent to both lines (`Fillet`) or with a **straight
   cut** between two points equidistant from it (`Chamfer`). The crosshair turns on and the block
@@ -127,7 +164,11 @@ warning on the status bar.
   that share a point** are selected takes them as the corner and opens directly at the size step.
   A fillet edge is a true arc of the draft - it snaps, is picked and moves on its curve, and the
   contour, fill and `Section Properties` read it exactly; moving **one** end of an arc edge
-  straightens that edge into its chord, while moving both ends carries the arc along. The
+  **refits** it through its old midpoint - the circle through the moved end, the end that stayed
+  and the point half way along the arc - so the edge stays an arc and the moved end lands exactly
+  where it was aimed (a circle cut into arcs refits each piece about its own midpoint, and only
+  three points in line straighten an edge into its chord), while moving both ends carries the arc
+  along. The
   shortened lines and the new arc resolve the draft's intersections afterwards, like every outline
   edit: a fillet arc splits like a straight line - a point on it cuts it, a crossing splits it
   into two arcs on its circle, and a circle it crosses cuts it at the circumference. The context
@@ -174,12 +215,40 @@ warning on the status bar.
     whatever snapping mode aims the pointer; the pointer still aims the move and the ghost follows
     the fields, and a new move starts automatic. What travels is the picked points **and both
     ends of every picked line**, so a line picked on its own moves as if its two points had been
-    picked. The block automatically reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
+    picked. An **arc edge** whose **one** end moved is refitted through its old midpoint (the circle
+    through the moved end, the end that stayed and the point half way along the arc) and stays an
+    arc - the moved end still lands exactly where the block aims it; both ends carried by the move
+    translate the arc. The block automatically reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
     `snap middle` capture gives the target, and one `Dist` along the `snap ortho` axis. The free
     plane is the only plane the editor has, so a move never asks for a height, and `snap grid`
     rounds the pointer onto the 10 mm lattice. The moved geometry is previewed as a ghost at the
     `Nodes ▸ Ghost` transparency, the status bar reads `Moving` while the move is in hand, and the
     original geometry stays drawn under the ghost.
+  - **The handles of an arc edge** are drawn on every arc edge - a fillet or a segment of a cut
+    circle - as a filled **diamond** at the middle of the arc and a thin **cross** at the centre
+    of the circle it runs on (once per circle, however many arcs are cut from it). They are
+    **derived**, not points of the draft: nothing of them is stored, and a point of the draft
+    wins the pointer over one, and a handle over the arc edge it lies on. In the selection mode a
+    **press** on a handle grabs it at once (its hover ring is all the feedback it needs) and the
+    move block carries it: the next click (or `Enter`) lands it, `Esc` cancels it.
+    - The **middle** handle makes the edge the **arc through its two ends and the handle's
+      point** - the circle of those three points (the three-point arc) - and the moved point
+      lands exactly where the block aimed it; the ends stay where they are. After the move the
+      handle is redrawn at the new arc's true middle. Dragged onto the line of its two ends the
+      edge straightens into its chord.
+    - The **centre** handle translates the **whole circle**: every arc edge on it keeps its
+      radius and turn, every point on its circumference moves with it - the cut points and the
+      ends of the lines that meet them, so a cut circle moves as one circle and a fillet with its
+      two tangent points - and an arc on another circle that shared a moved point is refitted
+      through its old midpoint.
+    - With `snap node` a handle is captured **like a point of the draft**: the creation tools lock
+      onto either handle with the same capture ring, and during any move a handle is a capture
+      target (never one the gesture carries itself). A point placed on an arc's middle handle is a
+      point on the arc and splits it there.
+    - The move ends as `section arc line <id> middle <y> <z>` or `section arc line <id> center
+      <y> <z>` (the absolute coordinates in millimetres, the very numbers the block's `#` mode
+      shows as `Y`/`Z`), so the pointer and the console mean the same thing, and the edit is one
+      undo entry.
   - The **context menu** follows the pick: with something picked it offers `Move` (the origin pick
     above) and `Delete` (`delete`); with nothing picked it offers `Close contour` and
     `Finish section`. Over a **circle**, a circle's **centre** or an **arc edge** - a fillet or a
@@ -295,8 +364,10 @@ warning on the status bar.
     computation runs on is the **tessellation** of the `Tessellation` frame (see *Tessellation*
     below), built by `section mesh generate` and saved with the section by `section save`.
 - **Every object is one command**: the line tool queues `section line <y1> <z1> <y2> <z2>`
-  (millimetres), the point tool `section point <y> <z>`, the circle tool `section circle center
-  …` / `diameter …` / `3points …` when its last step validates and the fillet tool `section
+  (millimetres), the point tool `section point <y> <z>`, the rectangle tool `section rectangle
+  <y1> <z1> <y2> <z2>` when its second corner validates, the circle tool `section circle center
+  …` / `diameter …` / `3points …` when its last step validates, the arc tool `section arc 3points
+  …` / `start center end …` / `start center angle …` the same way and the fillet tool `section
   fillet <line1> <line2> <radius>` / `section chamfer <line1> <line2> <distance>` when its size
   validates, the radius edit `section radius circle|line <id> <radius>` when its `Radius` field
   validates, the lines a user can type, and the ends of a line resolve to points of the draft; a
@@ -314,17 +385,23 @@ warning on the status bar.
 - **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
   `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
   hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
-  hand), then create point, line, construction line, circle, fillet - `Tessellation`, the mesh
-  controls below, and `Section Properties`, the read-out below. Every creation-tool
-  button queues the `toggle` form of its line -
-  `section tool <point|line|construction|circle|fillet> toggle` - so a click and a typed line are
-  one action; the icon of the tool in the editor's hand reads as lit, and a second click puts it
-  down, which is how the canvas reaches its selection mode. The **circle** icon opens the menu of
-  its three construction methods instead (`Center + Radius`, `Diameter`, `3 points`), each queueing
-  its `section tool circle <method>` line, and the **fillet** icon (an `L` corner with a rounded
+  hand), then create point, line, construction line, rectangle, circle, arc, fillet -
+  `Tessellation`, the mesh controls below, and `Section Properties`, the read-out below. Every
+  creation-tool button queues the `toggle` form of its line -
+  `section tool <point|line|construction|rectangle|circle|arc|fillet> toggle` - so a click and a
+  typed line are one action; the icon of the tool in the editor's hand reads as lit, and a second
+  click puts it down, which is how the canvas reaches its selection mode. The **rectangle** icon
+  (a rectangle with its two opposite corners marked) toggles like the point and the line; the
+  **circle** icon opens the menu
+  of its three construction methods instead (`Center + Radius`, `Diameter`, `3 points`), each
+  queueing its `section tool circle <method>` line; the **arc** icon (an open quarter circle with
+  its two ends marked) the menu of its three methods (`3 points`, `Start, center, end`,
+  `Start, center, angle`), queueing `section tool arc 3points`, `section tool arc start-center-end`
+  and `section tool arc start-center-angle`; and the **fillet** icon (an `L` corner with a rounded
   turn) the menu of the two corners it makes (`Fillet`, `Chamfer`), queueing `section tool fillet
-  fillet` and `section tool fillet chamfer`. `point`, `line`, `circle` and `fillet` are the tools
-  the canvas draws with today; `construction` answers what it will draw, with this document,
+  fillet` and `section tool fillet chamfer`. `point`, `line`, `rectangle`, `circle`, `arc` and
+  `fillet` are the tools the canvas draws with today; `construction` answers what it will draw,
+  with this document,
   until its phase lands. Under that row sits a second one: the icon-only **`Center on CoG`**
   button (its name on hover), which queues `section center cog` - the whole draft slides so the
   centroid of its closed contour lands on the origin, without turning anything. The frames are
@@ -353,12 +430,13 @@ warning on the status bar.
   tessellation's density edits travel with it) so the centroid read here as `CoG y`/`CoG z` sits
   on the origin and then reads `0.00 mm`.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
-  width|color`, `sections ring diameter|color`, `sections fill color|opacity` and
-  `sections mesh color`, queued by the `Style` group of `Geometry` and
-  stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red, the line the
-  near-white 1.6 pt the editor has always drawn with, the ring of an open point 8 pt beyond the
-  marker in red, the highlight of a closed contour the bright green `#4CF050` (RGB 76 240 80) at
-  `0.40` transparency and the tessellation the same bright green `#4CF050`.
+  width|color`, `sections ring diameter|color`, `sections fill color|opacity`,
+  `sections mesh color` and `sections handle size|color`, queued by the `Style` group of
+  `Geometry` and stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red,
+  the line the near-white 1.6 pt the editor has always drawn with, the ring of an open point 8 pt
+  beyond the marker in red, the highlight of a closed contour the bright green `#4CF050`
+  (RGB 76 240 80) at `0.40` transparency, the tessellation the same bright green `#4CF050` and the
+  arc handles 2.5 mm across in the amber `#F0B040`.
   A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
   ring are screen sizes (points), so the ring keeps its weight at any zoom.
 

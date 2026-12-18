@@ -14,9 +14,9 @@ use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
-    BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod, MeshMethod,
-    OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, RadiusTarget, SECTION_RADIUS_OFF,
-    SectionTool,
+    ArcMethod, BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod,
+    MeshMethod, OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, RadiusTarget,
+    SECTION_RADIUS_OFF, SectionTool,
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
@@ -29,16 +29,17 @@ use crate::app::settings::{
     clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
     clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
     clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_properties_width,
-    clamp_section_line_width, clamp_section_point_size, clamp_selection_window_opacity,
-    clamp_sidebar_width, clamp_snap_radius,
+    clamp_section_handle_size, clamp_section_line_width, clamp_section_point_size,
+    clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
-    Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, Group, GroupId, MESH_MIN_SIZE,
-    Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape, circumcircle,
+    ArcHandle, Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, DraftArc, Group,
+    GroupId, MESH_MIN_SIZE, Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId,
+    Shape, arc_by_center_angle, arc_by_center_end, arc_through, circumcircle, rectangle_corners,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -104,7 +105,8 @@ const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrgg
                               line [width <points> | color <#rrggbb>] | \
                               ring [diameter <points> | color <#rrggbb>] | \
                               fill [color <#rrggbb> | opacity <0…1>] | \
-                              mesh [color <#rrggbb>]]";
+                              mesh [color <#rrggbb>] | \
+                              handle [size <millimetres> | color <#rrggbb>]]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
@@ -133,7 +135,7 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
 
 /// Usage line of the `snap` command.
 const SNAP_USAGE: &str =
-    "snap [grid|node|middle|beam|ortho [on|off|toggle] | node radius <points>]";
+    "snap [grid|node|middle|beam|tangent|ortho [on|off|toggle] | node radius <points>]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
@@ -163,9 +165,13 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
 /// Usage line of the `section` command.
 const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable | library | user | \
                              custom [<name>] | line <y1> <z1> <y2> <z2> | point <y> <z> | \
+                             rectangle <y1> <z1> <y2> <z2> | \
                              circle center <y> <z> <radius> | \
                              circle diameter <y1> <z1> <y2> <z2> | \
                              circle 3points <y1> <z1> <y2> <z2> <y3> <z3> | \
+                             arc 3points <y1> <z1> <y2> <z2> <y3> <z3> | \
+                             arc start center end <y1> <z1> <y2> <z2> <y3> <z3> | \
+                             arc start center angle <y1> <z1> <y2> <z2> <angle> | \
                              fillet <line1> <line2> <radius> | \
                              chamfer <line1> <line2> <distance> | \
                              close | finish | save [<name>] | edit <id> | \
@@ -174,7 +180,7 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              mesh refine node <y> <z> [size <mm>] | \
                              mesh add node <y> <z> [size <mm>] | \
                              mesh remove node <y> <z> | \
-                             tool <point|line|construction|circle|fillet|mesh|select> \
+                             tool <point|line|construction|rectangle|circle|arc|fillet|mesh|select> \
                              [<method> | on|off|toggle] | axes [on|off|toggle] | \
                              select [point <id>…] [line <id>…] \
                              [add|remove|toggle] | select clear | move by <dy> <dz> | \
@@ -182,7 +188,8 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
                              rename <id> <name> | delete <id> | \
                              radius circle <id> [<radius>] | radius line <id> [<radius>] | \
-                             radius off]";
+                             radius off | arc line <id> middle <y> <z> | \
+                             arc line <id> center <y> <z>]";
 
 /// What the section editor's mesh command answers while no mesh exists yet.
 const NO_SECTION_MESH: &str =
@@ -491,7 +498,8 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             name: "sections",
             usage: SECTIONS_USAGE,
             summary: "Print or change how the section editor draws its points, its lines, the \
-                      ring of an open point, the fill highlight and the tessellation.",
+                      ring of an open point, the fill highlight, the tessellation and the \
+                      handles of an arc edge.",
             scope: Scope::View,
             run: sections,
         },
@@ -1060,19 +1068,20 @@ fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> Co
         ))
 }
 
-/// `sections [point [size <mm> | color <#rrggbb>] | … | fill [color <#rrggbb> | opacity <0…1>]
-/// | mesh [color <#rrggbb>]]`:
+/// `sections [point [size <mm> | color <#rrggbb>] | … | mesh [color <#rrggbb>]
+/// | handle [size <mm> | color <#rrggbb>]]`:
 /// prints or changes how the section editor draws the draft.
 ///
-/// The draft is **points and the lines between them**, so the editor has five things of its own
+/// The draft is **points and the lines between them**, so the editor has six things of its own
 /// to paint: the marker of every point (its diameter in millimetres and its colour), every line
 /// (its thickness in points and its colour), the thin ring around a point that fewer than two
 /// lines meet - the mark of an open point, which disappears as the geometry is built - the
 /// highlight of a **closed** contour, the material its loops enclose filled with a colour at a
-/// transparency, and the tessellation of the section, its edges and user nodes painted in one
-/// colour. None of the nine values belongs to the model: they are display preferences
-/// stored per user in the `[section-editor]` table, and the fields of the `Geometry` frame queue
-/// the very lines a user could type.
+/// transparency, the tessellation of the section, its edges and user nodes painted in one
+/// colour, and the **handles of an arc edge** - the diamond at the middle of the arc and the
+/// cross at the centre of its circle. None of the eleven values belongs to the model: they are
+/// display preferences stored per user in the `[section-editor]` table, and the fields of the
+/// `Geometry` frame queue the very lines a user could type.
 fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.section_display.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1085,10 +1094,11 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         "ring" => Drawn::Ring,
         "fill" => Drawn::Fill,
         "mesh" => Drawn::Mesh,
+        "handle" => Drawn::Handle,
         _ => return Err(usage(SECTIONS_USAGE)),
     };
     let Some((attribute, value)) = rest.split_first() else {
-        // Naming one of the five without an attribute only asks for what draws it.
+        // Naming one of the six without an attribute only asks for what draws it.
         return Ok(describe_drawn(display, drawn));
     };
     let [value] = value else {
@@ -1098,7 +1108,7 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     Ok(CommandOutcome::text(line).effect(Effect::SectionDisplay(display)))
 }
 
-/// Which of the five things the section editor draws a `sections …` form edits.
+/// Which of the six things the section editor draws a `sections …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drawn {
     /// The marker of a draft point.
@@ -1111,6 +1121,8 @@ enum Drawn {
     Fill,
     /// The tessellation of the section: its edges and the user's mesh nodes.
     Mesh,
+    /// The handles of an arc edge: the middle of the arc and the centre of its circle.
+    Handle,
 }
 
 impl Drawn {
@@ -1122,6 +1134,7 @@ impl Drawn {
             Self::Ring => super::section_ring_commands(display).to_vec(),
             Self::Fill => super::section_fill_commands(display).to_vec(),
             Self::Mesh => super::section_mesh_commands(display).to_vec(),
+            Self::Handle => super::section_handle_commands(display).to_vec(),
         }
     }
 
@@ -1170,6 +1183,14 @@ impl Drawn {
                 display.mesh_color = parse_color(value)?;
                 super::section_mesh_color_command(display.mesh_color())
             }
+            (Self::Handle, "size") => {
+                display.handle_size = parse_section_handle_size(value)?;
+                super::section_handle_size_command(display.handle_size())
+            }
+            (Self::Handle, "color") => {
+                display.handle_color = parse_color(value)?;
+                super::section_handle_color_command(display.handle_color())
+            }
             _ => return Err(usage(SECTIONS_USAGE)),
         };
         Ok(line)
@@ -1185,7 +1206,7 @@ fn describe_section_display(display: SectionDisplay) -> CommandOutcome {
     outcome
 }
 
-/// Prints one of the five things the editor draws as the commands that set it again.
+/// Prints one of the six things the editor draws as the commands that set it again.
 fn describe_drawn(display: SectionDisplay, drawn: Drawn) -> CommandOutcome {
     let mut outcome = CommandOutcome::default();
     for command in drawn.commands(display) {
@@ -1877,6 +1898,22 @@ fn parse_section_point_size(text: &str) -> Result<f32, CommandError> {
     }
 }
 
+/// Parses the size of an arc edge's handles, in millimetres, clamped into the allowed range and
+/// rounded to a tenth - the resolution the `Size:` field of the `Style` group offers.
+fn parse_section_handle_size(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a size in millimetres",
+    };
+    match text.parse::<f32>() {
+        Ok(size) if size.is_finite() => {
+            let size = clamp_section_handle_size(size);
+            Ok((size * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Parses a drawn line's thickness, in points, clamped into the allowed range and rounded to a
 /// tenth.
 fn parse_section_line_width(text: &str) -> Result<f32, CommandError> {
@@ -2559,6 +2596,8 @@ enum SnapTarget {
     Middle,
     /// Beam snapping: a point along the member under the pointer.
     Beam,
+    /// Tangent snapping: the tangent point of a circle or arc in the section editor.
+    Tangent,
     /// The ortho lock of the beam tool.
     Ortho,
 }
@@ -2571,14 +2610,15 @@ impl SnapTarget {
             "node" => Some(Self::Node),
             "middle" => Some(Self::Middle),
             "beam" => Some(Self::Beam),
+            "tangent" => Some(Self::Tangent),
             "ortho" => Some(Self::Ortho),
             _ => None,
         }
     }
 }
 
-/// `snap [grid|node|middle|beam|ortho [on|off|toggle]]` / `snap node radius <points>`: prints or
-/// changes the snapping modes and the ortho lock.
+/// `snap [grid|node|middle|beam|tangent|ortho [on|off|toggle]]` / `snap node radius <points>`:
+/// prints or changes the snapping modes and the ortho lock.
 ///
 /// `grid` makes the editing tools land on the nodes of the ground grid; `node` makes the
 /// **beam tool** capture the node under the pointer instead of the ground, so a member ends
@@ -2587,9 +2627,11 @@ impl SnapTarget {
 /// that same radius, so a node can be placed exactly halfway along it - and a node placed
 /// there cuts the member in two. `beam` makes both tools capture **any point along** a member
 /// within that radius: the crosshair slides on the member and the block asks for the distance
-/// from its start, which `model beam split` cuts the member at. `ortho` locks the far end of
-/// the member being drawn on the `X`, `Y` or `Z` axis through its first end. Nothing here
-/// touches the model, so it is not on the undo history; the status bar's five icons and the
+/// from its start, which `model beam split` cuts the member at. `tangent` makes the section
+/// editor's line tool capture the tangent point on a circle or an arc edge of the draft the
+/// pointer is near, so the edge it draws touches that curve tangentially. `ortho` locks the far
+/// end of the member being drawn on the `X`, `Y` or `Z` axis through its first end. Nothing here
+/// touches the model, so it is not on the undo history; the status bar's six icons and the
 /// radius popup are the GUI controls of this verb.
 fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(target) = args.first() else {
@@ -2618,6 +2660,11 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
             no_more_args(&rest[1..], SNAP_USAGE)?;
             settings.beam =
                 flip(&action.to_lowercase(), settings.beam).ok_or_else(|| usage(SNAP_USAGE))?;
+        }
+        SnapTarget::Tangent => {
+            no_more_args(&rest[1..], SNAP_USAGE)?;
+            settings.tangent =
+                flip(&action.to_lowercase(), settings.tangent).ok_or_else(|| usage(SNAP_USAGE))?;
         }
         SnapTarget::Ortho => {
             no_more_args(&rest[1..], SNAP_USAGE)?;
@@ -2929,8 +2976,10 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "custom" => custom_section(context, rest),
         "line" => add_section_line(context, rest),
         "point" => add_section_point(context, rest),
+        "rectangle" => add_section_rectangle(context, rest),
         "circle" => add_section_circle(context, rest),
         "radius" => section_radius(context, rest),
+        "arc" => section_arc(context, rest),
         "fillet" => round_section_corner(context, rest, FilletMethod::Fillet),
         "chamfer" => round_section_corner(context, rest, FilletMethod::Chamfer),
         "close" => close_section(context, rest),
@@ -2972,7 +3021,8 @@ fn section_tool(
     }
     let tool = SectionTool::from_name(name).ok_or_else(|| CommandError::InvalidValue {
         value: name.clone(),
-        expected: "`point`, `line`, `construction`, `circle`, `fillet`, `mesh` or `select`",
+        expected: "`point`, `line`, `construction`, `rectangle`, `circle`, `arc`, `fillet`, \
+                   `mesh` or `select`",
     })?;
     // The tool without a phase yet answers what it will draw, with the reference.
     if let SectionTool::Construction = tool {
@@ -2980,6 +3030,9 @@ fn section_tool(
     }
     if tool == SectionTool::Circle {
         return section_circle_tool(context, rest);
+    }
+    if tool == SectionTool::Arc {
+        return section_arc_tool(context, rest);
     }
     if tool == SectionTool::Fillet {
         return section_fillet_tool(context, rest);
@@ -3063,6 +3116,46 @@ fn section_circle_tool(
     let mut outcome = CommandOutcome::text(line);
     if method != current {
         outcome = outcome.effect(Effect::SectionCircleMethod(method));
+    }
+    if state != context.section.tool {
+        outcome = outcome.effect(Effect::SectionTool(state));
+    }
+    Ok(outcome)
+}
+
+/// `section tool arc [3points|start-center-end|start-center-angle | on|off|toggle]`: the arc
+/// tool and its method.
+///
+/// A method word arms the tool with that method and never toggles it off - picking a method in
+/// the `Arc` icon's menu always arms the tool. `on` and `toggle` keep the method the tool holds,
+/// `off` puts it down, and the bare form prints `section tool arc <method>` (or
+/// `section tool arc off` while the tool is down). The method is set through its own effect, so
+/// the editor drops the points in hand when it changes.
+fn section_arc_tool(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let armed = context.section.tool == Some(SectionTool::Arc);
+    let current = context.section.arc_method;
+    let (method, next) = match args {
+        // Naming the tool without an action only asks for its state.
+        [] => (current, armed),
+        [action] => match ArcMethod::from_name(action) {
+            Some(method) => (method, true),
+            None => match action.as_str() {
+                "on" => (current, true),
+                "off" => (current, false),
+                "toggle" => (current, !armed),
+                _ => return Err(usage(SECTION_USAGE)),
+            },
+        },
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let state = next.then_some(SectionTool::Arc);
+    let line = super::section_arc_tool_command(method, next);
+    let mut outcome = CommandOutcome::text(line);
+    if method != current {
+        outcome = outcome.effect(Effect::SectionArcMethod(method));
     }
     if state != context.section.tool {
         outcome = outcome.effect(Effect::SectionTool(state));
@@ -3391,6 +3484,45 @@ fn round_section_corner(
         second,
         size,
     }))
+}
+
+/// `section rectangle <y1> <z1> <y2> <z2>`: adds one **rectangle** to the custom-section draft
+/// from two opposite corners, in millimetres.
+///
+/// The rectangle is **four straight edges** joining its four corners - the low corner
+/// `(min y, min z)` then round it - and each corner becomes a point of the draft (reused when one
+/// is already there, like any line's ends). The two corners are normalised into the low/high pair
+/// whatever order they were typed in, so the effect carries the same rectangle either way; two
+/// corners on one `Y` or one `Z` make no rectangle and are refused. The outcome line is
+/// `section rectangle (0, 0) -> (100, 50) added`, which is what `undo` echoes; the editor resolves
+/// the draft's intersections afterwards, like every outline edit.
+fn add_section_rectangle(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let [y1, z1, y2, z2] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let first = section_plane_point(y1, z1)?;
+    let second = section_plane_point(y2, z2)?;
+    let Some(corners) = rectangle_corners(first, second) else {
+        return Err(CommandError::InvalidValue {
+            value: format!("{y1} {z1} {y2} {z2}"),
+            expected: "two opposite corners with a different y and a different z",
+        });
+    };
+    let (first, second) = (corners[0], corners[2]);
+    let line = format!(
+        "section rectangle ({}, {}) -> ({}, {}) added",
+        format_length(SECTION_UNIT, first.x),
+        format_length(SECTION_UNIT, first.y),
+        format_length(SECTION_UNIT, second.x),
+        format_length(SECTION_UNIT, second.y)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionRectangle { first, second }))
 }
 
 /// `section circle center <y> <z> <radius> | diameter <y1> <z1> <y2> <z2> |
@@ -3741,8 +3873,10 @@ fn draft_id(text: &str, count: usize, expected: &'static str) -> Result<usize, C
 ///
 /// What travels is [`SectionSelection::moved`]: the picked points **and both ends of every picked
 /// line**, so a line picked on its own moves exactly as if its two points had been picked - the 2D
-/// twin of `model node move by`. The offset is in **millimetres**, and the move is limited to the
-/// section plane by construction: there is no `X` to move along.
+/// twin of `model node move by`. An **arc edge** whose one end moved is refitted through its old
+/// midpoint by the draft ([`crate::model::SectionDraft::move_points`]), so it stays an arc and the
+/// moved end lands exactly where the command aims it. The offset is in **millimetres**, and the
+/// move is limited to the section plane by construction: there is no `X` to move along.
 fn move_section(
     context: &CommandContext<'_>,
     args: &[String],
@@ -3899,6 +4033,170 @@ fn section_radius(
         }
         _ => Err(usage(SECTION_USAGE)),
     }
+}
+
+/// `section arc …`: appends an **arc edge** to the draft, or moves one handle of an arc edge
+/// already drawn.
+///
+/// Three forms add an arc edge, all in **millimetres** (the angle in **degrees**): `3points`
+/// takes the arc from the first point to the third through the second; `start center end` takes
+/// the circle of radius `|start - centre|` swept counter-clockwise from the start to the end
+/// pick's ray (the end is projected onto the circle); `start center angle` sweeps the same
+/// circle by the signed angle (positive counter-clockwise, negative clockwise). The two ends
+/// become points of the draft; the middle point and the centre do not. The outcome line is
+/// `section arc (start) -> (end) R <radius> added`, so `undo` echoes it.
+///
+/// `section arc line <id> middle|center <y> <z>` moves one **handle** of an arc edge of the
+/// draft to a point: the handles are derived, not points of the draft - the **middle** handle is
+/// the point half way along the arc, and moving it makes the edge the arc through its two ends
+/// and `(y, z)` (three points on one line straighten it into its chord); the **centre** handle is
+/// the centre of the circle the arc runs on, and moving it translates the whole circle - every
+/// arc edge on it and every point on its circumference. `<id>` is the **1-based** id of the arc
+/// edge (a straight line is refused) and the outcome line is the canonical form, the line the
+/// canvas' handle drag queues.
+fn section_arc(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    match args.first().map(String::as_str) {
+        Some("3points") => add_section_arc_through(&args[1..]),
+        Some("start") => add_section_arc_by_center(&args[1..]),
+        _ => section_arc_handle(context, args),
+    }
+}
+
+/// `section arc 3points <y1> <z1> <y2> <z2> <y3> <z3>`: appends the arc edge from the first
+/// point to the third **through** the second, in millimetres.
+///
+/// The middle point is a point *on* the arc, never a point of the draft: the edge has only its
+/// two ends. Three points on one line (or two coinciding) make no arc and are refused.
+fn add_section_arc_through(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let [y1, z1, y2, z2, y3, z3] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let start = section_plane_point(y1, z1)?;
+    let middle = section_plane_point(y2, z2)?;
+    let end = section_plane_point(y3, z3)?;
+    let Some(arc) = arc_through(start, middle, end) else {
+        return Err(CommandError::InvalidValue {
+            value: format!("{y1} {z1} {y2} {z2} {y3} {z3}"),
+            expected: "three points that are not on one line",
+        });
+    };
+    Ok(arc_added(start, end, arc))
+}
+
+/// `section arc start center end … | section arc start center angle …`: appends an arc edge by
+/// its **start**, the **centre** of its circle and either an **end** pick or a swept **angle**.
+///
+/// The radius is `|start - centre|` in both forms. The end pick is projected onto the circle
+/// along its ray from the centre and the arc sweeps counter-clockwise from the start to it; the
+/// angle is in **degrees**, positive counter-clockwise and negative clockwise, from the start
+/// point to the end point it computes.
+fn add_section_arc_by_center(args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let [center_word, kind, rest @ ..] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if center_word != "center" {
+        return Err(usage(SECTION_USAGE));
+    }
+    match kind.as_str() {
+        "end" => {
+            let [y1, z1, y2, z2, y3, z3] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let start = section_plane_point(y1, z1)?;
+            let center = section_plane_point(y2, z2)?;
+            let pick = section_plane_point(y3, z3)?;
+            let Some((end, arc)) = arc_by_center_end(start, center, pick) else {
+                return Err(CommandError::InvalidValue {
+                    value: format!("{y1} {z1} {y2} {z2} {y3} {z3}"),
+                    expected: "a start and an end away from the centre, with the end off the \
+                               start's ray",
+                });
+            };
+            Ok(arc_added(start, end, arc))
+        }
+        "angle" => {
+            let [y1, z1, y2, z2, angle] = rest else {
+                return Err(usage(SECTION_USAGE));
+            };
+            let start = section_plane_point(y1, z1)?;
+            let center = section_plane_point(y2, z2)?;
+            let radians = parse_angle(AngleUnit::Degree, angle).ok_or_else(|| {
+                CommandError::InvalidValue {
+                    value: angle.clone(),
+                    expected: "an angle in degrees",
+                }
+            })?;
+            let Some((end, arc)) = arc_by_center_angle(start, center, radians) else {
+                return Err(CommandError::InvalidValue {
+                    value: format!("{y1} {z1} {y2} {z2} {angle}"),
+                    expected: "a start away from the centre and a sweep greater than zero and \
+                               less than a full turn",
+                });
+            };
+            Ok(arc_added(start, end, arc))
+        }
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// The outcome of one added arc edge: the readable line the console prints and the effect that
+/// appends the edge to the draft.
+fn arc_added(start: DVec2, end: DVec2, arc: DraftArc) -> CommandOutcome {
+    let line = format!(
+        "section arc ({}, {}) -> ({}, {}) R {} added",
+        format_length(SECTION_UNIT, start.x),
+        format_length(SECTION_UNIT, start.y),
+        format_length(SECTION_UNIT, end.x),
+        format_length(SECTION_UNIT, end.y),
+        format_length(SECTION_UNIT, arc.radius)
+    );
+    CommandOutcome::text(line).effect(Effect::SectionArcAdd { start, end, arc })
+}
+
+/// `section arc line <id> middle|center <y> <z>`: moves one **handle** of an arc edge of the
+/// draft to a point - the form the canvas' handle drag queues.
+fn section_arc_handle(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [keyword, id, handle, y, z] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if keyword != "line" {
+        return Err(usage(SECTION_USAGE));
+    }
+    let index = section_radius_id(id, context.section.lines)?;
+    if !context.section.arcs.contains(&index) {
+        return Err(CommandError::InvalidValue {
+            value: id.clone(),
+            expected: "the number of an arc edge in the draft - a straight line has no middle or \
+                       centre",
+        });
+    }
+    let handle = match handle.as_str() {
+        "middle" => ArcHandle::Middle,
+        "center" => ArcHandle::Center,
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let at = section_plane_point(y, z)?;
+    let line = format!(
+        "section arc line {} {} {} {}",
+        index + 1,
+        handle.name(),
+        format_length(SECTION_UNIT, at.x),
+        format_length(SECTION_UNIT, at.y)
+    );
+    Ok(CommandOutcome::text(line).effect(Effect::SectionArcHandle {
+        line: index,
+        handle,
+        at,
+    }))
 }
 
 /// A 1-based id of a `section radius` line as the 0-based index it names, refused when the draft
@@ -5564,8 +5862,8 @@ mod tests {
         MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
     use crate::app::settings::{
-        HIGHLIGHT_DIAMETER_MAX, SECTION_LINE_WIDTH_MAX, SECTION_POINT_SIZE_MAX,
-        SECTION_POINT_SIZE_MIN,
+        HIGHLIGHT_DIAMETER_MAX, SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN,
+        SECTION_LINE_WIDTH_MAX, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
     };
     use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
     use crate::command::registry::{CommandRegistry, SectionSnapshot};
@@ -6935,6 +7233,8 @@ mod tests {
                 "sections fill color #4CF050",
                 "sections fill opacity 0.40",
                 "sections mesh color #4CF050",
+                "sections handle size 2.5",
+                "sections handle color #F0B040",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
@@ -6959,6 +7259,10 @@ mod tests {
         assert_eq!(
             run("sections", &["mesh"]).unwrap().lines,
             ["sections mesh color #4CF050"]
+        );
+        assert_eq!(
+            run("sections", &["handle"]).unwrap().lines,
+            ["sections handle size 2.5", "sections handle color #F0B040"]
         );
 
         // A value reaches the display and is echoed as the command that set it.
@@ -7023,6 +7327,24 @@ mod tests {
             sections_of(meshed).mesh_color(),
             Color32::from_rgb(0x00, 0xFF, 0x00)
         );
+        // The handles of an arc edge: their size in millimetres and their colour.
+        let handled = run("sections", &["handle", "size", "4.25"]).unwrap();
+        assert_eq!(handled.lines, ["sections handle size 4.3"]);
+        assert_eq!(sections_of(handled).handle_size(), 4.3);
+        assert_eq!(
+            sections_of(run("sections", &["handle", "size", "99"]).unwrap()).handle_size(),
+            SECTION_HANDLE_SIZE_MAX
+        );
+        assert_eq!(
+            sections_of(run("sections", &["handle", "size", "-1"]).unwrap()).handle_size(),
+            SECTION_HANDLE_SIZE_MIN
+        );
+        let tinted = run("sections", &["handle", "color", "#123456"]).unwrap();
+        assert_eq!(tinted.lines, ["sections handle color #123456"]);
+        assert_eq!(
+            sections_of(tinted).handle_color(),
+            Color32::from_rgb(0x12, 0x34, 0x56)
+        );
         assert_eq!(
             sections_of(run("sections", &["fill", "opacity", "9"]).unwrap()).fill_opacity(),
             SECTION_FILL_OPACITY_MAX
@@ -7044,6 +7366,8 @@ mod tests {
             vec!["fill", "size", "2"],
             vec!["fill", "opacity", "opaque"],
             vec!["fill", "color"],
+            vec!["handle", "width", "2"],
+            vec!["handle", "size", "big"],
             vec!["nope"],
         ] {
             assert!(run("sections", &args).is_err(), "{args:?}");
@@ -7441,6 +7765,7 @@ mod tests {
                 "snap node radius 12",
                 "snap middle off",
                 "snap beam off",
+                "snap tangent off",
                 "snap ortho off"
             ]
         );
@@ -7448,9 +7773,9 @@ mod tests {
 
         // Naming a target without an action only asks for its state - the whole state, so
         // one line of the read-out is never taken for the whole of it.
-        for target in ["grid", "node", "middle", "beam", "ortho"] {
+        for target in ["grid", "node", "middle", "beam", "tangent", "ortho"] {
             let asked = run("snap", &[target]).unwrap();
-            assert_eq!(asked.lines.len(), 6, "{target}");
+            assert_eq!(asked.lines.len(), 7, "{target}");
             assert!(asked.effects.is_empty(), "{target}");
         }
     }
@@ -7466,6 +7791,7 @@ mod tests {
                 "snap node radius 12",
                 "snap middle off",
                 "snap beam off",
+                "snap tangent off",
                 "snap ortho off"
             ]
         );
@@ -7503,6 +7829,7 @@ mod tests {
         assert!(!toggled.grid);
         assert!(!toggled.node);
         assert!(!toggled.beam);
+        assert!(!toggled.tangent);
         assert!(!toggled.ortho);
 
         let on = run("snap", &["middle", "on"]).unwrap();
@@ -7523,6 +7850,7 @@ mod tests {
         assert!(!toggled.grid);
         assert!(!toggled.node);
         assert!(!toggled.middle);
+        assert!(!toggled.tangent);
         assert!(!toggled.ortho);
 
         let on = run("snap", &["beam", "on"]).unwrap();
@@ -7531,6 +7859,27 @@ mod tests {
         let off = run("snap", &["beam", "off"]).unwrap();
         assert_eq!(off.lines[4], "snap beam off");
         assert!(!snap_of(off).beam);
+    }
+
+    #[test]
+    fn snap_turns_the_tangent_snapping_mode_on_and_off() {
+        // The icon right of the beam-snap one queues `snap tangent toggle`.
+        assert!(!SnapSettings::default().tangent);
+        let toggled = snap_of(run("snap", &["tangent", "toggle"]).unwrap());
+        assert!(toggled.tangent);
+        // ... and it leaves the other modes alone.
+        assert!(!toggled.grid);
+        assert!(!toggled.node);
+        assert!(!toggled.middle);
+        assert!(!toggled.beam);
+        assert!(!toggled.ortho);
+
+        let on = run("snap", &["tangent", "on"]).unwrap();
+        assert_eq!(on.lines[5], "snap tangent on");
+        assert!(snap_of(on).tangent);
+        let off = run("snap", &["tangent", "off"]).unwrap();
+        assert_eq!(off.lines[5], "snap tangent off");
+        assert!(!snap_of(off).tangent);
     }
 
     #[test]
@@ -7544,12 +7893,13 @@ mod tests {
         assert!(!toggled.node);
         assert!(!toggled.middle);
         assert!(!toggled.beam);
+        assert!(!toggled.tangent);
 
         let on = run("snap", &["ortho", "on"]).unwrap();
-        assert_eq!(on.lines[5], "snap ortho on");
+        assert_eq!(on.lines[6], "snap ortho on");
         assert!(snap_of(on).ortho);
         let off = run("snap", &["ortho", "off"]).unwrap();
-        assert_eq!(off.lines[5], "snap ortho off");
+        assert_eq!(off.lines[6], "snap ortho off");
         assert!(!snap_of(off).ortho);
     }
 
@@ -7590,6 +7940,10 @@ mod tests {
             vec!["middle", "radius", "12"],
             vec!["middle", "on", "extra"],
             vec!["middle", "sideways"],
+            // The tangent snapping is a mode and nothing else either.
+            vec!["tangent", "radius", "12"],
+            vec!["tangent", "on", "extra"],
+            vec!["tangent", "sideways"],
             // The ortho lock is a mode and nothing else: no radius, no extra argument.
             vec!["ortho", "radius", "12"],
             vec!["ortho", "on", "extra"],
@@ -10297,6 +10651,71 @@ mod tests {
             run_in_section("section", &["tool", "circle", "arc"], open.clone(), &model).is_err()
         );
 
+        // `arc` carries its method the way the circle does: naming one arms the tool with it,
+        // `toggle`/`off` put it down and the bare form prints the method it holds.
+        let outcome = run_in_section(
+            "section",
+            &["tool", "arc", "start-center-angle"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool arc start-center-angle"]);
+        assert_eq!(
+            outcome.effects,
+            [
+                Effect::SectionArcMethod(ArcMethod::StartCenterAngle),
+                Effect::SectionTool(Some(SectionTool::Arc)),
+            ]
+        );
+        let arc_armed = SectionSnapshot {
+            tool: Some(SectionTool::Arc),
+            arc_method: ArcMethod::StartCenterAngle,
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["tool", "arc"], arc_armed.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool arc start-center-angle"]);
+        let outcome = run_in_section("section", &["tool", "arc"], open.clone(), &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool arc off"]);
+        let outcome = run_in_section(
+            "section",
+            &["tool", "arc", "3points"],
+            arc_armed.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool arc 3points"]);
+        assert_eq!(
+            outcome.effects,
+            [Effect::SectionArcMethod(ArcMethod::ThreePoints)]
+        );
+        let outcome =
+            run_in_section("section", &["tool", "arc", "off"], arc_armed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool arc off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+        let outcome =
+            run_in_section("section", &["tool", "arc", "toggle"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool arc 3points"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Arc))
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["tool", "arc", "start-center-end", "on"],
+                open.clone(),
+                &model
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_section("section", &["tool", "arc", "spline"], open.clone(), &model).is_err()
+        );
+
         // `fillet` carries its corner the same way: `fillet` or `chamfer` arms it, `toggle`/`off`
         // put it down and the bare form prints the corner it holds.
         let outcome = run_in_section(
@@ -10380,10 +10799,19 @@ mod tests {
         assert!(run_in_section("section", &["tool", "line", "up"], open.clone(), &model).is_err());
         assert!(run_in_section("section", &["tool", "line", "on", "x"], open, &model).is_err());
 
-        // Every icon of the `Geometry` frame is one of these tools, in the order it draws them.
+        // Every icon of the `Geometry` frame is one of these tools, in the order it draws them -
+        // the rectangle sits directly left of the circle.
         assert_eq!(
             SectionTool::ALL.map(SectionTool::name),
-            ["point", "line", "construction", "circle", "fillet"]
+            [
+                "point",
+                "line",
+                "construction",
+                "rectangle",
+                "circle",
+                "arc",
+                "fillet"
+            ]
         );
         for tool in SectionTool::ALL {
             let name = tool.name();
@@ -10401,6 +10829,18 @@ mod tests {
             assert_eq!(
                 method.command(),
                 format!("section tool circle {}", method.name())
+            );
+        }
+        // ... and so does every method of the arc tool.
+        assert_eq!(
+            ArcMethod::ALL.map(ArcMethod::name),
+            ["3points", "start-center-end", "start-center-angle"]
+        );
+        for method in ArcMethod::ALL {
+            assert_eq!(ArcMethod::from_name(method.name()), Some(method));
+            assert_eq!(
+                method.command(),
+                format!("section tool arc {}", method.name())
             );
         }
         // ... and every corner of the fillet tool does too.
@@ -10608,6 +11048,251 @@ mod tests {
     }
 
     #[test]
+    fn section_arc_builds_the_three_methods() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        // Three points: the arc from (100, 0) to (-100, 0) through (0, 100) - the upper half of
+        // the circle of radius 100 about the origin.
+        let outcome = run_in_section(
+            "section",
+            &["arc", "3points", "100", "0", "0", "100", "-100", "0"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["section arc (100, 0) -> (-100, 0) R 100 added"]
+        );
+        match only_effect(outcome) {
+            Effect::SectionArcAdd { start, end, arc } => {
+                assert!((start - DVec2::new(0.1, 0.0)).abs().max_element() < 1e-12);
+                assert!((end - DVec2::new(-0.1, 0.0)).abs().max_element() < 1e-12);
+                assert!(arc.center.length() < 1e-12, "{:?}", arc.center);
+                assert!((arc.radius - 0.1).abs() < 1e-12);
+                assert!(arc.ccw);
+            }
+            other => panic!("unexpected effect {other:?}"),
+        }
+        // Start, centre, end: the radius is |start - centre|, the end pick is projected onto the
+        // circle along its ray and the arc sweeps counter-clockwise from the start to it.
+        let outcome = run_in_section(
+            "section",
+            &[
+                "arc", "start", "center", "end", "100", "0", "0", "0", "0", "250",
+            ],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["section arc (100, 0) -> (0, 100) R 100 added"]
+        );
+        match only_effect(outcome) {
+            Effect::SectionArcAdd { start, end, arc } => {
+                assert!((start - DVec2::new(0.1, 0.0)).abs().max_element() < 1e-12);
+                assert!(
+                    (end - DVec2::new(0.0, 0.1)).abs().max_element() < 1e-9,
+                    "{end:?}"
+                );
+                assert!(arc.ccw);
+                assert!((arc.radius - 0.1).abs() < 1e-12);
+            }
+            other => panic!("unexpected effect {other:?}"),
+        }
+        // Start, centre, angle: the signed sweep in degrees, positive counter-clockwise.
+        let outcome = run_in_section(
+            "section",
+            &[
+                "arc", "start", "center", "angle", "100", "0", "0", "0", "-90",
+            ],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["section arc (100, 0) -> (0, -100) R 100 added"]
+        );
+        match only_effect(outcome) {
+            Effect::SectionArcAdd { start, end, arc } => {
+                assert!((start - DVec2::new(0.1, 0.0)).abs().max_element() < 1e-12);
+                assert!(
+                    (end - DVec2::new(0.0, -0.1)).abs().max_element() < 1e-9,
+                    "{end:?}"
+                );
+                assert!(!arc.ccw, "a negative sweep turns clockwise");
+                assert!((arc.radius - 0.1).abs() < 1e-12);
+            }
+            other => panic!("unexpected effect {other:?}"),
+        }
+        // Degenerate geometry is refused: collinear points, a start or an end on the centre, a
+        // zero sweep and a whole turn either way.
+        for args in [
+            vec!["arc", "3points", "0", "0", "50", "0", "100", "0"],
+            vec!["arc", "3points", "100", "0", "100", "0", "0", "100"],
+            vec![
+                "arc", "start", "center", "end", "100", "0", "0", "0", "0", "0",
+            ],
+            vec![
+                "arc", "start", "center", "end", "100", "0", "0", "0", "250", "0",
+            ],
+            vec![
+                "arc", "start", "center", "end", "0", "0", "0", "0", "0", "250",
+            ],
+            vec!["arc", "start", "center", "angle", "100", "0", "0", "0", "0"],
+            vec![
+                "arc", "start", "center", "angle", "100", "0", "0", "0", "360",
+            ],
+            vec![
+                "arc", "start", "center", "angle", "100", "0", "0", "0", "-360",
+            ],
+            vec!["arc", "start", "center", "angle", "100", "0", "0", "0", "x"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Missing, extra and unknown arguments are errors too.
+        for args in [
+            vec!["arc"],
+            vec!["arc", "3points", "0", "0", "50", "0"],
+            vec!["arc", "start", "center", "angle", "100", "0", "0", "0"],
+            vec![
+                "arc", "start", "center", "angle", "100", "0", "0", "0", "90", "x",
+            ],
+            vec![
+                "arc", "start", "mid", "end", "100", "0", "0", "0", "0", "250",
+            ],
+            vec![
+                "arc", "start", "center", "radius", "100", "0", "0", "0", "90",
+            ],
+            vec!["arc", "spline", "100", "0", "0", "100", "-100", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Without a draft the line answers with the way to start one.
+        let error = run_with_model(
+            "section",
+            &["arc", "3points", "100", "0", "0", "100", "-100", "0"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn section_rectangle_adds_its_four_edges_from_two_opposite_corners() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        // The two opposite corners in any order: the effect carries the low and the high corner
+        // and the line prints the rectangle (0, 0) -> (100, 50) whichever way they were typed.
+        for args in [
+            vec!["rectangle", "0", "0", "100", "50"],
+            vec!["rectangle", "100", "50", "0", "0"],
+            vec!["rectangle", "100", "0", "0", "50"],
+            vec!["rectangle", "0", "50", "100", "0"],
+        ] {
+            let outcome = run_in_section("section", &args, open.clone(), &model).unwrap();
+            assert_eq!(
+                outcome.lines,
+                ["section rectangle (0, 0) -> (100, 50) added"],
+                "{args:?}"
+            );
+            assert_eq!(
+                only_effect(outcome),
+                Effect::SectionRectangle {
+                    first: DVec2::ZERO,
+                    second: DVec2::new(0.1, 0.05),
+                },
+                "{args:?}"
+            );
+        }
+        // Two corners on one Y or one Z make no rectangle.
+        for args in [
+            vec!["rectangle", "0", "0", "0", "50"],
+            vec!["rectangle", "0", "0", "100", "0"],
+            vec!["rectangle", "0", "0", "0", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Missing, extra and non-numeric arguments are errors too.
+        for args in [
+            vec!["rectangle"],
+            vec!["rectangle", "0", "0", "100"],
+            vec!["rectangle", "0", "0", "100", "50", "x"],
+            vec!["rectangle", "a", "0", "100", "50"],
+        ] {
+            assert!(
+                run_in_section("section", &args, open.clone(), &model).is_err(),
+                "{args:?} was accepted"
+            );
+        }
+        // Without a draft the line answers with the way to start one.
+        let error =
+            run_with_model("section", &["rectangle", "0", "0", "100", "50"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+
+        // The tool arms, puts down and toggles like the point and line tools: it has no method
+        // menu, so the plain toggle path handles it.
+        let outcome = run_in_section(
+            "section",
+            &["tool", "rectangle", "on"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool rectangle on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Rectangle))
+        );
+        let armed = SectionSnapshot {
+            tool: Some(SectionTool::Rectangle),
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["tool", "rectangle", "off"], armed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section tool rectangle off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionTool(None));
+        let outcome = run_in_section(
+            "section",
+            &["tool", "rectangle", "toggle"],
+            open.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section tool rectangle on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionTool(Some(SectionTool::Rectangle))
+        );
+        let outcome = run_in_section("section", &["tool", "rectangle"], open, &model).unwrap();
+        assert!(outcome.effects.is_empty());
+        assert_eq!(outcome.lines, ["section tool rectangle off"]);
+    }
+
+    #[test]
     fn delete_in_the_section_editor_removes_the_picked_objects() {
         let model = Model::default();
         let mut selection = SectionSelection::default();
@@ -10769,6 +11454,89 @@ mod tests {
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn section_arc_moves_the_middle_and_centre_handles_of_an_arc_edge() {
+        let model = Model::default();
+        // Two lines, the second an arc edge: line 2 (id 2) is the arc.
+        let draft = SectionSnapshot {
+            open: true,
+            lines: 3,
+            arcs: vec![1],
+            ..SectionSnapshot::default()
+        };
+        // `section arc line <id> middle|center <y> <z>`: the effect carries the 0-based line, the
+        // handle and the coordinates in SI metres; the outcome line is the canonical form.
+        let outcome = run_in_section(
+            "section",
+            &["arc", "line", "2", "middle", "50", "90"],
+            draft.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section arc line 2 middle 50 90"]);
+        let Effect::SectionArcHandle { line, handle, at } = only_effect(outcome) else {
+            panic!("`section arc` did not move a handle");
+        };
+        assert_eq!(line, 1);
+        assert_eq!(handle, ArcHandle::Middle);
+        assert!((at - DVec2::new(0.05, 0.09)).length() < 1e-12);
+
+        let outcome = run_in_section(
+            "section",
+            &["arc", "line", "2", "center", "60", "50"],
+            draft.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section arc line 2 center 60 50"]);
+        let Effect::SectionArcHandle { handle, .. } = only_effect(outcome) else {
+            panic!("`section arc` did not move a handle");
+        };
+        assert_eq!(handle, ArcHandle::Center);
+
+        // A straight line has no handle, an id the draft does not hold is refused, an unknown
+        // handle or a bad coordinate is the usage line, and without a draft the line says how to
+        // start one.
+        let error = run_in_section(
+            "section",
+            &["arc", "line", "1", "middle", "10", "10"],
+            draft.clone(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("an arc edge"), "{error}");
+        let error = run_in_section(
+            "section",
+            &["arc", "line", "9", "middle", "10", "10"],
+            draft.clone(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("from 1"), "{error}");
+        for args in [
+            vec!["arc", "line", "2"],
+            vec!["arc", "line", "2", "middle"],
+            vec!["arc", "line", "2", "end", "10", "10"],
+            vec!["arc", "line", "2", "middle", "x", "10"],
+            vec!["arc", "curve", "2", "middle", "10", "10"],
+        ] {
+            assert!(
+                run_in_section("section", &args, draft.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = run_with_model(
+            "section",
+            &["arc", "line", "2", "middle", "10", "10"],
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
     }
 
     #[test]

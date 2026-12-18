@@ -57,6 +57,7 @@ dialog ignores it while it is waiting for a key).
 | `toggle-node-snap` | `F3` | `snap node toggle` |
 | `toggle-middle-snap` | `F4` | `snap middle toggle` |
 | `toggle-beam-snap` | `F5` | `snap beam toggle` |
+| `toggle-tangent-snap` | `F6` | `snap tangent toggle` |
 | `node-tool` | `N` | `model node tool toggle` |
 | `beam-tool` | `B` | `model beam tool toggle` |
 | `delete-selection` | `Del` | `delete` |

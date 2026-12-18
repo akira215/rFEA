@@ -31,6 +31,9 @@ pub(crate) enum ShortcutAction {
     /// Flip beam snapping - the creation tools' capture of a point along a member
     /// (`snap beam toggle`).
     ToggleBeamSnap,
+    /// Flip tangent snapping - the section line tool's capture of the tangent point on a
+    /// circle or an arc (`snap tangent toggle`).
+    ToggleTangentSnap,
     /// Arm or put down the node creation tool (`model node tool toggle`).
     NodeTool,
     /// Arm or put down the beam creation tool (`model beam tool toggle`).
@@ -41,7 +44,7 @@ pub(crate) enum ShortcutAction {
 
 impl ShortcutAction {
     /// Every action, in the order the files and the dialog list them.
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Undo,
         Self::Redo,
         Self::ToggleOrtho,
@@ -49,6 +52,7 @@ impl ShortcutAction {
         Self::ToggleNodeSnap,
         Self::ToggleMiddleSnap,
         Self::ToggleBeamSnap,
+        Self::ToggleTangentSnap,
         Self::NodeTool,
         Self::BeamTool,
         Self::DeleteSelection,
@@ -67,9 +71,10 @@ impl ShortcutAction {
             Self::ToggleNodeSnap => 4,
             Self::ToggleMiddleSnap => 5,
             Self::ToggleBeamSnap => 6,
-            Self::NodeTool => 7,
-            Self::BeamTool => 8,
-            Self::DeleteSelection => 9,
+            Self::ToggleTangentSnap => 7,
+            Self::NodeTool => 8,
+            Self::BeamTool => 9,
+            Self::DeleteSelection => 10,
         }
     }
 
@@ -86,6 +91,7 @@ impl ShortcutAction {
             Self::ToggleNodeSnap => "toggle-node-snap",
             Self::ToggleMiddleSnap => "toggle-middle-snap",
             Self::ToggleBeamSnap => "toggle-beam-snap",
+            Self::ToggleTangentSnap => "toggle-tangent-snap",
             Self::NodeTool => "node-tool",
             Self::BeamTool => "beam-tool",
             Self::DeleteSelection => "delete-selection",
@@ -113,6 +119,7 @@ impl ShortcutAction {
             Self::ToggleNodeSnap => &["snap node toggle"],
             Self::ToggleMiddleSnap => &["snap middle toggle"],
             Self::ToggleBeamSnap => &["snap beam toggle"],
+            Self::ToggleTangentSnap => &["snap tangent toggle"],
             Self::NodeTool => &["model node tool toggle"],
             Self::BeamTool => &["model beam tool toggle"],
             Self::DeleteSelection => &["delete"],
@@ -129,6 +136,7 @@ impl ShortcutAction {
             Self::ToggleNodeSnap => ShortcutChord::key(KeyCode::F3),
             Self::ToggleMiddleSnap => ShortcutChord::key(KeyCode::F4),
             Self::ToggleBeamSnap => ShortcutChord::key(KeyCode::F5),
+            Self::ToggleTangentSnap => ShortcutChord::key(KeyCode::F6),
             Self::NodeTool => ShortcutChord::key(KeyCode::KeyN),
             Self::BeamTool => ShortcutChord::key(KeyCode::KeyB),
             Self::DeleteSelection => ShortcutChord::key(KeyCode::Delete),
@@ -253,6 +261,7 @@ mod tests {
             ("toggle-node-snap", "F3", "snap node toggle"),
             ("toggle-middle-snap", "F4", "snap middle toggle"),
             ("toggle-beam-snap", "F5", "snap beam toggle"),
+            ("toggle-tangent-snap", "F6", "snap tangent toggle"),
             ("node-tool", "N", "model node tool toggle"),
             ("beam-tool", "B", "model beam tool toggle"),
             ("delete-selection", "Delete", "delete"),

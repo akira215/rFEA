@@ -1803,8 +1803,8 @@ mod tests {
                 ghost_opacity: 0.2,
             },
             // ... and the section editor: the point marker, the drawn line, the ring of an open
-            // point, the highlight of a closed contour and the mesh colour, all nine values not
-            // the default.
+            // point, the highlight of a closed contour, the mesh colour and the arc handles, all
+            // eleven values not the default.
             section_editor: SectionDisplay {
                 point_size: 3.5,
                 point_color: Color32::from_rgb(0x12, 0x34, 0x56),
@@ -1815,6 +1815,8 @@ mod tests {
                 fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
                 fill_opacity: 0.55,
                 mesh_color: Color32::from_rgb(0x44, 0x55, 0x66),
+                handle_size: 3.5,
+                handle_color: Color32::from_rgb(0x88, 0x99, 0xAA),
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
             // name and of the three coordinate fields, and the two plates with their transparency.
@@ -2460,11 +2462,13 @@ mod tests {
             fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
             fill_opacity: 0.55,
             mesh_color: Color32::from_rgb(0x22, 0x33, 0x44),
+            handle_size: 3.2,
+            handle_color: Color32::from_rgb(0x88, 0x99, 0xAA),
         });
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
 
-        // A later start reads all nine back: how the section editor draws belongs to the user's
-        // settings file, not to the session or to the model.
+        // A later start reads all eleven back: how the section editor draws belongs to the
+        // user's settings file, not to the session or to the model.
         let (parsed, status) = read_settings(&dir.current());
         assert_eq!(status, LoadStatus::Loaded);
         let display = parsed.section_editor();
@@ -2477,6 +2481,8 @@ mod tests {
         assert_eq!(display.fill_color(), Color32::from_rgb(0x11, 0x22, 0x33));
         assert_eq!(display.fill_opacity(), 0.55);
         assert_eq!(display.mesh_color(), Color32::from_rgb(0x22, 0x33, 0x44));
+        assert_eq!(display.handle_size(), 3.2);
+        assert_eq!(display.handle_color(), Color32::from_rgb(0x88, 0x99, 0xAA));
 
         // A hand-edited file with an unreadable value is pulled back into its range instead of
         // poisoning the editor.

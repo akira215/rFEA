@@ -37,12 +37,13 @@ pub(crate) use edit::ModelEdit;
 pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
 pub(crate) use node::{Node, NodeId};
 pub(crate) use section::{
-    CENTRED_TOLERANCE, ContourClose, Contours, Corner, CornerError, CornerKind, CurveSnap,
-    DEFAULT_MESH_SIZE, Dimensions, DraftArc, DraftError, DraftLine, Edge, Loop, MESH_MIN_SIZE,
-    MeshSummary, RadiusError, Section, SectionDraft, SectionError, SectionId, SectionMeasurements,
-    SectionMesh, SectionProperties, SectionReport, Shape, SizeSite, Split, SplitKind, Tessellation,
-    TessellationError, TessellationSettings, TessellationSummary, arc_points, arc_steps,
-    circumcircle,
+    ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, Corner,
+    CornerError, CornerKind, CurveSnap, DEFAULT_MESH_SIZE, Dimensions, DraftArc, DraftError,
+    DraftLine, Edge, Loop, MESH_MIN_SIZE, MeshSummary, RadiusError, Section, SectionDraft,
+    SectionError, SectionId, SectionMeasurements, SectionMesh, SectionProperties, SectionReport,
+    Shape, SizeSite, Split, SplitKind, Tessellation, TessellationError, TessellationSettings,
+    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
+    arc_through, circumcircle, rectangle_corners,
 };
 
 /// The structure being edited.

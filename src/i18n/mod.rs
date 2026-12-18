@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::app::settings::{
     GizmoCorner, GradientDirection, NavigationStyle, PropertiesTab, SidebarTab,
 };
-use crate::command::{CircleMethod, FilletMethod, SectionMethod, SectionTool};
+use crate::command::{ArcMethod, CircleMethod, FilletMethod, SectionMethod, SectionTool};
 use crate::model::Shape;
 use crate::shortcut::ShortcutAction;
 use crate::ui::section_view::SectionWarning;
@@ -119,6 +119,7 @@ impl Translations {
             ShortcutAction::ToggleNodeSnap => self.shortcut_toggle_node_snap,
             ShortcutAction::ToggleMiddleSnap => self.shortcut_toggle_middle_snap,
             ShortcutAction::ToggleBeamSnap => self.shortcut_toggle_beam_snap,
+            ShortcutAction::ToggleTangentSnap => self.shortcut_toggle_tangent_snap,
             ShortcutAction::NodeTool => self.shortcut_node_tool,
             ShortcutAction::BeamTool => self.shortcut_beam_tool,
             ShortcutAction::DeleteSelection => self.shortcut_delete_selection,
@@ -218,7 +219,9 @@ impl Translations {
             SectionTool::Point => self.section_tool_point,
             SectionTool::Line => self.section_tool_line,
             SectionTool::Construction => self.section_tool_construction,
+            SectionTool::Rectangle => self.section_tool_rectangle,
             SectionTool::Circle => self.section_tool_circle,
+            SectionTool::Arc => self.section_tool_arc,
             SectionTool::Fillet => self.section_tool_fillet,
             SectionTool::Mesh => self.section_mesh_refine,
         }
@@ -233,6 +236,18 @@ impl Translations {
             CircleMethod::CenterRadius => self.section_circle_center_radius,
             CircleMethod::Diameter => self.section_circle_diameter,
             CircleMethod::ThreePoints => self.section_circle_three_points,
+        }
+    }
+
+    /// Display name of one construction method of the arc tool, translated.
+    ///
+    /// The `Arc` icon's menu lists them; the line a pick queues stays English
+    /// (`section tool arc 3points`, …).
+    pub(crate) fn arc_method(&self, method: ArcMethod) -> &'static str {
+        match method {
+            ArcMethod::ThreePoints => self.section_arc_three_points,
+            ArcMethod::StartCenterEnd => self.section_arc_start_center_end,
+            ArcMethod::StartCenterAngle => self.section_arc_start_center_angle,
         }
     }
 

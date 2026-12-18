@@ -41,6 +41,7 @@ pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
 pub(crate) mod shortcuts_dialog;
 pub(crate) mod sidebar;
+pub(crate) mod snap_glyph;
 pub(crate) mod status_bar;
 pub(crate) mod tiles;
 pub(crate) mod tool_cursor;

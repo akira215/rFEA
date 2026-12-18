@@ -1947,6 +1947,28 @@ pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0
 /// (the RDM7 mesh green), so the mesh reads as the discretisation of the filled material.
 pub(crate) const SECTION_MESH_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0xF0, 0x50);
 
+/// Smallest **arc handle** the section editor may draw a handle of an arc edge with, in
+/// millimetres.
+///
+/// `0` draws no handle - the handle is still there, and still picks and snaps.
+pub(crate) const SECTION_HANDLE_SIZE_MIN: f32 = 0.0;
+
+/// Largest arc handle the section editor may draw a handle of an arc edge with, in millimetres.
+pub(crate) const SECTION_HANDLE_SIZE_MAX: f32 = 20.0;
+
+/// Arc handle size the section editor starts with, in millimetres.
+///
+/// A handle is a control mark of an arc edge, so its size is a **world** size in the section's
+/// own unit, like the point marker: it shrinks and grows with the zoom, around the geometry it
+/// belongs to.
+pub(crate) const SECTION_HANDLE_SIZE_DEFAULT: f32 = 2.5;
+
+/// Colour the arc handles of the section editor start with.
+///
+/// An amber, distinct from the red point markers, the near-white lines and the green fill: a
+/// handle is neither a point nor an edge of the outline.
+pub(crate) const SECTION_HANDLE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF0, 0xB0, 0x40);
+
 /// How the custom-section editor draws the draft it is being given.
 ///
 /// The draft is **points and the lines between them**, so the editor paints two things of its
@@ -1964,9 +1986,13 @@ pub(crate) const SECTION_MESH_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0
 /// The section's **tessellation** is painted in `mesh_color`: its triangle edges and the nodes the
 /// user placed or refined, which are the only mesh nodes that carry a marker.
 ///
-/// All nine values are display preferences, not project state: they belong to the user, are stored
-/// in the `[section-editor]` table of the settings file, and `sections point size 2` / `sections
-/// line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
+/// Every **arc edge** wears its two handles in `handle_color`, `handle_size` millimetres across
+/// (a world size): a filled diamond at the middle of the arc and a thin cross at the centre of
+/// the circle the arc runs on.
+///
+/// All eleven values are display preferences, not project state: they belong to the user, are
+/// stored in the `[section-editor]` table of the settings file, and `sections point size 2` /
+/// `sections line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SectionDisplay {
@@ -1998,6 +2024,12 @@ pub(crate) struct SectionDisplay {
     /// nodes.
     #[serde(with = "hex_color", default = "section_mesh_color_default")]
     pub(crate) mesh_color: Color32,
+    /// Size of an arc edge's handles, in millimetres, kept inside
+    /// [`SECTION_HANDLE_SIZE_MIN`]..=[`SECTION_HANDLE_SIZE_MAX`].
+    pub(crate) handle_size: f32,
+    /// Colour every arc edge's handles are painted with.
+    #[serde(with = "hex_color", default = "section_handle_color_default")]
+    pub(crate) handle_color: Color32,
 }
 
 /// The point colour a settings file without a `point_color` key is drawn with.
@@ -2025,6 +2057,11 @@ fn section_mesh_color_default() -> Color32 {
     SECTION_MESH_COLOR_DEFAULT
 }
 
+/// The handle colour a settings file without a `handle_color` key is drawn with.
+fn section_handle_color_default() -> Color32 {
+    SECTION_HANDLE_COLOR_DEFAULT
+}
+
 impl SectionDisplay {
     /// Every value floored and capped into its allowed range, the colours unchanged.
     pub(crate) fn clamped(self) -> Self {
@@ -2038,6 +2075,8 @@ impl SectionDisplay {
             fill_color: self.fill_color,
             fill_opacity: clamp_section_fill_opacity(self.fill_opacity),
             mesh_color: self.mesh_color,
+            handle_size: clamp_section_handle_size(self.handle_size),
+            handle_color: self.handle_color,
         }
     }
 
@@ -2086,6 +2125,16 @@ impl SectionDisplay {
     pub(crate) fn mesh_color(self) -> Color32 {
         self.mesh_color
     }
+
+    /// Size of an arc edge's handles, in millimetres, inside the allowed range.
+    pub(crate) fn handle_size(self) -> f32 {
+        self.clamped().handle_size
+    }
+
+    /// Colour every arc edge's handles are painted with.
+    pub(crate) fn handle_color(self) -> Color32 {
+        self.handle_color
+    }
 }
 
 impl Default for SectionDisplay {
@@ -2103,6 +2152,8 @@ impl Default for SectionDisplay {
             fill_color: SECTION_FILL_COLOR_DEFAULT,
             fill_opacity: SECTION_FILL_OPACITY_DEFAULT,
             mesh_color: SECTION_MESH_COLOR_DEFAULT,
+            handle_size: SECTION_HANDLE_SIZE_DEFAULT,
+            handle_color: SECTION_HANDLE_COLOR_DEFAULT,
         }
     }
 }
@@ -2141,6 +2192,19 @@ pub(crate) fn clamp_section_fill_opacity(opacity: f32) -> f32 {
         opacity.clamp(SECTION_FILL_OPACITY_MIN, SECTION_FILL_OPACITY_MAX)
     } else {
         SECTION_FILL_OPACITY_DEFAULT
+    }
+}
+
+/// `size` floored and capped into
+/// [`SECTION_HANDLE_SIZE_MIN`]..=[`SECTION_HANDLE_SIZE_MAX`].
+///
+/// A non-finite value falls back to [`SECTION_HANDLE_SIZE_DEFAULT`] instead of poisoning the
+/// whole setting.
+pub(crate) fn clamp_section_handle_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(SECTION_HANDLE_SIZE_MIN, SECTION_HANDLE_SIZE_MAX)
+    } else {
+        SECTION_HANDLE_SIZE_DEFAULT
     }
 }
 
@@ -2662,6 +2726,8 @@ pub(crate) fn clamp_grid_fade(fade: f32) -> f32 {
 /// `beam` makes both creation tools capture **any point along** a member within that radius: the
 /// crosshair slides on the member, the block asks for the distance from its start (`From start`)
 /// and a validated distance cuts the member where it said (`model beam split`).
+/// `tangent` makes the section editor's line tool capture the **tangent point** on a circle or an
+/// arc edge of the draft the pointer is near, so the edge being drawn touches it tangentially.
 /// `ortho` locks the far end of a member being drawn on the `X`, `Y` or `Z` axis through its
 /// first end, so the member is drawn along one of the world axes.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
@@ -2674,6 +2740,8 @@ pub(crate) struct SnapSettings {
     pub(crate) middle: bool,
     /// Whether the tools snap to a point **along** the member under the pointer.
     pub(crate) beam: bool,
+    /// Whether the section editor's line tool snaps to the tangent point of a circle or arc.
+    pub(crate) tangent: bool,
     /// Whether the beam tool locks the far end of a member on an axis of the world.
     pub(crate) ortho: bool,
     /// How close the pointer has to be to a node to snap to it, in points, kept inside
@@ -2708,6 +2776,7 @@ impl Default for SnapSettings {
             node: false,
             middle: false,
             beam: false,
+            tangent: false,
             ortho: false,
             radius: SNAP_RADIUS_DEFAULT,
         }

@@ -90,6 +90,9 @@ const SNAP_MIDDLE_COMMAND: &str = "snap middle toggle";
 /// The command the beam-snap icon queues: the mode it shows, flipped.
 const SNAP_BEAM_COMMAND: &str = "snap beam toggle";
 
+/// The command the tangent-snap icon queues: the mode it shows, flipped.
+const SNAP_TANGENT_COMMAND: &str = "snap tangent toggle";
+
 /// The command the ortho icon queues: the lock it shows, flipped.
 const SNAP_ORTHO_COMMAND: &str = "snap ortho toggle";
 
@@ -126,6 +129,8 @@ pub(crate) enum StatusIcon {
     MiddleSnap,
     /// Toggles the beam snapping mode of the creation tools.
     BeamSnap,
+    /// Toggles the tangent snapping mode of the section editor.
+    TangentSnap,
     /// Toggles the ortho lock of the beam tool.
     Ortho,
 }
@@ -133,12 +138,14 @@ pub(crate) enum StatusIcon {
 impl StatusIcon {
     /// Every icon, in the order they are placed from the right edge.
     ///
-    /// Read left to right on screen it is `Node`, `Middle`, `Beam`, `Ortho`, `Grid`, then the units
-    /// plate: the two capture magnets of the creation tools sit together, the third capture follows
-    /// them, and the grid - the mode that is on most of the time - is the outermost one.
-    pub(crate) const ALL: [Self; 5] = [
+    /// Read left to right on screen it is `Node`, `Middle`, `Beam`, `Tangent`, `Ortho`, `Grid`, then
+    /// the units plate: the two capture magnets of the creation tools sit together, the third
+    /// capture follows them, the tangent mark sits right of the beam and left of the ortho lock,
+    /// and the grid - the mode that is on most of the time - is the outermost one.
+    pub(crate) const ALL: [Self; 6] = [
         Self::GridSnap,
         Self::Ortho,
+        Self::TangentSnap,
         Self::BeamSnap,
         Self::MiddleSnap,
         Self::NodeSnap,
@@ -151,6 +158,7 @@ impl StatusIcon {
             Self::NodeSnap => SNAP_NODE_COMMAND,
             Self::MiddleSnap => SNAP_MIDDLE_COMMAND,
             Self::BeamSnap => SNAP_BEAM_COMMAND,
+            Self::TangentSnap => SNAP_TANGENT_COMMAND,
             Self::Ortho => SNAP_ORTHO_COMMAND,
         }
     }
@@ -162,6 +170,7 @@ impl StatusIcon {
             Self::NodeSnap => t.status_snap_node,
             Self::MiddleSnap => t.status_snap_middle,
             Self::BeamSnap => t.status_snap_beam,
+            Self::TangentSnap => t.status_snap_tangent,
             Self::Ortho => t.status_ortho,
         }
     }
@@ -173,6 +182,7 @@ impl StatusIcon {
             Self::NodeSnap => snap.node,
             Self::MiddleSnap => snap.middle,
             Self::BeamSnap => snap.beam,
+            Self::TangentSnap => snap.tangent,
             Self::Ortho => snap.ortho,
         }
     }
@@ -442,7 +452,9 @@ fn tool_readout(
         }
         return match section.tool {
             Some(SectionTool::Point) => t.status_creating_point,
+            Some(SectionTool::Rectangle) => t.status_creating_rectangle,
             Some(SectionTool::Circle) => t.status_creating_circle,
+            Some(SectionTool::Arc) => t.status_creating_arc,
             Some(SectionTool::Fillet) => t.status_creating_fillet,
             Some(SectionTool::Mesh) => match section.mesh_method {
                 MeshMethod::Refine => t.status_refining_mesh,
@@ -972,6 +984,17 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
                 ));
             }
         }
+        StatusIcon::TangentSnap => {
+            // A circle with the line that touches it at 45 degrees: the mark the section editor
+            // paints on the tangent point the line tool captured - one drawing, two sizes, so the
+            // icon and the canvas mark share it.
+            super::snap_glyph::paint_tangent_glyph(
+                painter,
+                point(0.44, 0.56),
+                glyph.width() * 0.30,
+                stroke,
+            );
+        }
         StatusIcon::Ortho => {
             // The perpendicular-lines symbol: a line standing on another one, which is what the
             // lock does to the member being drawn - one of its three coordinates stays put.
@@ -1398,6 +1421,32 @@ mod tests {
             "the click on the ortho icon was not reported"
         );
         assert_eq!(hit, ["snap ortho toggle".to_owned()]);
+    }
+
+    #[test]
+    fn clicking_the_tangent_snap_icon_queues_its_command() {
+        let ctx = egui::Context::default();
+        // The mode is on, so its button is the only dialog-coloured rect: that is the control a
+        // user aims at, and it sits between the beam-snap icon and the ortho one.
+        let on = SnapSettings {
+            tangent: true,
+            ..SnapSettings::default()
+        };
+        let (_, _, shapes) = pass(&ctx, Vec::new(), on);
+        let target = lit_control(&shapes).expect("the bar drew no lit control");
+        let pos = target.center();
+
+        // egui hit-tests against the previous pass, so the pointer needs a warm-up first.
+        assert!(pass(&ctx, Vec::new(), on).0.is_empty());
+        pass(&ctx, vec![egui::Event::PointerMoved(pos)], on);
+        pass(&ctx, vec![button(pos, true)], on);
+        let (hit, _, _) = pass(&ctx, vec![button(pos, false)], on);
+        assert_eq!(
+            hit,
+            [StatusIcon::TangentSnap.command().to_owned()],
+            "the click on the tangent-snap icon was not reported"
+        );
+        assert_eq!(hit, ["snap tangent toggle".to_owned()]);
     }
 
     #[test]
@@ -1870,6 +1919,7 @@ mod tests {
             [
                 StatusIcon::GridSnap,
                 StatusIcon::Ortho,
+                StatusIcon::TangentSnap,
                 StatusIcon::BeamSnap,
                 StatusIcon::MiddleSnap,
                 StatusIcon::NodeSnap
@@ -1881,6 +1931,7 @@ mod tests {
         assert_eq!(StatusIcon::NodeSnap.command(), "snap node toggle");
         assert_eq!(StatusIcon::MiddleSnap.command(), "snap middle toggle");
         assert_eq!(StatusIcon::BeamSnap.command(), "snap beam toggle");
+        assert_eq!(StatusIcon::TangentSnap.command(), "snap tangent toggle");
         assert_eq!(StatusIcon::Ortho.command(), "snap ortho toggle");
         for icon in StatusIcon::ALL {
             assert!(icon.command().starts_with("snap"), "{icon:?}");
@@ -1891,14 +1942,16 @@ mod tests {
         assert!(!StatusIcon::GridSnap.has_settings());
         assert!(!StatusIcon::MiddleSnap.has_settings());
         assert!(!StatusIcon::BeamSnap.has_settings());
+        assert!(!StatusIcon::TangentSnap.has_settings());
         assert!(!StatusIcon::Ortho.has_settings());
     }
 
     #[test]
-    fn the_snap_icons_read_node_middle_beam_ortho_grid_from_the_left() {
+    fn the_snap_icons_read_node_middle_beam_tangent_ortho_grid_from_the_left() {
         // The array is the placement order from the right edge, so it is the reverse of the row a
         // user reads: the two capture magnets of the creation tools sit together on the inner side,
-        // the third capture follows them and the grid stays the outermost icon.
+        // the third capture follows them, the tangent mark sits between the beam and the ortho,
+        // and the grid stays the outermost icon.
         let ctx = egui::Context::default();
         let lit = |snap: SnapSettings| {
             let (_, _, shapes) = pass(&ctx, Vec::new(), snap);
@@ -1919,6 +1972,10 @@ mod tests {
             beam: true,
             ..SnapSettings::default()
         });
+        let tangent = lit(SnapSettings {
+            tangent: true,
+            ..SnapSettings::default()
+        });
         let ortho = lit(SnapSettings {
             ortho: true,
             ..SnapSettings::default()
@@ -1928,8 +1985,9 @@ mod tests {
             ..SnapSettings::default()
         });
         assert!(
-            node < middle && middle < beam && beam < ortho && ortho < grid,
-            "the icons do not read Node, Middle, Beam, Ortho, Grid: {node} {middle} {beam} {ortho} {grid}"
+            node < middle && middle < beam && beam < tangent && tangent < ortho && ortho < grid,
+            "the icons do not read Node, Middle, Beam, Tangent, Ortho, Grid: \
+             {node} {middle} {beam} {tangent} {ortho} {grid}"
         );
     }
 
@@ -1939,6 +1997,7 @@ mod tests {
         assert!(!StatusIcon::NodeSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::MiddleSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::BeamSnap.is_on(SnapSettings::default()));
+        assert!(!StatusIcon::TangentSnap.is_on(SnapSettings::default()));
         assert!(!StatusIcon::Ortho.is_on(SnapSettings::default()));
         let grid = SnapSettings {
             grid: true,
@@ -1963,6 +2022,7 @@ mod tests {
         assert!(!StatusIcon::GridSnap.is_on(middle));
         assert!(!StatusIcon::NodeSnap.is_on(middle));
         assert!(!StatusIcon::BeamSnap.is_on(middle));
+        assert!(!StatusIcon::TangentSnap.is_on(middle));
         assert!(!StatusIcon::Ortho.is_on(middle));
         // ... and so is the beam snapping.
         let beam = SnapSettings {
@@ -1973,7 +2033,19 @@ mod tests {
         assert!(!StatusIcon::GridSnap.is_on(beam));
         assert!(!StatusIcon::NodeSnap.is_on(beam));
         assert!(!StatusIcon::MiddleSnap.is_on(beam));
+        assert!(!StatusIcon::TangentSnap.is_on(beam));
         assert!(!StatusIcon::Ortho.is_on(beam));
+        // The tangent snapping is a mode of its own: it lights its icon and nobody else's.
+        let tangent = SnapSettings {
+            tangent: true,
+            ..SnapSettings::default()
+        };
+        assert!(StatusIcon::TangentSnap.is_on(tangent));
+        assert!(!StatusIcon::GridSnap.is_on(tangent));
+        assert!(!StatusIcon::NodeSnap.is_on(tangent));
+        assert!(!StatusIcon::MiddleSnap.is_on(tangent));
+        assert!(!StatusIcon::BeamSnap.is_on(tangent));
+        assert!(!StatusIcon::Ortho.is_on(tangent));
         // The ortho lock is a mode of its own: it lights its icon and nobody else's.
         let ortho = SnapSettings {
             ortho: true,
@@ -1984,6 +2056,7 @@ mod tests {
         assert!(!StatusIcon::NodeSnap.is_on(ortho));
         assert!(!StatusIcon::MiddleSnap.is_on(ortho));
         assert!(!StatusIcon::BeamSnap.is_on(ortho));
+        assert!(!StatusIcon::TangentSnap.is_on(ortho));
     }
 
     #[test]
