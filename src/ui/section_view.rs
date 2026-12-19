@@ -43,22 +43,24 @@ use crate::app::settings::{
 };
 use crate::command::{
     ArcMethod, CircleMethod, CommandRequest, FilletMethod, MeshMethod, RadiusTarget,
-    SECTION_RADIUS_OFF, SectionTool, section_arc_center_angle_command,
+    SECTION_RADIUS_OFF, SectionModifier, SectionTool, section_arc_center_angle_command,
     section_arc_center_end_command, section_arc_handle_command, section_arc_points_command,
     section_circle_center_command, section_circle_diameter_command, section_circle_points_command,
-    section_fillet_command, section_line_command, section_mesh_add_command,
-    section_mesh_refine_command, section_move_command, section_point_command,
-    section_radius_command, section_radius_edit_command, section_rectangle_command,
+    section_copy_command, section_fillet_command, section_line_command, section_mesh_add_command,
+    section_mesh_refine_command, section_move_command, section_offset_command,
+    section_point_command, section_radius_command, section_radius_edit_command,
+    section_rectangle_command, section_rotate_command, section_scale_command,
+    section_select_command, section_symmetry_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
-    ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, Corner,
-    CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Loop, MeshSummary,
-    RadiusError, Section, SectionDraft, SectionError, SectionId, SectionMeasurements, SectionMesh,
-    SectionReport, Split, Tessellation, TessellationError, TessellationSummary,
-    arc_by_center_angle, arc_by_center_end, arc_points, arc_steps, arc_through, circumcircle,
-    rectangle_corners,
+    ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
+    Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Loop, MeshSummary,
+    OffsetError, PlaneTransform, RadiusError, Section, SectionDraft, SectionError, SectionId,
+    SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation, TessellationError,
+    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
+    arc_through, circle_steps, circumcircle, rectangle_corners,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -128,6 +130,10 @@ const SECTION_CENTER_COMMAND: &str = "section center cog";
 
 /// The line the canvas' `Delete` item queues: the global deletion of the picked objects.
 const DELETE_COMMAND: &str = "delete";
+
+/// The line `Esc` queues in the plain selection mode while something is picked: the pick is
+/// cleared - the twin of the 3D view's `select clear`.
+const SECTION_CLEAR_SELECTION: &str = "section select clear";
 
 /// How many rows the origin pick's block has: `Select Origin`, then `Y` and `Z`.
 const ORIGIN_ROWS: f32 = 3.0;
@@ -199,6 +205,10 @@ const MOVE_ANGLE: &str = "θ";
 
 /// The two names of the captured mode's fields.
 const MOVE_OFFSETS: [&str; 2] = ["ΔY", "ΔZ"];
+
+/// Length of one dash and of the gap after it of a ghost axis or reference ray, in points.
+const GHOST_DASH: f32 = 5.0;
+const GHOST_GAP: f32 = 4.0;
 
 /// How many millimetres one metre is.
 const MM_PER_M: f64 = 1000.0;
@@ -1275,6 +1285,11 @@ impl FilletTool {
         self.size = Axis::Entering(None);
     }
 
+    /// The corner in hand - both of its lines - once the size step stands on it.
+    fn corner(&self) -> Option<(usize, usize)> {
+        Some((self.first?, self.second?))
+    }
+
     /// Whether the tool holds something `Esc` has to drop.
     fn is_busy(&self) -> bool {
         self.first.is_some() || self.size != Axis::Entering(None)
@@ -1402,18 +1417,22 @@ impl RadiusEdit {
     }
 }
 
-/// The custom-section editor's own selection: the draft's points and lines the user picked.
+/// The custom-section editor's own selection: the draft's points, lines and circles the user
+/// picked.
 ///
 /// It is the 2D twin of [`crate::viewport::Selection`], and it names **indices into the draft**,
-/// never the ids of the model: the draft is transient, so its points and lines are numbered by the
-/// order they were created. The command line spells those numbers **1-based** (`section select
-/// point 1 2 line 3`), which is what [`crate::command::section_select_command`] prints.
+/// never the ids of the model: the draft is transient, so its points, lines and circles are
+/// numbered by the order they were created. The command line spells those numbers **1-based**
+/// (`section select point 1 2 line 3 circle 4`), which is what
+/// [`crate::command::section_select_command`] prints.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SectionSelection {
     /// The picked points, in index order.
     points: BTreeSet<usize>,
     /// The picked lines, in index order.
     lines: BTreeSet<usize>,
+    /// The picked circles, in index order.
+    circles: BTreeSet<usize>,
 }
 
 impl SectionSelection {
@@ -1427,32 +1446,47 @@ impl SectionSelection {
         &self.lines
     }
 
+    /// The picked circles, in index order.
+    pub(crate) fn circles(&self) -> &BTreeSet<usize> {
+        &self.circles
+    }
+
     /// Whether the user has picked nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.points.is_empty() && self.lines.is_empty()
+        self.points.is_empty() && self.lines.is_empty() && self.circles.is_empty()
     }
 
     /// Replaces the picked sets (`section select`).
-    pub(crate) fn replace(&mut self, points: BTreeSet<usize>, lines: BTreeSet<usize>) {
+    pub(crate) fn replace(
+        &mut self,
+        points: BTreeSet<usize>,
+        lines: BTreeSet<usize>,
+        circles: BTreeSet<usize>,
+    ) {
         self.points = points;
         self.lines = lines;
+        self.circles = circles;
     }
 
-    /// Keeps only the ids the draft of `points` points and `lines` lines still holds.
+    /// Keeps only the ids the draft of `points` points, `lines` lines and `circles` circles still
+    /// holds.
     ///
     /// `undo` and `redo` of a draft edit put the draft back on an earlier state, which may hold
-    /// fewer points or lines than it does now: a picked index that names nothing any more is
-    /// dropped instead of pointing past the end of the draft.
-    pub(crate) fn retain_within(&mut self, points: usize, lines: usize) {
+    /// fewer points, lines or circles than it does now: a picked index that names nothing any more
+    /// is dropped instead of pointing past the end of the draft.
+    pub(crate) fn retain_within(&mut self, points: usize, lines: usize, circles: usize) {
         self.points.retain(|id| *id < points);
         self.lines.retain(|id| *id < lines);
+        self.circles.retain(|id| *id < circles);
     }
 
     /// The points a move of this selection translates.
     ///
-    /// The picked points, plus **both ends of every picked line**: a picked line moves with its
-    /// points, exactly as if the two ends had been picked - the 2D twin of
-    /// [`crate::viewport::Selection::moved_nodes`].
+    /// The picked points, plus **both ends of every picked line** and the **centre of every picked
+    /// circle**: a picked line moves with its points and a picked circle with its centre, exactly
+    /// as if those had been picked - the 2D twin of
+    /// [`crate::viewport::Selection::moved_nodes`]. Every modifier acts on this set, so a picked
+    /// circle moves, turns, scales, mirrors, copies and offsets like any other picked object.
     pub(crate) fn moved(&self, draft: &SectionDraft) -> Vec<usize> {
         let mut moved = self.points.clone();
         for id in &self.lines {
@@ -1461,16 +1495,23 @@ impl SectionSelection {
                 moved.insert(line.end);
             }
         }
+        for id in &self.circles {
+            if let Some(circle) = draft.circles().get(*id) {
+                moved.insert(circle.center);
+            }
+        }
         moved.into_iter().collect()
     }
 }
 
-/// What the pointer is on in the canvas: a draft point, a handle of an arc edge, or the line
-/// under it when neither wins.
+/// What the pointer is on in the canvas: a draft point, a handle of an arc edge, or the line or
+/// circle under it when neither wins.
 ///
 /// The 2D twin of [`crate::viewport::Selection`]'s pick: a point always wins over the line that
 /// runs through it, because a point is the handle every line hangs from - and the handles of an
-/// arc edge win over the edge they belong to, since they are the marks the pointer grabs.
+/// arc edge win over the edge they belong to, since they are the marks the pointer grabs. A
+/// circle is picked on its **circumference** (its centre is a point, picked like any other), and
+/// the nearer of a line and a circle wins.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct SectionPick {
     /// The point under the pointer, if any.
@@ -1479,31 +1520,39 @@ pub(crate) struct SectionPick {
     pub(crate) handle: Option<ArcHandleSpot>,
     /// The line under it, while no point and no handle is.
     pub(crate) line: Option<usize>,
+    /// The circle under it, while no point, no handle and no line is.
+    pub(crate) circle: Option<usize>,
 }
 
 impl SectionPick {
     /// Whether the pointer is on nothing of the draft.
     pub(crate) fn is_empty(self) -> bool {
-        self.point.is_none() && self.handle.is_none() && self.line.is_none()
+        self.point.is_none()
+            && self.handle.is_none()
+            && self.line.is_none()
+            && self.circle.is_none()
     }
 
     /// Whether the object the pick names is in `selection`.
     fn is_picked(self, selection: &SectionSelection) -> bool {
-        match self.point {
-            Some(id) => selection.points().contains(&id),
-            None => self.line.is_some_and(|id| selection.lines().contains(&id)),
+        match (self.point, self.line, self.circle) {
+            (Some(id), _, _) => selection.points().contains(&id),
+            (None, Some(id), _) => selection.lines().contains(&id),
+            (None, None, Some(id)) => selection.circles().contains(&id),
+            (None, None, None) => false,
         }
     }
 
     /// The `section select …` line a bare click on the picked object queues; `toggle` is `Shift`.
     fn selection_line(self, toggle: bool) -> Option<String> {
-        match (self.point, self.line) {
-            (Some(id), _) if toggle => Some(format!("section select point {} toggle", id + 1)),
-            (Some(id), _) => Some(format!("section select point {}", id + 1)),
-            (None, Some(id)) if toggle => Some(format!("section select line {} toggle", id + 1)),
-            (None, Some(id)) => Some(format!("section select line {}", id + 1)),
-            (None, None) => None,
-        }
+        let (kind, id) = match (self.point, self.line, self.circle) {
+            (Some(id), _, _) => ("point", id),
+            (None, Some(id), _) => ("line", id),
+            (None, None, Some(id)) => ("circle", id),
+            (None, None, None) => return None,
+        };
+        let toggle = if toggle { " toggle" } else { "" };
+        Some(format!("section select {kind} {}{toggle}", id + 1))
     }
 }
 
@@ -1634,6 +1683,9 @@ enum SectionPivot {
     /// The centre handle of the circle the arc edge with this line index runs on: the whole
     /// circle translates.
     ArcCenter(usize),
+    /// A picked circle grabbed on its circumference, at the circle's centre; the moved set
+    /// carries that centre, so the circle travels with it.
+    Circle(usize),
     /// An origin the user picked: the gesture is valid while the selection still picks objects.
     Origin,
 }
@@ -1801,15 +1853,28 @@ impl MoveLive {
     }
 }
 
+/// Whether the move in hand translates the picked geometry (`section move by`) or adds a
+/// translated copy of it (`section copy by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionMoveKind {
+    /// The geometry travels: `section move by <dy> <dz>`.
+    Move,
+    /// A copy of the geometry appears at the offset: `section copy by <dy> <dz>`.
+    Copy,
+}
+
 /// The move in flight - the 2D twin of `viewport::move_tool::MoveGrab`.
 ///
 /// Everything the block needs to phrase its fields and nothing about what has been decided: the
 /// typed values live in the fields, and the displacement they describe is what the click that
-/// lands the move (or `Enter`) queues as one `section move by` line.
+/// lands the move (or `Enter`) queues as one `section move by` line (or `section copy by` for the
+/// copy gesture, which carries the same fields and lands a copy instead).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SectionMove {
     /// What the user clicked.
     pivot: SectionPivot,
+    /// Whether the gesture moves the geometry or copies it.
+    kind: SectionMoveKind,
     /// Where the grabbed point was when the grab started, in millimetres.
     origin: DVec2,
     /// Where it would land this frame, in millimetres.
@@ -1841,10 +1906,28 @@ impl SectionMove {
         Self::starting_at(SectionPivot::Origin, origin)
     }
 
+    /// The copy that starts at the origin the user picked (millimetres).
+    fn copy_origin(origin: DVec2) -> Self {
+        Self {
+            kind: SectionMoveKind::Copy,
+            ..Self::starting_at(SectionPivot::Origin, origin)
+        }
+    }
+
+    /// The modifier gesture this move carries (`section move` or `section copy`), for the frame's
+    /// lit icon and the status bar.
+    fn modifier(&self) -> SectionModifier {
+        match self.kind {
+            SectionMoveKind::Move => SectionModifier::Move,
+            SectionMoveKind::Copy => SectionModifier::Copy,
+        }
+    }
+
     /// A move whose fields begin as a no-op at `origin`.
     fn starting_at(pivot: SectionPivot, origin: DVec2) -> Self {
         Self {
             pivot,
+            kind: SectionMoveKind::Move,
             origin,
             target: origin,
             axis: AxisDirection::default(),
@@ -1975,6 +2058,233 @@ impl SectionMove {
     }
 }
 
+/// The **rotate** gesture in hand (`section rotate`): the centre picked like any other point of
+/// the canvas, then the one `Angle` field the crosshair drives about it - the line that lands is
+/// `section rotate <cy> <cz> <angle>`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RotateEdit {
+    /// The centre once picked, in millimetres.
+    center: Option<DVec2>,
+    /// The point pick of the centre: `Y`/`Z` fields, snaps, typed locks - the move's origin pick.
+    pick: SectionOrigin,
+    /// The `Angle` field, in degrees: positive counter-clockwise, from the reference ray (centre
+    /// to the first picked point) to the ray through the crosshair.
+    field: Axis,
+}
+
+impl RotateEdit {
+    /// The gesture waiting for its centre.
+    fn new() -> Self {
+        Self {
+            center: None,
+            pick: SectionOrigin::default(),
+            field: Axis::Entering(None),
+        }
+    }
+}
+
+/// The **scale** gesture in hand (`section scale`): the base point picked like any other point,
+/// then the one `Factor` field the crosshair drives from the base - the line that lands is
+/// `section scale <by> <bz> <factor>`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ScaleEdit {
+    /// The base point once picked, in millimetres.
+    base: Option<DVec2>,
+    /// The point pick of the base: `Y`/`Z` fields, snaps, typed locks.
+    pick: SectionOrigin,
+    /// The `Factor` field: a dimensionless number greater than zero.
+    field: Axis,
+    /// The distance from the base to the furthest picked point, in millimetres: the radius the
+    /// live factor reads `1` at.
+    reference: f64,
+}
+
+impl ScaleEdit {
+    /// The gesture waiting for its base point.
+    fn new() -> Self {
+        Self {
+            base: None,
+            pick: SectionOrigin::default(),
+            field: Axis::Entering(None),
+            reference: 0.0,
+        }
+    }
+}
+
+/// The **symmetry** gesture in hand (`section symmetry`): the two points of the reflection axis,
+/// each picked like any other point of the canvas - the line that lands is `section symmetry
+/// <y1> <z1> <y2> <z2>` and the copied geometry is the mirrored selection.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SymmetryEdit {
+    /// The first axis point once picked, in millimetres.
+    first: Option<DVec2>,
+    /// The point pick of the axis point being asked for: `Y`/`Z` fields, snaps, typed locks.
+    pick: SectionOrigin,
+}
+
+impl SymmetryEdit {
+    /// The gesture waiting for its first axis point.
+    fn new() -> Self {
+        Self {
+            first: None,
+            pick: SectionOrigin::default(),
+        }
+    }
+}
+
+/// The **offset** gesture in hand (`section offset`): the one `Dist` field the crosshair drives
+/// off the picked geometry - the signed perpendicular distance from the nearest picked line, arc
+/// or circle, positive on the outer side - and the line that lands is `section offset
+/// <distance>`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OffsetEdit {
+    /// The `Dist` field, in millimetres: negative on the inner side, positive on the outer one.
+    field: Axis,
+}
+
+impl OffsetEdit {
+    /// The gesture waiting for its distance.
+    fn new() -> Self {
+        Self {
+            field: Axis::Entering(None),
+        }
+    }
+}
+
+/// The modifier gesture in hand that asks for a point and then reads a field - rotate, scale, or
+/// the offset that reads its `Dist` field off the pointer at once - plus the symmetry's two axis
+/// points. (A move and a copy are a [`SectionMove`]; the erase gesture has no step of its own and
+/// deletes the pick - `delete` - once its *select items* step is confirmed.)
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ModifierEdit {
+    /// `section rotate`: the centre, then the `Angle` field.
+    Rotate(RotateEdit),
+    /// `section scale`: the base point, then the `Factor` field.
+    Scale(ScaleEdit),
+    /// `section symmetry`: the two points of the axis.
+    Symmetry(SymmetryEdit),
+    /// `section offset`: the `Dist` field alone, read off the pointer.
+    Offset(OffsetEdit),
+}
+
+impl ModifierEdit {
+    /// The modifier the gesture in hand is, for the frame's lit icon and the status bar.
+    fn modifier(&self) -> SectionModifier {
+        match self {
+            Self::Rotate(_) => SectionModifier::Rotate,
+            Self::Scale(_) => SectionModifier::Scale,
+            Self::Symmetry(_) => SectionModifier::Symmetry,
+            Self::Offset(_) => SectionModifier::Offset,
+        }
+    }
+}
+
+/// Hands a modifier parked in its *select items* step over to its own gesture once `Enter` has
+/// confirmed the pick: `Move` and `Copy` start their origin pick, a rotate, a scale, a symmetry
+/// and an offset their own step, and the erase gesture is the `delete` line the canvas queues -
+/// the answer is the command that hand-over writes, if any.
+fn hand_over_modifier(
+    move_origin: &mut Option<SectionOrigin>,
+    copy_origin: &mut Option<SectionOrigin>,
+    modifier: &mut Option<ModifierEdit>,
+    pending: SectionModifier,
+) -> Option<&'static str> {
+    match pending {
+        SectionModifier::Move => *move_origin = Some(SectionOrigin::default()),
+        SectionModifier::Copy => *copy_origin = Some(SectionOrigin::default()),
+        SectionModifier::Rotate => *modifier = Some(ModifierEdit::Rotate(RotateEdit::new())),
+        SectionModifier::Scale => *modifier = Some(ModifierEdit::Scale(ScaleEdit::new())),
+        SectionModifier::Symmetry => *modifier = Some(ModifierEdit::Symmetry(SymmetryEdit::new())),
+        SectionModifier::Offset => *modifier = Some(ModifierEdit::Offset(OffsetEdit::new())),
+        SectionModifier::Erase => return Some(DELETE_COMMAND),
+    }
+    None
+}
+
+/// The unit direction the rotate angle is measured from: the ray from `center` to the **first
+/// picked point** of the selection, in millimetres. `None` while the selection holds no point
+/// away from the centre (the angle then reads from `+Y`).
+fn rotate_reference(
+    draft: &SectionDraft,
+    picked: &SectionSelection,
+    center: DVec2,
+) -> Option<DVec2> {
+    picked
+        .moved(draft)
+        .into_iter()
+        .filter_map(|id| draft.points().get(id).copied())
+        .map(|point| point * MM_PER_M - center)
+        .find(|offset| offset.length() > 1e-9)
+        .map(|offset| offset.normalize())
+}
+
+/// The distance from `base` to the furthest picked point, in millimetres: the radius the scale
+/// gesture's live factor reads `1` at. `0` while nothing picked is away from the base.
+fn scale_reference(draft: &SectionDraft, picked: &SectionSelection, base: DVec2) -> f64 {
+    picked
+        .moved(draft)
+        .into_iter()
+        .filter_map(|id| draft.points().get(id).copied())
+        .map(|point| (point * MM_PER_M - base).length())
+        .fold(0.0, f64::max)
+}
+
+/// The signed angle, in degrees, from `reference` to the direction `center -> pointer`, wrapped to
+/// (−180, 180]; `0` while the pointer stands on the centre. Positive counter-clockwise, the turn
+/// of every other angle of the editor.
+fn rotate_angle(center: DVec2, reference: Option<DVec2>, pointer: DVec2) -> f64 {
+    let aim = pointer - center;
+    if aim.length() <= 1e-9 {
+        return 0.0;
+    }
+    let from = reference.unwrap_or(DVec2::X);
+    let from_degrees = from.y.atan2(from.x).to_degrees();
+    let aim_degrees = aim.y.atan2(aim.x).to_degrees();
+    wrap_degrees(aim_degrees - from_degrees)
+}
+
+/// `degrees` wrapped to (−180, 180].
+fn wrap_degrees(degrees: f64) -> f64 {
+    let mut wrapped = degrees % 360.0;
+    if wrapped > 180.0 {
+        wrapped -= 360.0;
+    }
+    if wrapped <= -180.0 {
+        wrapped += 360.0;
+    }
+    wrapped
+}
+
+/// The live scale factor: how far the crosshair stands from the base point relative to the
+/// furthest picked point's distance (`reference`), `0` while the pointer stands on the base or the
+/// picked geometry has no extent from it.
+fn scale_factor(pointer: DVec2, base: DVec2, reference: f64) -> f64 {
+    if reference <= 1e-9 {
+        return 0.0;
+    }
+    (pointer - base).length() / reference
+}
+
+/// The signed distance the offset's `Dist` field reads off the crosshair, in millimetres: the
+/// perpendicular distance from the nearest picked line, arc edge or circle - the very side
+/// `section offset` takes, positive on the outer side and negative on the inner one. Zero while
+/// nothing is picked that can be offset.
+fn offset_distance(draft: &SectionDraft, picked: &SectionSelection, live: DVec2) -> f64 {
+    let lines: Vec<usize> = picked.lines().iter().copied().collect();
+    let points = picked.moved(draft);
+    draft
+        .offset_distance(&points, &lines, live / MM_PER_M)
+        .map_or(0.0, |distance| distance * MM_PER_M)
+}
+
+/// A typed scale factor: a number greater than zero. A factor of 0 or less names no scale.
+fn parse_factor(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
 /// The part of the custom-section editor a draft edit changes, for the undo history: the draft
 /// itself and whether a tessellation was built for it.
 ///
@@ -2029,6 +2339,15 @@ pub(crate) struct SectionView {
     grab: Option<SectionMove>,
     /// The origin pick the context menu's `Move` armed, `None` while no origin is being picked.
     move_origin: Option<SectionOrigin>,
+    /// The origin pick of the copy gesture (`section copy`), `None` while none is being picked.
+    copy_origin: Option<SectionOrigin>,
+    /// The modifier gesture in hand that reads a point and a dynamic field - rotate, scale or
+    /// symmetry - `None` while none is in hand.
+    modifier: Option<ModifierEdit>,
+    /// The modifier parked in its *select items* step - armed while nothing was picked, waiting
+    /// for `Enter` to confirm the pick before its own gesture starts (`section move|rotate|scale|
+    /// symmetry|copy|erase` with no pick).
+    selecting_for: Option<SectionModifier>,
     /// The radius edit in hand, `None` while no circle or arc edge is being re-radiused.
     radius: Option<RadiusEdit>,
     /// The circle or arc the right-click menu's `Radius` item would edit: what the click that
@@ -2080,6 +2399,9 @@ impl Default for SectionView {
             band: None,
             grab: None,
             move_origin: None,
+            copy_origin: None,
+            modifier: None,
+            selecting_for: None,
             radius: None,
             menu_radius: None,
             cursor: None,
@@ -2099,6 +2421,13 @@ impl SectionView {
     /// Whether a custom section is open - the `section line` verb needs one.
     pub(crate) fn has_draft(&self) -> bool {
         self.draft.is_some()
+    }
+
+    /// Whether the draft holds anything to act on - a point, a line or a circle. The modifier
+    /// icons of the `Geometry` frame are enabled as soon as one object is drawn and inert on an
+    /// empty draft, and no modifier arms on one.
+    pub(crate) fn has_geometry(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| !draft.is_empty())
     }
 
     /// Whether the section editor is the **view in front**: the tile workspace gave it a pane, so
@@ -2135,6 +2464,9 @@ impl SectionView {
         self.band = None;
         self.grab = None;
         self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.selecting_for = None;
         self.radius = None;
         self.menu_radius = None;
         self.cursor = None;
@@ -2274,6 +2606,9 @@ impl SectionView {
             self.selection = SectionSelection::default();
             self.hover = SectionPick::default();
             self.move_origin = None;
+            self.copy_origin = None;
+            self.modifier = None;
+            self.selecting_for = None;
         }
         splits
     }
@@ -2326,12 +2661,18 @@ impl SectionView {
         }
         self.draft = Some(state.draft.clone());
         self.cancel_line();
-        self.selection
-            .retain_within(state.draft.points().len(), state.draft.lines().len());
+        self.selection.retain_within(
+            state.draft.points().len(),
+            state.draft.lines().len(),
+            state.draft.circles().len(),
+        );
         self.hover = SectionPick::default();
         self.band = None;
         self.grab = None;
         self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.selecting_for = None;
         self.radius = None;
         self.cursor = None;
         self.warning = None;
@@ -2411,11 +2752,17 @@ impl SectionView {
     /// already picked by the selection is taken again as the step in hand.
     pub(crate) fn set_fillet_method(&mut self, method: FilletMethod) {
         if self.fillet.method != method {
+            // The corner the tool holds survives the swap: arming the tool cleared the pick that
+            // seeded it, so it is the gesture's own two lines that are put back.
+            let corner = self.fillet.corner();
             self.fillet.set_method(method);
             self.cursor = None;
             self.warning = None;
             if self.tool_kind == Some(SectionTool::Fillet) {
-                self.seed_fillet();
+                match corner {
+                    Some((first, second)) => self.fillet.arm(first, second),
+                    None => self.seed_fillet(),
+                }
             }
         }
     }
@@ -2478,9 +2825,12 @@ impl SectionView {
     /// Puts `tool` in the hand, or puts the tool down when it is `None` (`section tool … off`).
     ///
     /// The point or line in hand belongs to the tool that had it, so a change of tool drops it -
-    /// exactly what arming one 3D tool does to the other. The selection is untouched: putting the
-    /// line tool down is how the user gets to it. Arming the fillet tool on two selected lines
-    /// that share a point takes them as its corner and starts at the size.
+    /// exactly what arming one 3D tool does to the other. A **creation tool** also clears the
+    /// selection: the pick belongs to the selection mode and the modifiers, and a tool that
+    /// draws new geometry draws it without one (arming the fillet tool on two selected lines that
+    /// share a point takes them as its corner first, so the corner in hand survives the clearing).
+    /// Putting the tools down - `section tool select`, the modifiers' own arming - leaves the
+    /// selection where it is.
     pub(crate) fn set_tool(&mut self, tool: Option<SectionTool>) {
         let changed = self.tool_kind != tool;
         if changed {
@@ -2490,30 +2840,123 @@ impl SectionView {
             self.cursor = None;
             self.warning = None;
         }
-        // The move's origin pick and the radius edit are gestures: putting a creation tool in
-        // hand (or picking the select tool again) drops them.
+        // The move's origin pick, the copy's, the other modifier gestures - the select step
+        // included - and the radius edit are gestures: putting a creation tool in hand (or
+        // picking the select tool again) drops them.
         self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.selecting_for = None;
         self.radius = None;
         self.tool_kind = tool;
         if changed && tool == Some(SectionTool::Fillet) {
             self.seed_fillet();
         }
+        // A creation tool draws new geometry: the pick the tool was armed over goes, the last
+        // step of the fillet's own corner already taken above.
+        if tool.is_some() {
+            self.selection = SectionSelection::default();
+        }
     }
 
-    /// Arms the graphical move of the selection: the crosshair asks for its origin point first.
+    /// Arms the modifier gesture `modifier` on the draft's geometry: the crosshair asks for the
+    /// point a move, a copy, a rotate or a scale starts from, or for the two points of a symmetry
+    /// axis.
     ///
-    /// The origin pick is a selection gesture, so a creation tool in hand goes down - exactly as
-    /// the 3D view's `model node move` puts its own tools down. The selection stays: it is what
-    /// the move will translate.
-    pub(crate) fn arm_move_origin(&mut self) {
-        if self.draft.is_none() {
+    /// The gesture is a selection gesture, so a creation tool in hand goes down - exactly as the
+    /// 3D view's `model node move` puts its own tools down - and every other gesture in hand goes
+    /// with it. With something picked the modifier acts on the pick at once; with **nothing
+    /// picked** it parks in its *select items* step (`selecting_for`): the canvas keeps its pick
+    /// mode and the modifier starts its own gesture as soon as `Enter` confirms the pick. An
+    /// empty draft holds nothing to act on, so nothing is armed then.
+    pub(crate) fn arm_modifier(&mut self, modifier: SectionModifier) {
+        if !self.has_geometry() {
             return;
         }
         self.set_tool(None);
         self.band = None;
         self.grab = None;
+        self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.radius = None;
         self.hover = SectionPick::default();
-        self.move_origin = Some(SectionOrigin::default());
+        self.cursor = None;
+        // The erase gesture has no step of its own - the selection is what it removes - so it
+        // always asks for the items first; every other modifier asks for them only while nothing
+        // is picked.
+        if modifier == SectionModifier::Erase || self.selection.is_empty() {
+            self.selecting_for = Some(modifier);
+            return;
+        }
+        self.begin_modifier(modifier);
+    }
+
+    /// Starts the first step of `modifier` - the point its crosshair asks for - on the geometry
+    /// already picked. The erase gesture has no step of its own: its hand-over queues `delete`
+    /// (see [`hand_over_modifier`]), so it never comes here with a pick.
+    fn begin_modifier(&mut self, modifier: SectionModifier) {
+        match modifier {
+            SectionModifier::Move => self.move_origin = Some(SectionOrigin::default()),
+            SectionModifier::Copy => self.copy_origin = Some(SectionOrigin::default()),
+            SectionModifier::Rotate => {
+                self.modifier = Some(ModifierEdit::Rotate(RotateEdit::new()));
+            }
+            SectionModifier::Scale => self.modifier = Some(ModifierEdit::Scale(ScaleEdit::new())),
+            SectionModifier::Symmetry => {
+                self.modifier = Some(ModifierEdit::Symmetry(SymmetryEdit::new()));
+            }
+            SectionModifier::Offset => {
+                self.modifier = Some(ModifierEdit::Offset(OffsetEdit::new()));
+            }
+            SectionModifier::Erase => {}
+        }
+    }
+
+    /// Puts the modifier gesture `modifier` down (`section <modifier> off`); answers whether one
+    /// was in hand - its *select items* step included. A gesture that is not in hand is left
+    /// alone: another modifier stays armed.
+    pub(crate) fn cancel_modifier(&mut self, modifier: SectionModifier) -> bool {
+        if self.modifier() != Some(modifier) {
+            return false;
+        }
+        let origin = self.move_origin.take();
+        let copy = self.copy_origin.take();
+        let edit = self.modifier.take();
+        let selecting = self.selecting_for.take();
+        let grab = match self.grab.as_ref() {
+            Some(running) if running.modifier() == modifier => self.grab.take(),
+            _ => None,
+        };
+        let had = origin.is_some()
+            || copy.is_some()
+            || edit.is_some()
+            || selecting.is_some()
+            || grab.is_some();
+        if had {
+            self.cursor = None;
+            self.band = None;
+            self.hover = SectionPick::default();
+        }
+        had
+    }
+
+    /// The modifier gesture in hand, if any: what the `Geometry` frame lights and the status bar
+    /// names (a move or a copy in flight and the select items step of any modifier included).
+    pub(crate) fn modifier(&self) -> Option<SectionModifier> {
+        if let Some(edit) = self.modifier.as_ref() {
+            return Some(edit.modifier());
+        }
+        if let Some(running) = self.grab.as_ref() {
+            return Some(running.modifier());
+        }
+        if self.copy_origin.is_some() {
+            return Some(SectionModifier::Copy);
+        }
+        if self.move_origin.is_some() {
+            return Some(SectionModifier::Move);
+        }
+        self.selecting_for
     }
 
     /// Arms the radius edit of the circle or arc edge `target` (`section radius circle|line
@@ -2566,13 +3009,31 @@ impl SectionView {
     }
 
     /// The line `Esc` queues to put down what the editor holds in its hand: `section radius off`
-    /// for an armed radius edit, otherwise the creation tool's own `section tool … off`. `None`
-    /// in the plain selection mode, where there is nothing to put down.
+    /// for an armed radius edit, `section <modifier> off` for a modifier gesture - its *select
+    /// items* step included - otherwise the creation tool's own `section tool … off`. With
+    /// **nothing in hand** the selection goes next: `section select clear` while something is
+    /// picked - the twin of the 3D view's `select clear` - and `None` in an empty selection mode
+    /// (and while a move or a copy is in flight, which [`Self::cancel_gesture`] drops without a
+    /// command).
     pub(crate) fn escape_command(&self) -> Option<String> {
         if self.radius.is_some() {
             return Some(SECTION_RADIUS_OFF.to_owned());
         }
-        self.armed().map(SectionTool::off_command)
+        if let Some(pending) = self.selecting_for {
+            return Some(pending.off_command());
+        }
+        if let Some(modifier) = self.modifier.as_ref().map(ModifierEdit::modifier) {
+            return Some(modifier.off_command());
+        }
+        if let Some(tool) = self.armed() {
+            return Some(tool.off_command());
+        }
+        // A move or a copy in flight is a gesture, not a tool: [`Self::cancel_gesture`] drops it
+        // without a command, so the selection underneath it is never cleared by the same `Esc`.
+        if self.move_origin.is_some() || self.copy_origin.is_some() || self.grab.is_some() {
+            return None;
+        }
+        (!self.selection.is_empty()).then(|| SECTION_CLEAR_SELECTION.to_owned())
     }
 
     /// Sets the radius of the circle or arc edge `target` (`section radius circle|line <id>
@@ -2647,12 +3108,21 @@ impl SectionView {
         &self.selection
     }
 
-    /// Replaces the picked points and lines (`section select`).
-    pub(crate) fn set_selection(&mut self, points: BTreeSet<usize>, lines: BTreeSet<usize>) {
-        self.selection.replace(points, lines);
-        // An origin pick needs something to move: clearing the selection drops it.
+    /// Replaces the picked points, lines and circles (`section select`).
+    pub(crate) fn set_selection(
+        &mut self,
+        points: BTreeSet<usize>,
+        lines: BTreeSet<usize>,
+        circles: BTreeSet<usize>,
+    ) {
+        self.selection.replace(points, lines, circles);
+        // A gesture acts on the pick: clearing the selection drops the origin picks and every
+        // modifier gesture that reads one. The *select items* step of a modifier is kept - that
+        // is the very state in which nothing is picked yet.
         if self.selection.is_empty() {
             self.move_origin = None;
+            self.copy_origin = None;
+            self.modifier = None;
         }
     }
 
@@ -2739,6 +3209,125 @@ impl SectionView {
         splits
     }
 
+    /// Turns `points` of the draft about `about` by `angle` radians, in the section plane (SI
+    /// metres) (`section rotate <cy> <cz> <angle>`); answers the splits the resolution made.
+    ///
+    /// Every picked point turns, both ends of every picked line with it; an arc edge turns
+    /// rigidly when both its ends turn and is refitted through its old midpoint when one does;
+    /// a circle centred on a picked point turns about `about` with its radius kept. The draft's
+    /// intersections are resolved afterwards, like every outline edit.
+    pub(crate) fn rotate_points(
+        &mut self,
+        points: &[usize],
+        about: DVec2,
+        angle: f64,
+    ) -> Vec<Split> {
+        self.transform_points(points, &PlaneTransform::rotate(about, angle))
+    }
+
+    /// Scales `points` of the draft about `about` by `factor`, in the section plane (SI metres)
+    /// (`section scale <by> <bz> <factor>`); answers the splits the resolution made.
+    ///
+    /// A circle centred on a scaled point takes the factor on its radius too, and an arc edge
+    /// whose both ends scale takes it on its own radius.
+    pub(crate) fn scale_points(
+        &mut self,
+        points: &[usize],
+        about: DVec2,
+        factor: f64,
+    ) -> Vec<Split> {
+        self.transform_points(points, &PlaneTransform::scale(about, factor))
+    }
+
+    /// Adds a **mirrored copy** of the picked points and lines across the axis through `axis[0]`
+    /// and `axis[1]` (`section symmetry <y1> <z1> <y2> <z2>`), in the section plane (SI metres);
+    /// answers the splits the resolution made. The originals stay where they are.
+    pub(crate) fn mirror_points(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        axis: [DVec2; 2],
+    ) -> Vec<Split> {
+        self.copy_geometry(points, lines, &PlaneTransform::mirror(axis[0], axis[1]))
+    }
+
+    /// Adds a **translated copy** of the picked points and lines at `by` (`section copy by <dy>
+    /// <dz>`), in the section plane (SI metres); answers the splits the resolution made. The
+    /// originals stay where they are.
+    pub(crate) fn copy_points(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        by: DVec2,
+    ) -> Vec<Split> {
+        self.copy_geometry(points, lines, &PlaneTransform::translation(by))
+    }
+
+    /// Adds an **offset copy** of the picked points and lines at `distance`
+    /// (`section offset <distance>`), in the section plane (SI metres, negative on the inner
+    /// side); answers the splits the resolution made. The originals stay where they are.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SectionDraft::offset_plan`] - nothing to offset, lines that branch, an
+    /// edge the distance would collapse or a corner its offset curves no longer meet - with the
+    /// draft left exactly as it was.
+    pub(crate) fn offset_points(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        distance: f64,
+    ) -> Result<Vec<Split>, OffsetError> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.offset_points(points, lines, distance)?,
+            None => return Ok(Vec::new()),
+        };
+        if !changed {
+            return Ok(Vec::new());
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        Ok(splits)
+    }
+
+    /// Applies a similarity transform to `points` of the draft - the twin of
+    /// [`Self::move_points`] for a rotate or a scale.
+    fn transform_points(&mut self, points: &[usize], transform: &PlaneTransform) -> Vec<Split> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.transform_points(points, transform),
+            None => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
+    }
+
+    /// Adds the copy of the picked points and lines under `transform` - the twin of
+    /// [`Self::move_points`] for the copy modifiers (`section symmetry`, `section copy by`).
+    fn copy_geometry(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        transform: &PlaneTransform,
+    ) -> Vec<Split> {
+        let changed = match &mut self.draft {
+            Some(draft) => draft.copy_points(points, lines, transform),
+            None => false,
+        };
+        if !changed {
+            return Vec::new();
+        }
+        let splits = self.resolve_intersections();
+        self.refresh_outline();
+        self.axes = false;
+        splits
+    }
+
     /// Translates the whole draft so the centroid (CoG) of its closed contour lands on the origin
     /// (`section center cog`); answers the offset applied, or `None` while the centroid is on the
     /// origin already (or while no closed contour encloses an area).
@@ -2765,22 +3354,31 @@ impl SectionView {
         changed.then_some(by)
     }
 
-    /// Removes the points `points` and the lines `lines` (draft indices) from the draft (`delete`
-    /// while the editor is in front).
+    /// Removes the points `points`, the lines `lines` and the circles `circles` (draft indices)
+    /// from the draft (`delete` while the editor is in front).
     ///
     /// A removed point takes the lines through it and the circles centred on it (the draft has no
-    /// line without its ends); the survivors are renumbered, so the pick is cleared - what was
-    /// picked no longer names the same objects. The fill and the axes gizmo describe the draft as
-    /// it was, so they follow the edit: the fill is refreshed and the gizmo put away.
-    pub(crate) fn remove(&mut self, points: &BTreeSet<usize>, lines: &BTreeSet<usize>) {
+    /// line without its ends); a picked circle goes without its centre point, like a picked line
+    /// without its ends. The survivors are renumbered, so the pick is cleared - what was picked no
+    /// longer names the same objects. The fill and the axes gizmo describe the draft as it was, so
+    /// they follow the edit: the fill is refreshed and the gizmo put away.
+    pub(crate) fn remove(
+        &mut self,
+        points: &BTreeSet<usize>,
+        lines: &BTreeSet<usize>,
+        circles: &BTreeSet<usize>,
+    ) {
         let changed = match &mut self.draft {
-            Some(draft) => draft.remove(points, lines),
+            Some(draft) => draft.remove(points, lines, circles),
             None => false,
         };
         if changed {
             self.selection = SectionSelection::default();
             self.hover = SectionPick::default();
             self.move_origin = None;
+            self.copy_origin = None;
+            self.modifier = None;
+            self.selecting_for = None;
             self.refresh_outline();
             self.axes = false;
         }
@@ -2792,10 +3390,10 @@ impl SectionView {
         self.hover
     }
 
-    /// Whether a point or line is being dragged - or the move's origin is being picked: the
-    /// editor's `Moving`.
+    /// Whether a point or line is being dragged - or the move's or the copy's origin is being
+    /// picked: the editor's `Moving`.
     pub(crate) fn moving(&self) -> bool {
-        self.grab.is_some() || self.move_origin.is_some()
+        self.grab.is_some() || self.move_origin.is_some() || self.copy_origin.is_some()
     }
 
     /// Drops the move in flight; answers whether there was one.
@@ -2803,11 +3401,11 @@ impl SectionView {
         self.grab.take().is_some()
     }
 
-    /// Drops the selection gesture in flight - the origin pick first, then the move, then the
-    /// box; answers whether there was one. A gesture never touched the draft, so nothing is
-    /// queued for it.
+    /// Drops the selection gesture in flight - the origin pick first, then the move or the copy,
+    /// then the box; answers whether there was one. A gesture never touched the draft, so nothing
+    /// is queued for it.
     pub(crate) fn cancel_gesture(&mut self) -> bool {
-        let picking = self.move_origin.take().is_some();
+        let picking = self.move_origin.take().is_some() | self.copy_origin.take().is_some();
         let grabbed = self.cancel_grab();
         let banded = self.band.take().is_some();
         picking || grabbed || banded
@@ -2823,6 +3421,13 @@ impl SectionView {
     #[cfg(test)]
     pub(crate) fn origin_armed(&self) -> bool {
         self.move_origin.is_some()
+    }
+
+    /// Whether a modifier's own point-and-field gesture is in hand - rather than its *select
+    /// items* step - for the tests.
+    #[cfg(test)]
+    pub(crate) fn edit_armed(&self) -> bool {
+        self.modifier.is_some()
     }
 
     /// What `section close` would add to the drawn contour, or why there is none.
@@ -3195,11 +3800,13 @@ impl RollFlight {
     }
 }
 
-/// The draft point, arc handle or line under a screen point, at the 3D view's own pick radius.
+/// The draft point, arc handle, line or circle under a screen point, at the 3D view's own pick
+/// radius.
 ///
 /// A point always wins over the line that runs through it - a point is the handle every line
 /// hangs from, exactly as a node wins over a beam in 3D - and an arc edge's **handle** wins over
-/// the edge itself, since the handle is the mark the pointer grabs.
+/// the edge itself, since the handle is the mark the pointer grabs. Below them the nearer of a
+/// line and a circle wins; a circle is picked on its circumference, its centre being a point.
 fn pick_draft(
     draft: &SectionDraft,
     view: &View2d,
@@ -3234,7 +3841,21 @@ fn pick_draft(
     if pick.handle.is_some() {
         return pick;
     }
-    pick.line = pick_line(draft, view, centre, pointer);
+    match (
+        pick_line_at(draft, view, centre, pointer),
+        pick_circle_at(draft, view, centre, pointer),
+    ) {
+        (Some((line, on_line)), Some((circle, on_circle))) => {
+            if on_circle < on_line {
+                pick.circle = Some(circle);
+            } else {
+                pick.line = Some(line);
+            }
+        }
+        (Some((line, _)), None) => pick.line = Some(line),
+        (None, Some((circle, _))) => pick.circle = Some(circle),
+        (None, None) => {}
+    }
     pick
 }
 
@@ -3248,13 +3869,47 @@ fn pick_line(
     centre: egui::Pos2,
     pointer: egui::Pos2,
 ) -> Option<usize> {
+    pick_line_at(draft, view, centre, pointer).map(|(id, _)| id)
+}
+
+/// The line of the draft under a screen point with how far the pointer is from its curve in
+/// points, the nearest within the pick radius.
+fn pick_line_at(
+    draft: &SectionDraft,
+    view: &View2d,
+    centre: egui::Pos2,
+    pointer: egui::Pos2,
+) -> Option<(usize, f32)> {
     let mut pick = None;
     let mut best = PICK_RADIUS;
     for (id, line) in draft.lines().iter().enumerate() {
         let distance = edge_distance_points(draft, view, centre, *line, pointer);
         if distance <= best {
             best = distance;
-            pick = Some(id);
+            pick = Some((id, distance));
+        }
+    }
+    pick
+}
+
+/// The circle of the draft whose circumference is under a screen point - how far the pointer is
+/// from the curve in points, the nearest within the pick radius - or `None` when none is.
+fn pick_circle_at(
+    draft: &SectionDraft,
+    view: &View2d,
+    centre: egui::Pos2,
+    pointer: egui::Pos2,
+) -> Option<(usize, f32)> {
+    let at = view.section(pointer, centre) / MM_PER_M;
+    let mut pick = None;
+    let mut best = PICK_RADIUS;
+    for (id, circle) in draft.circles().iter().enumerate() {
+        let center = draft.circle_center(*circle);
+        let distance =
+            ((at.distance(center) - circle.radius).abs() * MM_PER_M) as f32 * view.zoom();
+        if distance <= best {
+            best = distance;
+            pick = Some((id, distance));
         }
     }
     pick
@@ -3375,7 +4030,10 @@ fn move_exclusions(
 ) -> (Vec<usize>, Vec<(usize, ArcHandle)>) {
     let mut handles: Vec<(usize, ArcHandle)> = Vec::new();
     let points = match pivot {
-        SectionPivot::Point(_) | SectionPivot::Line(_) | SectionPivot::Origin => {
+        SectionPivot::Point(_)
+        | SectionPivot::Line(_)
+        | SectionPivot::Circle(_)
+        | SectionPivot::Origin => {
             let moved = picked.moved(draft);
             for id in attached_lines(draft, &moved) {
                 if draft.lines()[id].arc.is_some() {
@@ -3416,25 +4074,26 @@ fn attached_lines(draft: &SectionDraft, moved: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// The points and lines a box or a lasso covers.
+/// The points, lines and circles a box or a lasso covers.
 ///
 /// The predicates are the 3D selection window's own (`point_in_rect`, `segment_meets_rect`,
 /// `point_in_polygon`, `segment_meets_polygon`), applied to the draft projected on the canvas - so
 /// "leftwards is a crossing selection" means the same thing in both views. An edge is tested on
 /// the **curve the user sees**: a straight edge is its one segment, an arc edge is sampled the
 /// way it is painted, so a circle segment is covered by the box on its arc and never on its
-/// chord.
+/// chord - and a circle is its own circumference, sampled the same way (`circle_curve`).
 fn covered(
     draft: &SectionDraft,
     view: &View2d,
     centre: egui::Pos2,
     band: &SectionBand,
-) -> (Vec<usize>, Vec<usize>) {
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     let mut points = Vec::new();
     let mut lines = Vec::new();
+    let mut circles = Vec::new();
     let to_vec = |point: egui::Pos2| Vec2::new(point.x, point.y);
     let (mode, rect, path) = match band {
-        SectionBand::Pressed { .. } => return (points, lines),
+        SectionBand::Pressed { .. } => return (points, lines, circles),
         SectionBand::Rectangle { anchor, current } => {
             let (min, max) = normalized(to_vec(*anchor), to_vec(*current));
             (
@@ -3456,6 +4115,19 @@ fn covered(
             points.push(id);
         }
     }
+    // A curve - an edge or a circle - is covered as it is painted: the box and the lasso meet
+    // its chords, a crossing box anything it touches and a window box only a curve wholly inside.
+    let within = |curve: &[Vec2]| match (rect, mode) {
+        (Some((min, max)), SectionSelectMode::Crossing) => curve
+            .windows(2)
+            .any(|pair| segment_meets_rect(pair[0], pair[1], min, max)),
+        (Some((min, max)), SectionSelectMode::Window) => {
+            curve.iter().all(|point| point_in_rect(*point, min, max))
+        }
+        (None, _) => curve
+            .windows(2)
+            .any(|pair| segment_meets_polygon(pair[0], pair[1], &path)),
+    };
     for (id, line) in draft.lines().iter().enumerate() {
         let (start, end) = draft.line_points(*line);
         let curve: Vec<Vec2> = match line.arc {
@@ -3472,22 +4144,32 @@ fn covered(
                     .collect()
             }
         };
-        let inside = match (rect, mode) {
-            (Some((min, max)), SectionSelectMode::Crossing) => curve
-                .windows(2)
-                .any(|pair| segment_meets_rect(pair[0], pair[1], min, max)),
-            (Some((min, max)), SectionSelectMode::Window) => {
-                curve.iter().all(|point| point_in_rect(*point, min, max))
-            }
-            (None, _) => curve
-                .windows(2)
-                .any(|pair| segment_meets_polygon(pair[0], pair[1], &path)),
-        };
-        if inside {
+        if within(&curve) {
             lines.push(id);
         }
     }
-    (points, lines)
+    for (id, circle) in draft.circles().iter().enumerate() {
+        let curve = circle_curve(view, centre, draft.circle_center(*circle), circle.radius);
+        if within(&curve) {
+            circles.push(id);
+        }
+    }
+    (points, lines, circles)
+}
+
+/// The closed screen polyline of a circle of the draft: `circle_steps` chords round its
+/// circumference, so a box or a lasso meets the curve the user sees and never its bounding box.
+fn circle_curve(view: &View2d, centre: egui::Pos2, center: DVec2, radius: f64) -> Vec<Vec2> {
+    let screen_radius = (radius * MM_PER_M) as f32 * view.zoom();
+    let steps = circle_steps(screen_radius);
+    (0..=steps)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / steps as f64;
+            let at = center + DVec2::new(angle.cos(), angle.sin()) * radius;
+            let screen = view.screen(at * MM_PER_M, centre);
+            Vec2::new(screen.x, screen.y)
+        })
+        .collect()
 }
 
 /// The `section select …` line a box or a lasso commits, or `None` when it asks for nothing.
@@ -3502,25 +4184,15 @@ fn band_command(
     picked: &SectionSelection,
     add: bool,
 ) -> Option<String> {
-    let (points, lines) = covered(draft, view, centre, band);
+    let (points, lines, circles) = covered(draft, view, centre, band);
     let points: BTreeSet<usize> = points.into_iter().collect();
     let lines: BTreeSet<usize> = lines.into_iter().collect();
-    if points.is_empty() && lines.is_empty() {
+    let circles: BTreeSet<usize> = circles.into_iter().collect();
+    if points.is_empty() && lines.is_empty() && circles.is_empty() {
         return (!add && !picked.is_empty()).then_some("section select clear".to_owned());
     }
-    let mut line = String::from("section select");
-    if !points.is_empty() {
-        line.push_str(" point");
-        for id in &points {
-            line.push_str(&format!(" {}", id + 1));
-        }
-    }
-    if !lines.is_empty() {
-        line.push_str(" line");
-        for id in &lines {
-            line.push_str(&format!(" {}", id + 1));
-        }
-    }
+    let mut line = section_select_command(&points, &lines, &circles);
+    // `section_select_command` is never empty here, so the mode can follow it.
     if add {
         line.push_str(" add");
     }
@@ -3758,6 +4430,9 @@ pub(crate) fn section_view(
         band,
         grab,
         move_origin,
+        copy_origin,
+        modifier,
+        selecting_for,
         radius: radius_edit,
         menu_radius,
         cursor,
@@ -3838,19 +4513,49 @@ pub(crate) fn section_view(
     );
     // The mesh node the refine tool snapped the crosshair to, for its hover ring.
     let mut mesh_hover: Option<DVec2> = None;
-    if armed.is_none() && move_origin.is_some() {
-        // The move's origin pick: the crosshair aims through the snaps and the locked fields,
-        // exactly like the point block of a creation tool. Clearing the selection drops it.
+    if armed.is_none() && (move_origin.is_some() || copy_origin.is_some()) {
+        // The move's or the copy's origin pick: the crosshair aims through the snaps and the
+        // locked fields, exactly like the point block of a creation tool. Clearing the selection
+        // drops it.
         if picked.is_empty() {
             *move_origin = None;
+            *copy_origin = None;
             *cursor = None;
-        } else if let Some(origin) = move_origin.as_mut()
+        } else if let Some(origin) = move_origin.as_mut().or(copy_origin.as_mut())
             && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
         {
             let raw = view.section(position, centre);
             origin.capture(draft, raw, modes);
             *cursor = Some(origin.aim(raw, modes));
         }
+    } else if let Some(edit) = modifier.as_mut()
+        && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
+    {
+        // The modifier gestures: a point they ask for is picked through the snaps and the locked
+        // fields (the origin pick's own machinery) and the `Angle` and `Factor` fields read the
+        // pointer itself - nothing snaps.
+        let raw = view.section(position, centre);
+        *cursor = match edit {
+            ModifierEdit::Rotate(rotate) if rotate.center.is_none() => {
+                rotate.pick.capture(draft, raw, modes);
+                Some(rotate.pick.aim(raw, modes))
+            }
+            ModifierEdit::Scale(scale) if scale.base.is_none() => {
+                scale.pick.capture(draft, raw, modes);
+                Some(scale.pick.aim(raw, modes))
+            }
+            ModifierEdit::Symmetry(symmetry) => {
+                symmetry.pick.capture(draft, raw, modes);
+                Some(symmetry.pick.aim(raw, modes))
+            }
+            ModifierEdit::Rotate(_) | ModifierEdit::Scale(_) | ModifierEdit::Offset(_) => Some(raw),
+        };
+    } else if selecting_for.is_some()
+        && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
+    {
+        // The *select items* step of a modifier: the crosshair stands on the raw pointer, beside
+        // the `Select items` prompt, while the canvas keeps its pick mode.
+        *cursor = Some(view.section(position, centre));
     } else if radius_mode {
         // The radius edit reads the pointer itself: the crosshair stands on it, and the `Radius`
         // field is the distance from the curve's centre to it - nothing snaps.
@@ -4170,13 +4875,18 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
-    // The move's origin pick: the fields and the click take the one point the move measures from.
-    // `Enter`, a left click or `,` on the last field takes it, and the move then starts from that
-    // point on the picked geometry - exactly as a click on a picked object starts it.
-    let mut picked_origin = None;
+    // The move's or the copy's origin pick: the fields and the click take the one point the move
+    // measures from. `Enter`, a left click or `,` on the last field takes it, and the move (or
+    // the copy) then starts from that point on the picked geometry - exactly as a click on a
+    // picked object starts it.
+    let mut picked_origin: Option<(DVec2, SectionMoveKind)> = None;
+    let origin = match (move_origin.as_mut(), copy_origin.as_mut()) {
+        (Some(origin), _) => Some((origin, SectionMoveKind::Move)),
+        (None, Some(origin)) => Some((origin, SectionMoveKind::Copy)),
+        (None, None) => None,
+    };
     if armed.is_none()
-        && move_origin.is_some()
-        && let Some(origin) = move_origin.as_mut()
+        && let Some((pick, kind)) = origin
         && let Some(live) = *cursor
         && !owns_keyboard
         && over
@@ -4186,21 +4896,186 @@ pub(crate) fn section_view(
         let mut validate = false;
         for key in frame_keys.iter() {
             if let FrameKey::Stroke(stroke) = *key {
-                validate |= origin.apply(stroke, live);
+                validate |= pick.apply(stroke, live);
             }
         }
         if response.clicked() {
             validate = true;
         }
-        if validate {
-            picked_origin = origin.point(live);
+        if validate && let Some(point) = pick.point(live) {
+            picked_origin = Some((point, kind));
         }
     }
-    if let Some(origin) = picked_origin {
-        *grab = Some(SectionMove::grab_origin(origin));
+    if let Some((point, kind)) = picked_origin {
+        *grab = Some(match kind {
+            SectionMoveKind::Move => SectionMove::grab_origin(point),
+            SectionMoveKind::Copy => SectionMove::copy_origin(point),
+        });
         *move_origin = None;
+        *copy_origin = None;
         *band = None;
         *press = None;
+        redraw.write(RequestRedraw);
+    }
+
+    // The modifier gestures: each asks for a point through the pick above (`Y`/`Z` fields, snaps,
+    // typed locks) and then reads the one `Angle` or `Factor` field off the crosshair - every
+    // validated step ends as the `section rotate|scale|symmetry …` line the user could have typed.
+    // The erase gesture deletes nothing here: its clicks are read with the selection mode below.
+    let mut modifier_command: Option<String> = None;
+    if armed.is_none()
+        && !owns_keyboard
+        && over
+        && !on_gizmo
+        && !menu_was_open
+        && let Some(live) = *cursor
+        && let Some(edit) = modifier.as_mut()
+    {
+        match edit {
+            ModifierEdit::Rotate(rotate) => {
+                if let Some(center) = rotate.center {
+                    let reference = rotate_reference(draft, picked, center);
+                    let live_angle = rotate_angle(center, reference, live);
+                    let mut validate = false;
+                    for key in frame_keys.iter() {
+                        match *key {
+                            FrameKey::Stroke(Stroke::Place) => validate = true,
+                            FrameKey::Stroke(stroke) => edit_field(&mut rotate.field, stroke),
+                            FrameKey::Mode(_) => {}
+                        }
+                    }
+                    if response.clicked() {
+                        validate = true;
+                    }
+                    if validate
+                        && let Some(degrees) = rotate.field.parsed(live_angle, parse_degrees)
+                        && wrap_degrees(degrees).abs() > 1e-9
+                    {
+                        modifier_command =
+                            Some(section_rotate_command(center, wrap_degrees(degrees)));
+                    }
+                } else {
+                    let mut validate = false;
+                    for key in frame_keys.iter() {
+                        if let FrameKey::Stroke(stroke) = *key {
+                            validate |= rotate.pick.apply(stroke, live);
+                        }
+                    }
+                    if response.clicked() {
+                        validate = true;
+                    }
+                    if validate && let Some(center) = rotate.pick.point(live) {
+                        rotate.center = Some(center);
+                        rotate.pick = SectionOrigin::default();
+                        redraw.write(RequestRedraw);
+                    }
+                }
+            }
+            ModifierEdit::Scale(scale) => {
+                if let Some(base) = scale.base {
+                    let live_factor = scale_factor(live, base, scale.reference);
+                    let mut validate = false;
+                    for key in frame_keys.iter() {
+                        match *key {
+                            FrameKey::Stroke(Stroke::Place) => validate = true,
+                            FrameKey::Stroke(stroke) => edit_field(&mut scale.field, stroke),
+                            FrameKey::Mode(_) => {}
+                        }
+                    }
+                    if response.clicked() {
+                        validate = true;
+                    }
+                    if validate
+                        && let Some(factor) = scale.field.parsed(live_factor, parse_factor)
+                        && (factor - 1.0).abs() > 1e-9
+                    {
+                        modifier_command = Some(section_scale_command(base, factor));
+                    }
+                } else {
+                    let mut validate = false;
+                    for key in frame_keys.iter() {
+                        if let FrameKey::Stroke(stroke) = *key {
+                            validate |= scale.pick.apply(stroke, live);
+                        }
+                    }
+                    if response.clicked() {
+                        validate = true;
+                    }
+                    if validate && let Some(base) = scale.pick.point(live) {
+                        scale.base = Some(base);
+                        scale.reference = scale_reference(draft, picked, base);
+                        scale.pick = SectionOrigin::default();
+                        redraw.write(RequestRedraw);
+                    }
+                }
+            }
+            ModifierEdit::Symmetry(symmetry) => {
+                let mut validate = false;
+                for key in frame_keys.iter() {
+                    if let FrameKey::Stroke(stroke) = *key {
+                        validate |= symmetry.pick.apply(stroke, live);
+                    }
+                }
+                if response.clicked() {
+                    validate = true;
+                }
+                if validate && let Some(point) = symmetry.pick.point(live) {
+                    match symmetry.first {
+                        None => {
+                            symmetry.first = Some(point);
+                            symmetry.pick = SectionOrigin::default();
+                            redraw.write(RequestRedraw);
+                        }
+                        Some(first) if (point - first).length() > 1e-9 => {
+                            modifier_command = Some(section_symmetry_command(first, point));
+                        }
+                        // Two points on the same spot name no axis: the step stays open.
+                        Some(_) => {}
+                    }
+                }
+            }
+            ModifierEdit::Offset(offset) => {
+                let live_distance = offset_distance(draft, picked, live);
+                let mut validate = false;
+                for key in frame_keys.iter() {
+                    match *key {
+                        FrameKey::Stroke(Stroke::Place) => validate = true,
+                        FrameKey::Stroke(stroke) => edit_field(&mut offset.field, stroke),
+                        FrameKey::Mode(_) => {}
+                    }
+                }
+                if response.clicked() {
+                    validate = true;
+                }
+                if validate
+                    && let Some(distance) = offset.field.parsed(live_distance, parse_millimetres)
+                    && distance.abs() > 1e-9
+                {
+                    modifier_command = Some(section_offset_command(distance));
+                }
+            }
+        }
+    }
+    if let Some(line) = modifier_command {
+        *modifier = None;
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+
+    // The *select items* step of a modifier parked while nothing was picked: the canvas keeps its
+    // pick mode (click, `Shift`-click, box, lasso) and `Enter` confirms the pick, handing the
+    // gesture over to its own first step - or to `delete` for the erase gesture - on the spot.
+    if let Some(pending) = *selecting_for
+        && !owns_keyboard
+        && !picked.is_empty()
+        && frame_keys
+            .iter()
+            .any(|key| matches!(key, FrameKey::Stroke(Stroke::Place)))
+    {
+        *selecting_for = None;
+        if let Some(line) = hand_over_modifier(move_origin, copy_origin, modifier, pending) {
+            requests.write(CommandRequest::new(line));
+        }
         redraw.write(RequestRedraw);
     }
 
@@ -4212,8 +5087,9 @@ pub(crate) fn section_view(
     // next click lands it (the 3D view's own move gesture). Every gesture ends as the
     // `section select …` / `section move by …` line the user could have typed, so the pointer and
     // the console mean the same thing.
-    if armed.is_some() || radius_mode {
-        // A tool or the radius edit owns the canvas: the highlight and the select gestures go.
+    if armed.is_some() || radius_mode || modifier.is_some() {
+        // A tool, the radius edit or a modifier gesture that reads its point and its field owns
+        // the canvas: the highlight and the select gestures go.
         let had_band = band.take().is_some();
         let had_grab = grab.take().is_some();
         let had_hover = !hover.is_empty();
@@ -4222,7 +5098,7 @@ pub(crate) fn section_view(
         if had_band || had_grab || had_hover {
             redraw.write(RequestRedraw);
         }
-    } else if move_origin.is_some() {
+    } else if move_origin.is_some() || copy_origin.is_some() {
         // The origin pick owns the canvas until its point is taken: the selection stays as it
         // is, the hover highlight goes, and no box or move starts underneath.
         let had_hover = !hover.is_empty();
@@ -4234,8 +5110,12 @@ pub(crate) fn section_view(
         }
     } else {
         // The crosshair and its fields belong to a creation tool: in the selection mode the
-        // pointer picks and drags, so nothing of the tool stays on the canvas.
-        *cursor = None;
+        // pointer picks and drags, so nothing of the tool stays on the canvas - except the
+        // crosshair of a modifier that is asking for the items to act on.
+        if selecting_for.is_none() {
+            *cursor = None;
+        }
+        let selecting = selecting_for.is_some();
         let shift =
             scene.keys.pressed(KeyCode::ShiftLeft) || scene.keys.pressed(KeyCode::ShiftRight);
         // `Ctrl` and `Alt` are the navigation styles' chords (`Alt` + left drag orbits in Maya),
@@ -4263,6 +5143,7 @@ pub(crate) fn section_view(
                     .lines()
                     .get(line)
                     .is_some_and(|edge| edge.arc.is_some()),
+                SectionPivot::Circle(id) => id < draft.circles().len(),
                 SectionPivot::Origin => !picked.is_empty(),
             };
             if !exists {
@@ -4322,7 +5203,12 @@ pub(crate) fn section_view(
                                 ArcHandle::Center,
                                 running.origin + delta,
                             ),
-                            _ => section_move_command(delta),
+                            // A copy lands as `section copy by`, a move as `section move by`: the
+                            // fields and the ghost are the same, only what the line adds differs.
+                            _ => match running.kind {
+                                SectionMoveKind::Move => section_move_command(delta),
+                                SectionMoveKind::Copy => section_copy_command(delta),
+                            },
                         };
                         requests.write(CommandRequest::new(line));
                     }
@@ -4424,23 +5310,34 @@ pub(crate) fn section_view(
                     // its hover ring is all the selection it needs. A press on a **picked**
                     // object grabs it too: the click starts the move, and the pointer carries it
                     // with the button up until the next click lands it. A drag grabs it on the
-                    // same press and gets there the same way.
-                    let pivot = match pick.handle {
-                        Some(spot) => Some(match spot.handle {
-                            ArcHandle::Middle => SectionPivot::ArcMiddle(spot.line),
-                            ArcHandle::Center => SectionPivot::ArcCenter(spot.line),
-                        }),
-                        None => match pick {
-                            SectionPick {
-                                point: Some(id), ..
-                            } if pick.is_picked(picked) => Some(SectionPivot::Point(id)),
-                            SectionPick {
-                                point: None,
-                                line: Some(id),
-                                ..
-                            } if pick.is_picked(picked) => Some(SectionPivot::Line(id)),
-                            _ => None,
-                        },
+                    // same press and gets there the same way. While a modifier asks for its items
+                    // a press is only ever a click: the pick is what is being made.
+                    let pivot = if selecting {
+                        None
+                    } else {
+                        match pick.handle {
+                            Some(spot) => Some(match spot.handle {
+                                ArcHandle::Middle => SectionPivot::ArcMiddle(spot.line),
+                                ArcHandle::Center => SectionPivot::ArcCenter(spot.line),
+                            }),
+                            None => match pick {
+                                SectionPick {
+                                    point: Some(id), ..
+                                } if pick.is_picked(picked) => Some(SectionPivot::Point(id)),
+                                SectionPick {
+                                    point: None,
+                                    line: Some(id),
+                                    ..
+                                } if pick.is_picked(picked) => Some(SectionPivot::Line(id)),
+                                SectionPick {
+                                    point: None,
+                                    line: None,
+                                    circle: Some(id),
+                                    ..
+                                } if pick.is_picked(picked) => Some(SectionPivot::Circle(id)),
+                                _ => None,
+                            },
+                        }
                     };
                     let origin = match pivot {
                         Some(SectionPivot::Point(id)) => draft.points().get(id).copied(),
@@ -4454,6 +5351,10 @@ pub(crate) fn section_view(
                         Some(SectionPivot::ArcCenter(line)) => {
                             draft.arc_handle_position(line, ArcHandle::Center)
                         }
+                        Some(SectionPivot::Circle(id)) => draft
+                            .circles()
+                            .get(id)
+                            .map(|circle| draft.circle_center(*circle)),
                         // An origin-picked move is never started by a click on an object.
                         Some(SectionPivot::Origin) | None => None,
                     };
@@ -4477,16 +5378,21 @@ pub(crate) fn section_view(
                     }
                 }
                 // A click - a press and its release on the same place - names the object under it,
-                // and `Shift` toggles it, exactly like the 3D view.
+                // and `Shift` toggles it, exactly like the 3D view. While a modifier asks for its
+                // items a click on a picked object takes it out of the pick too, so the selection
+                // is refined without leaving the step.
                 if released
                     && let Some(start) = press.take()
                     && let Some(at) = here
                     && start.distance(at) <= CLICK_TOLERANCE
                     && !navigation
-                    && let Some(line) = pick_draft(draft, view, centre, at).selection_line(shift)
                 {
-                    requests.write(CommandRequest::new(line));
-                    redraw.write(RequestRedraw);
+                    let pick = pick_draft(draft, view, centre, at);
+                    let toggle = shift || (selecting && pick.is_picked(picked));
+                    if let Some(line) = pick.selection_line(toggle) {
+                        requests.write(CommandRequest::new(line));
+                        redraw.write(RequestRedraw);
+                    }
                 }
             }
         }
@@ -4536,6 +5442,7 @@ pub(crate) fn section_view(
             draft,
             std::iter::empty(),
             fillet.first.into_iter().chain(fillet.second),
+            std::iter::empty(),
             *scene.nodes,
             *scene.beams,
             *scene.display,
@@ -4549,6 +5456,7 @@ pub(crate) fn section_view(
                 draft,
                 std::iter::empty(),
                 Some(line).into_iter(),
+                std::iter::empty(),
                 *scene.nodes,
                 *scene.beams,
                 *scene.display,
@@ -4589,6 +5497,7 @@ pub(crate) fn section_view(
             draft,
             picked.points().iter().copied(),
             picked.lines().iter().copied(),
+            picked.circles().iter().copied(),
             *scene.nodes,
             *scene.beams,
             *scene.display,
@@ -4602,6 +5511,7 @@ pub(crate) fn section_view(
                 draft,
                 hover.point.into_iter(),
                 hover.line.into_iter(),
+                hover.circle.into_iter(),
                 *scene.nodes,
                 *scene.beams,
                 *scene.display,
@@ -4620,7 +5530,7 @@ pub(crate) fn section_view(
             }
         }
         if let Some(running) = band.as_ref() {
-            let (points, lines) = covered(draft, view, centre, running);
+            let (points, lines, circles) = covered(draft, view, centre, running);
             paint_picks(
                 &painter,
                 view,
@@ -4628,6 +5538,7 @@ pub(crate) fn section_view(
                 draft,
                 points.into_iter(),
                 lines.into_iter(),
+                circles.into_iter(),
                 *scene.nodes,
                 *scene.beams,
                 *scene.display,
@@ -4650,12 +5561,31 @@ pub(crate) fn section_view(
             let at = view.screen(running.origin + live.offset, centre);
             paint_move_fields(&ctx, rect, running, &live, at, *scene.cursor, *scene.colors);
         }
+        if let Some(edit) = modifier.as_ref() {
+            paint_modifier_ghost(
+                &painter,
+                view,
+                centre,
+                draft,
+                picked,
+                edit,
+                *cursor,
+                *scene.display,
+                *scene.beams,
+            );
+        }
     }
-    // The crosshair, its fields and the capture rings belong to the creation tool in hand or to
-    // the move's origin pick: with neither the canvas is in its selection mode and nothing of
-    // them is painted.
-    if armed.is_some() || move_origin.is_some() || radius_mode {
-        let origin = move_origin.as_ref();
+    // The crosshair, its fields and the capture rings belong to the creation tool in hand, to the
+    // move's or the copy's origin pick, to a modifier gesture or to a modifier's *select items*
+    // step: with none of them the canvas is in its selection mode and nothing of them is painted.
+    if armed.is_some()
+        || move_origin.is_some()
+        || copy_origin.is_some()
+        || radius_mode
+        || modifier.is_some()
+        || selecting_for.is_some()
+    {
+        let origin = move_origin.as_ref().or(copy_origin.as_ref());
         // The gesture in hand: the circle's picks when the circle tool is armed, the arc's when
         // the arc tool is, the rectangle's when the rectangle tool is, the line/point tool
         // otherwise. None while only the move's origin pick is active.
@@ -4790,8 +5720,14 @@ pub(crate) fn section_view(
         if let Some(live) = *cursor {
             let at = view.screen(live, centre);
             paint_crosshair(&painter, at, *scene.cursor);
+            let t = scene.language.translations();
             let fields = if let Some(origin) = origin {
-                Fields::Origin(origin)
+                Fields::Pick(origin, t.cursor_select_origin)
+            } else if selecting_for.is_some() {
+                Fields::Prompt(t.cursor_select_items)
+            } else if let Some(fields) = modifier_fields(draft, picked, modifier.as_ref(), live, t)
+            {
+                fields
             } else if let Some(edit) = radius_edit.as_ref() {
                 // The live radius of the edit: the distance from the curve's centre to the
                 // crosshair, in millimetres.
@@ -4823,7 +5759,6 @@ pub(crate) fn section_view(
             } else {
                 Fields::Line(&*tool)
             };
-            let t = scene.language.translations();
             paint_fields(
                 &ctx,
                 rect,
@@ -4839,7 +5774,6 @@ pub(crate) fn section_view(
                     distance: t.cursor_distance,
                     select_first: t.cursor_select_first_line,
                     select_second: t.cursor_select_second_line,
-                    select_origin: t.cursor_select_origin,
                 },
             );
         }
@@ -5519,8 +6453,6 @@ struct FieldStyle<'a> {
     select_first: &'a str,
     /// The prompt of the fillet tool's second step, already translated (`Select 2nd line`).
     select_second: &'a str,
-    /// The prompt of the move's origin pick, already translated (`Select Origin`).
-    select_origin: &'a str,
 }
 
 /// The gesture whose fields the block beside the crosshair shows.
@@ -5544,15 +6476,61 @@ enum Fields<'a> {
     /// The radius edit in hand: its one `Radius` field with the live distance from the curve's
     /// centre to the crosshair, in millimetres.
     Radius(&'a RadiusEdit, Option<f64>),
-    /// The move's origin pick: the prompt `Select Origin` and the live `Y`/`Z` coordinates.
-    Origin(&'a SectionOrigin),
+    /// A point a gesture asks for - the move's or the copy's origin, the rotate centre, the scale
+    /// base, an axis point of the symmetry: the translated prompt and the live `Y`/`Z`.
+    Pick(&'a SectionOrigin, &'a str),
+    /// One named field whose value the crosshair drives - the rotate's `Angle`, the scale's
+    /// `Factor` or the offset's `Dist`.
+    Value(&'a str, &'a Axis, f64),
+    /// One prompt row alone - the `Select items` a modifier parked in its *select items* step
+    /// asks for, with no field to type into.
+    Prompt(&'a str),
 }
 
-/// Rings the picked points and repaints the picked lines in one colour pair.
+/// The block a modifier gesture in hand shows beside the crosshair: the point it asks for (its
+/// prompt and the live `Y`/`Z`) or the one `Angle`/`Factor` field the crosshair drives.
+fn modifier_fields<'a>(
+    draft: &SectionDraft,
+    picked: &SectionSelection,
+    edit: Option<&'a ModifierEdit>,
+    live: DVec2,
+    t: &'a crate::i18n::Translations,
+) -> Option<Fields<'a>> {
+    Some(match edit? {
+        ModifierEdit::Rotate(rotate) => match rotate.center {
+            None => Fields::Pick(&rotate.pick, t.cursor_select_center),
+            Some(center) => Fields::Value(
+                t.cursor_angle,
+                &rotate.field,
+                rotate_angle(center, rotate_reference(draft, picked, center), live),
+            ),
+        },
+        ModifierEdit::Scale(scale) => match scale.base {
+            None => Fields::Pick(&scale.pick, t.cursor_select_base),
+            Some(base) => Fields::Value(
+                t.cursor_factor,
+                &scale.field,
+                scale_factor(live, base, scale.reference),
+            ),
+        },
+        ModifierEdit::Symmetry(symmetry) => match symmetry.first {
+            None => Fields::Pick(&symmetry.pick, t.cursor_select_axis_first),
+            Some(_) => Fields::Pick(&symmetry.pick, t.cursor_select_axis_second),
+        },
+        ModifierEdit::Offset(offset) => Fields::Value(
+            t.cursor_dist,
+            &offset.field,
+            offset_distance(draft, picked, live),
+        ),
+    })
+}
+
+/// Rings the picked points and repaints the picked lines and circles in one colour pair.
 ///
 /// The 2D answer to the 3D overlay's emphasis: a point wears the node hover or selection ring (the
-/// marker plus the extra diameter the 3D view gives it) and a line the beam line's colour at the
-/// line's own width plus the extra one - so a pick reads exactly as it does in 3D.
+/// marker plus the extra diameter the 3D view gives it), a line the beam line's colour at the
+/// line's own width plus the extra one, and a circle its own circumference the same way - so a
+/// pick reads exactly as it does in 3D.
 #[allow(clippy::too_many_arguments)]
 fn paint_picks(
     painter: &egui::Painter,
@@ -5561,6 +6539,7 @@ fn paint_picks(
     draft: &SectionDraft,
     points: impl Iterator<Item = usize>,
     lines: impl Iterator<Item = usize>,
+    circles: impl Iterator<Item = usize>,
     nodes: NodeDisplay,
     beams: BeamDisplay,
     display: SectionDisplay,
@@ -5581,18 +6560,26 @@ fn paint_picks(
             beams.selection_width(),
         )
     };
+    let line_stroke = egui::Stroke::new(display.line_width() + line_extra, line_color);
     for id in lines {
         let Some(line) = draft.lines().get(id) else {
             continue;
         };
-        paint_draft_edge(
-            painter,
-            view,
-            centre,
-            draft,
-            *line,
-            egui::Stroke::new(display.line_width() + line_extra, line_color),
-        );
+        paint_draft_edge(painter, view, centre, draft, *line, line_stroke);
+    }
+    for id in circles {
+        let Some(circle) = draft.circles().get(id) else {
+            continue;
+        };
+        let center = draft.circle_center(*circle);
+        let screen_radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+        if screen_radius > 0.0 {
+            painter.circle_stroke(
+                view.screen(center * MM_PER_M, centre),
+                screen_radius,
+                line_stroke,
+            );
+        }
     }
     let marker = display.point_size() * 0.5 * view.zoom();
     let radius = marker + ring_extra * 0.5;
@@ -5675,6 +6662,19 @@ fn paint_move_ghost(
     let alpha = nodes.ghost_opacity();
     let shift = delta / MM_PER_M;
     let target = (movement.origin + delta) / MM_PER_M;
+    if movement.kind == SectionMoveKind::Copy {
+        // The copy gesture: the ghost is the geometry `section copy by` adds - the picked points
+        // and lines translated by the displacement the fields describe. The originals stay where
+        // they are, under the draft drawn above.
+        let lines: Vec<usize> = picked.lines().iter().copied().collect();
+        let plan = draft.copy_plan(
+            &picked.moved(draft),
+            &lines,
+            &PlaneTransform::translation(shift),
+        );
+        paint_copy_ghost(painter, view, centre, &plan, display, alpha);
+        return;
+    }
     let (points, arcs, handle) = match movement.pivot {
         SectionPivot::ArcMiddle(line) => {
             let Ok(plan) = draft.arc_handle_plan(line, ArcHandle::Middle, target) else {
@@ -5754,6 +6754,242 @@ fn paint_move_ghost(
             display.handle_size(),
             display.handle_color().gamma_multiply(alpha),
         );
+    }
+}
+
+/// Paints the geometry a copy adds (`CopyPlan`) at the ghost transparency: its points, the edges
+/// between them (arc edges on their circles) and the circles it copies - the ghost of `section
+/// copy by` and the mirrored copy of `section symmetry`.
+fn paint_copy_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    plan: &CopyPlan,
+    display: SectionDisplay,
+    alpha: f32,
+) {
+    let stroke = egui::Stroke::new(
+        display.line_width(),
+        display.line_color().gamma_multiply(alpha),
+    );
+    let at = |id: usize| plan.points.get(id).copied().unwrap_or(DVec2::ZERO);
+    for line in &plan.lines {
+        paint_edge(
+            painter,
+            view,
+            centre,
+            at(line.start),
+            at(line.end),
+            line.arc,
+            stroke,
+        );
+    }
+    for circle in &plan.circles {
+        let screen_radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+        if screen_radius > 0.0 {
+            painter.circle_stroke(
+                view.screen(at(circle.center) * MM_PER_M, centre),
+                screen_radius,
+                stroke,
+            );
+        }
+    }
+    let radius = display.point_size() * 0.5 * view.zoom();
+    if radius > 0.0 {
+        for point in &plan.points {
+            painter.circle_filled(
+                view.screen(*point * MM_PER_M, centre),
+                radius,
+                display.point_color().gamma_multiply(alpha),
+            );
+        }
+    }
+}
+
+/// Paints the picked geometry where a similarity transform would take it (`section rotate`,
+/// `section scale`), at the ghost transparency - the twin of [`paint_move_ghost`] for the
+/// transforms, drawing the very plan the command applies.
+#[allow(clippy::too_many_arguments)]
+fn paint_transform_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    draft: &SectionDraft,
+    picked: &SectionSelection,
+    transform: &PlaneTransform,
+    display: SectionDisplay,
+    alpha: f32,
+) {
+    let plan = draft.transform_plan(&picked.moved(draft), transform);
+    let stroke = egui::Stroke::new(
+        display.line_width(),
+        display.line_color().gamma_multiply(alpha),
+    );
+    for (index, line) in draft.lines().iter().enumerate() {
+        let (start, end) = draft.line_points(*line);
+        paint_edge(
+            painter,
+            view,
+            centre,
+            plan.point_at(line.start, start),
+            plan.point_at(line.end, end),
+            plan.arc_of(index, line.arc),
+            stroke,
+        );
+    }
+    for (index, circle) in draft.circles().iter().enumerate() {
+        let center = plan.point_at(circle.center, draft.circle_center(*circle));
+        let screen_radius = (plan.radius_of(index, circle.radius) * MM_PER_M) as f32 * view.zoom();
+        if screen_radius > 0.0 {
+            painter.circle_stroke(
+                view.screen(center * MM_PER_M, centre),
+                screen_radius,
+                stroke,
+            );
+        }
+    }
+    let radius = display.point_size() * 0.5 * view.zoom();
+    if radius > 0.0 {
+        for (_, at) in &plan.points {
+            painter.circle_filled(
+                view.screen(*at * MM_PER_M, centre),
+                radius,
+                display.point_color().gamma_multiply(alpha),
+            );
+        }
+    }
+}
+
+/// Draws a dashed ghost line between two points of the canvas, in millimetres: the symmetry axis
+/// during its second point pick and the rotate's reference ray.
+fn paint_ghost_axis(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    from: DVec2,
+    to: DVec2,
+    stroke: egui::Stroke,
+) {
+    let line = [view.screen(from, centre), view.screen(to, centre)];
+    for shape in egui::Shape::dashed_line(&line, stroke, GHOST_DASH, GHOST_GAP) {
+        painter.add(shape);
+    }
+}
+
+/// Rings the point a rotate or a scale turns about, in millimetres, at the ghost transparency.
+fn paint_ghost_mark(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    at: DVec2,
+    display: SectionDisplay,
+    alpha: f32,
+) {
+    painter.circle_stroke(
+        view.screen(at, centre),
+        display.point_size() * 0.5 * view.zoom() + CAPTURE_RING,
+        egui::Stroke::new(RING_STROKE, display.point_color().gamma_multiply(alpha)),
+    );
+}
+
+/// Paints the ghost of the modifier gesture in hand: the geometry turned about its centre
+/// (`section rotate`) or scaled about its base (`section scale`), the dashed axis and the mirrored
+/// copy of the selection (`section symmetry`), the offset copy at the distance the `Dist` field
+/// reads (`section offset`). The erase mode paints no ghost - its hover highlight is all the
+/// feedback it needs.
+#[allow(clippy::too_many_arguments)]
+fn paint_modifier_ghost(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    draft: &SectionDraft,
+    picked: &SectionSelection,
+    edit: &ModifierEdit,
+    cursor: Option<DVec2>,
+    display: SectionDisplay,
+    beams: BeamDisplay,
+) {
+    let alpha = beams.ghost_opacity();
+    let ghost = line_ghost_stroke(display, beams);
+    match edit {
+        ModifierEdit::Rotate(rotate) => {
+            let (Some(center), Some(live)) = (rotate.center, cursor) else {
+                return;
+            };
+            let reference = rotate_reference(draft, picked, center);
+            let live_angle = rotate_angle(center, reference, live);
+            let degrees = rotate
+                .field
+                .parsed(live_angle, parse_degrees)
+                .unwrap_or(live_angle);
+            let transform = PlaneTransform::rotate(center / MM_PER_M, degrees.to_radians());
+            paint_transform_ghost(
+                painter, view, centre, draft, picked, &transform, display, alpha,
+            );
+            if let Some(direction) = reference {
+                let reach = (live - center).length().max(MINOR_MM);
+                paint_ghost_axis(
+                    painter,
+                    view,
+                    centre,
+                    center,
+                    center + direction * reach,
+                    ghost,
+                );
+            }
+            paint_ghost_mark(painter, view, centre, center, display, alpha);
+        }
+        ModifierEdit::Scale(scale) => {
+            let (Some(base), Some(live)) = (scale.base, cursor) else {
+                return;
+            };
+            let live_factor = scale_factor(live, base, scale.reference);
+            let factor = scale
+                .field
+                .parsed(live_factor, parse_factor)
+                .unwrap_or(live_factor);
+            if factor <= 0.0 {
+                return;
+            }
+            let transform = PlaneTransform::scale(base / MM_PER_M, factor);
+            paint_transform_ghost(
+                painter, view, centre, draft, picked, &transform, display, alpha,
+            );
+            paint_ghost_mark(painter, view, centre, base, display, alpha);
+        }
+        ModifierEdit::Symmetry(symmetry) => {
+            let (Some(first), Some(live)) = (symmetry.first, cursor) else {
+                return;
+            };
+            if (live - first).length() <= 1e-9 {
+                return;
+            }
+            paint_ghost_axis(painter, view, centre, first, live, ghost);
+            let lines: Vec<usize> = picked.lines().iter().copied().collect();
+            let plan = draft.copy_plan(
+                &picked.moved(draft),
+                &lines,
+                &PlaneTransform::mirror(first / MM_PER_M, live / MM_PER_M),
+            );
+            paint_copy_ghost(painter, view, centre, &plan, display, alpha);
+        }
+        ModifierEdit::Offset(offset) => {
+            let Some(live) = cursor else {
+                return;
+            };
+            let live_distance = offset_distance(draft, picked, live);
+            let Some(distance) = offset.field.parsed(live_distance, parse_millimetres) else {
+                return;
+            };
+            if distance.abs() <= 1e-9 {
+                return;
+            }
+            let points = picked.moved(draft);
+            let lines: Vec<usize> = picked.lines().iter().copied().collect();
+            if let Ok(plan) = draft.offset_plan(&points, &lines, distance / MM_PER_M) {
+                paint_copy_ghost(painter, view, centre, &plan, display, alpha);
+            }
+        }
     }
 }
 
@@ -5880,23 +7116,30 @@ fn paint_fields(
         | Fields::Arc(..)
         | Fields::Fillet(..)
         | Fields::Radius(..)
-        | Fields::Origin(_) => None,
+        | Fields::Pick(..)
+        | Fields::Value(..)
+        | Fields::Prompt(_) => None,
     };
     let tool = match fields {
         Fields::Line(tool) => Some(tool),
         Fields::Rectangle(rectangle) => Some(&rectangle.pick),
         Fields::Circle(circle) => Some(&circle.pick),
         Fields::Arc(arc, None) => Some(&arc.pick),
-        Fields::Arc(_, Some(_)) | Fields::Fillet(..) | Fields::Radius(..) | Fields::Origin(_) => {
-            None
-        }
+        Fields::Arc(_, Some(_))
+        | Fields::Fillet(..)
+        | Fields::Radius(..)
+        | Fields::Pick(..)
+        | Fields::Value(..)
+        | Fields::Prompt(_) => None,
     };
     let ortho = tool.and_then(|tool| tool.ortho_row(live));
     // The fillet tool's block is always one row (a prompt or its size), the radius edit's is its
-    // one `Radius` field, the arc tool's angle step its one `Angle` field, and the origin pick's
-    // is the prompt and its two coordinates.
+    // one `Radius` field, the arc tool's angle step its one `Angle` field, a modifier's value is
+    // its one field, the `Select items` prompt is one row, and a point pick's is the prompt and
+    // its two coordinates.
     let rows = match (fields, tool) {
-        (Fields::Origin(..), _) => ORIGIN_ROWS,
+        (Fields::Pick(..), _) => ORIGIN_ROWS,
+        (Fields::Value(..), _) | (Fields::Prompt(_), _) => ONE_ROW,
         (Fields::Arc(_, Some(_)), _) => ONE_ROW,
         (Fields::Fillet(..), None) | (Fields::Radius(..), None) => ONE_ROW,
         (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
@@ -5911,16 +7154,27 @@ fn paint_fields(
         .interactable(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            // The fillet and origin blocks size themselves to their prompt; every other block is
-            // one fixed width, so its digits never move it.
-            if !matches!(fields, Fields::Fillet(..) | Fields::Origin(..)) {
+            // The fillet, the point-pick and the prompt-only blocks size themselves to their
+            // prompt; every other block is one fixed width, so its digits never move it.
+            if !matches!(
+                fields,
+                Fields::Fillet(..) | Fields::Pick(..) | Fields::Prompt(_)
+            ) {
                 ui.set_width(BLOCK_WIDTH);
             }
             ui.spacing_mut().item_spacing.y = ROW_GAP;
-            if let Fields::Origin(origin) = fields {
-                prompt_row(ui, style.select_origin, display, colors);
-                row(ui, "Y", &origin.fields[0], live.x, display, colors);
-                row(ui, "Z", &origin.fields[1], live.y, display, colors);
+            if let Fields::Prompt(prompt) = fields {
+                prompt_row(ui, prompt, display, colors);
+                return;
+            }
+            if let Fields::Pick(pick, prompt) = fields {
+                prompt_row(ui, prompt, display, colors);
+                row(ui, "Y", &pick.fields[0], live.x, display, colors);
+                row(ui, "Z", &pick.fields[1], live.y, display, colors);
+                return;
+            }
+            if let Fields::Value(label, axis, live_value) = fields {
+                row(ui, label, axis, live_value, display, colors);
                 return;
             }
             if let Fields::Fillet(fillet, distance) = fields {
@@ -6998,8 +8252,8 @@ mod tests {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
-        view.set_selection(BTreeSet::from([0]), BTreeSet::new());
-        view.arm_move_origin();
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Move);
         assert_eq!(view.armed(), None, "the origin pick is a selection gesture");
         assert!(view.origin_armed());
         assert!(view.moving(), "the status bar names the gesture");
@@ -7008,8 +8262,8 @@ mod tests {
         assert!(view.cancel_gesture());
         assert!(!view.origin_armed());
         // ... and so does emptying the selection.
-        view.arm_move_origin();
-        view.set_selection(BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Move);
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         assert!(!view.origin_armed());
 
         // The move the pick starts keeps the picked origin as its pivot.
@@ -7435,12 +8689,12 @@ mod tests {
         for (start, end) in chain {
             view.push_line(start, end);
         }
-        view.set_selection(BTreeSet::from([0]), BTreeSet::from([1]));
+        view.set_selection(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
         view.set_axes(true);
 
         // Removing a picked point takes the lines through it: the closed square opens, so the
         // fill and the axes go, and the pick is cleared because the indices were renumbered.
-        view.remove(&BTreeSet::from([0]), &BTreeSet::new());
+        view.remove(&BTreeSet::from([0]), &BTreeSet::new(), &BTreeSet::new());
         let draft = view.draft().expect("a draft is open");
         assert_eq!(draft.points().len(), 3);
         assert_eq!(draft.lines().len(), 2);
@@ -7637,13 +8891,13 @@ mod tests {
         tool.pick(&draft, 0).expect("the first line");
         tool.pick(&draft, 1).expect("the second line");
         let mut shorter = corner_draft();
-        shorter.remove(&BTreeSet::new(), &BTreeSet::from([2]));
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([2]), &BTreeSet::new());
         tool.prune(&shorter);
         assert_eq!(tool.stage(), FilletStage::Size);
-        shorter.remove(&BTreeSet::new(), &BTreeSet::from([1]));
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([1]), &BTreeSet::new());
         tool.prune(&shorter);
         assert_eq!(tool.stage(), FilletStage::SecondLine);
-        shorter.remove(&BTreeSet::new(), &BTreeSet::from([0]));
+        shorter.remove(&BTreeSet::new(), &BTreeSet::from([0]), &BTreeSet::new());
         tool.prune(&shorter);
         assert_eq!(tool.stage(), FilletStage::FirstLine);
     }
@@ -7653,12 +8907,17 @@ mod tests {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         view.draft = Some(corner_draft());
-        // Two selected lines that meet at a point are the corner the fillet tool starts with.
-        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]));
+        // Two selected lines that meet at a point are the corner the fillet tool starts with -
+        // and the pick the tool was armed over is cleared all the same.
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]), BTreeSet::new());
         view.set_tool(Some(SectionTool::Fillet));
         assert_eq!(view.fillet.stage(), FilletStage::Size);
         assert_eq!(view.fillet.first, Some(0));
         assert_eq!(view.fillet.second, Some(1));
+        assert!(
+            view.selection().is_empty(),
+            "arming a creation tool clears the pick"
+        );
 
         // Swapping the corner keeps the two lines and reads the other size.
         view.set_fillet_method(FilletMethod::Chamfer);
@@ -7672,11 +8931,11 @@ mod tests {
         let mut apart = corner_draft();
         apart.push_line(DVec2::new(0.2, 0.0), DVec2::new(0.2, 0.1));
         view.draft = Some(apart);
-        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 3]));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 3]), BTreeSet::new());
         view.set_tool(Some(SectionTool::Fillet));
         assert_eq!(view.fillet.stage(), FilletStage::FirstLine);
         view.set_tool(None);
-        view.set_selection(BTreeSet::new(), BTreeSet::from([0]));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
         view.set_tool(Some(SectionTool::Fillet));
         assert_eq!(view.fillet.stage(), FilletStage::FirstLine);
     }
@@ -7686,7 +8945,7 @@ mod tests {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         view.draft = Some(corner_draft());
-        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0, 1]), BTreeSet::new());
         view.set_tool(Some(SectionTool::Fillet));
         assert_eq!(view.fillet.stage(), FilletStage::Size);
 
@@ -7766,7 +9025,7 @@ mod tests {
 
         // Delete the second edge: the highlight goes, and closing joins the two points that edge
         // left open - not a corner the remaining chain still meets two lines on.
-        view.remove(&BTreeSet::new(), &BTreeSet::from([1]));
+        view.remove(&BTreeSet::new(), &BTreeSet::from([1]), &BTreeSet::new());
         assert!(view.fill.is_none());
         assert_eq!(
             view.closing_line(),
@@ -8142,7 +9401,8 @@ mod tests {
             SectionPick {
                 point: None,
                 handle: None,
-                line: Some(0)
+                line: Some(0),
+                circle: None
             }
         );
         let corner = view.screen(DVec2::ZERO, centre);
@@ -8151,7 +9411,8 @@ mod tests {
             SectionPick {
                 point: Some(0),
                 handle: None,
-                line: None
+                line: None,
+                circle: None
             }
         );
         // Far from everything nothing is picked.
@@ -8195,7 +9456,8 @@ mod tests {
                     handle: ArcHandle::Middle,
                     at: middle
                 }),
-                line: None
+                line: None,
+                circle: None
             }
         );
         assert_eq!(
@@ -8212,7 +9474,8 @@ mod tests {
                     handle: ArcHandle::Center,
                     at: arc.center
                 }),
-                line: None
+                line: None,
+                circle: None
             }
         );
 
@@ -8350,7 +9613,7 @@ mod tests {
             anchor: left,
             current: right,
         };
-        let (points, lines) = covered(&draft, &view, centre, &enclosing);
+        let (points, lines, _) = covered(&draft, &view, centre, &enclosing);
         assert!(lines.is_empty(), "the line reaches out of the box");
         assert_eq!(points, vec![1]);
 
@@ -8359,7 +9622,7 @@ mod tests {
             anchor: right,
             current: left,
         };
-        let (points, lines) = covered(&draft, &view, centre, &crossing);
+        let (points, lines, _) = covered(&draft, &view, centre, &crossing);
         assert_eq!(lines, vec![0]);
         assert_eq!(points, vec![1]);
     }
@@ -8469,7 +9732,7 @@ mod tests {
             ]
             .to_vec(),
         };
-        let (points, lines) = covered(&draft, &view, centre, &band);
+        let (points, lines, _) = covered(&draft, &view, centre, &band);
         assert_eq!(lines, vec![0]);
         assert!(points.is_empty(), "{points:?}");
     }
@@ -8502,7 +9765,7 @@ mod tests {
             None
         );
         let mut picked = SectionSelection::default();
-        picked.replace(BTreeSet::from([0]), BTreeSet::new());
+        picked.replace(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
         assert_eq!(
             band_command(&draft, &view, centre, &nothing, &picked, false).as_deref(),
             Some("section select clear")
@@ -8778,7 +10041,7 @@ mod tests {
         assert!(view.tool.first.is_none());
 
         // A picked line moves its two ends; a picked point moves itself.
-        view.set_selection(BTreeSet::from([2]), BTreeSet::from([1]));
+        view.set_selection(BTreeSet::from([2]), BTreeSet::from([1]), BTreeSet::new());
         assert_eq!(view.moved_points(), [1, 2]);
         let moved = view.moved_points();
         view.move_points(&moved, DVec2::new(0.01, 0.0));
@@ -8805,6 +10068,7 @@ mod tests {
             point: Some(0),
             handle: None,
             line: None,
+            circle: None,
         };
         assert_eq!(view.hover().point, Some(0));
         view.grab = Some(SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO));
@@ -8827,7 +10091,7 @@ mod tests {
         assert!(view.axes_shown());
         // Choosing a tool or a selection does not change the outline: the gizmo stays.
         view.set_tool(None);
-        view.set_selection(BTreeSet::from([0]), BTreeSet::new());
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
         assert!(view.axes_shown());
 
         // Every real edit of the draft puts it away - a line, a point, a move.
@@ -9065,7 +10329,7 @@ mod tests {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
-        view.set_selection(BTreeSet::new(), BTreeSet::from([0]));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
         let splits = view.push_point(DVec2::new(0.05, 0.0));
         assert_eq!(
             splits,
@@ -9128,7 +10392,7 @@ mod tests {
         view.open("Bar".to_owned());
         view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
         view.push_line(DVec2::new(0.05, 0.05), DVec2::new(0.05, 0.15));
-        view.set_selection(BTreeSet::from([2, 3]), BTreeSet::new());
+        view.set_selection(BTreeSet::from([2, 3]), BTreeSet::new(), BTreeSet::new());
         let moved = view.moved_points();
         let splits = view.move_points(&moved, DVec2::new(0.0, -0.1));
         assert_eq!(splits.len(), 1);
@@ -9435,7 +10699,7 @@ mod tests {
         let others: BTreeSet<usize> = (0..draft.lines().len())
             .filter(|id| *id != segment)
             .collect();
-        view.remove(&BTreeSet::new(), &others);
+        view.remove(&BTreeSet::new(), &others, &BTreeSet::new());
         let draft = view.draft().expect("a draft is open");
         assert_eq!(draft.lines().len(), 1);
         let edge = draft.lines()[0];
@@ -9496,7 +10760,7 @@ mod tests {
             anchor: view.screen(DVec2::new(60.0, 60.0), centre),
             current: view.screen(DVec2::new(40.0, 40.0), centre),
         };
-        let (points, lines) = covered(&draft, &view, centre, &crossing);
+        let (points, lines, _) = covered(&draft, &view, centre, &crossing);
         assert_eq!(lines, vec![0], "the box covers the arc on its curve");
         assert!(points.is_empty(), "{points:?}");
         // A rightwards enclosing box must hold the whole curve: one round the top of the arc
@@ -9505,14 +10769,14 @@ mod tests {
             anchor: view.screen(DVec2::new(20.0, 20.0), centre),
             current: view.screen(DVec2::new(80.0, 60.0), centre),
         };
-        let (points, lines) = covered(&draft, &view, centre, &top);
+        let (points, lines, _) = covered(&draft, &view, centre, &top);
         assert!(lines.is_empty(), "{lines:?}");
         assert!(points.is_empty(), "{points:?}");
         let whole = SectionBand::Rectangle {
             anchor: view.screen(DVec2::new(-10.0, -10.0), centre),
             current: view.screen(DVec2::new(110.0, 60.0), centre),
         };
-        let (points, lines) = covered(&draft, &view, centre, &whole);
+        let (points, lines, _) = covered(&draft, &view, centre, &whole);
         assert_eq!(lines, vec![0]);
         assert_eq!(points, vec![0, 1]);
         // A lasso round the top of the arc covers the arc edge alone.
@@ -9524,7 +10788,7 @@ mod tests {
             ]
             .to_vec(),
         };
-        let (points, lines) = covered(&draft, &view, centre, &lasso);
+        let (points, lines, _) = covered(&draft, &view, centre, &lasso);
         assert_eq!(lines, vec![0]);
         assert!(points.is_empty(), "{points:?}");
     }
@@ -9619,7 +10883,8 @@ mod tests {
                 SectionPick {
                     point: None,
                     handle: None,
-                    line: Some(*id)
+                    line: Some(*id),
+                    circle: None
                 }
             );
             assert_eq!(
@@ -9629,7 +10894,11 @@ mod tests {
         }
         // Deleting one arc leaves the other one; its two ends travel with it when it is moved.
         let removed = arcs[1];
-        view.remove(&BTreeSet::new(), &BTreeSet::from([removed]));
+        view.remove(
+            &BTreeSet::new(),
+            &BTreeSet::from([removed]),
+            &BTreeSet::new(),
+        );
         assert_eq!(view.line_count(), 4, "three line pieces and the arc left");
         let segment = view
             .draft()
@@ -9638,7 +10907,7 @@ mod tests {
             .iter()
             .position(|line| line.arc.is_some())
             .expect("the arc left");
-        view.set_selection(BTreeSet::new(), BTreeSet::from([segment]));
+        view.set_selection(BTreeSet::new(), BTreeSet::from([segment]), BTreeSet::new());
         let moved = view.moved_points();
         let edge = view.draft().expect("a draft").lines()[segment];
         assert!(
@@ -9709,7 +10978,8 @@ mod tests {
                 SectionPick {
                     point: None,
                     handle: None,
-                    line: Some(*id)
+                    line: Some(*id),
+                    circle: None
                 }
             );
             assert_eq!(
@@ -9717,5 +10987,411 @@ mod tests {
                 Some(RadiusTarget::Line(*id))
             );
         }
+    }
+
+    #[test]
+    fn the_modifier_lines_are_the_canonical_forms() {
+        assert_eq!(
+            section_rotate_command(DVec2::new(10.0, -5.0), 90.0),
+            "section rotate 10 -5 90"
+        );
+        assert_eq!(
+            section_scale_command(DVec2::new(0.0, 0.0), 0.5),
+            "section scale 0 0 0.5"
+        );
+        assert_eq!(
+            section_symmetry_command(DVec2::ZERO, DVec2::new(0.0, 100.0)),
+            "section symmetry 0 0 0 100"
+        );
+        assert_eq!(
+            section_copy_command(DVec2::new(30.0, 20.0)),
+            "section copy by 30 20"
+        );
+        assert_eq!(section_offset_command(5.0), "section offset 5");
+        assert_eq!(section_offset_command(-2.5), "section offset -2.5");
+    }
+
+    #[test]
+    fn the_rotate_angle_is_measured_from_the_reference_ray() {
+        let center = DVec2::ZERO;
+        // From `+Y` (the reference) to `+Z` is a positive quarter turn; back is negative.
+        let reference = Some(DVec2::X);
+        assert!((rotate_angle(center, reference, DVec2::new(0.0, 10.0)) - 90.0).abs() < 1e-9);
+        assert!((rotate_angle(center, reference, DVec2::new(0.0, -10.0)) + 90.0).abs() < 1e-9);
+        assert!((rotate_angle(center, reference, DVec2::new(10.0, 0.0))).abs() < 1e-9);
+        // On the centre the angle reads zero: there is no ray to measure.
+        assert_eq!(rotate_angle(center, reference, center), 0.0);
+        // A reference of `-Y` puts a pointer on `+Y` a half turn away, wrapped into (−180, 180].
+        let reverse = Some(DVec2::NEG_X);
+        assert!((rotate_angle(center, reverse, DVec2::X) - 180.0).abs() < 1e-9);
+        // No reference reads the angle from `+Y`.
+        assert!((rotate_angle(center, None, DVec2::new(0.0, 10.0)) - 90.0).abs() < 1e-9);
+        // `wrap_degrees` keeps the turn in (−180, 180].
+        assert_eq!(wrap_degrees(270.0), -90.0);
+        assert_eq!(wrap_degrees(-270.0), 90.0);
+        assert_eq!(wrap_degrees(180.0), 180.0);
+    }
+
+    #[test]
+    fn the_scale_factor_reads_the_crosshair_against_the_picked_extent() {
+        let base = DVec2::ZERO;
+        // A selection reaching 100 mm from its base reads 1.0 where the pointer is at 100 mm, 2.0
+        // at 200 mm and 0.5 at 50 mm; on the base it collapses to zero.
+        assert!((scale_factor(DVec2::new(100.0, 0.0), base, 100.0) - 1.0).abs() < 1e-12);
+        assert!((scale_factor(DVec2::new(0.0, 200.0), base, 100.0) - 2.0).abs() < 1e-12);
+        assert!((scale_factor(DVec2::new(-50.0, 0.0), base, 100.0) - 0.5).abs() < 1e-12);
+        assert_eq!(scale_factor(base, base, 100.0), 0.0);
+        // A selection with no extent from its base has no factor at all.
+        assert_eq!(scale_factor(DVec2::new(10.0, 0.0), base, 0.0), 0.0);
+        // A typed factor is a positive number and nothing else.
+        assert_eq!(parse_factor("2.5"), Some(2.5));
+        assert_eq!(parse_factor("0"), None);
+        assert_eq!(parse_factor("-1"), None);
+        assert_eq!(parse_factor("x"), None);
+    }
+
+    #[test]
+    fn arming_a_modifier_drops_the_tool_and_esc_queues_its_off_line() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        // The rotate: the creation tool goes down, the gesture is in hand and `Esc` queues its
+        // own `off` line.
+        view.arm_modifier(SectionModifier::Rotate);
+        assert_eq!(view.armed(), None, "a modifier is a selection gesture");
+        assert_eq!(view.modifier(), Some(SectionModifier::Rotate));
+        assert_eq!(view.escape_command(), Some("section rotate off".to_owned()));
+        // Every modifier arms in turn and only its own `off` line puts it down.
+        for modifier in [
+            SectionModifier::Move,
+            SectionModifier::Scale,
+            SectionModifier::Symmetry,
+            SectionModifier::Copy,
+            SectionModifier::Erase,
+        ] {
+            view.arm_modifier(modifier);
+            assert_eq!(view.modifier(), Some(modifier), "{modifier:?}");
+            // A move or a copy in flight is dropped without a command, like the 3D move; the
+            // gestures that read a field or the erase mode queue their own `off` line.
+            if !matches!(modifier, SectionModifier::Move | SectionModifier::Copy) {
+                assert_eq!(
+                    view.escape_command(),
+                    Some(modifier.off_command()),
+                    "{modifier:?}"
+                );
+            }
+            assert!(
+                !view.cancel_modifier(SectionModifier::Rotate)
+                    || modifier == SectionModifier::Rotate,
+                "{modifier:?} was put down by another modifier's line"
+            );
+            assert!(view.cancel_modifier(modifier), "{modifier:?}");
+            assert_eq!(view.modifier(), None, "{modifier:?}");
+        }
+        // A creation tool in hand drops a modifier that was armed.
+        view.arm_modifier(SectionModifier::Scale);
+        view.set_tool(Some(SectionTool::Line));
+        assert_eq!(view.modifier(), None);
+    }
+
+    #[test]
+    fn esc_puts_the_tool_down_first_and_then_clears_the_selection() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.set_tool(None);
+        // In the plain selection mode with nothing picked there is nothing to put down.
+        assert_eq!(view.escape_command(), None);
+        // With a pick, `Esc` clears it - the twin of the 3D view's `select clear`.
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION)
+        );
+        // A creation tool in hand goes first: `Esc` queues its own `off` line. Arming the tool
+        // already cleared the pick (a creation tool draws new geometry without one), and putting
+        // the tool down keeps whatever pick the console set since.
+        view.set_tool(Some(SectionTool::Line));
+        assert!(
+            view.selection().is_empty(),
+            "arming a creation tool clears the pick"
+        );
+        assert_eq!(
+            view.escape_command(),
+            Some("section tool line off".to_owned())
+        );
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.set_tool(None);
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION),
+            "putting the tool down keeps the pick"
+        );
+        // A modifier in hand - its select items step included - goes first too.
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Rotate);
+        assert_eq!(
+            view.escape_command(),
+            Some("section rotate off".to_owned()),
+            "the select items step is put down before the selection is cleared"
+        );
+        view.cancel_modifier(SectionModifier::Rotate);
+        assert_eq!(view.escape_command(), None, "nothing is picked");
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Rotate);
+        assert_eq!(
+            view.escape_command(),
+            Some("section rotate off".to_owned()),
+            "a picked gesture goes first"
+        );
+        view.cancel_modifier(SectionModifier::Rotate);
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION)
+        );
+        // A move or a copy in flight is dropped without a command (by `cancel_gesture`), so it
+        // never clears the selection underneath it on the same press.
+        view.arm_modifier(SectionModifier::Move);
+        assert_eq!(view.escape_command(), None);
+        view.cancel_modifier(SectionModifier::Move);
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION)
+        );
+        // A radius edit goes first as well.
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        assert_eq!(view.arm_radius(RadiusTarget::Circle(0)), Ok(()));
+        assert_eq!(view.escape_command().as_deref(), Some(SECTION_RADIUS_OFF));
+        view.clear_radius();
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION)
+        );
+    }
+
+    #[test]
+    fn arming_a_creation_tool_clears_the_pick_and_putting_it_down_does_not() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        // Every creation tool clears the pick it was armed over; the mesh tool included.
+        for tool in SectionTool::ALL.into_iter().chain([SectionTool::Mesh]) {
+            view.set_tool(None);
+            view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+            view.set_tool(Some(tool));
+            assert!(view.selection().is_empty(), "{tool:?} kept the pick");
+        }
+        // Arming the very tool already in hand clears the pick too.
+        view.set_tool(Some(SectionTool::Line));
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.set_tool(Some(SectionTool::Line));
+        assert!(
+            view.selection().is_empty(),
+            "re-arming the tool clears the pick"
+        );
+        // Putting the tools down - `section tool select` - keeps a pick; it is what the
+        // modifiers do to arm their own gesture over it.
+        view.set_tool(None);
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.set_tool(None);
+        assert_eq!(view.selection().points(), &BTreeSet::from([0]));
+        view.arm_modifier(SectionModifier::Rotate);
+        assert_eq!(view.selection().points(), &BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn a_modifier_with_nothing_picked_asks_for_the_items_first() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // An empty draft holds nothing to act on: no modifier arms.
+        view.arm_modifier(SectionModifier::Rotate);
+        assert_eq!(view.modifier(), None);
+
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        // With one object drawn and nothing picked the modifier parks in its select items step:
+        // the icon reads lit, `Esc` queues its own `off` line and no gesture point is asked yet.
+        for modifier in [
+            SectionModifier::Move,
+            SectionModifier::Rotate,
+            SectionModifier::Scale,
+            SectionModifier::Symmetry,
+            SectionModifier::Copy,
+            SectionModifier::Offset,
+            SectionModifier::Erase,
+        ] {
+            view.arm_modifier(modifier);
+            assert_eq!(view.modifier(), Some(modifier), "{modifier:?}");
+            assert_eq!(
+                view.escape_command(),
+                Some(modifier.off_command()),
+                "{modifier:?}"
+            );
+            assert!(!view.moving(), "{modifier:?} asks no origin yet");
+            assert!(view.cancel_modifier(modifier), "{modifier:?}");
+            assert_eq!(view.modifier(), None, "{modifier:?}");
+        }
+
+        // `Enter` confirms the pick: the hand-over starts the gesture's own first step - or
+        // answers `delete` for the erase gesture.
+        let mut move_origin = None;
+        let mut copy_origin = None;
+        let mut edit = None;
+        assert_eq!(
+            hand_over_modifier(
+                &mut move_origin,
+                &mut copy_origin,
+                &mut edit,
+                SectionModifier::Erase
+            ),
+            Some(DELETE_COMMAND)
+        );
+        assert!(move_origin.is_none() && copy_origin.is_none() && edit.is_none());
+        assert_eq!(
+            hand_over_modifier(
+                &mut move_origin,
+                &mut copy_origin,
+                &mut edit,
+                SectionModifier::Move
+            ),
+            None
+        );
+        assert!(move_origin.is_some(), "the move asks its origin");
+        assert!(copy_origin.is_none() && edit.is_none());
+        assert_eq!(
+            hand_over_modifier(
+                &mut move_origin,
+                &mut copy_origin,
+                &mut edit,
+                SectionModifier::Copy
+            ),
+            None
+        );
+        assert!(copy_origin.is_some(), "the copy asks its origin");
+        for (modifier, expected) in [
+            (SectionModifier::Rotate, "rotate"),
+            (SectionModifier::Scale, "scale"),
+            (SectionModifier::Symmetry, "symmetry"),
+            (SectionModifier::Offset, "offset"),
+        ] {
+            let mut move_origin = None;
+            let mut copy_origin = None;
+            let mut edit = None;
+            assert_eq!(
+                hand_over_modifier(&mut move_origin, &mut copy_origin, &mut edit, modifier),
+                None,
+                "{expected}"
+            );
+            assert_eq!(
+                edit.as_ref().map(ModifierEdit::modifier),
+                Some(modifier),
+                "{expected}"
+            );
+        }
+
+        // The select items step is kept while the pick is cleared and through an emptied
+        // selection, while a gesture that acts on a pick goes with it.
+        view.arm_modifier(SectionModifier::Scale);
+        assert_eq!(view.modifier(), Some(SectionModifier::Scale));
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        assert_eq!(
+            view.modifier(),
+            Some(SectionModifier::Scale),
+            "the select items step survives an empty pick"
+        );
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Rotate);
+        assert!(view.edit_armed(), "a pick arms the rotate gesture at once");
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        assert_eq!(view.modifier(), None, "clearing the pick drops the gesture");
+    }
+
+    #[test]
+    fn a_circle_is_picked_on_its_circumference_and_takes_the_modifiers() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.push_circle(DVec2::ZERO, 0.02);
+        let draft = view.draft().expect("a draft").clone();
+        let centre = egui::pos2(200.0, 200.0);
+        let screen = View2d::default();
+        // On the circumference the circle is picked; on the centre the centre point wins.
+        let on_circle = screen.screen(DVec2::new(0.0, 20.0), centre);
+        let pick = pick_draft(&draft, &screen, centre, on_circle);
+        assert_eq!(pick.circle, Some(0), "{pick:?}");
+        assert_eq!(pick.point, None);
+        let at_centre = screen.screen(DVec2::ZERO, centre);
+        let pick = pick_draft(&draft, &screen, centre, at_centre);
+        assert_eq!(pick.point, Some(0), "{pick:?}");
+        assert_eq!(pick.circle, None);
+        // The line a click on the second circle queues, and its `Shift` twin.
+        let pick = SectionPick {
+            circle: Some(1),
+            ..SectionPick::default()
+        };
+        assert_eq!(
+            pick.selection_line(false).as_deref(),
+            Some("section select circle 2")
+        );
+        assert_eq!(
+            pick.selection_line(true).as_deref(),
+            Some("section select circle 2 toggle")
+        );
+
+        // The selection's moved set carries the picked circle's centre: every modifier acts on
+        // it - the move grabs the centre, the offset measures the circle, and the copy moves the
+        // circle with the copied centre.
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::from([0]));
+        assert_eq!(view.moved_points(), vec![0]);
+        let picked = view.selection().clone();
+        let (points, handles) = move_exclusions(&draft, SectionPivot::Circle(0), &picked);
+        assert_eq!(points, vec![0]);
+        assert!(handles.is_empty());
+        let distance = draft
+            .offset_distance(&view.moved_points(), &[], DVec2::new(0.03, 0.0))
+            .expect("the circle to measure against");
+        assert!((distance - 0.01).abs() < 1e-12, "{distance}");
+        let copy = draft.copy_plan(
+            &view.moved_points(),
+            &[],
+            &PlaneTransform::translation(DVec2::new(0.0, 0.05)),
+        );
+        assert_eq!(copy.circles.len(), 1);
+        assert!((copy.circles[0].radius - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_box_covers_a_circle_on_its_circumference() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::ZERO, 0.02);
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        // A box drawn leftwards is a crossing one: it touches the right-hand side of the
+        // circumference and covers the circle (without its centre, which lies outside the box).
+        let crossing = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(30.0, -30.0), centre),
+            current: view.screen(DVec2::new(5.0, 30.0), centre),
+        };
+        let (points, lines, circles) = covered(&draft, &view, centre, &crossing);
+        assert_eq!(circles, vec![0]);
+        assert!(lines.is_empty());
+        assert!(points.is_empty(), "{points:?}");
+        // A rightwards enclosing box must hold the whole circumference: the middle of the disc
+        // and its centre alone cover no circle.
+        let middle = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(-5.0, -5.0), centre),
+            current: view.screen(DVec2::new(5.0, 5.0), centre),
+        };
+        let (points, _lines, circles) = covered(&draft, &view, centre, &middle);
+        assert_eq!(points, vec![0], "the centre point is in the box");
+        assert!(circles.is_empty(), "{circles:?}");
+        // A box round the whole circle encloses it.
+        let whole = SectionBand::Rectangle {
+            anchor: view.screen(DVec2::new(-30.0, -30.0), centre),
+            current: view.screen(DVec2::new(30.0, 30.0), centre),
+        };
+        let (points, _lines, circles) = covered(&draft, &view, centre, &whole);
+        assert_eq!(circles, vec![0]);
+        assert_eq!(points, vec![0]);
     }
 }

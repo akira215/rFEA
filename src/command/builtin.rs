@@ -16,7 +16,7 @@ use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, Settin
 use super::{
     ArcMethod, BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod,
     MeshMethod, OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, RadiusTarget,
-    SECTION_RADIUS_OFF, SectionTool,
+    SECTION_RADIUS_OFF, SectionModifier, SectionTool,
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
@@ -182,8 +182,13 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              mesh remove node <y> <z> | \
                              tool <point|line|construction|rectangle|circle|arc|fillet|mesh|select> \
                              [<method> | on|off|toggle] | axes [on|off|toggle] | \
-                             select [point <id>…] [line <id>…] \
-                             [add|remove|toggle] | select clear | move by <dy> <dz> | \
+                             select [point <id>…] [line <id>…] [circle <id>…] \
+                             [add|remove|toggle] | select clear | move [by <dy> <dz>] | \
+                             rotate [<cy> <cz> <angle>] | scale [<by> <bz> <factor>] | \
+                             symmetry [<y1> <z1> <y2> <z2>] | copy [by <dy> <dz>] | \
+                             offset [<distance>] | \
+                             erase [point <id>…] [line <id>…] [circle <id>…] | \
+                             move|rotate|scale|symmetry|copy|offset|erase off | \
                              center cog | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
                              rename <id> <name> | delete <id> | \
@@ -1998,11 +2003,13 @@ fn delete_selection(
     Ok(outcome)
 }
 
-/// `delete` in the custom-section editor: removes the points and lines picked in its draft.
+/// `delete` in the custom-section editor: removes the points, lines and circles picked in its
+/// draft.
 ///
 /// The pick is `SectionSnapshot::selection` - indices into the draft, which the draft's own
-/// removal renumbers, so the editor clears the pick with the effect. Nothing picked is not an
-/// error: the line says so, exactly like the 3D view's `delete` with an empty selection.
+/// removal renumbers, so the editor clears the pick with the effect. A picked circle goes without
+/// its centre point, like a picked line without its ends. Nothing picked is not an error: the line
+/// says so, exactly like the 3D view's `delete` with an empty selection.
 fn delete_section_selection(context: &CommandContext<'_>) -> Result<CommandOutcome, CommandError> {
     let selection = &context.section.selection;
     if selection.is_empty() {
@@ -2010,18 +2017,52 @@ fn delete_section_selection(context: &CommandContext<'_>) -> Result<CommandOutco
     }
     let points = selection.points().clone();
     let lines = selection.lines().clone();
-    let text = match (points.len(), lines.len()) {
-        (1, 0) => "1 point removed".to_owned(),
-        (count, 0) => format!("{count} points removed"),
-        (0, 1) => "1 line removed".to_owned(),
-        (0, count) => format!("{count} lines removed"),
-        (points, lines) => format!(
-            "{points} {} and {lines} {} removed",
-            if points == 1 { "point" } else { "points" },
-            if lines == 1 { "line" } else { "lines" }
-        ),
+    let circles = selection.circles().clone();
+    let text = section_removal_text(points.len(), lines.len(), circles.len());
+    Ok(CommandOutcome::text(text).effect(Effect::SectionRemove {
+        points,
+        lines,
+        circles,
+    }))
+}
+
+/// The console line of a removal of `points` points, `lines` lines and `circles` circles from the
+/// custom-section draft: `delete` and `section erase` print the same words for the same removal.
+///
+/// The kinds that count for something are named in order - points, lines, circles - and joined
+/// like a list: `1 point removed`, `2 points and 1 line removed`, `1 point, 1 line and 2 circles
+/// removed`.
+fn section_removal_text(points: usize, lines: usize, circles: usize) -> String {
+    let counted = |count: usize, one: &str, many: &str| -> Option<String> {
+        match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {many}")),
+        }
     };
-    Ok(CommandOutcome::text(text).effect(Effect::SectionRemove { points, lines }))
+    let parts: Vec<String> = [
+        counted(points, "point", "points"),
+        counted(lines, "line", "lines"),
+        counted(circles, "circle", "circles"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if parts.is_empty() {
+        return "nothing removed".to_owned();
+    }
+    let mut text = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            text.push_str(if index + 1 == parts.len() {
+                " and "
+            } else {
+                ", "
+            });
+        }
+        text.push_str(part);
+    }
+    format!("{text} removed")
 }
 
 /// `colors [set …|reset]`: prints or changes the GUI and console colors.
@@ -2991,6 +3032,12 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "axes" => section_axes(context, rest),
         "select" => section_select(context, rest),
         "move" => move_section(context, rest),
+        "rotate" => rotate_section(context, rest),
+        "scale" => scale_section(context, rest),
+        "symmetry" => symmetry_section(context, rest),
+        "copy" => copy_section(context, rest),
+        "offset" => offset_section(context, rest),
+        "erase" => erase_section(context, rest),
         "center" => center_section(context, rest),
         _ => Err(usage(SECTION_USAGE)),
     }
@@ -3704,6 +3751,31 @@ fn add_section_line(
     Ok(CommandOutcome::text(line).effect(Effect::SectionLine { start, end }))
 }
 
+/// A point of the section plane in the **millimetres** the `section …` lines print: the commands
+/// parse a coordinate into SI metres (`section_plane_point`) and the canonical formatters of
+/// `command::mod` take millimetres, like the canvas the lines stand for.
+fn section_mm(point: DVec2) -> DVec2 {
+    point * 1e3
+}
+
+/// The bare form of a modifier (`section move|rotate|scale|symmetry|copy`): refused on an
+/// **empty draft**, otherwise armed - printing the modifier's own prompt when something is picked
+/// and the `select the items to …` prompt when nothing is, which parks the canvas in its *select
+/// items* step until `Enter` confirms the pick.
+fn section_arm(
+    context: &CommandContext<'_>,
+    modifier: SectionModifier,
+    picked: &'static str,
+    items: &'static str,
+    has_pick: bool,
+) -> Result<CommandOutcome, CommandError> {
+    if context.section.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_GEOMETRY));
+    }
+    let text = if has_pick { picked } else { items };
+    Ok(CommandOutcome::text(text).effect(Effect::SectionArm(modifier)))
+}
+
 /// One point of the section plane, from the two millimetre coordinates of a command line.
 fn section_plane_point(y: &str, z: &str) -> Result<DVec2, CommandError> {
     let text = format!("{y} {z}");
@@ -3747,18 +3819,45 @@ fn add_section_point(
 
 /// What `section move by` answers while nothing of the draft is picked.
 const NO_SECTION_SELECTED: &str =
-    "nothing is selected in the section draft - click a point or a line first";
+    "nothing is selected in the section draft - click a point, a line or a circle first";
+
+/// What a modifier armed on an **empty** draft answers: there is nothing to act on, so nothing is
+/// asked for either.
+const NO_SECTION_GEOMETRY: &str = "the section draft is empty - draw a point or a line first";
+
+/// What a modifier armed while nothing is picked asks for first: the canvas keeps its pick mode,
+/// the crosshair shows `Select items`, and `Enter` confirms the pick before the gesture goes on
+/// (the erase gesture removes the pick then). One line per modifier, for the console.
+const SELECT_ITEMS_MOVE: &str = "select the items to move";
+const SELECT_ITEMS_ROTATE: &str = "select the items to rotate";
+const SELECT_ITEMS_SCALE: &str = "select the items to scale";
+const SELECT_ITEMS_SYMMETRY: &str = "select the items to mirror";
+const SELECT_ITEMS_COPY: &str = "select the items to copy";
+const SELECT_ITEMS_OFFSET: &str = "select the items to offset";
+const SELECT_ITEMS_ERASE: &str = "select the items to erase";
 
 /// The modifiers a `section select …` line may end with.
 const SECTION_SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 
-/// `section select [point <id>…] [line <id>…] [add|remove|toggle] | section select clear`: prints
-/// or changes what is picked **in the custom-section draft**.
+/// The three kinds of object a `section select …` line names its ids under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectGroup {
+    /// A draft point (`point <id>`).
+    Point,
+    /// A draft line (`line <id>`).
+    Line,
+    /// A draft circle (`circle <id>`).
+    Circle,
+}
+
+/// `section select [point <id>…] [line <id>…] [circle <id>…] [add|remove|toggle] | section select
+/// clear`: prints or changes what is picked **in the custom-section draft**.
 ///
 /// The 2D twin of [`select`], and the line every click, box and lasso of the editor queues: the
-/// ids are **1-based** (`point 1 … point <points>`, `line 1 … line <lines>`), `add`/`remove`/`toggle`
-/// act on the current pick and a form with no mode replaces it. `clear` empties it. The draft is
-/// transient, so nothing here is undoable and nothing is written to the project.
+/// ids are **1-based** (`point 1 … point <points>`, `line 1 … line <lines>`, `circle 1 … circle
+/// <circles>`), `add`/`remove`/`toggle` act on the current pick and a form with no mode replaces
+/// it. `clear` empties it. The draft is transient, so nothing here is undoable and nothing is
+/// written to the project.
 fn section_select(
     context: &CommandContext<'_>,
     args: &[String],
@@ -3771,14 +3870,20 @@ fn section_select(
         return Ok(CommandOutcome::text(super::section_select_command(
             section.selection.points(),
             section.selection.lines(),
+            section.selection.circles(),
         )));
     };
     if target == "clear" {
         no_more_args(&args[1..], SECTION_USAGE)?;
-        let (points, lines) = (BTreeSet::new(), BTreeSet::new());
+        let (points, lines, circles) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         return Ok(
-            CommandOutcome::text(super::section_select_command(&points, &lines))
-                .effect(Effect::SectionSelect { points, lines }),
+            CommandOutcome::text(super::section_select_command(&points, &lines, &circles)).effect(
+                Effect::SectionSelect {
+                    points,
+                    lines,
+                    circles,
+                },
+            ),
         );
     }
 
@@ -3792,27 +3897,36 @@ fn section_select(
     };
     let mut named_points = BTreeSet::new();
     let mut named_lines = BTreeSet::new();
-    let mut group: Option<bool> = None;
+    let mut named_circles = BTreeSet::new();
+    let mut group: Option<SelectGroup> = None;
     for token in rest {
         match token.as_str() {
-            "point" => group = Some(true),
-            "line" => group = Some(false),
+            "point" => group = Some(SelectGroup::Point),
+            "line" => group = Some(SelectGroup::Line),
+            "circle" => group = Some(SelectGroup::Circle),
             _ => match group {
-                Some(true) => {
+                Some(SelectGroup::Point) => {
                     named_points.insert(draft_id(
                         token,
                         section.points,
                         "a point id the draft holds",
                     )?);
                 }
-                Some(false) => {
+                Some(SelectGroup::Line) => {
                     named_lines.insert(draft_id(
                         token,
                         section.lines,
                         "a line id the draft holds",
                     )?);
                 }
-                // An id with no `point`/`line` in front of it names nothing.
+                Some(SelectGroup::Circle) => {
+                    named_circles.insert(draft_id(
+                        token,
+                        section.circles,
+                        "a circle id the draft holds",
+                    )?);
+                }
+                // An id with no `point`/`line`/`circle` in front of it names nothing.
                 None => return Err(usage(SECTION_USAGE)),
             },
         }
@@ -3820,37 +3934,35 @@ fn section_select(
 
     let mut points = section.selection.points().clone();
     let mut lines = section.selection.lines().clone();
-    match mode {
+    let mut circles = section.selection.circles().clone();
+    let edit = |picked: &mut BTreeSet<usize>, named: BTreeSet<usize>| match mode {
         Some("add") => {
-            points.extend(named_points);
-            lines.extend(named_lines);
+            picked.extend(named);
         }
         Some("remove") => {
-            points.retain(|id| !named_points.contains(id));
-            lines.retain(|id| !named_lines.contains(id));
+            picked.retain(|id| !named.contains(id));
         }
         Some("toggle") => {
-            for id in named_points {
-                if !points.remove(&id) {
-                    points.insert(id);
-                }
-            }
-            for id in named_lines {
-                if !lines.remove(&id) {
-                    lines.insert(id);
+            for id in named {
+                if !picked.remove(&id) {
+                    picked.insert(id);
                 }
             }
         }
-        // `SECTION_SELECT_MODES` is the only set of words that gets here.
-        Some(_) => return Err(usage(SECTION_USAGE)),
-        None => {
-            points = named_points;
-            lines = named_lines;
-        }
-    }
+        // `SECTION_SELECT_MODES` is the only set of words that gets here, and `None` replaces.
+        _ => *picked = named,
+    };
+    edit(&mut points, named_points);
+    edit(&mut lines, named_lines);
+    edit(&mut circles, named_circles);
     Ok(
-        CommandOutcome::text(super::section_select_command(&points, &lines))
-            .effect(Effect::SectionSelect { points, lines }),
+        CommandOutcome::text(super::section_select_command(&points, &lines, &circles)).effect(
+            Effect::SectionSelect {
+                points,
+                lines,
+                circles,
+            },
+        ),
     )
 }
 
@@ -3885,12 +3997,16 @@ fn move_section(
         return Err(CommandError::Unavailable(NO_SECTION_OPEN));
     }
     // The bare form arms the graphical move: the crosshair asks for its origin point, then the
-    // move block asks for the offset and ends as one `section move by` line.
+    // move block asks for the offset and ends as one `section move by` line - or it asks for the
+    // items to move first when nothing is picked.
     if args.is_empty() {
-        if context.section.moved.is_empty() {
-            return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
-        }
-        return Ok(CommandOutcome::text(SELECT_MOVE_ORIGIN).effect(Effect::SectionArmMove));
+        return section_arm(
+            context,
+            SectionModifier::Move,
+            SELECT_MOVE_ORIGIN,
+            SELECT_ITEMS_MOVE,
+            !context.section.moved.is_empty(),
+        );
     }
     let Some((keyword, rest)) = args.split_first() else {
         return Err(usage(SECTION_USAGE));
@@ -3924,6 +4040,138 @@ fn move_section(
     Ok(CommandOutcome::text(text).effect(Effect::SectionMove { points, by }))
 }
 
+/// What `section rotate` answers when it arms the rotate gesture instead of turning anything.
+const SELECT_ROTATE_CENTER: &str = "select the rotation center";
+
+/// `section rotate [<cy> <cz> <angle> | off]`: turns the picked geometry of the open draft about
+/// the centre `(cy, cz)` by `angle` degrees, or arms the rotate gesture.
+///
+/// The centre is in **millimetres** and the angle in **degrees**, positive counter-clockwise -
+/// the turn of every angle of the editor. What turns is [`SectionSelection::moved`]: the picked
+/// points and both ends of every picked line, an arc edge rigidly with both its ends and refitted
+/// through its old midpoint when one turned, a circle centred on a picked point about the centre
+/// with its radius kept. Without arguments the line **arms the rotate gesture**: the canvas asks
+/// for the centre point (the `Y`/`Z` block with every snap) and then reads the `Angle` field from
+/// the crosshair's sweep about it, ending as the canonical `section rotate …` line. `off` puts the
+/// gesture in hand down, the line `Esc` queues. A zero angle, a whole turn and an empty pick are
+/// refused.
+fn rotate_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section rotate off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Rotate)));
+    }
+    if args.is_empty() {
+        return section_arm(
+            context,
+            SectionModifier::Rotate,
+            SELECT_ROTATE_CENTER,
+            SELECT_ITEMS_ROTATE,
+            !context.section.moved.is_empty(),
+        );
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let [y, z, angle] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let about = section_plane_point(y, z)?;
+    let radians =
+        parse_angle(AngleUnit::Degree, angle).ok_or_else(|| CommandError::InvalidValue {
+            value: angle.clone(),
+            expected: "an angle in degrees",
+        })?;
+    let turn = radians.rem_euclid(std::f64::consts::TAU);
+    if turn <= 1e-12 || std::f64::consts::TAU - turn <= 1e-12 {
+        return Err(CommandError::InvalidValue {
+            value: angle.clone(),
+            expected: "an angle other than zero and a whole turn",
+        });
+    }
+    let line = super::section_rotate_command(section_mm(about), radians.to_degrees());
+    Ok(CommandOutcome::text(line).effect(Effect::SectionRotate {
+        points,
+        about,
+        angle: radians,
+    }))
+}
+
+/// What `section scale` answers when it arms the scale gesture instead of scaling anything.
+const SELECT_SCALE_BASE: &str = "select the scale base point";
+
+/// `section scale [<by> <bz> <factor> | off]`: scales the picked geometry of the open draft
+/// about the base point `(by, bz)` by `factor`, or arms the scale gesture.
+///
+/// The base point is in **millimetres** and the factor is dimensionless: a uniform scaling of the
+/// picked points, both ends of every picked line with them - an arc edge and a circle centred on a
+/// scaled point take the factor on the radius they carry, and an arc edge on another circle that
+/// shared a scaled end is refitted through its old midpoint. Without arguments the line **arms the
+/// scale gesture**: the canvas asks for the base point and then reads the `Factor` field off the
+/// distance of the crosshair from it, ending as the canonical `section scale …` line. `off` puts
+/// the gesture down, the line `Esc` queues. A factor of zero or less, a factor of one and an
+/// empty pick are refused.
+fn scale_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section scale off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Scale)));
+    }
+    if args.is_empty() {
+        return section_arm(
+            context,
+            SectionModifier::Scale,
+            SELECT_SCALE_BASE,
+            SELECT_ITEMS_SCALE,
+            !context.section.moved.is_empty(),
+        );
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let [y, z, factor] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let about = section_plane_point(y, z)?;
+    let value = factor
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| CommandError::InvalidValue {
+            value: factor.clone(),
+            expected: "a scale factor greater than zero",
+        })?;
+    if (value - 1.0).abs() <= 1e-12 {
+        return Err(CommandError::InvalidValue {
+            value: factor.clone(),
+            expected: "a scale factor other than 1",
+        });
+    }
+    let line = super::section_scale_command(section_mm(about), value);
+    Ok(CommandOutcome::text(line).effect(Effect::SectionScale {
+        points,
+        about,
+        factor: value,
+    }))
+}
+
 /// What `section center cog` answers while the draft encloses no area.
 const NO_SECTION_AREA: &str = "the section draft encloses no area - close a contour first";
 
@@ -3954,6 +4202,274 @@ fn center_section(
         return Err(CommandError::Unavailable(NO_SECTION_AREA));
     }
     Ok(CommandOutcome::text("section center cog").effect(Effect::SectionCenter))
+}
+
+/// What `section symmetry` answers when it arms the symmetry gesture instead of copying anything.
+const SELECT_SYMMETRY_AXIS: &str = "select the two points of the symmetry axis";
+
+/// `section symmetry [<y1> <z1> <y2> <z2> | off]`: adds a **mirrored copy** of the picked geometry
+/// across the axis through the two points, or arms the symmetry gesture.
+///
+/// The two points are in **millimetres** and the line through them is the mirror: the picked
+/// points and the picked lines - both ends of each - are copied with their reflection across it,
+/// an arc edge keeping its radius with its turn reversed, and a circle centred on a copied point
+/// keeping its radius. The originals stay where they are. Without arguments the line **arms the
+/// symmetry gesture**: the canvas asks for the two points of the axis (the `Y`/`Z` block with
+/// every snap) with a dashed ghost axis and the ghost of the mirrored copy, ending as the
+/// canonical `section symmetry …` line. `off` puts the gesture down, the line `Esc` queues. Two
+/// coinciding points name no axis and are refused, as is an empty pick.
+fn symmetry_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section symmetry off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Symmetry)));
+    }
+    if args.is_empty() {
+        return section_arm(
+            context,
+            SectionModifier::Symmetry,
+            SELECT_SYMMETRY_AXIS,
+            SELECT_ITEMS_SYMMETRY,
+            !context.section.moved.is_empty(),
+        );
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let [y1, z1, y2, z2] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let first = section_plane_point(y1, z1)?;
+    let second = section_plane_point(y2, z2)?;
+    if (second - first).length() <= 1e-9 {
+        return Err(CommandError::InvalidValue {
+            value: format!("{y1} {z1} {y2} {z2}"),
+            expected: "two different points on the axis of symmetry",
+        });
+    }
+    let lines: Vec<usize> = context.section.selection.lines().iter().copied().collect();
+    let line = super::section_symmetry_command(section_mm(first), section_mm(second));
+    Ok(CommandOutcome::text(line).effect(Effect::SectionSymmetry {
+        points,
+        lines,
+        axis: [first, second],
+    }))
+}
+
+/// What `section copy` answers when it arms the copy gesture instead of copying anything.
+const SELECT_COPY_ORIGIN: &str = "select the copy origin";
+
+/// `section copy [by <dy> <dz> | off]`: adds a **translated copy** of the picked geometry at the
+/// offset, or arms the copy gesture.
+///
+/// The offset is in **millimetres** and mirrors `section move by`: the picked points and the
+/// picked lines - both ends of each - are copied with the offset, an arc edge keeping its circle
+/// translated, and a circle centred on a copied point keeping its radius. The originals stay where
+/// they are. Without arguments the line **arms the copy gesture**: the crosshair asks for the
+/// origin point (the `Y`/`Z` block with every snap), then the move block reads `Dist`/`θ`,
+/// `ΔY`/`ΔZ` or the ortho axis off the pointer with a ghost of the copy, ending as the canonical
+/// `section copy by …` line. `off` puts the gesture down, the line `Esc` queues. A zero offset and
+/// an empty pick are refused.
+fn copy_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section copy off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Copy)));
+    }
+    if args.is_empty() {
+        return section_arm(
+            context,
+            SectionModifier::Copy,
+            SELECT_COPY_ORIGIN,
+            SELECT_ITEMS_COPY,
+            !context.section.moved.is_empty(),
+        );
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let Some((keyword, rest)) = args.split_first() else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if keyword != "by" {
+        return Err(usage(SECTION_USAGE));
+    }
+    let [y, z] = rest else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let by = section_plane_point(y, z)?;
+    if by == DVec2::ZERO {
+        return Err(CommandError::InvalidValue {
+            value: args.join(" "),
+            expected: "a non-zero offset to copy the selection by",
+        });
+    }
+    let lines: Vec<usize> = context.section.selection.lines().iter().copied().collect();
+    let line = super::section_copy_command(section_mm(by));
+    Ok(CommandOutcome::text(line).effect(Effect::SectionCopy { points, lines, by }))
+}
+
+/// What `section offset` answers when it arms the offset gesture instead of copying anything.
+const SELECT_OFFSET_DISTANCE: &str = "select the offset distance";
+
+/// `section offset [<distance> | off]`: adds an **offset copy** of the picked geometry at the
+/// signed distance, or arms the offset gesture.
+///
+/// The distance is in **millimetres** and signed: **positive is the outer side**, negative the
+/// inner one - the inside of the angle two picked lines form (the inside of a closed contour), or
+/// the inside of a circle. Every picked line moves perpendicular to itself and the copy sits
+/// exactly `distance` away: two picked lines that share a point are joined where their offset
+/// lines cross, so an L offsets to a smaller (or larger) L of the same corner shape; an arc edge
+/// offsets to the concentric arc of its own sweep, a fillet staying tangent to the lines it
+/// rounds; a circle centred on a picked point is copied at `radius + distance`. A chain that
+/// encloses no area (a single line, a straight run) has no inner side: its positive side is the
+/// left of the line's start→end direction. The originals stay where they are; the copy is one
+/// undo entry and resolves intersections like every outline edit. Without arguments the line
+/// **arms the offset gesture**: `Select items` first while nothing is picked (`select the items
+/// to offset`), then the `Dist` field follows the crosshair - the signed distance from the
+/// nearest picked line, arc or circle - with a ghost of the copy, landing as the canonical
+/// `section offset <distance>` line. `off` puts the gesture down. A zero distance and an empty
+/// pick are refused; the geometry itself is checked as the copy is made (lines that branch at a
+/// point, an edge the distance would collapse, a corner its offset curves no longer meet - the
+/// console prints the refusal).
+fn offset_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section offset off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Offset)));
+    }
+    if args.is_empty() {
+        return section_arm(
+            context,
+            SectionModifier::Offset,
+            SELECT_OFFSET_DISTANCE,
+            SELECT_ITEMS_OFFSET,
+            !context.section.moved.is_empty(),
+        );
+    }
+    let points = context.section.moved.clone();
+    if points.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_SELECTED));
+    }
+    let [distance] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let value = parse_length(SECTION_UNIT, distance)
+        .filter(|value| value.abs() > 1e-12)
+        .ok_or_else(|| CommandError::InvalidValue {
+            value: distance.clone(),
+            expected: "a non-zero offset distance in millimetres",
+        })?;
+    let lines: Vec<usize> = context.section.selection.lines().iter().copied().collect();
+    let line = super::section_offset_command(value * 1e3);
+    Ok(CommandOutcome::text(line).effect(Effect::SectionOffset {
+        points,
+        lines,
+        distance: value,
+    }))
+}
+
+/// `section erase [point <id>…] [line <id>…] | off`: removes items of the open custom-section
+/// draft, or arms the erase gesture.
+///
+/// With something picked the bare line removes the pick at once - the very line `delete` is.
+/// With nothing picked it **arms the erase gesture**: the canvas keeps its pick mode, asks
+/// `Select items`, and `Enter` confirms the pick, which removes it then (the canvas queues
+/// `delete`). An **empty draft** has nothing to erase and is refused. The explicit form removes
+/// the named items, the ids **1-based** like every other id of a `section` line. A removed point
+/// takes the lines through it and the circles centred on it. `off` puts the gesture down, the
+/// line `Esc` queues.
+fn erase_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if let [action] = args
+        && action == "off"
+    {
+        return Ok(CommandOutcome::text("section erase off")
+            .effect(Effect::SectionModifierOff(SectionModifier::Erase)));
+    }
+    if args.is_empty() {
+        if context.section.is_empty() {
+            return Err(CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        }
+        if !context.section.selection.is_empty() {
+            return delete_section_selection(context);
+        }
+        return Ok(CommandOutcome::text(SELECT_ITEMS_ERASE)
+            .effect(Effect::SectionArm(SectionModifier::Erase)));
+    }
+    let mut points = BTreeSet::new();
+    let mut lines = BTreeSet::new();
+    let mut circles = BTreeSet::new();
+    let mut group: Option<SelectGroup> = None;
+    for token in args {
+        match token.as_str() {
+            "point" => group = Some(SelectGroup::Point),
+            "line" => group = Some(SelectGroup::Line),
+            "circle" => group = Some(SelectGroup::Circle),
+            _ => match group {
+                Some(SelectGroup::Point) => {
+                    points.insert(draft_id(
+                        token,
+                        context.section.points,
+                        "a point id the draft holds",
+                    )?);
+                }
+                Some(SelectGroup::Line) => {
+                    lines.insert(draft_id(
+                        token,
+                        context.section.lines,
+                        "a line id the draft holds",
+                    )?);
+                }
+                Some(SelectGroup::Circle) => {
+                    circles.insert(draft_id(
+                        token,
+                        context.section.circles,
+                        "a circle id the draft holds",
+                    )?);
+                }
+                // An id with no `point`/`line`/`circle` in front of it names nothing.
+                None => return Err(usage(SECTION_USAGE)),
+            },
+        }
+    }
+    if points.is_empty() && lines.is_empty() && circles.is_empty() {
+        return Err(usage(SECTION_USAGE));
+    }
+    let text = section_removal_text(points.len(), lines.len(), circles.len());
+    Ok(CommandOutcome::text(text).effect(Effect::SectionRemove {
+        points,
+        lines,
+        circles,
+    }))
 }
 
 /// `section radius circle|line <id> [<radius>] | off`: sets the radius of one circle or arc edge
@@ -10800,17 +11316,17 @@ mod tests {
         assert!(run_in_section("section", &["tool", "line", "on", "x"], open, &model).is_err());
 
         // Every icon of the `Geometry` frame is one of these tools, in the order it draws them -
-        // the rectangle sits directly left of the circle.
+        // the rectangle sits directly left of the circle and the construction line closes the row.
         assert_eq!(
             SectionTool::ALL.map(SectionTool::name),
             [
                 "point",
                 "line",
-                "construction",
                 "rectangle",
                 "circle",
                 "arc",
-                "fillet"
+                "fillet",
+                "construction"
             ]
         );
         for tool in SectionTool::ALL {
@@ -11296,7 +11812,7 @@ mod tests {
     fn delete_in_the_section_editor_removes_the_picked_objects() {
         let model = Model::default();
         let mut selection = SectionSelection::default();
-        selection.replace(BTreeSet::from([0, 2]), BTreeSet::from([1]));
+        selection.replace(BTreeSet::from([0, 2]), BTreeSet::from([1]), BTreeSet::new());
         let front = SectionSnapshot {
             open: true,
             front: true,
@@ -11315,11 +11831,12 @@ mod tests {
             Effect::SectionRemove {
                 points: BTreeSet::from([0, 2]),
                 lines: BTreeSet::from([1]),
+                circles: BTreeSet::new(),
             }
         );
         // One kind alone is named alone.
         let mut only_line = SectionSelection::default();
-        only_line.replace(BTreeSet::new(), BTreeSet::from([1]));
+        only_line.replace(BTreeSet::new(), BTreeSet::from([1]), BTreeSet::new());
         let outcome = run_in_section(
             "delete",
             &[],
@@ -11332,7 +11849,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.lines, ["1 line removed"]);
         let mut only_points = SectionSelection::default();
-        only_points.replace(BTreeSet::from([0, 1, 2]), BTreeSet::new());
+        only_points.replace(BTreeSet::from([0, 1, 2]), BTreeSet::new(), BTreeSet::new());
         let outcome = run_in_section(
             "delete",
             &[],
@@ -11580,14 +12097,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(outcome.lines, ["section select point 1 3 line 2"]);
-        let Effect::SectionSelect { points, lines } = only_effect(outcome) else {
+        let Effect::SectionSelect { points, lines, .. } = only_effect(outcome) else {
             panic!("`section select` did not pick");
         };
         assert_eq!(points, BTreeSet::from([0, 2]));
         assert_eq!(lines, BTreeSet::from([1]));
 
         let mut selection = SectionSelection::default();
-        selection.replace(BTreeSet::from([0]), BTreeSet::from([1]));
+        selection.replace(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
         let picked = SectionSnapshot {
             selection,
             ..draft.clone()
@@ -11632,7 +12149,8 @@ mod tests {
             only_effect(outcome),
             Effect::SectionSelect {
                 points: BTreeSet::new(),
-                lines: BTreeSet::new()
+                lines: BTreeSet::new(),
+                circles: BTreeSet::new(),
             }
         );
         // An id the draft does not hold, `0`, an id with no kind in front of it and an unknown
@@ -11679,14 +12197,613 @@ mod tests {
         assert!(
             run_in_section("section", &["move", "by", "0", "0"], moving.clone(), &model).is_err()
         );
-        // The bare form arms the graphical move's origin pick; it needs something picked.
+        // The bare form arms the graphical move: on an empty draft there is nothing to move,
+        // with a pick it asks for its origin, and with nothing picked it asks for the items
+        // first - the canvas' select items step.
         let error = run_in_section("section", &["move"], open(), &model).unwrap_err();
-        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        let drawn = SectionSnapshot {
+            open: true,
+            points: 4,
+            lines: 3,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["move"], drawn, &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_MOVE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Move)
+        );
         let outcome = run_in_section("section", &["move"], moving.clone(), &model).unwrap();
         assert_eq!(outcome.lines, [SELECT_MOVE_ORIGIN]);
-        assert_eq!(only_effect(outcome), Effect::SectionArmMove);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Move)
+        );
         assert!(run_in_section("section", &["move", "10", "0"], moving, &model).is_err());
         assert!(run_with_model("section", &["move", "by", "10", "0"], &model).is_err());
+    }
+
+    #[test]
+    fn the_section_rotate_and_scale_modifiers_arm_and_edit_the_pick() {
+        let model = Model::default();
+        let open = || SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let picked = {
+            let mut selection = SectionSelection::default();
+            selection.replace(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
+            SectionSnapshot {
+                open: true,
+                points: 3,
+                lines: 2,
+                selection,
+                moved: vec![0, 1, 2],
+                ..SectionSnapshot::default()
+            }
+        };
+
+        // `section rotate`: the bare form arms the gesture; the valued form turns the moved set
+        // about the centre in millimetres by an angle in degrees, positive counter-clockwise.
+        let outcome = run_in_section("section", &["rotate"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ROTATE_CENTER]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Rotate)
+        );
+        // With nothing picked the bare form parks in the select items step instead.
+        let drawn = || SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 2,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["rotate"], drawn(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_ROTATE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Rotate)
+        );
+        // The valued form still needs something picked.
+        let error =
+            run_in_section("section", &["rotate", "0", "0", "90"], drawn(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        let outcome = run_in_section(
+            "section",
+            &["rotate", "10", "-5", "90"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section rotate 10 -5 90"]);
+        let Effect::SectionRotate {
+            points,
+            about,
+            angle,
+        } = only_effect(outcome)
+        else {
+            panic!("`section rotate` did not turn");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert!((about - DVec2::new(0.01, -0.005)).length() < 1e-12);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        // `off` puts the gesture down and needs no pick.
+        let outcome = run_in_section("section", &["rotate", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section rotate off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Rotate)
+        );
+        // A zero sweep, a whole turn, an unreadable angle, the wrong number of arguments and an
+        // empty pick are refused; without a draft the line says how to start one.
+        for args in [
+            vec!["rotate", "0", "0", "0"],
+            vec!["rotate", "0", "0", "360"],
+            vec!["rotate", "0", "0", "-180", "1"],
+            vec!["rotate", "0", "0", "x"],
+            vec!["rotate", "0", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = run_in_section("section", &["rotate"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        assert!(run_with_model("section", &["rotate", "0", "0", "90"], &model).is_err());
+
+        // `section scale`: the bare form arms the gesture; the valued form scales the moved set
+        // about the base point by a positive factor other than one.
+        let outcome = run_in_section("section", &["scale"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_SCALE_BASE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Scale)
+        );
+        let outcome = run_in_section("section", &["scale"], drawn(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_SCALE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Scale)
+        );
+        let error =
+            run_in_section("section", &["scale", "0", "0", "2"], drawn(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        let outcome =
+            run_in_section("section", &["scale", "0", "0", "2"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section scale 0 0 2"]);
+        let Effect::SectionScale {
+            points,
+            about,
+            factor,
+        } = only_effect(outcome)
+        else {
+            panic!("`section scale` did not scale");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert!((about - DVec2::ZERO).length() < 1e-12);
+        assert!((factor - 2.0).abs() < 1e-12);
+        let outcome = run_in_section("section", &["scale", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section scale off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Scale)
+        );
+        for args in [
+            vec!["scale", "0", "0", "0"],
+            vec!["scale", "0", "0", "-2"],
+            vec!["scale", "0", "0", "1"],
+            vec!["scale", "0", "0", "x"],
+            vec!["scale", "0", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = run_in_section("section", &["scale"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        assert!(run_with_model("section", &["scale", "0", "0", "2"], &model).is_err());
+    }
+
+    #[test]
+    fn the_section_symmetry_and_copy_modifiers_arm_and_edit_the_pick() {
+        let model = Model::default();
+        let open = || SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let picked = {
+            let mut selection = SectionSelection::default();
+            selection.replace(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
+            SectionSnapshot {
+                open: true,
+                points: 3,
+                lines: 2,
+                selection,
+                moved: vec![0, 1, 2],
+                ..SectionSnapshot::default()
+            }
+        };
+
+        // `section symmetry`: the bare form arms the two-point axis pick; the valued form mirrors
+        // a copy of the picked points and lines across the axis and keeps the originals.
+        let drawn = || SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 2,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["symmetry"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_SYMMETRY_AXIS]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Symmetry)
+        );
+        // With nothing picked the bare form parks in the select items step instead.
+        let outcome = run_in_section("section", &["symmetry"], drawn(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_SYMMETRY]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Symmetry)
+        );
+        let error = run_in_section(
+            "section",
+            &["symmetry", "0", "0", "0", "100"],
+            drawn(),
+            &model,
+        )
+        .unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        let outcome = run_in_section(
+            "section",
+            &["symmetry", "0", "0", "0", "100"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section symmetry 0 0 0 100"]);
+        let Effect::SectionSymmetry {
+            points,
+            lines,
+            axis,
+        } = only_effect(outcome)
+        else {
+            panic!("`section symmetry` did not mirror");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert_eq!(lines, [1]);
+        assert!((axis[0] - DVec2::ZERO).length() < 1e-12);
+        assert!((axis[1] - DVec2::new(0.0, 0.1)).length() < 1e-12);
+        let outcome = run_in_section("section", &["symmetry", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section symmetry off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Symmetry)
+        );
+        for args in [
+            vec!["symmetry", "0", "0", "0", "0"],
+            vec!["symmetry", "0", "0", "0", "x"],
+            vec!["symmetry", "0", "0", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = run_in_section("section", &["symmetry"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        assert!(run_with_model("section", &["symmetry", "0", "0", "0", "100"], &model).is_err());
+
+        // `section copy`: the bare form arms the origin pick; `by` copies the picked geometry at
+        // the offset, the twin of `section move by`.
+        let outcome = run_in_section("section", &["copy"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_COPY_ORIGIN]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Copy)
+        );
+        let outcome = run_in_section("section", &["copy"], drawn(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_COPY]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Copy)
+        );
+        let error =
+            run_in_section("section", &["copy", "by", "10", "0"], drawn(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        let outcome = run_in_section(
+            "section",
+            &["copy", "by", "10", "0"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section copy by 10 0"]);
+        let Effect::SectionCopy { points, lines, by } = only_effect(outcome) else {
+            panic!("`section copy by` did not copy");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert_eq!(lines, [1]);
+        assert!((by - DVec2::new(0.01, 0.0)).length() < 1e-12);
+        let outcome = run_in_section("section", &["copy", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section copy off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Copy)
+        );
+        for args in [
+            vec!["copy", "by", "0", "0"],
+            vec!["copy", "by", "10"],
+            vec!["copy", "10", "0"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        let error = run_in_section("section", &["copy"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        assert!(run_with_model("section", &["copy", "by", "10", "0"], &model).is_err());
+    }
+
+    #[test]
+    fn the_section_offset_modifier_arms_and_offsets_the_pick() {
+        let model = Model::default();
+        let open = || SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let drawn = SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 2,
+            ..SectionSnapshot::default()
+        };
+        let picked = {
+            let mut selection = SectionSelection::default();
+            selection.replace(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
+            SectionSnapshot {
+                open: true,
+                points: 3,
+                lines: 2,
+                selection,
+                moved: vec![0, 1, 2],
+                ..SectionSnapshot::default()
+            }
+        };
+        // The bare form arms the offset gesture: with a pick it asks for the distance, with
+        // nothing picked it parks in the select items step first.
+        let outcome = run_in_section("section", &["offset"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_OFFSET_DISTANCE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Offset)
+        );
+        let outcome = run_in_section("section", &["offset"], drawn.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_OFFSET]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Offset)
+        );
+        // `off` puts the gesture down.
+        let outcome = run_in_section("section", &["offset", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section offset off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Offset)
+        );
+        // The valued form offsets the pick by the signed distance, positive on the outer side.
+        let outcome = run_in_section("section", &["offset", "5"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section offset 5"]);
+        let Effect::SectionOffset {
+            points,
+            lines,
+            distance,
+        } = only_effect(outcome)
+        else {
+            panic!("`section offset 5` did not offset");
+        };
+        assert_eq!(points, [0, 1, 2]);
+        assert_eq!(lines, [1]);
+        assert!((distance - 0.005).abs() < 1e-12, "{distance}");
+        // A negative value is the inner side, at the same size.
+        let outcome =
+            run_in_section("section", &["offset", "-2.5"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section offset -2.5"]);
+        let Effect::SectionOffset { distance, .. } = only_effect(outcome) else {
+            panic!("`section offset -2.5` did not offset");
+        };
+        assert!((distance + 0.0025).abs() < 1e-12, "{distance}");
+        // A zero distance, a value that is not a number and a form with two values are refused.
+        for args in [
+            vec!["offset", "0"],
+            vec!["offset", "x"],
+            vec!["offset", "5", "5"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        // Without a pick the valued form has nothing to offset.
+        let error = run_in_section("section", &["offset", "5"], drawn, &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_SELECTED));
+        // An empty draft has nothing to arm, and without a draft the verb answers how to start.
+        let error = run_in_section("section", &["offset"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        assert!(run_with_model("section", &["offset", "5"], &model).is_err());
+    }
+
+    #[test]
+    fn the_section_draft_selects_and_deletes_circles() {
+        let model = Model::default();
+        let draft = SectionSnapshot {
+            open: true,
+            points: 2,
+            circles: 2,
+            ..SectionSnapshot::default()
+        };
+        // `circle <id>` is a group of `section select`, the ids 1-based like every other id.
+        let outcome =
+            run_in_section("section", &["select", "circle", "2"], draft.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section select circle 2"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionSelect {
+                points: BTreeSet::new(),
+                lines: BTreeSet::new(),
+                circles: BTreeSet::from([1]),
+            }
+        );
+        // A pick of circles prints in points, lines, circles order; `add`, `remove` and `toggle`
+        // act on it like on any other kind.
+        let mut selection = SectionSelection::default();
+        selection.replace(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::from([0]));
+        let picked = SectionSnapshot {
+            selection,
+            ..draft.clone()
+        };
+        assert_eq!(
+            run_in_section("section", &["select"], picked.clone(), &model)
+                .unwrap()
+                .lines,
+            ["section select point 1 circle 1"]
+        );
+        for (args, expected) in [
+            (
+                vec!["select", "circle", "2", "add"],
+                "section select point 1 circle 1 2",
+            ),
+            (
+                vec!["select", "circle", "1", "toggle"],
+                "section select point 1",
+            ),
+            (
+                vec!["select", "point", "1", "remove"],
+                "section select circle 1",
+            ),
+        ] {
+            assert_eq!(
+                run_in_section("section", &args, picked.clone(), &model)
+                    .unwrap()
+                    .lines,
+                [expected],
+                "{args:?}"
+            );
+        }
+        // A circle id the draft does not hold is refused.
+        assert!(
+            run_in_section("section", &["select", "circle", "3"], draft.clone(), &model).is_err()
+        );
+
+        // `delete` with a circle picked removes the circle and says so.
+        let mut circles = SectionSelection::default();
+        circles.replace(BTreeSet::new(), BTreeSet::new(), BTreeSet::from([1]));
+        let picked_circle = SectionSnapshot {
+            selection: circles,
+            front: true,
+            ..draft.clone()
+        };
+        let outcome = run_in_section("delete", &[], picked_circle, &model).unwrap();
+        assert_eq!(outcome.lines, ["1 circle removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::new(),
+                lines: BTreeSet::new(),
+                circles: BTreeSet::from([1]),
+            }
+        );
+        // The explicit form of `section erase` names circles too.
+        let outcome =
+            run_in_section("section", &["erase", "circle", "1"], draft.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["1 circle removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::new(),
+                lines: BTreeSet::new(),
+                circles: BTreeSet::from([0]),
+            }
+        );
+        // The console words add up across kinds.
+        let mut mixed = SectionSelection::default();
+        mixed.replace(
+            BTreeSet::from([0]),
+            BTreeSet::from([0]),
+            BTreeSet::from([0, 1]),
+        );
+        let outcome = run_in_section(
+            "delete",
+            &[],
+            SectionSnapshot {
+                selection: mixed,
+                front: true,
+                ..draft
+            },
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["1 point, 1 line and 2 circles removed"]);
+    }
+
+    #[test]
+    fn the_section_erase_modifier_removes_the_pick_or_asks_for_the_items() {
+        let model = Model::default();
+        let open = || SectionSnapshot {
+            open: true,
+            ..SectionSnapshot::default()
+        };
+        let drawn = SectionSnapshot {
+            open: true,
+            points: 3,
+            lines: 2,
+            ..SectionSnapshot::default()
+        };
+        let picked = {
+            let mut selection = SectionSelection::default();
+            selection.replace(BTreeSet::from([0]), BTreeSet::from([1]), BTreeSet::new());
+            SectionSnapshot {
+                open: true,
+                points: 3,
+                lines: 2,
+                selection,
+                moved: vec![0, 1, 2],
+                ..SectionSnapshot::default()
+            }
+        };
+        // With nothing picked the bare form parks in the select items step - the canvas keeps its
+        // pick mode and `Enter` confirms the pick, which removes it then ...
+        let outcome = run_in_section("section", &["erase"], drawn, &model).unwrap();
+        assert_eq!(outcome.lines, [SELECT_ITEMS_ERASE]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionArm(SectionModifier::Erase)
+        );
+        // ... and an empty draft has nothing to erase.
+        let error = run_in_section("section", &["erase"], open(), &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        // With a pick the bare line removes it at once - the very line `delete` is.
+        let outcome = run_in_section("section", &["erase"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["1 point and 1 line removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::from([0]),
+                lines: BTreeSet::from([1]),
+                circles: BTreeSet::new(),
+            }
+        );
+        // The explicit form names the ids, 1-based, like every other id of a `section` line: it is
+        // the scripted form of the same removal.
+        let outcome = run_in_section(
+            "section",
+            &["erase", "point", "1", "line", "2"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["1 point and 1 line removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::from([0]),
+                lines: BTreeSet::from([1]),
+                circles: BTreeSet::new(),
+            }
+        );
+        let outcome =
+            run_in_section("section", &["erase", "line", "2"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["1 line removed"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionRemove {
+                points: BTreeSet::new(),
+                lines: BTreeSet::from([1]),
+                circles: BTreeSet::new(),
+            }
+        );
+        let outcome = run_in_section("section", &["erase", "off"], open(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section erase off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionModifierOff(SectionModifier::Erase)
+        );
+        // An id with no kind and an id the draft does not hold are refused, and so is any form
+        // without a draft open.
+        for args in [
+            vec!["erase", "1"],
+            vec!["erase", "point", "9"],
+            vec!["erase", "point"],
+        ] {
+            assert!(
+                run_in_section("section", &args, picked.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+        assert!(run_with_model("section", &["erase"], &model).is_err());
     }
 
     #[test]

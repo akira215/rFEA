@@ -9,7 +9,7 @@
 //! becomes a section when the user saves it (`model section save`, a later phase), which turns
 //! its lines into the same closed contours the parametric families build.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::math::DVec2;
 
@@ -296,6 +296,29 @@ pub(crate) enum RadiusError {
     TooLarge,
 }
 
+/// Why the picked geometry of the draft cannot be offset by the distance asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum OffsetError {
+    /// Nothing picked can be offset: no line and no circle whose centre point is picked.
+    #[error("nothing to offset - pick a line, an arc or a circle")]
+    Nothing,
+    /// The distance is zero: the copy would land on the geometry it was made from.
+    #[error("the offset distance is zero - the geometry would not move")]
+    Zero,
+    /// Three or more picked lines meet at one point, so there is no chain - or closed contour -
+    /// to offset.
+    #[error("the picked lines branch - pick a chain or a closed contour")]
+    Branching,
+    /// The offset is too large for the pick: a line would turn inside out, or an arc edge or a
+    /// circle would have no radius left.
+    #[error("the offset is too large for the picked geometry - it would collapse an edge")]
+    Collapsed,
+    /// The offset curves of a corner no longer meet: an arc edge's offset left the line beside
+    /// it, two arcs drew apart, or two nearly collinear lines would spike away from the corner.
+    #[error("the offset curves no longer meet at a corner - the distance is too large for it")]
+    NoJoin,
+}
+
 /// The two straight lines a fillet arc joins, extended to the corner they meet at.
 ///
 /// A radius measures its tangent points from the corner along the two lines, so the corner and
@@ -346,6 +369,181 @@ impl MovePlan {
             .iter()
             .find(|(index, _)| *index == line)
             .map_or(before, |(_, after)| *after)
+    }
+}
+
+/// A **similarity transform** of the section plane: a turn, a uniform scale and a reflection
+/// (and a plain translation) about one point.
+///
+/// Every modifier of the section editor that moves geometry other than by a translation -
+/// `section rotate`, `section scale`, `section symmetry`, and the ghost of `section copy` - is
+/// one of these, so the plan of the gesture and the plan of the command are the same
+/// arithmetic:
+///
+/// `p' = about + shift + R(angle) · factor · (p − about)` for a turn or a scale, and
+/// `p' = about + R(angle) · M · R(−angle) · (p − about)` for a mirror - `M` negating the local `Z`
+/// and `R(angle)` the reflection axis. A translation is `p + shift`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlaneTransform {
+    /// The point the transform turns, scales or reflects about, in metres.
+    about: DVec2,
+    /// The translation applied after the linear part, in metres: the whole of a translation and
+    /// nothing for the other transforms.
+    shift: DVec2,
+    /// The angle about `about`, in radians, positive counter-clockwise; a mirror keeps the axis it
+    /// reflects across as its own angle.
+    angle: f64,
+    /// The scale factor: 1 for a rotation, a mirror or a translation.
+    factor: f64,
+    /// Whether the transform reflects across the axis through `about` at `angle`.
+    mirror: bool,
+}
+
+impl PlaneTransform {
+    /// The identity: nothing moves.
+    pub(crate) const IDENTITY: Self = Self {
+        about: DVec2::ZERO,
+        shift: DVec2::ZERO,
+        angle: 0.0,
+        factor: 1.0,
+        mirror: false,
+    };
+
+    /// The turn about `center` by `angle` radians, positive counter-clockwise.
+    pub(crate) fn rotate(center: DVec2, angle: f64) -> Self {
+        Self {
+            about: center,
+            angle,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// The uniform scaling about `base` by `factor`.
+    pub(crate) fn scale(base: DVec2, factor: f64) -> Self {
+        Self {
+            about: base,
+            factor,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// The reflection across the line through `first` and `second`.
+    ///
+    /// Two coinciding points name no line - the reflection falls back on the horizontal line
+    /// through `first`, which the commands refuse before any geometry is touched.
+    pub(crate) fn mirror(first: DVec2, second: DVec2) -> Self {
+        let axis = second - first;
+        let angle = if axis.length() <= SAME_POINT {
+            0.0
+        } else {
+            axis.y.atan2(axis.x)
+        };
+        Self {
+            about: first,
+            angle,
+            mirror: true,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// The translation by `by`.
+    pub(crate) fn translation(by: DVec2) -> Self {
+        Self {
+            shift: by,
+            ..Self::IDENTITY
+        }
+    }
+
+    /// Where `point` lands, in metres.
+    pub(crate) fn apply(&self, point: DVec2) -> DVec2 {
+        let offset = point - self.about;
+        let (sin, cos) = self.angle.sin_cos();
+        let linear = if self.mirror {
+            // Into the axis' own frame, flip across the axis, and back: `R(angle)·M·R(-angle)`.
+            let along = offset.x * cos + offset.y * sin;
+            let across = -offset.x * sin + offset.y * cos;
+            let flipped = DVec2::new(along, -across);
+            DVec2::new(
+                flipped.x * cos - flipped.y * sin,
+                flipped.x * sin + flipped.y * cos,
+            )
+        } else {
+            // The turn itself, scaled: `factor · R(angle)`.
+            let turned = DVec2::new(
+                offset.x * cos - offset.y * sin,
+                offset.x * sin + offset.y * cos,
+            );
+            turned * self.factor
+        };
+        self.about + self.shift + linear
+    }
+
+    /// How far the transform scales a radius: the absolute factor.
+    pub(crate) fn radius_factor(&self) -> f64 {
+        self.factor.abs()
+    }
+
+    /// Whether the transform reverses the turn of a circle (a mirror does).
+    pub(crate) fn reverses_turn(&self) -> bool {
+        self.mirror
+    }
+}
+
+/// What transforming points of the draft does to its geometry, before anything changed: where
+/// every moved point lands, the arc of every arc edge afterwards and the radius of every circle
+/// whose centre moved.
+///
+/// The pure plan of a rotate, a scale or a symmetry - the canvas draws the ghost of exactly this
+/// and the command applies it - like [`MovePlan`] for a translation.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TransformPlan {
+    /// The points that move, as ids into the draft, with where each lands in the plane (metres).
+    pub(crate) points: Vec<(usize, DVec2)>,
+    /// The arc of every arc edge after the transform, in line order: its line index and the arc -
+    /// `None` when the edge is straightened into its chord (three points in line only).
+    pub(crate) arcs: Vec<(usize, Option<DraftArc>)>,
+    /// The circles whose centre moved: the circle's index and its radius after the transform.
+    pub(crate) circles: Vec<(usize, f64)>,
+}
+
+/// What copying points and lines of the draft by an offset adds to it, before anything changed:
+/// the new points, the new edges between them and the copies of the circles centred on them.
+///
+/// The pure plan of `section copy by` - the canvas draws the ghost of exactly this and the
+/// command applies it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CopyPlan {
+    /// The new points, in the order they are appended (metres).
+    pub(crate) points: Vec<DVec2>,
+    /// The new edges, naming the new points by their index in `points`.
+    pub(crate) lines: Vec<DraftLine>,
+    /// The circle copies, naming their centres by their index in `points`.
+    pub(crate) circles: Vec<DraftCircle>,
+}
+
+impl TransformPlan {
+    /// Where the point `id` lands, given the point it stood on before the transform.
+    pub(crate) fn point_at(&self, id: usize, before: DVec2) -> DVec2 {
+        self.points
+            .iter()
+            .find(|(moved, _)| *moved == id)
+            .map_or(before, |(_, at)| *at)
+    }
+
+    /// The arc of the line with index `line` after the transform, given the arc it had.
+    pub(crate) fn arc_of(&self, line: usize, before: Option<DraftArc>) -> Option<DraftArc> {
+        self.arcs
+            .iter()
+            .find(|(index, _)| *index == line)
+            .map_or(before, |(_, after)| *after)
+    }
+
+    /// The radius of the circle with index `circle` after the transform, given the radius it had.
+    pub(crate) fn radius_of(&self, circle: usize, before: f64) -> f64 {
+        self.circles
+            .iter()
+            .find(|(index, _)| *index == circle)
+            .map_or(before, |(_, radius)| *radius)
     }
 }
 
@@ -435,6 +633,12 @@ const ON_LINE_TOLERANCE: f64 = 1e-6;
 /// between them, the model's `CROSSING_SINE` for the draft's lines. Parallel and collinear lines
 /// share no single crossing - a point on one of them cuts it by the point rule.
 const CROSSING_SINE: f64 = 1e-9;
+
+/// How far an offset's mitre may reach from the corner it replaces, as a multiple of the offset
+/// distance: the join of two offset lines lands on the corner's bisector at `distance / sin(θ/2)`
+/// for a corner of interior angle θ, so anything beyond this is a spike - two lines nearly
+/// collinear - rather than a corner, and is refused (`OffsetError::NoJoin`).
+const OFFSET_MITRE_REACH: f64 = 50.0;
 
 /// How many times [`SectionDraft::resolve_intersections`] repeats its rules before it stops.
 ///
@@ -986,7 +1190,11 @@ impl SectionDraft {
             let _ = self.push_edge(*start, end, Some(arc));
         }
         if self.degree(target.center) == 0 && !self.is_circle_center(target.center) {
-            self.remove(&BTreeSet::from([target.center]), &BTreeSet::new());
+            self.remove(
+                &BTreeSet::from([target.center]),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            );
         }
         true
     }
@@ -1201,7 +1409,11 @@ impl SectionDraft {
                 .iter()
                 .any(|circle| circle.center == corner.point);
         if !used {
-            self.remove(&BTreeSet::from([corner.point]), &BTreeSet::new());
+            self.remove(
+                &BTreeSet::from([corner.point]),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            );
         }
     }
 
@@ -1489,6 +1701,580 @@ impl SectionDraft {
         true
     }
 
+    /// What transforming the points `points` by `transform` does to the draft, in metres - without
+    /// changing anything.
+    ///
+    /// A point a line runs through carries the line with it, exactly as a move does, and an
+    /// **arc edge** follows its own ends the same three ways with the transform applied:
+    ///
+    /// - neither end moved: the arc stays;
+    /// - both ends moved: the whole arc takes the transform - its centre is transformed, its
+    ///   radius scaled by the transform's factor and its turn reversed by a mirror;
+    /// - **one end moved**: the edge is refitted through its old midpoint, the rule a move
+    ///   follows, so the bulge the edge had is kept and the moved end lands where the transform
+    ///   puts it.
+    ///
+    /// A **circle** centred on a moved point takes the transform with it: its centre moves and its
+    /// radius is scaled by the transform's factor. An index the draft does not hold is ignored.
+    pub(crate) fn transform_plan(
+        &self,
+        points: &[usize],
+        transform: &PlaneTransform,
+    ) -> TransformPlan {
+        let set: BTreeSet<usize> = points
+            .iter()
+            .copied()
+            .filter(|id| *id < self.points.len())
+            .collect();
+        let moved: Vec<(usize, DVec2)> = set
+            .iter()
+            .map(|id| (*id, transform.apply(self.points[*id])))
+            .collect();
+        let at = |id: usize| -> DVec2 {
+            if set.contains(&id) {
+                transform.apply(self.points[id])
+            } else {
+                self.points[id]
+            }
+        };
+        let arcs: Vec<(usize, Option<DraftArc>)> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| {
+                let arc = line.arc?;
+                let after = match (set.contains(&line.start), set.contains(&line.end)) {
+                    (false, false) => Some(arc),
+                    (true, true) => Some(DraftArc {
+                        center: transform.apply(arc.center),
+                        radius: arc.radius * transform.radius_factor(),
+                        ccw: arc.ccw != transform.reverses_turn(),
+                    }),
+                    (true, false) | (false, true) => {
+                        let (from, to) = self.line_points(*line);
+                        let middle = arc_point(arc, from, to, 0.5);
+                        refit_arc(at(line.start), at(line.end), middle)
+                    }
+                };
+                Some((index, after))
+            })
+            .collect();
+        let circles: Vec<(usize, f64)> = self
+            .circles
+            .iter()
+            .enumerate()
+            .filter(|(_, circle)| set.contains(&circle.center))
+            .map(|(index, circle)| (index, circle.radius * transform.radius_factor()))
+            .collect();
+        TransformPlan {
+            points: moved,
+            arcs,
+            circles,
+        }
+    }
+
+    /// Applies `transform` to the points `points` of the draft, as [`Self::transform_plan`] plans
+    /// it; answers whether anything moved.
+    ///
+    /// A point a line runs through carries the line with it, the arc edges follow their own ends
+    /// (rigidly when both moved, refitted through the old midpoint when one did) and a circle
+    /// centred on a moved point takes the transform's scale with it. An index the draft does not
+    /// hold is ignored.
+    pub(crate) fn transform_points(
+        &mut self,
+        points: &[usize],
+        transform: &PlaneTransform,
+    ) -> bool {
+        let plan = self.transform_plan(points, transform);
+        if plan.points.is_empty() {
+            return false;
+        }
+        for (id, at) in &plan.points {
+            self.points[*id] = *at;
+        }
+        for (index, arc) in &plan.arcs {
+            self.lines[*index].arc = *arc;
+        }
+        for (index, radius) in &plan.circles {
+            self.circles[*index].radius = *radius;
+        }
+        true
+    }
+
+    /// What copying the points `points` and the lines `lines` (draft indices) under `transform`
+    /// adds to the draft, in metres - without changing anything.
+    ///
+    /// Every picked line is copied with **both of its ends**: two picked lines that share a point
+    /// share the one copy of it, as the two originals share theirs, and an arc edge keeps its
+    /// circle - the centre transformed, the radius scaled by the transform's factor and the turn
+    /// reversed by a mirror. A picked point no picked line names is copied as a point of its own -
+    /// it may be a circle's centre, and every circle centred on a copied point is copied with the
+    /// new centre, its radius scaled like an arc's. Nothing that was not picked is copied; the
+    /// originals stay where they are. `section copy by` passes a translation and `section
+    /// symmetry` a reflection across its two axis points.
+    pub(crate) fn copy_plan(
+        &self,
+        points: &[usize],
+        lines: &[usize],
+        transform: &PlaneTransform,
+    ) -> CopyPlan {
+        let mut plan = CopyPlan {
+            points: Vec::new(),
+            lines: Vec::new(),
+            circles: Vec::new(),
+        };
+        let mut copied: Vec<Option<usize>> = vec![None; self.points.len()];
+        let place = |plan: &mut CopyPlan, copied: &mut [Option<usize>], id: usize| -> usize {
+            if let Some(copy) = copied[id] {
+                return copy;
+            }
+            let copy = plan.points.len();
+            plan.points.push(transform.apply(self.points[id]));
+            copied[id] = Some(copy);
+            copy
+        };
+        for index in lines.iter().copied().filter(|id| *id < self.lines.len()) {
+            let line = self.lines[index];
+            let start = place(&mut plan, &mut copied, line.start);
+            let end = place(&mut plan, &mut copied, line.end);
+            plan.lines.push(DraftLine {
+                start,
+                end,
+                arc: line.arc.map(|arc| DraftArc {
+                    center: transform.apply(arc.center),
+                    radius: arc.radius * transform.radius_factor(),
+                    ccw: arc.ccw != transform.reverses_turn(),
+                }),
+            });
+        }
+        for id in points.iter().copied().filter(|id| *id < self.points.len()) {
+            place(&mut plan, &mut copied, id);
+        }
+        for circle in &self.circles {
+            if let Some(center) = copied[circle.center] {
+                plan.circles.push(DraftCircle {
+                    center,
+                    radius: circle.radius * transform.radius_factor(),
+                });
+            }
+        }
+        plan
+    }
+
+    /// Copies the points `points` and the lines `lines` under `transform`, as
+    /// [`Self::copy_plan`] plans it; answers whether anything was added.
+    ///
+    /// A copy that lands on a point the draft already holds shares it (`push_point`), exactly as a
+    /// line drawn there would; the identity copies nothing. The copies are appended after the
+    /// geometry that was there, so the ids of the originals are untouched.
+    pub(crate) fn copy_points(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        transform: &PlaneTransform,
+    ) -> bool {
+        if *transform == PlaneTransform::IDENTITY {
+            return false;
+        }
+        let plan = self.copy_plan(points, lines, transform);
+        if plan.points.is_empty() && plan.lines.is_empty() && plan.circles.is_empty() {
+            return false;
+        }
+        let mut placed = Vec::with_capacity(plan.points.len());
+        for at in &plan.points {
+            placed.push(self.push_point(*at));
+        }
+        for line in &plan.lines {
+            self.lines.push(DraftLine {
+                start: placed[line.start],
+                end: placed[line.end],
+                arc: line.arc,
+            });
+        }
+        for circle in &plan.circles {
+            self.circles.push(DraftCircle {
+                center: placed[circle.center],
+                radius: circle.radius,
+            });
+        }
+        true
+    }
+
+    /// What **offsetting** the points `points` and the lines `lines` (draft indices) by `distance`
+    /// adds to the draft, in metres - without changing anything.
+    ///
+    /// The offset **copies**: the originals stay where they are, and the copy is placed at
+    /// `distance` from them (the perpendicular distance between each new edge and the edge it
+    /// was made from). The sign names the side:
+    ///
+    /// - **negative is the inner side**, positive the outer one. The picked lines are read as
+    ///   **chains** (an open chain closed by the chord from its last point to its first, or a
+    ///   closed contour): the region the chain encloses is the **inside** - the interior of the
+    ///   closed angle two lines form, the inside of a contour - and the outside is the rest. A
+    ///   chain that encloses no area at all (a single line, a straight run) has no inside: its
+    ///   positive side is the **left** of the line's own start→end direction;
+    /// - an **arc edge** offsets to the concentric arc of the same sweep: its radius grows by
+    ///   `distance` on the outer side and shrinks by it on the inner one, and its ends follow
+    ///   their own rays, so a fillet stays tangent to the two lines it rounds;
+    /// - a **circle** centred on a picked point is copied at `radius + distance`, concentric -
+    ///   its outside is positive;
+    /// - a **corner** of two picked lines moves to where their offset curves meet - two offset
+    ///   lines cross, an offset line crosses an offset arc's circle, two offset circles cross - so
+    ///   the L of two lines offsets to a smaller (or larger) L of the same shape. The free end of
+    ///   a chain moves along its own normal.
+    ///
+    /// A picked point that is neither on a picked line nor a circle's centre is ignored. Every
+    /// refusal is an [`OffsetError`]: a zero distance, a pick with nothing to offset, lines that
+    /// branch (three meet at a point), an edge the distance would collapse or turn inside out,
+    /// or a corner whose offset curves no longer meet.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetError::Zero`] for a distance of zero or one that is not a number,
+    /// [`OffsetError::Nothing`] when the pick holds neither a line nor a circle,
+    /// [`OffsetError::Branching`] when three picked lines meet at a point,
+    /// [`OffsetError::Collapsed`] or [`OffsetError::NoJoin`] when the distance does not fit the
+    /// geometry.
+    pub(crate) fn offset_plan(
+        &self,
+        points: &[usize],
+        lines: &[usize],
+        distance: f64,
+    ) -> Result<CopyPlan, OffsetError> {
+        if !distance.is_finite() || distance.abs() <= SAME_POINT {
+            return Err(OffsetError::Zero);
+        }
+        let sides = self.offset_sides(lines)?;
+        let picked: BTreeSet<usize> = points
+            .iter()
+            .copied()
+            .filter(|id| *id < self.points.len())
+            .collect();
+        let circles: Vec<DraftCircle> = self
+            .circles
+            .iter()
+            .copied()
+            .filter(|circle| picked.contains(&circle.center))
+            .collect();
+        if sides.is_empty() && circles.is_empty() {
+            return Err(OffsetError::Nothing);
+        }
+        // The curve each picked line moves to.
+        let mut carriers: Vec<(usize, OffsetCarrier)> = Vec::with_capacity(sides.len());
+        for side in &sides {
+            let record = self.lines[side.line];
+            let (start, end) = self.line_points(record);
+            let carrier = match record.arc {
+                None => OffsetCarrier::Line {
+                    through: start + side.outer * distance,
+                    direction: (end - start).try_normalize().unwrap_or(DVec2::X),
+                    outer: side.outer,
+                },
+                Some(arc) => {
+                    let radius = arc.radius + if side.outward { distance } else { -distance };
+                    if radius <= SAME_POINT {
+                        return Err(OffsetError::Collapsed);
+                    }
+                    OffsetCarrier::Arc {
+                        center: arc.center,
+                        radius,
+                        before: arc.radius,
+                    }
+                }
+            };
+            carriers.push((side.line, carrier));
+        }
+        // Every point a picked line touches: a loose end moves along its line's normal, a corner
+        // to where the two offset curves meet.
+        let mut touching: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, (line, _)) in carriers.iter().enumerate() {
+            let record = self.lines[*line];
+            touching.entry(record.start).or_default().push(index);
+            touching.entry(record.end).or_default().push(index);
+        }
+        let mut plan = CopyPlan {
+            points: Vec::new(),
+            lines: Vec::new(),
+            circles: Vec::new(),
+        };
+        let mut placed: BTreeMap<usize, usize> = BTreeMap::new();
+        for (id, at_most) in &touching {
+            let at = self.points[*id];
+            let target = match at_most.as_slice() {
+                [one] => offset_end(&carriers[*one].1, at, distance),
+                [first, second] => {
+                    offset_join(&carriers[*first].1, &carriers[*second].1, at, distance)?
+                }
+                _ => return Err(OffsetError::Branching),
+            };
+            placed.insert(*id, plan.points.len());
+            plan.points.push(target);
+        }
+        for (line, carrier) in &carriers {
+            let record = self.lines[*line];
+            let arc = match carrier {
+                OffsetCarrier::Arc { center, radius, .. } => Some(DraftArc {
+                    center: *center,
+                    radius: *radius,
+                    ccw: record.arc.is_some_and(|arc| arc.ccw),
+                }),
+                OffsetCarrier::Line { .. } => None,
+            };
+            let start = placed[&record.start];
+            let end = placed[&record.end];
+            // An edge whose new end fell behind its new start has turned inside out.
+            let (old_start, old_end) = self.line_points(record);
+            let along = (old_end - old_start).try_normalize().unwrap_or(DVec2::X);
+            if (plan.points[end] - plan.points[start]).dot(along) <= SAME_POINT {
+                return Err(OffsetError::Collapsed);
+            }
+            plan.lines.push(DraftLine { start, end, arc });
+        }
+        // The circles centred on a picked point: concentric copies at their new radius, sharing
+        // one centre copy when two circles were centred on the same point.
+        let mut centres: BTreeMap<usize, usize> = BTreeMap::new();
+        for circle in circles {
+            let radius = circle.radius + distance;
+            if radius <= SAME_POINT {
+                return Err(OffsetError::Collapsed);
+            }
+            let center = *centres.entry(circle.center).or_insert_with(|| {
+                let index = plan.points.len();
+                plan.points.push(self.points[circle.center]);
+                index
+            });
+            plan.circles.push(DraftCircle { center, radius });
+        }
+        Ok(plan)
+    }
+
+    /// Adds the **offset copy** of the points `points` and the lines `lines` by `distance`
+    /// (metres, negative on the inner side), as [`Self::offset_plan`] plans it; answers whether
+    /// anything was added.
+    ///
+    /// The copies are appended after the geometry that was there, so the ids of the originals are
+    /// untouched and the originals stay where they are; a copy that lands on a point the draft
+    /// already holds shares it (`push_point`). Nothing is touched when the plan is refused.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::offset_plan`].
+    pub(crate) fn offset_points(
+        &mut self,
+        points: &[usize],
+        lines: &[usize],
+        distance: f64,
+    ) -> Result<bool, OffsetError> {
+        let plan = self.offset_plan(points, lines, distance)?;
+        let mut placed = Vec::with_capacity(plan.points.len());
+        for at in &plan.points {
+            placed.push(self.push_point(*at));
+        }
+        for line in &plan.lines {
+            self.lines.push(DraftLine {
+                start: placed[line.start],
+                end: placed[line.end],
+                arc: line.arc,
+            });
+        }
+        for circle in &plan.circles {
+            self.circles.push(DraftCircle {
+                center: placed[circle.center],
+                radius: circle.radius,
+            });
+        }
+        Ok(true)
+    }
+
+    /// The **signed distance** of `point` (metres) from the geometry the offset of the points
+    /// `points` and the lines `lines` would move: positive on the outer side, negative on the
+    /// inner one - the very sign [`Self::offset_plan`] takes - and the size of the perpendicular
+    /// distance from the nearest picked line, arc edge or circle.
+    ///
+    /// A straight line and an arc edge read the distance to the curve they run on (the infinite
+    /// line, the whole circle), a circle the distance from its circumference. `None` while the
+    /// pick holds nothing to offset or its lines branch (no chain to give them a side).
+    pub(crate) fn offset_distance(
+        &self,
+        points: &[usize],
+        lines: &[usize],
+        point: DVec2,
+    ) -> Option<f64> {
+        let sides = self.offset_sides(lines).ok()?;
+        let mut distances: Vec<f64> = Vec::with_capacity(sides.len() + self.circles.len());
+        for side in &sides {
+            let record = self.lines[side.line];
+            match record.arc {
+                None => {
+                    let (start, _) = self.line_points(record);
+                    distances.push((point - start).dot(side.outer));
+                }
+                Some(arc) => {
+                    let radial = point.distance(arc.center) - arc.radius;
+                    distances.push(if side.outward { radial } else { -radial });
+                }
+            }
+        }
+        let picked: BTreeSet<usize> = points
+            .iter()
+            .copied()
+            .filter(|id| *id < self.points.len())
+            .collect();
+        for circle in &self.circles {
+            if picked.contains(&circle.center) {
+                distances.push(point.distance(self.circle_center(*circle)) - circle.radius);
+            }
+        }
+        distances
+            .into_iter()
+            .min_by(|left, right| left.abs().total_cmp(&right.abs()))
+    }
+
+    /// The side each picked line offsets towards: its index in the draft, the unit normal its
+    /// **outer** side faces along (a positive distance moves the line along it) and, for an arc
+    /// edge, whether that outer side is the radially outward one.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetError::Branching`] when three picked lines meet at a point.
+    fn offset_sides(&self, lines: &[usize]) -> Result<Vec<OffsetSide>, OffsetError> {
+        let mut sides = Vec::new();
+        for chain in self.offset_chains(lines)? {
+            for (line, forward) in chain.lines {
+                let record = self.lines[line];
+                let (start, end) = self.line_points(record);
+                let direction = (end - start).try_normalize().unwrap_or(DVec2::X);
+                let left = DVec2::new(-direction.y, direction.x);
+                // The side the enclosed region lies on, read in the line's own direction.
+                let interior_left = match chain.interior_left {
+                    None => false,
+                    Some(left_of_walk) if forward => left_of_walk,
+                    Some(left_of_walk) => !left_of_walk,
+                };
+                let outer = if interior_left { -left } else { left };
+                let outward = match record.arc {
+                    Some(arc) => interior_left == arc.ccw,
+                    None => true,
+                };
+                sides.push(OffsetSide {
+                    line,
+                    outer,
+                    outward,
+                });
+            }
+        }
+        Ok(sides)
+    }
+
+    /// The picked lines grouped into the **chains** the offset reads its sign from: the lines are
+    /// walked through the points they share - an open chain from one loose end to the other, a
+    /// closed contour all the way round - and the signed area of each chain (closed by the chord
+    /// from its last point to its first) names the side the enclosed region lies on, `None` when
+    /// it encloses no area at all (a single line, a straight run).
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetError::Branching`] when three picked lines meet at a point: a branch is no chain.
+    fn offset_chains(&self, lines: &[usize]) -> Result<Vec<OffsetChain>, OffsetError> {
+        let picked: BTreeSet<usize> = lines
+            .iter()
+            .copied()
+            .filter(|id| *id < self.lines.len())
+            .filter(|id| {
+                let line = self.lines[*id];
+                line.start != line.end
+                    && line.start < self.points.len()
+                    && line.end < self.points.len()
+            })
+            .collect();
+        let mut touching: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &index in &picked {
+            let line = self.lines[index];
+            touching.entry(line.start).or_default().push(index);
+            touching.entry(line.end).or_default().push(index);
+        }
+        if touching.values().any(|at| at.len() > 2) {
+            return Err(OffsetError::Branching);
+        }
+        let mut walked: BTreeSet<usize> = BTreeSet::new();
+        let mut chains = Vec::new();
+        for &seed in &picked {
+            if walked.contains(&seed) {
+                continue;
+            }
+            // The component of the seed: its lines, walked out through the points they share.
+            let mut component: BTreeSet<usize> = BTreeSet::new();
+            let mut stack = vec![seed];
+            while let Some(index) = stack.pop() {
+                if !component.insert(index) {
+                    continue;
+                }
+                let line = self.lines[index];
+                for endpoint in [line.start, line.end] {
+                    for &other in &touching[&endpoint] {
+                        if !component.contains(&other) {
+                            stack.push(other);
+                        }
+                    }
+                }
+            }
+            // An open chain starts at a loose end, a closed contour anywhere; the smallest point
+            // id of each kind keeps the walk the same from run to run.
+            let mut points: Vec<usize> = component
+                .iter()
+                .flat_map(|index| {
+                    let line = self.lines[*index];
+                    [line.start, line.end]
+                })
+                .collect();
+            points.sort_unstable();
+            points.dedup();
+            let begin = points
+                .iter()
+                .copied()
+                .find(|id| touching[id].len() == 1)
+                .unwrap_or(points[0]);
+            let mut order = Vec::new();
+            let mut vertices = vec![begin];
+            let mut current = begin;
+            loop {
+                let next = touching[&current]
+                    .iter()
+                    .copied()
+                    .find(|index| !walked.contains(index));
+                let Some(index) = next else { break };
+                let line = self.lines[index];
+                let forward = line.start == current;
+                let other = if forward { line.end } else { line.start };
+                walked.insert(index);
+                order.push((index, forward));
+                vertices.push(other);
+                current = other;
+                if current == begin {
+                    break;
+                }
+            }
+            // The signed area of the chain closed by the chord from its last point to its first:
+            // positive when the region it encloses lies on the left of the walk.
+            let mut twice_area = 0.0;
+            let mut perimeter = 0.0;
+            for (index, id) in vertices.iter().enumerate() {
+                let at = self.points[*id];
+                let next = self.points[vertices[(index + 1) % vertices.len()]];
+                twice_area += at.perp_dot(next);
+                perimeter += at.distance(next);
+            }
+            let area = twice_area * 0.5;
+            let interior_left =
+                (area.abs() > 0.5 * perimeter * ON_LINE_TOLERANCE).then_some(area > 0.0);
+            chains.push(OffsetChain {
+                lines: order,
+                interior_left,
+            });
+        }
+        Ok(chains)
+    }
+
     /// Sets the radius of the circle with index `circle`, keeping its centre point where it is;
     /// answers whether the radius changed the circle.
     ///
@@ -1758,15 +2544,22 @@ impl SectionDraft {
         moved
     }
 
-    /// Removes the points `points` and the lines `lines` (draft indices) from the draft; answers
-    /// whether anything went.
+    /// Removes the points `points`, the lines `lines` and the circles `circles` (draft indices)
+    /// from the draft; answers whether anything went.
     ///
     /// A line a removed point meets goes with the point - a line has no end that is not a point of
-    /// the draft - and so does every circle **centred** on a removed point. The ids are indices,
-    /// so the survivors keep their order and are numbered afresh: every kept line and circle names
-    /// the new ids of its ends and its centre. A kept arc edge keeps its circle, which does not
-    /// depend on the ids. Ids the draft does not hold are ignored.
-    pub(crate) fn remove(&mut self, points: &BTreeSet<usize>, lines: &BTreeSet<usize>) -> bool {
+    /// the draft - and so does every circle **centred** on a removed point. A circle picked on its
+    /// own goes without its centre point: the point stays, exactly like the ends of a picked line
+    /// (points are first-class, and removing the centre point still takes its circles). The ids are
+    /// indices, so the survivors keep their order and are numbered afresh: every kept line and
+    /// circle names the new ids of its ends and its centre. A kept arc edge keeps its circle, which
+    /// does not depend on the ids. Ids the draft does not hold are ignored.
+    pub(crate) fn remove(
+        &mut self,
+        points: &BTreeSet<usize>,
+        lines: &BTreeSet<usize>,
+        circles: &BTreeSet<usize>,
+    ) -> bool {
         let mut point_id = vec![usize::MAX; self.points.len()];
         let mut kept_points = Vec::with_capacity(self.points.len());
         for (old, point) in self.points.iter().enumerate() {
@@ -1787,8 +2580,8 @@ impl SectionDraft {
             }
         }
         let mut kept_circles = Vec::with_capacity(self.circles.len());
-        for circle in &self.circles {
-            if point_id[circle.center] == usize::MAX {
+        for (index, circle) in self.circles.iter().enumerate() {
+            if circles.contains(&index) || point_id[circle.center] == usize::MAX {
                 continue;
             }
             kept_circles.push(DraftCircle {
@@ -2673,6 +3466,22 @@ pub(crate) fn arc_steps(arc: DraftArc, from: DVec2, to: DVec2, screen_radius: f3
     (steps as usize).clamp(ARC_MIN_STEPS, ARC_MAX_STEPS)
 }
 
+/// How many chords a whole **circle** needs on screen, `screen_radius` being its radius in
+/// points: the sagitta rule of [`arc_steps`] over a full turn - the sampling the box, the lasso
+/// and the selection ring of a circle take.
+pub(crate) fn circle_steps(screen_radius: f32) -> usize {
+    let radius = screen_radius.max(0.0);
+    let step = 2.0 * (1.0 - (ARC_SAGITTA / radius).min(1.0)).acos();
+    if step <= f32::EPSILON {
+        return ARC_MAX_STEPS;
+    }
+    let steps = (std::f32::consts::TAU / step).ceil();
+    if !steps.is_finite() {
+        return ARC_MAX_STEPS;
+    }
+    (steps as usize).clamp(ARC_MIN_STEPS, ARC_MAX_STEPS)
+}
+
 /// The point of the arc `arc` (from `from` to `to`) closest to `point`, and how far apart they
 /// are, in metres: a pointer past either end of the arc takes that end.
 fn closest_on_arc(arc: DraftArc, from: DVec2, to: DVec2, point: DVec2) -> (DVec2, f64) {
@@ -2931,6 +3740,196 @@ fn line_intersection(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> Option<DVec2
     Some(a1 + first * along)
 }
 
+/// One **chain** of picked lines as the offset walks it.
+#[derive(Debug, Clone, PartialEq)]
+struct OffsetChain {
+    /// The picked lines in the order the walk visits them: the line's index in the draft and
+    /// whether the walk runs along the line's own start→end direction.
+    lines: Vec<(usize, bool)>,
+    /// Whether the region the chain encloses lies on the **left** of the walk; `None` when the
+    /// chain encloses no area at all (a single line, a straight run), where every line takes the
+    /// left of its own direction as the positive side.
+    interior_left: Option<bool>,
+}
+
+/// The side one picked line offsets towards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OffsetSide {
+    /// The line's index in the draft.
+    line: usize,
+    /// The unit normal the **outer** side faces along: a positive distance moves the line along
+    /// it. For an arc edge it is the chord's normal and is not read - [`Self::outward`] carries
+    /// the arc's side.
+    outer: DVec2,
+    /// For an arc edge: whether its outer side is the radially outward one, so a positive
+    /// distance grows its radius. `true` for a straight line.
+    outward: bool,
+}
+
+/// The curve one picked line moves to under the offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OffsetCarrier {
+    /// A straight line moved along its outer normal: a point on it, its unit direction and the
+    /// unit normal the outer side faces (a positive distance moved it along that normal).
+    Line {
+        /// A point of the offset line, in metres.
+        through: DVec2,
+        /// The offset line's unit direction - the line's own direction, unchanged.
+        direction: DVec2,
+        /// The unit normal a positive distance moved the line along.
+        outer: DVec2,
+    },
+    /// An arc edge made concentric with a new radius.
+    Arc {
+        /// The circle's centre, unchanged, in metres.
+        center: DVec2,
+        /// The radius after the offset, in metres.
+        radius: f64,
+        /// The radius before it, so an end of the edge scales radially by `radius / before`.
+        before: f64,
+    },
+}
+
+/// Where the **free end** of a chain moves under the offset: a straight line's end along its
+/// outer normal, an arc edge's end along its own ray from the centre.
+fn offset_end(carrier: &OffsetCarrier, at: DVec2, distance: f64) -> DVec2 {
+    match *carrier {
+        OffsetCarrier::Line { outer, .. } => at + outer * distance,
+        OffsetCarrier::Arc {
+            center,
+            radius,
+            before,
+        } => center + (at - center) * (radius / before),
+    }
+}
+
+/// Where a **corner** of two picked lines moves under the offset: the point their two offset
+/// curves meet at, nearest to the corner they shared.
+///
+/// Two offset lines cross (`line_intersection`); collinear lines move together along the same
+/// normal; a line and an arc's circle cross, two arc circles cross, and two arcs on one circle
+/// move radially together. A corner the offset curves no longer meet at - or whose mitre would
+/// spike further than [`OFFSET_MITRE_REACH`] times the distance - is [`OffsetError::NoJoin`].
+fn offset_join(
+    first: &OffsetCarrier,
+    second: &OffsetCarrier,
+    at: DVec2,
+    distance: f64,
+) -> Result<DVec2, OffsetError> {
+    match (*first, *second) {
+        (
+            OffsetCarrier::Line {
+                through: a1,
+                direction: d1,
+                outer: n1,
+            },
+            OffsetCarrier::Line {
+                through: a2,
+                direction: d2,
+                outer: n2,
+            },
+        ) => {
+            if let Some(join) = line_intersection(a1, a1 + d1, a2, a2 + d2) {
+                if (join - at).length() > OFFSET_MITRE_REACH * distance.abs() {
+                    return Err(OffsetError::NoJoin);
+                }
+                return Ok(join);
+            }
+            // Parallel lines: a collinear pair moves together along the one normal, a fold-back
+            // has no join at all.
+            if n1.dot(n2) > 0.999_999 {
+                return Ok(at + n1 * distance);
+            }
+            Err(OffsetError::NoJoin)
+        }
+        (
+            OffsetCarrier::Line {
+                through, direction, ..
+            },
+            OffsetCarrier::Arc { center, radius, .. },
+        )
+        | (
+            OffsetCarrier::Arc { center, radius, .. },
+            OffsetCarrier::Line {
+                through, direction, ..
+            },
+        ) => nearest_to(at, line_meets_circle(through, direction, center, radius))
+            .ok_or(OffsetError::NoJoin),
+        (
+            OffsetCarrier::Arc {
+                center: c1,
+                radius: r1,
+                before: b1,
+            },
+            OffsetCarrier::Arc {
+                center: c2,
+                radius: r2,
+                ..
+            },
+        ) => {
+            // Two arcs on one circle move together: the corner follows its own ray.
+            if c1.distance(c2) <= ON_LINE_TOLERANCE && (r1 - r2).abs() <= ON_LINE_TOLERANCE {
+                return Ok(c1 + (at - c1) * (r1 / b1));
+            }
+            nearest_to(at, circles_meet(c1, r1, c2, r2)).ok_or(OffsetError::NoJoin)
+        }
+    }
+}
+
+/// The candidate of `candidates` nearest to `at`, if there is one.
+fn nearest_to(at: DVec2, candidates: Vec<DVec2>) -> Option<DVec2> {
+    candidates
+        .into_iter()
+        .min_by(|left, right| left.distance(at).total_cmp(&right.distance(at)))
+}
+
+/// The points where the infinite line through `through` along the unit `direction` meets the
+/// circle: two where it crosses it, one where it touches it (within [`ON_LINE_TOLERANCE`]) and
+/// none where it misses.
+fn line_meets_circle(through: DVec2, direction: DVec2, center: DVec2, radius: f64) -> Vec<DVec2> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Vec::new();
+    }
+    let to_center = center - through;
+    let foot = to_center.dot(direction);
+    let height = to_center.perp_dot(direction).abs();
+    if height > radius + ON_LINE_TOLERANCE {
+        return Vec::new();
+    }
+    let base = through + direction * foot;
+    if height >= radius - ON_LINE_TOLERANCE {
+        return vec![base];
+    }
+    let half = (radius * radius - height * height).max(0.0).sqrt();
+    vec![base - direction * half, base + direction * half]
+}
+
+/// The points where two circles meet: the two they cross at, the one they touch at (within
+/// [`ON_LINE_TOLERANCE`]) and none where they are apart or one lies inside the other.
+fn circles_meet(c1: DVec2, r1: f64, c2: DVec2, r2: f64) -> Vec<DVec2> {
+    let offset = c2 - c1;
+    let distance = offset.length();
+    if !distance.is_finite()
+        || distance <= ON_LINE_TOLERANCE
+        || !(r1.is_finite() && r1 > 0.0)
+        || !(r2.is_finite() && r2 > 0.0)
+    {
+        return Vec::new();
+    }
+    if distance > r1 + r2 + ON_LINE_TOLERANCE || distance < (r1 - r2).abs() - ON_LINE_TOLERANCE {
+        return Vec::new();
+    }
+    let along = (r1 * r1 - r2 * r2 + distance * distance) / (2.0 * distance);
+    let height_squared = r1 * r1 - along * along;
+    let unit = offset / distance;
+    let base = c1 + unit * along;
+    if height_squared <= ON_LINE_TOLERANCE * ON_LINE_TOLERANCE {
+        return vec![base];
+    }
+    let across = DVec2::new(-unit.y, unit.x) * height_squared.sqrt();
+    vec![base - across, base + across]
+}
+
 /// The point of the line from `start` to `end` closest to `point`, and how far apart they are.
 fn closest_on_segment(start: DVec2, end: DVec2, point: DVec2) -> (DVec2, f64) {
     let along = end - start;
@@ -3104,7 +4103,11 @@ mod tests {
         // closing line must still join the two open ends, not that corner.
         for deleted in 0..4 {
             let mut draft = square();
-            assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([deleted])));
+            assert!(draft.remove(
+                &BTreeSet::new(),
+                &BTreeSet::from([deleted]),
+                &BTreeSet::new()
+            ));
             let open: Vec<usize> = draft
                 .degrees()
                 .iter()
@@ -3363,13 +4366,17 @@ mod tests {
         assert_eq!(draft.lines().len(), 4);
 
         // Nothing to remove - no pick, or ids the draft does not hold - changes nothing.
-        assert!(!draft.remove(&BTreeSet::new(), &BTreeSet::new()));
-        assert!(!draft.remove(&BTreeSet::from([99]), &BTreeSet::from([99])));
+        assert!(!draft.remove(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new()));
+        assert!(!draft.remove(
+            &BTreeSet::from([99]),
+            &BTreeSet::from([99]),
+            &BTreeSet::new()
+        ));
         assert_eq!(draft.points().len(), 6);
 
         // Removing corner 1 takes the two lines through it with it: the triangle's third line
         // survives, renumbered, and the circle and the free line follow their points.
-        assert!(draft.remove(&BTreeSet::from([1]), &BTreeSet::new()));
+        assert!(draft.remove(&BTreeSet::from([1]), &BTreeSet::new(), &BTreeSet::new()));
         assert_eq!(
             draft.points(),
             [
@@ -3389,12 +4396,12 @@ mod tests {
         assert!(draft.is_circle_center(2));
 
         // A picked line goes on its own, leaving its points in the draft.
-        assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([1])));
+        assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([1]), &BTreeSet::new()));
         assert_eq!(draft.lines(), [DraftLine::new(1, 0)]);
         assert_eq!(draft.points().len(), 5);
 
         // Removing the circle's centre takes the circle with it.
-        assert!(draft.remove(&BTreeSet::from([2]), &BTreeSet::new()));
+        assert!(draft.remove(&BTreeSet::from([2]), &BTreeSet::new(), &BTreeSet::new()));
         assert!(draft.circles().is_empty());
         assert_eq!(draft.points().len(), 4);
         assert_eq!(draft.lines(), [DraftLine::new(1, 0)]);
@@ -4837,7 +5844,11 @@ mod tests {
         assert_eq!(first.len(), 2, "each circle is two arcs");
         // Delete one arc: the other is a **circle segment** with free ends - no fillet, its
         // radius measured from the circle's own centre.
-        draft.remove(&BTreeSet::new(), &BTreeSet::from([first[1]]));
+        draft.remove(
+            &BTreeSet::new(),
+            &BTreeSet::from([first[1]]),
+            &BTreeSet::new(),
+        );
         let segment = first[0];
         let edge = draft.lines()[segment];
         let arc = edge.arc.expect("the segment is an arc");
@@ -5355,6 +6366,499 @@ mod tests {
             draft.lines().len(),
             before,
             "a zero-width rectangle adds nothing"
+        );
+    }
+
+    /// The arc edge of a filleted corner: its line index and the ids of its two ends.
+    fn arc_edge(draft: &SectionDraft) -> (usize, usize, usize) {
+        let (index, line) = draft
+            .lines()
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.arc.is_some())
+            .expect("an arc edge");
+        (index, line.start, line.end)
+    }
+
+    #[test]
+    fn a_rotation_turns_the_picked_points_about_the_centre() {
+        let mut draft = triangle();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        assert!(draft.transform_points(&[1], &PlaneTransform::rotate(DVec2::ZERO, quarter)));
+        // The corner at (100, 0) mm turned a quarter turn about the origin lands on (0, 100).
+        let moved = draft.points()[1];
+        assert!(
+            (moved - DVec2::new(0.0, 100.0)).length() < 1e-9,
+            "{moved:?}"
+        );
+        // The corners that were not picked stayed where they were.
+        assert_eq!(draft.points()[0], DVec2::ZERO);
+        assert_eq!(draft.points()[2], DVec2::new(0.0, 100.0));
+        // A point the draft does not hold is ignored, and nothing picked moves nothing.
+        assert!(!draft.transform_points(&[], &PlaneTransform::rotate(DVec2::ZERO, quarter)));
+        let before = draft.points().to_vec();
+        assert!(!draft.transform_points(&[99], &PlaneTransform::scale(DVec2::ZERO, 2.0)));
+        assert_eq!(draft.points(), before.as_slice());
+    }
+
+    #[test]
+    fn a_rotation_and_a_mirror_take_the_arc_with_both_its_ends() {
+        let draft = filleted();
+        let (index, start, end) = arc_edge(&draft);
+        let arc = draft.lines()[index].arc.expect("an arc edge");
+        let turn = std::f64::consts::FRAC_PI_2;
+        // Turned: the whole arc turns - centre, radius and turn with it.
+        let centre = DVec2::new(0.03, 0.03);
+        let turned = draft.transform_plan(&[start, end], &PlaneTransform::rotate(centre, turn));
+        let after = turned
+            .arc_of(index, Some(arc))
+            .expect("the edge stays an arc");
+        assert!((after.radius - arc.radius).abs() < 1e-12);
+        assert_eq!(after.ccw, arc.ccw);
+        let expected = PlaneTransform::rotate(centre, turn).apply(arc.center);
+        assert!(
+            (after.center - expected).length() < 1e-9,
+            "{:?} vs {expected:?}",
+            after.center
+        );
+        // Scaled: the radius scales with the factor.
+        let scaled = draft.transform_plan(&[start, end], &PlaneTransform::scale(DVec2::ZERO, 2.0));
+        let after = scaled
+            .arc_of(index, Some(arc))
+            .expect("the edge stays an arc");
+        assert!((after.radius - 2.0 * arc.radius).abs() < 1e-12);
+        assert!((after.center - arc.center * 2.0).length() < 1e-9);
+        // Mirrored: the centre reflects and the turn reverses.
+        let axis = (DVec2::new(0.05, 0.0), DVec2::new(0.05, 0.1));
+        let mirrored = draft.transform_plan(&[start, end], &PlaneTransform::mirror(axis.0, axis.1));
+        let after = mirrored
+            .arc_of(index, Some(arc))
+            .expect("the edge stays an arc");
+        assert!((after.radius - arc.radius).abs() < 1e-12);
+        assert_eq!(after.ccw, !arc.ccw, "a mirror reverses the turn of the arc");
+        assert!((after.center.x - 0.1 + arc.center.x).abs() < 1e-9);
+        assert!((after.center.y - arc.center.y).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_transformed_end_refits_the_arc_through_its_old_midpoint() {
+        let mut draft = filleted();
+        let (index, start, end) = arc_edge(&draft);
+        let arc = draft.lines()[index].arc.expect("an arc edge");
+        let (from, to) = draft.line_points(draft.lines()[index]);
+        let middle = arc_point(arc, from, to, 0.5);
+        let transform = PlaneTransform::rotate(DVec2::new(0.05, 0.05), 0.4);
+        assert!(draft.transform_points(&[start], &transform));
+        let after = draft.lines()[index].arc.expect("the edge stays an arc");
+        // The moved end landed where the transform put it, the other stayed on its point.
+        let moved_start = transform.apply(from);
+        let (new_from, new_to) = draft.line_points(draft.lines()[index]);
+        let ends = [new_from, new_to];
+        assert!(
+            ends.iter().any(|end| (*end - moved_start).length() < 1e-9),
+            "the moved end: {ends:?}"
+        );
+        assert!(ends.iter().any(|end| (*end - to).length() < 1e-9));
+        // The refitted arc still passes through the midpoint the edge had: the circle it runs
+        // on is the one through the two ends and that point.
+        assert!(
+            ((middle - after.center).length() - after.radius).abs() < 1e-9,
+            "the circle misses the old midpoint: {middle:?} on {:?}",
+            after.center
+        );
+        assert_eq!(draft.points()[end], to, "the end that was not picked stays");
+    }
+
+    #[test]
+    fn a_circle_takes_the_scale_of_a_transformed_centre() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        let center = draft.push_point(DVec2::new(0.01, 0.0));
+        assert!(draft.push_circle(DVec2::new(0.01, 0.0), 0.005).is_some());
+        assert!(draft.transform_points(&[center], &PlaneTransform::scale(DVec2::ZERO, 3.0)));
+        let circle = draft.circles()[0];
+        assert!((draft.points()[circle.center] - DVec2::new(0.03, 0.0)).length() < 1e-9);
+        assert!((circle.radius - 0.015).abs() < 1e-12, "the radius scales");
+
+        // A transform of points that are not a circle's centre leaves the circle alone.
+        let mut other = SectionDraft::new("O".to_owned());
+        other.push_circle(DVec2::new(0.01, 0.0), 0.005);
+        let loose = other.push_point(DVec2::new(0.02, 0.0));
+        assert!(other.transform_points(&[loose], &PlaneTransform::scale(DVec2::ZERO, 2.0)));
+        assert!((other.circles()[0].radius - 0.005).abs() < 1e-12);
+    }
+
+    #[test]
+    fn copying_lines_copies_both_ends_and_shares_a_copied_corner() {
+        let mut draft = triangle();
+        let by = PlaneTransform::translation(DVec2::new(0.0, 0.05));
+        // Two of the three lines: the corner (100, 0) is shared by both, so it is copied once.
+        let plan = draft.copy_plan(&[], &[0, 1], &by);
+        assert_eq!(plan.points.len(), 3, "three copied points, not four");
+        assert_eq!(plan.lines.len(), 2);
+        assert!(draft.copy_points(&[], &[0, 1], &by));
+        assert_eq!(draft.points().len(), 6);
+        assert_eq!(draft.lines().len(), 5);
+        // The originals are untouched and the copies sit 50 mm above them.
+        assert_eq!(draft.points()[0], DVec2::ZERO);
+        let copy = draft.lines()[3];
+        assert!(
+            copy.start >= 3 && copy.end >= 3,
+            "the copy names new points"
+        );
+        let (from, to) = draft.line_points(copy);
+        assert!((from - DVec2::new(0.0, 0.05)).length() < 1e-9, "{from:?}");
+        assert!((to - DVec2::new(100.0, 0.05)).length() < 1e-9, "{to:?}");
+        // Two lines of the copy still share one end.
+        assert_eq!(draft.lines()[4].start, draft.lines()[3].end);
+
+        // The identity copies nothing.
+        let count = draft.points().len();
+        assert!(!draft.copy_points(&[], &[0], &PlaneTransform::translation(DVec2::ZERO)));
+        assert_eq!(draft.points().len(), count);
+    }
+
+    #[test]
+    fn copying_an_arc_keeps_its_circle_and_copying_a_centre_copies_its_circle() {
+        let mut draft = filleted();
+        let (index, _, _) = arc_edge(&draft);
+        let arc = draft.lines()[index].arc.expect("an arc edge");
+        let by = DVec2::new(0.05, 0.0);
+        assert!(draft.copy_points(&[], &[index], &PlaneTransform::translation(by)));
+        let copy = draft.lines().last().copied().expect("a copied line");
+        let copied_arc = copy.arc.expect("the copy is an arc edge");
+        assert_eq!(copied_arc.ccw, arc.ccw);
+        assert!((copied_arc.radius - arc.radius).abs() < 1e-12);
+        assert!((copied_arc.center - (arc.center + by)).length() < 1e-9);
+
+        // A circle is copied with the point that is its centre, at the same radius ...
+        let mut round = SectionDraft::new("R".to_owned());
+        let center = round.push_point(DVec2::new(0.02, 0.0));
+        round.push_circle(DVec2::new(0.02, 0.0), 0.01);
+        assert!(round.copy_points(
+            &[center],
+            &[],
+            &PlaneTransform::translation(DVec2::new(0.0, 0.04))
+        ));
+        assert_eq!(round.circles().len(), 2);
+        let copy = round.circles()[1];
+        assert!((round.circles()[0].radius - copy.radius).abs() < 1e-12);
+        assert!((round.points()[copy.center] - DVec2::new(0.02, 0.04)).length() < 1e-9);
+
+        // ... and a mirror across a vertical axis reverses the turn and keeps the radius.
+        let mirrored = &PlaneTransform::mirror(DVec2::new(0.0, 0.0), DVec2::new(0.0, 1.0));
+        let plan = draft.copy_plan(&[], &[index], mirrored);
+        let copied = plan.lines[0].arc.expect("the copy is an arc edge");
+        assert_eq!(copied.ccw, !arc.ccw);
+        assert!((copied.radius - arc.radius).abs() < 1e-12);
+        let expected = DVec2::new(-arc.center.x, arc.center.y);
+        assert!((copied.center - expected).length() < 1e-9);
+    }
+
+    /// The 100 mm square drawn the other way round (clockwise): the same contour.
+    fn reversed_square() -> SectionDraft {
+        let mut draft = SectionDraft::new("S".to_owned());
+        let corners = [
+            DVec2::ZERO,
+            DVec2::new(0.0, 0.1),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.1, 0.0),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        draft
+    }
+
+    /// The points of `plan`, in whole millimetres, sorted - the shape the plan adds.
+    fn plan_points(plan: &CopyPlan) -> Vec<(i64, i64)> {
+        let mut points: Vec<(i64, i64)> = plan
+            .points
+            .iter()
+            .map(|at| ((at.x * 1e3).round() as i64, (at.y * 1e3).round() as i64))
+            .collect();
+        points.sort_unstable();
+        points
+    }
+
+    #[test]
+    fn offsetting_a_line_copies_it_parallel_at_the_distance() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        // A single line encloses no area: its positive side is the left of its own direction,
+        // which for a line running along +y is +z.
+        let plan = draft.offset_plan(&[], &[0], 0.01).expect("a line offsets");
+        assert_eq!(plan.points.len(), 2);
+        assert_eq!(plan.lines.len(), 1);
+        assert!(plan.circles.is_empty());
+        let from = plan.points[plan.lines[0].start];
+        let to = plan.points[plan.lines[0].end];
+        assert!((from - DVec2::new(0.0, 0.01)).length() < 1e-12, "{from:?}");
+        assert!((to - DVec2::new(0.1, 0.01)).length() < 1e-12, "{to:?}");
+        // The negative distance takes the other side, at the same length.
+        let inner = draft.offset_plan(&[], &[0], -0.01).expect("a line offsets");
+        assert!((inner.points[0] - DVec2::new(0.0, -0.01)).length() < 1e-12);
+        assert!((inner.points[1] - DVec2::new(0.1, -0.01)).length() < 1e-12);
+        // The copy is appended; the original line stays where it was.
+        assert!(
+            draft
+                .offset_points(&[], &[0], 0.01)
+                .expect("the copy lands")
+        );
+        assert_eq!(draft.lines().len(), 2);
+        assert_eq!(draft.points().len(), 4);
+        assert_eq!(draft.lines()[0].start, 0);
+        assert_eq!(draft.lines()[0].end, 1);
+        let copy = draft.lines()[1];
+        assert!(
+            copy.start >= 2 && copy.end >= 2,
+            "the copy names new points"
+        );
+        assert!((draft.points()[copy.end] - DVec2::new(0.1, 0.01)).length() < 1e-12);
+    }
+
+    #[test]
+    fn offsetting_an_l_offsets_its_corner_to_the_same_shape() {
+        // An L of two lines: up from the origin and then right. The interior of the angle is the
+        // quadrant y > 0, z < 100 mm, which is the inner side.
+        let mut draft = SectionDraft::new("L".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.0, 0.1));
+        draft.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.05, 0.1));
+        // Inner: every line moves 10 mm into the angle and the corner follows, so the copy is the
+        // smaller L from (10, 0) up to (10, 90) and across to (50, 90).
+        let inner = draft
+            .offset_plan(&[], &[0, 1], -0.01)
+            .expect("the L offsets");
+        assert_eq!(inner.points.len(), 3);
+        assert_eq!(inner.lines.len(), 2);
+        assert_eq!(plan_points(&inner), [(10, 0), (10, 90), (50, 90)]);
+        // The two new lines still meet at the one corner point.
+        assert_eq!(inner.lines[0].end, inner.lines[1].start);
+        // Outer: the same corner shape 10 mm the other way.
+        let outer = draft
+            .offset_plan(&[], &[0, 1], 0.01)
+            .expect("the L offsets");
+        assert_eq!(plan_points(&outer), [(-10, 0), (-10, 110), (50, 110)]);
+        // Two collinear lines of a straight run move together, the shared point along the normal.
+        let mut run = SectionDraft::new("R".to_owned());
+        run.push_line(DVec2::ZERO, DVec2::new(0.05, 0.0));
+        run.push_line(DVec2::new(0.05, 0.0), DVec2::new(0.1, 0.0));
+        let plan = run
+            .offset_plan(&[], &[0, 1], 0.01)
+            .expect("the run offsets");
+        assert_eq!(plan_points(&plan), [(0, 10), (50, 10), (100, 10)]);
+    }
+
+    #[test]
+    fn offsetting_a_closed_contour_shrinks_or_grows_it() {
+        let mut draft = SectionDraft::new("S".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        let lines = [0, 1, 2, 3];
+        // Inner: the square shrinks by 10 mm on every side, whichever way it was drawn.
+        for (draft, label) in [(&draft, "as drawn"), (&reversed_square(), "reversed")] {
+            let plan = draft
+                .offset_plan(&[], &lines, -0.01)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(plan_points(&plan), [(10, 10), (10, 90), (90, 10), (90, 90)]);
+        }
+        // Outer: it grows by the distance on every side.
+        let plan = draft
+            .offset_plan(&[], &lines, 0.01)
+            .expect("the square grows");
+        assert_eq!(
+            plan_points(&plan),
+            [(-10, -10), (-10, 110), (110, -10), (110, 110)]
+        );
+        // An inner offset past half the width turns every line inside out and is refused, and a
+        // refused offset adds nothing.
+        let before = draft.lines().len();
+        assert_eq!(
+            draft.offset_points(&[], &lines, -0.06),
+            Err(OffsetError::Collapsed)
+        );
+        assert_eq!(draft.lines().len(), before, "a refused offset adds nothing");
+    }
+
+    #[test]
+    fn offsetting_a_fillet_contour_moves_its_arc_concentric_and_tangent() {
+        let draft = filleted();
+        let (arc_index, _, _) = arc_edge(&draft);
+        let arc = draft.lines()[arc_index].arc.expect("an arc edge");
+        let lines: Vec<usize> = (0..draft.lines().len()).collect();
+        // The whole closed contour: the inner offset shrinks the triangle and its rounded corner
+        // with it - the fillet's radius drops by the distance and stays tangent to its lines.
+        let inner = draft
+            .offset_plan(&[], &lines, -0.005)
+            .expect("the contour offsets");
+        let copied = inner
+            .lines
+            .iter()
+            .copied()
+            .find(|line| line.arc.is_some())
+            .expect("the copy has its arc edge");
+        let copy = copied.arc.expect("an arc edge");
+        assert_eq!(copy.ccw, arc.ccw);
+        assert!(
+            (copy.radius - (arc.radius - 0.005)).abs() < 1e-12,
+            "the radius shrinks by the distance: {}",
+            copy.radius
+        );
+        assert!(
+            (copy.center - arc.center).length() < 1e-12,
+            "the arc stays concentric"
+        );
+        // The copy's arc end is on the offset line beside it, the radius square to that line.
+        let neighbour = inner
+            .lines
+            .iter()
+            .copied()
+            .find(|line| line.arc.is_none() && line.end == copied.start)
+            .expect("the line ahead still ends at the arc's start");
+        let end = inner.points[copied.start];
+        let beside = inner.points[neighbour.start];
+        let along = (end - beside).try_normalize().expect("a line of the copy");
+        assert!(
+            (end - copy.center).dot(along).abs() < 1e-9,
+            "the offset arc ends tangent to the offset line"
+        );
+        // The outer offset grows the radius by the distance.
+        let outer = draft
+            .offset_plan(&[], &lines, 0.01)
+            .expect("the contour offsets");
+        let grown = outer
+            .lines
+            .iter()
+            .find_map(|line| line.arc)
+            .expect("the copy is an arc edge");
+        assert!((grown.radius - (arc.radius + 0.01)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn offsetting_a_circle_copies_it_concentric_at_the_new_radius() {
+        let mut draft = SectionDraft::new("R".to_owned());
+        let center = draft.push_point(DVec2::new(0.02, 0.0));
+        draft.push_circle(DVec2::new(0.02, 0.0), 0.02);
+        // The circle is picked through its centre point: the outer offset grows the radius and
+        // the copy keeps the centre.
+        let outer = draft
+            .offset_plan(&[center], &[], 0.005)
+            .expect("the circle offsets");
+        assert_eq!(outer.circles.len(), 1);
+        assert!((outer.circles[0].radius - 0.025).abs() < 1e-12);
+        assert_eq!(outer.points.len(), 1);
+        assert!((outer.points[outer.circles[0].center] - DVec2::new(0.02, 0.0)).length() < 1e-12);
+        let inner = draft
+            .offset_plan(&[center], &[], -0.005)
+            .expect("the circle offsets");
+        assert!((inner.circles[0].radius - 0.015).abs() < 1e-12);
+        assert!(
+            draft
+                .offset_points(&[center], &[], 0.005)
+                .expect("the copy lands")
+        );
+        assert_eq!(draft.circles().len(), 2);
+        assert!((draft.circles()[1].radius - 0.025).abs() < 1e-12);
+        // The centre is shared with the original: the copy sits on the very same point.
+        assert_eq!(draft.circles()[1].center, center);
+        // An inner offset that leaves no radius at all is refused, and adds nothing.
+        assert_eq!(
+            draft.offset_points(&[center], &[], -0.02),
+            Err(OffsetError::Collapsed)
+        );
+        assert_eq!(draft.circles().len(), 2);
+    }
+
+    #[test]
+    fn offsetting_refuses_a_zero_distance_nothing_to_offset_and_a_branch() {
+        let mut draft = SectionDraft::new("O".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        // A zero distance, and one that is not a number, move nothing.
+        assert_eq!(draft.offset_plan(&[], &[0], 0.0), Err(OffsetError::Zero));
+        assert_eq!(
+            draft.offset_plan(&[], &[0], f64::NAN),
+            Err(OffsetError::Zero)
+        );
+        // No pick at all, a pick of loose points only and an id the draft does not hold hold
+        // nothing to offset.
+        assert_eq!(draft.offset_plan(&[], &[], 0.01), Err(OffsetError::Nothing));
+        assert_eq!(
+            draft.offset_plan(&[0, 1], &[], 0.01),
+            Err(OffsetError::Nothing)
+        );
+        assert_eq!(
+            draft.offset_plan(&[], &[9], 0.01),
+            Err(OffsetError::Nothing)
+        );
+        // Three picked lines at one corner branch: there is no chain to give them a side.
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.1));
+        assert_eq!(draft.lines().len(), 5, "the diagonal is the fifth line");
+        assert_eq!(
+            draft.offset_plan(&[], &[0, 3, 4], 0.01),
+            Err(OffsetError::Branching)
+        );
+        assert_eq!(
+            draft.offset_distance(&[], &[0, 3, 4], DVec2::new(0.0, 0.05)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_offset_distance_is_negative_on_the_inner_side() {
+        // The L: the inside of the angle is the inner side, outside it the outer one.
+        let mut draft = SectionDraft::new("L".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.0, 0.1));
+        draft.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.05, 0.1));
+        let inside = draft
+            .offset_distance(&[], &[0, 1], DVec2::new(0.01, 0.05))
+            .expect("a line to measure");
+        assert!((inside + 0.01).abs() < 1e-12, "{inside}");
+        let outside = draft
+            .offset_distance(&[], &[0, 1], DVec2::new(-0.02, 0.05))
+            .expect("a line to measure");
+        assert!((outside - 0.02).abs() < 1e-12, "{outside}");
+        // A circle reads its outside as positive and its inside as negative.
+        let mut round = SectionDraft::new("R".to_owned());
+        let center = round.push_point(DVec2::ZERO);
+        round.push_circle(DVec2::ZERO, 0.02);
+        let beyond = round
+            .offset_distance(&[center], &[], DVec2::new(0.03, 0.0))
+            .expect("a circle to measure");
+        assert!((beyond - 0.01).abs() < 1e-12, "{beyond}");
+        let within = round
+            .offset_distance(&[center], &[], DVec2::new(0.015, 0.0))
+            .expect("a circle to measure");
+        assert!((within + 0.005).abs() < 1e-12, "{within}");
+        // Nothing to measure against: the pick holds neither a line nor a circle.
+        assert_eq!(round.offset_distance(&[], &[0], DVec2::ZERO), None);
+    }
+
+    #[test]
+    fn a_picked_circle_is_removed_without_its_centre_point() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::new(0.02, 0.0), 0.01);
+        draft.push_circle(DVec2::new(0.05, 0.0), 0.02);
+        assert_eq!(draft.points().len(), 2);
+        assert_eq!(draft.circles().len(), 2);
+        // The first circle is removed on its own; its centre point stays in the draft, exactly
+        // like the ends of a picked line.
+        assert!(draft.remove(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::from([0])));
+        assert_eq!(draft.circles().len(), 1);
+        assert!((draft.circles()[0].radius - 0.02).abs() < 1e-12);
+        assert_eq!(draft.points().len(), 2, "the centre point stays");
+        // The survivors are numbered afresh: the kept circle still names its own centre, which
+        // is the second point now.
+        assert_eq!(draft.circles()[0].center, 1);
+        assert!((draft.points()[1] - DVec2::new(0.05, 0.0)).length() < 1e-12);
+        // Removing nothing, or a circle of another count, changes nothing.
+        assert!(!draft.remove(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::new()));
+        assert!(!draft.remove(&BTreeSet::new(), &BTreeSet::new(), &BTreeSet::from([9])));
+        assert_eq!(draft.circles().len(), 1);
+        // Removing a circle's **centre point** still takes the circle with it.
+        assert!(draft.remove(&BTreeSet::from([1]), &BTreeSet::new(), &BTreeSet::new()));
+        assert!(draft.circles().is_empty());
+        assert_eq!(
+            draft.points().len(),
+            1,
+            "the loose centre of the first circle stays"
         );
     }
 }

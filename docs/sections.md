@@ -112,7 +112,12 @@ warning on the status bar.
   identical diameter ends and three points on one line are refused by the command, so the click
   and the typed line fail the same way. The validated circle becomes a **point** at its centre and
   a **circle** around it: the centre snaps under `snap node` with the same ring highlight as every
-  other point, is picked and moved like one (moving it carries the circle), and the circle is a
+  other point, is picked and moved like one (moving it carries the circle), and the **circle
+  itself is picked on its circumference** (`section select circle <id>`, hover and selection
+  rings on the curve, box and lasso by the circumference) so **every modifier acts on it** - move
+  and rotate carry the centre with the radius kept, scale takes the factor on the radius,
+  symmetry and copy add a copy, offset adds a concentric copy at `radius ± d` and delete removes
+  the circle (its centre point stays). The circle is a
   closed loop of its own - the fill highlight, the `Section Properties` numbers and `section
   finish` all take it in, and a circle inside a closed loop is a hole. `Esc` queues `section tool
   circle off` and drops the circle in hand.

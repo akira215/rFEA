@@ -228,6 +228,37 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            tie),
                            `translate` (the whole draft rigidly: every point and the tessellation
                            settings, for `section center cog`),
+                           `PlaneTransform { about, shift, angle, factor, mirror }` (`rotate`,
+                           `scale`, `mirror(first, second)`, `translation`, `apply`,
+                           `radius_factor`, `reverses_turn` - a turn/scale is
+                           `about + shift + R(angle)·factor·(p − about)`, a mirror conjugates `M`
+                           by the axis angle), `transform_plan` -> `TransformPlan { points, arcs,
+                           circles }` (with `point_at`/`arc_of`/`radius_of`) / `transform_points`
+                           (both ends transformed: rigid arc - centre transformed, radius ×
+                           factor, turn flipped by a mirror; one end: refitted through the old
+                           midpoint; a circle centred on a moved point scales its radius),
+                           `copy_plan` -> `CopyPlan { points, lines, circles }` / `copy_points`
+                           (the picked lines copied with both ends - a shared point copied once -
+                           and the picked points; an arc copy's centre transformed, its radius
+                           scaled and turn flipped; a circle centred on a copied point copied;
+                           the identity copies nothing; the copies are appended after the
+                           originals),
+                           `offset_plan` -> `CopyPlan` / `offset_points` / `offset_distance`
+                           + `OffsetError { Nothing, Zero, Branching, Collapsed, NoJoin }` (the
+                           offset **copy** at a signed distance, negative inner / positive outer:
+                           `offset_chains` walks the pick into chains through shared points
+                           (`OffsetChain { lines, interior_left: Option<bool> }`, a branch refused) -
+                           the signed area of the chain closed by its last-to-first chord names the
+                           interior side (`None` = no area: positive is the left of the line's own
+                           direction) - `offset_sides` turns that into per-line `outer` normals (an
+                           arc's `outward` = `interior_left == arc.ccw`); corners join where the two
+                           offset carriers meet (`offset_join`: lines via `line_intersection` with
+                           the `OFFSET_MITRE_REACH` = 50×|d| spike guard, line-arc via
+                           `line_meets_circle`, arc-arc via `circles_meet`, tangent within
+                           `ON_LINE_TOLERANCE` = one point), free ends along the normal / radially
+                           (`offset_end`), arcs concentric at `r ± d`, circles at `radius + d`
+                           (centre shared), an edge whose new end fell behind its old start =
+                           `Collapsed`),
                            `closing_line` -> `ContourClose` for `section close` (joins the two
                            **degree-1 open ends** of the chain the last line belongs to: walked
                            as a graph - `chain_walk` -> `ChainWalk::{Open, Closed, Junction}` -
@@ -563,7 +594,8 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            `escape_command` (`section radius off`) is what `Esc` queues, the
                            status bar reads `Editing Radius`, `refresh_outline` drops the edit and
                            `set_radius` applies it (`Effect::SectionRadius`, one undo entry);
-                           the **origin pick** (`SectionOrigin`, armed by `arm_move_origin`): the
+                           the **origin pick** (`SectionOrigin`, armed by `arm_modifier(Move|Copy)` and
+                           the other modifier gestures - see the modifiers bullet below): the
                            `Select Origin` crosshair with the live `Y`/`Z` fields, node/middle/beam/grid
                            captures and field locks, validated into `SectionMove::grab_origin`; the
                            move's `!`/`@`/`#` `VectorMode` picks `SectionFields` (polar `Dist`/`θ`,
@@ -642,14 +674,21 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
                            tab: `New Custom` queues `section custom` -> the name dialog, the seven
                            `section_tool_icon` buttons of `Geometry` queue `section tool
-                           point|line|construction|rectangle|circle|arc|fillet`, the **circle**
+                           point|line|rectangle|circle|arc|fillet|construction`, the **circle**
                            and the **arc** icons opening the menus of their three methods and
                            the **fillet** icon the menu of the two corners
                            (`section_circle_icon`/`section_arc_icon`/`section_fillet_icon`,
                            `egui::Popup::menu`),
-                           a second row holding the icon-only `Center on CoG` (`section_center_row`/
-                           `section_center_icon`/`paint_center_cog_icon`: `section center cog`,
-                           hover text `section_center_cog`, inert without a closed contour),
+                           a second row holding the eight **modifiers** (`section_modifiers_row`/
+                           `section_modifier_button`/`section_modifier_icon` + `paint_section_modifier_icon`,
+                           `section_center_icon`/`paint_center_cog_icon`): Move `section move`,
+                           Rotate `section rotate`, Delete `section erase`, Center on CoG
+                           `section center cog`, Symmetry `section symmetry`, Scale `section scale`,
+                           Copy `section copy`, Offset `section offset` - lit while the gesture it
+                           arms is in hand (its *select items* step included), the seven enabled as
+                           soon as the draft holds one object (`PaneData::section_has_objects`,
+                           `SectionView::has_geometry`) and inert on an empty draft, CoG inert
+                           without a closed contour,
                            and its `Style` group -
                            `section_style_group` - edits `SectionDisplay`: the point, line,
                            open-point ring, closed-contour fill, mesh and arc-handle rows queue
@@ -1538,18 +1577,26 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   **The `sections` pane has its own three frames** (`SectionFrame`/`SectionFrames`, the same
   widget-owned transient): `Geometry`, `Tessellation` and `Properties`. `Geometry` is a row of
   seven icon-only tool
-  buttons in `SectionTool::ALL` order - point, line, construction, rectangle, circle, arc, fillet -
+  buttons in `SectionTool::ALL` order - point, line, rectangle, circle, arc, fillet, construction -
+  the construction line closes the row with a **dotted** segment (a guide, not an edge) -
   each drawn by `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its
   translated name as hover text and its click queueing `section tool <name> toggle`; the
   **circle** and the **arc** icons open a menu of their three methods instead and the **fillet**
   icon (an `L` corner with a rounded turn) a menu of its two corners (`Fillet`, `Chamfer`), each
   item queueing its `section tool circle|arc|fillet <word>` line; the icon of the tool in the
   editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
-  down is the canvas' selection mode. The row below the tools holds the icon-only **`Center on
-  CoG`** (`section_center_row`/`section_center_icon`/`paint_center_cog_icon`: an origin cross
-  with the CoG ringed on its crossing, hover text `section_center_cog`), queueing
-  `section center cog`; it is not a mode (never lit) and is inert while no closed contour
-  encloses an area or on the 3D view. `Tessellation` is `section_tessellation_group`.
+  down is the canvas' selection mode. The row below the tools holds the eight **modifiers**
+  (`section_modifiers_row`: Move, Rotate, Delete, Center on CoG, Symmetry, Scale, Copy, Offset;
+  `section_modifier_button`/`section_modifier_icon`/`paint_section_modifier_icon` and
+  `section_center_icon`/`paint_center_cog_icon`: an origin cross with the CoG ringed on its
+  crossing, hover text `section_center_cog`), each queueing its `section <modifier>` line
+  (`section center cog` for CoG), lit while the gesture it arms is in hand
+  (`PaneData::section_modifier`), the seven enabled as soon as the draft holds one object
+  (`PaneData::section_has_objects`) - with nothing picked they ask for the items first - CoG
+  inert while no closed contour encloses an area, the whole row inert on the 3D view. Every
+  glyph is monochrome - the button's one `color` (the `Offset` glyph is a dotted L contour with
+  its offset copy solid inside it). `Tessellation` is
+  `section_tessellation_group`.
   `Properties` is `section_properties_group`: the closed contour's numbers from
   `SectionView::report()` (`format_grouped` - two decimals, `,` thousands, mm- or cm-family by
   section size) tabulated by `property_table`/`property_rows` as **label/number cells**
@@ -1806,8 +1853,12 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `Tab`-after-typing validate with `SectionDraft::corner`, queue `section_fillet_command`
   (`section fillet <l1> <l2> <r>`) and restart at step 1, while a refused corner raises its
   `SectionWarning` and keeps the corner in hand; the ghost (`paint_corner_ghost`) draws the two
-  lines cut back and the arc/stright cut. `set_tool`/`set_fillet_method` **seed from the
-  selection**: two selected lines with a shared point open at the size step (`seed_fillet`).
+  lines cut back and the arc/stright cut. `set_tool(Some(tool))` **clears the pick** - a creation
+  tool draws new geometry without a selection - after **seeding from the selection**: two
+  selected lines with a shared point open the fillet at the size step (`seed_fillet`), and
+  `set_fillet_method` keeps that corner in hand across a fillet/chamfer swap (`FilletTool::corner`)
+  because the pick it came from is gone. `set_tool(None)` (tool down, `arm_modifier`) keeps the
+  pick.
   `SectionView::round_corner` applies `Effect::SectionFillet { method, first, second, size }`
   (`section fillet`/`section chamfer`, ids 1-based), clearing pick, hover, the gesture and the
   warning and refreshing fill/axes; a refusal is a `! ` console line. `paint_draft_edge`/`paint_edge`
@@ -1816,16 +1867,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   is drawn as a ghost** (`line_ghost_stroke`: the draft line's width and colour at
   `BeamDisplay::ghost_opacity()`, like the 3D beam tool's ghost member; the circle ghost uses the
   same opacity, its picked-point markers `NodeDisplay::ghost_opacity()`). The selection mode is
-  the 2D twin of `select`: `pick_draft` gives the point, arc handle or line under the pointer (a
-  point wins, then a handle, then the line),
-  `paint_picks` draws the pick in the `NodeDisplay`/`BeamDisplay` hover/selection colours, a click
-  queues `section select point|line <id>` (`Shift` toggles), an empty-canvas click arms a
+  the 2D twin of `select`: `pick_draft` gives the point, arc handle, line or **circle** under the
+  pointer (a point wins, then a handle, then the nearer of a line and a circle - a circle is picked
+  on its **circumference**, `pick_circle_at`, its centre staying a point),
+  `paint_picks` draws the pick in the `NodeDisplay`/`BeamDisplay` hover/selection colours (a
+  circle's circumference in the line colour at its extra width), a click
+  queues `section select point|line|circle <id>` (`Shift` toggles), an empty-canvas click arms a
   `SectionBand::Rectangle` (leftwards crossing, rightwards enclosing - the `SelectionWindowDisplay`
   colours and fill) and a travelling press a `SectionBand::Lasso`, both committed as one
   `section select …` line built by `band_command` from `covered` - which reuses
   `viewport::selection_window`'s `point_in_rect`/`segment_meets_rect`/`point_in_polygon`/
   `segment_meets_polygon`, now `pub(crate)`; an arc edge is sampled with
-  `arc_steps`/`arc_points` and covered on its **curve**, never on its chord. The line tool's captures follow the 3D precedence -
+  `arc_steps`/`arc_points` and a circle with `circle_curve` (`circle_steps`, the sagitta rule over
+  a full turn), covered on the **curve**, never on its chord or bounding box. The line tool's captures follow the 3D precedence -
   **typed field > object snap > ortho mode > free plane**: `LineTool::capture` stops only at a
   locked field (`is_free`), never at the ortho lock, and `ortho_origin` answers `None` while
   `LineTool::captured` (an end, a middle or an edge held), so the aim, the block and the placed
@@ -1839,7 +1893,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   previewed at the ghost transparency (`paint_move_ghost` draws `SectionDraft::move_plan`, the
   very plan the move applies - an arc end moved refits its arc through the old midpoint). A press
   on an **arc handle** grabs it at once (`SectionPivot::{ArcMiddle, ArcCenter}`, no selection
-  first; its hover ring is the feedback): `paint_move_ghost` draws `arc_handle_plan` and the
+  first; its hover ring is the feedback): a press on a **picked circle** grabs it at its centre
+  (`SectionPivot::Circle(id)` - the moved set carries the centre, so the circle travels with it);
+  `paint_move_ghost` draws `arc_handle_plan` and the
   handle at its target, the landing queues `section_arc_handle_command` (`section arc line <id>
   middle|center <y> <z>`), `move_exclusions` keeps the gesture's own points and handles off the
   `snap node` captures (`nearest_node_excluding`), and `paint_draft` draws the handles
@@ -1860,17 +1916,27 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   absolute `Y`/`Z` of the origin), overriding the aim geometry's layout; the system drains
   `KeyboardInput` into a `FrameKey` buffer so the modes read the layout's produced character and
   the other blocks read the same strokes.
-  `SectionSelection` names **indices into the draft** and `moved` adds both ends of every
-  picked line; the command line spells them 1-based (`section_select_command`). Nothing of it is
+  `SectionSelection { points, lines, circles }` names **indices into the draft** and `moved` adds
+  both ends of every picked line **and the centre of every picked circle** - so every modifier
+  (move, rotate, scale, symmetry, copy, offset, delete) acts on a picked circle through the same
+  moved set, its radius kept by a move or turn, scaled by a scale, copied at `radius + d` by an
+  offset; the command line spells the ids 1-based (`section_select_command`, points then lines
+  then circles). Nothing of it is
   undoable: the draft is transient. `Esc` cancels an origin pick, a move or a box
-  (`SectionView::cancel_gesture`, no command) and otherwise queues the front view's `section tool … off`
-  (`escape_tool`).
+  (`SectionView::cancel_gesture`, no command) and otherwise queues the line the front view's
+  `SectionView::escape_command` names (`escape_tool`): the radius edit, modifier or creation tool
+  in hand goes down through its `… off` line and, with **nothing in hand**, a non-empty pick is
+  cleared with `section select clear` (`SECTION_CLEAR_SELECTION`) - a first `Esc` leaves the tool,
+  a second empties the selection, the 3D view's `select clear` twin.
   `Delete` queues the global `delete` (`delete-selection`), which `SectionSnapshot::front`
   (`SectionView::is_front`, the tile gave the editor a pane) routes to the draft: it removes the
-  pick as `Effect::SectionRemove { points, lines }` → `SectionView::remove` →
+  pick as `Effect::SectionRemove { points, lines, circles }` → `SectionView::remove` →
   `SectionDraft::remove` (a removed point takes the lines through it and the circles centred on
-  it; survivors renumber, the pick is cleared, the fill refreshed, the axes put away) and prints
-  `N points and M lines removed`; nothing picked prints `NO_SECTION_SELECTED`.
+  it, a picked circle goes **without its centre point** like a picked line without its ends;
+  survivors renumber, the pick is cleared, the fill refreshed, the axes put away) and prints
+  `N points and M lines removed` / `1 point, 1 line and 2 circles removed`
+  (`section_removal_text`); nothing picked prints `NO_SECTION_SELECTED`. `section erase` names a
+  third group, `circle <id>…`, and `section select` a third group `circle <id>…`.
   Every outline edit - `push_line` (`section line`, `section close`), `push_point`, `push_circle`
   (`section circle …`), `move_points`, `round_corner` - ends with
   `SectionView::resolve_intersections` → `SectionDraft::resolve_intersections` (`Vec<Split>`): a
@@ -1884,6 +1950,42 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `restore_draft`, `open_section`, `remove` and `center_on_centroid` never resolve. `as_circle`
   only recognises the canonical two half-turns of `circle_loop` (vertices `centre ± (r, 0)`), so a
   cut circle reloads as arcs.
+- **The section editor's modifiers act on the pick, each as a command first**
+  (`SectionModifier { Move, Rotate, Scale, Symmetry, Copy, Offset, Erase }` in
+  `src/command/mod.rs`, `section <modifier>` bare = arm, `section rotate <cy> <cz> <angle>`,
+  `section scale <by> <bz> <factor>`, `section symmetry <y1> <z1> <y2> <z2>`, `section copy by
+  <dy> <dz>`, `section offset <distance>` (mm, signed: negative inner / positive outer),
+  `section erase [point|line <id>…]`, `section <modifier> off` - `Effect::SectionArm(SectionModifier)`,
+  `SectionModifierOff`, `SectionRotate`, `SectionScale`, `SectionSymmetry`, `SectionCopy`,
+  `SectionOffset`; `section erase` with a pick is `delete_section_selection`'s own
+  `SectionRemove`). A bare form is refused on an **empty draft** (`NO_SECTION_GEOMETRY`); with
+  nothing picked it prints `select the items to move|rotate|scale|mirror|copy|offset|erase`
+  (`section_arm`) and `arm_modifier` parks the gesture in its ***select items* step**
+  (`SectionView::selecting_for`): the canvas keeps its pick mode (click selects or un-picks a
+  picked object, `Shift` toggles, box/lasso) with the crosshair and the `Select items` prompt
+  (`Fields::Prompt`, `cursor_select_items`), the press never grabs a move, and `Enter`
+  (`FrameKey::Stroke(Stroke::Place)`) confirms the pick - `hand_over_modifier` then starts the
+  gesture's own first step, or answers `delete` for the erase gesture (the canvas writes the
+  command). The canvas holds one gesture at a time (`SectionView::arm_modifier` /
+  `cancel_modifier` / `modifier()`, `ModifierEdit { Rotate(RotateEdit), Scale(ScaleEdit),
+  Symmetry(SymmetryEdit), Offset(OffsetEdit) }`, the move and the copy on `SectionMove` +
+  `SectionMoveKind::{Move, Copy}` with `copy_origin`): the point a modifier asks for is the
+  `SectionOrigin` pick (`Y`/`Z` fields, snaps, typed locks), `Angle`/`Factor`/`Dist` read the raw
+  pointer (`Fields::Pick`/`Fields::Value`, `modifier_fields`), the ghosts come from the model
+  plans (`paint_transform_ghost`, `paint_copy_ghost` - the offset's ghost is its `CopyPlan` too -
+  `paint_ghost_axis` for the dashed symmetry axis and rotate reference ray, `paint_modifier_ghost`).
+  Rotate's angle is the signed sweep from the ray *centre → first picked point* to the crosshair
+  wrapped to (−180, 180°]; scale's live factor is `|crosshair − base| / R` with `R` the furthest
+  picked point from the base (`scale_reference`); symmetry mirrors a **copy**; the offset's `Dist`
+  is `draft.offset_distance` at the pointer (`offset_distance` in `section_view.rs`, mm): the
+  signed distance from the nearest picked line, arc edge or circle, so the side of the pointer
+  flips inner and outer at once. Every edit goes through
+  `record_draft_change` (undoable, splits resolved, axes put away; an `OffsetError` is printed as
+  a `LogKind::Error` line and records nothing) and the status bar names the gesture
+  (`SectionFront::modifier` → `status_moving|rotating|scaling|symmetry|copying|offsetting|deleting`).
+  `Esc`: the *select items* step queues any modifier's own `off` line, as do rotate/scale/
+  symmetry/offset; a move or a copy in flight is dropped without a command like the 3D move; with
+  nothing in hand the next `Esc` clears the pick (`section select clear`).
 - **The section properties are derived from the closed loops, never stored**
   (`model::section::report`, `SectionDraft::closed_loops`): the draft peels its free ends (a line
   whose point meets one line) and its junctions away, so a closed loop with a dangling line still

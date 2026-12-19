@@ -251,10 +251,13 @@ const SELECTION_CLEAR: &str = "select clear";
 /// nothing to queue: it never changed the model, so `Esc` only drops the grab and the selection it
 /// was moving stays picked. A **selection window** is the same kind of gesture: it never changed
 /// the selection, so `Esc` drops it and queues nothing either. The section editor answers the same
-/// way - its own move and box are dropped first, then its `section tool … off` line goes down, so
-/// `Esc` leaves the canvas in its selection mode. The shortcut is inert while the UI owns the keyboard - a dialog, a
-/// popup or a focused text field - where `Esc` already means "close" or "release"; that is what
-/// stops it from disarming a tool on the way out of a dialog.
+/// way - its own move and box are dropped first, then the line its `SectionView::escape_command`
+/// names: the tool, modifier or radius edit in hand goes down through its `… off` line, and with
+/// nothing in hand the pick is cleared with `section select clear` (the twin of the 3D view's
+/// `select clear`), so a first `Esc` leaves the tool and a second empties the selection. The
+/// shortcut is inert while the UI owns the keyboard - a
+/// dialog, a popup or a focused text field - where `Esc` already means "close" or "release"; that
+/// is what stops it from disarming a tool on the way out of a dialog.
 #[allow(clippy::too_many_arguments)]
 fn escape_tool(
     keys: Res<ButtonInput<KeyCode>>,
@@ -292,8 +295,8 @@ fn escape_tool(
     }
     // The tool in the hand of the **view in front** goes down through its own `… off` line. The
     // section editor's line or point in hand is part of its tool, so `section tool … off` puts
-    // both down and leaves the editor in its selection mode; the 3D view keeps its `select clear`
-    // fallback for a press with no tool armed.
+    // both down and leaves the editor in its selection mode; with nothing in hand its pick goes
+    // next (`section select clear`), the same fallback the 3D view keeps for `select clear`.
     if matches!(section.pane, PaneSlot::At(_)) {
         if let Some(line) = section.escape_command() {
             requests.write(CommandRequest::new(line));

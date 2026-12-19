@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::app::settings::{
     GizmoCorner, GradientDirection, NavigationStyle, PropertiesTab, SidebarTab,
 };
-use crate::command::{ArcMethod, CircleMethod, FilletMethod, SectionMethod, SectionTool};
+use crate::command::{
+    ArcMethod, CircleMethod, FilletMethod, SectionMethod, SectionModifier, SectionTool,
+};
 use crate::model::Shape;
 use crate::shortcut::ShortcutAction;
 use crate::ui::section_view::SectionWarning;
@@ -224,6 +226,23 @@ impl Translations {
             SectionTool::Arc => self.section_tool_arc,
             SectionTool::Fillet => self.section_tool_fillet,
             SectionTool::Mesh => self.section_mesh_refine,
+        }
+    }
+
+    /// Display name of one **modifier** of the section editor, translated.
+    ///
+    /// The `Geometry` frame's second row draws one icon per modifier - the delete icon is the
+    /// erase gesture - and its translated name is the hover text; the line a click queues stays
+    /// English (`section rotate`, `section erase`, …).
+    pub(crate) fn section_modifier(&self, modifier: SectionModifier) -> &'static str {
+        match modifier {
+            SectionModifier::Move => self.section_move,
+            SectionModifier::Rotate => self.section_rotate,
+            SectionModifier::Scale => self.section_scale,
+            SectionModifier::Symmetry => self.section_symmetry,
+            SectionModifier::Copy => self.section_copy,
+            SectionModifier::Offset => self.section_offset,
+            SectionModifier::Erase => self.section_delete,
         }
     }
 
@@ -479,6 +498,40 @@ mod tests {
                 .translations()
                 .section_tool(SectionTool::Fillet),
             "Congé"
+        );
+    }
+
+    #[test]
+    fn section_modifier_labels_are_translated_and_distinct() {
+        for language in Language::ALL {
+            let table = language.translations();
+            let labels = SectionModifier::ALL.map(|modifier| table.section_modifier(modifier));
+            for label in labels {
+                assert!(
+                    !label.is_empty(),
+                    "{language:?} has an empty section modifier label"
+                );
+            }
+            // Six icons, six names: a hover text has to identify its own button.
+            for (index, label) in labels.iter().enumerate() {
+                let duplicates = labels.iter().filter(|other| *other == label).count();
+                assert_eq!(
+                    duplicates, 1,
+                    "{language:?} modifier {index} label {label:?} is not unique"
+                );
+            }
+        }
+        assert_eq!(
+            Language::English
+                .translations()
+                .section_modifier(SectionModifier::Rotate),
+            "Rotate"
+        );
+        assert_eq!(
+            Language::French
+                .translations()
+                .section_modifier(SectionModifier::Erase),
+            "Supprimer"
         );
     }
 

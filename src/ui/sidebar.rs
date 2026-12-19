@@ -35,15 +35,16 @@ use crate::app::settings::{
 };
 use crate::command::{
     ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod,
-    SectionMethod, SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command,
-    beam_highlight_color_command, beam_middle_size_command, beam_size_command,
-    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_opacity_command,
-    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
-    node_selection_diameter_command, node_size_command, section_fill_color_command,
-    section_fill_opacity_command, section_handle_color_command, section_handle_size_command,
-    section_line_color_command, section_line_width_command, section_mesh_color_command,
-    section_mesh_size_command, section_point_color_command, section_point_size_command,
-    section_ring_color_command, section_ring_diameter_command, sidebar_tab_command,
+    SectionMethod, SectionModifier, SectionTool, beam_ghost_opacity_command,
+    beam_gizmo_size_command, beam_highlight_color_command, beam_middle_size_command,
+    beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
+    node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
+    node_selection_color_command, node_selection_diameter_command, node_size_command,
+    section_fill_color_command, section_fill_opacity_command, section_handle_color_command,
+    section_handle_size_command, section_line_color_command, section_line_width_command,
+    section_mesh_color_command, section_mesh_size_command, section_point_color_command,
+    section_point_size_command, section_ring_color_command, section_ring_diameter_command,
+    sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::units::format_grouped;
@@ -164,6 +165,17 @@ const SECTION_AXES_COMMAND: &str = "section axes toggle";
 
 /// The line the `Geometry` frame's `Center on CoG` icon queues.
 const SECTION_CENTER_COMMAND: &str = "section center cog";
+
+/// The lines the other modifier icons of the `Geometry` frame's second row queue: one per
+/// gesture, the very lines the console understands.
+const SECTION_MOVE_COMMAND: &str = "section move";
+const SECTION_ROTATE_COMMAND: &str = "section rotate";
+const SECTION_ERASE_COMMAND: &str = "section erase";
+const SECTION_SYMMETRY_COMMAND: &str = "section symmetry";
+const SECTION_SCALE_COMMAND: &str = "section scale";
+const SECTION_COPY_COMMAND: &str = "section copy";
+/// The line the `Offset` icon of the `Geometry` frame's second row queues.
+const SECTION_OFFSET_COMMAND: &str = "section offset";
 
 /// The target edge length the `Size:` field of the `Tessellation` frame accepts, in millimetres.
 const SECTION_MESH_SIZE_MIN: f32 = 0.1;
@@ -775,6 +787,8 @@ pub(crate) fn sidebar_panel(
                                 section_frames,
                                 section_active,
                                 section_tool: modes.section.armed(),
+                                section_has_objects: modes.section.has_geometry(),
+                                section_modifier: modes.section.modifier(),
                                 section_report: modes.section.report(),
                                 section_axes: modes.section.axes_shown(),
                                 section_mesh: SectionMeshPanel {
@@ -926,6 +940,11 @@ struct PaneData<'a> {
     section_active: bool,
     /// The creation tool in the section editor's hand, `None` in its selection mode.
     section_tool: Option<SectionTool>,
+    /// Whether the section draft holds anything to act on - a point, a line or a circle: the
+    /// modifiers are enabled as soon as one object is drawn and inert on an empty draft.
+    section_has_objects: bool,
+    /// The modifier gesture in the section editor's hand, `None` while none is.
+    section_modifier: Option<SectionModifier>,
     /// What the section draft measures right now, `None` while no draft is open.
     section_report: Option<SectionReport>,
     /// Whether the section axes gizmo is shown (`section axes on`).
@@ -1038,7 +1057,7 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
         if chrome::collapsible(ui, colors, active, open, title, |body| match frame {
             SectionFrame::Geometry => {
                 section_tools_row(body, pane);
-                section_center_row(body, pane);
+                section_modifiers_row(body, pane);
                 section_style_group(body, pane);
             }
             SectionFrame::Tessellation => section_tessellation_group(body, pane),
@@ -1388,9 +1407,10 @@ fn property_stacked(ui: &mut egui::Ui, label: &str, value: &str) {
 
 /// Draws the row of drawing tools of the `Geometry` frame and queues the tool clicked.
 ///
-/// Five icon-only buttons on one row, each with its translated name as hover text. The line
-/// tool is the gesture the editor draws with, so its icon reads as lit while the frame is
-/// enabled; the other four queue their line and the console answers what they will draw.
+/// The selection-mode cursor first, then one icon-only button per creation tool in
+/// `SectionTool::ALL` order, each with its translated name as hover text and its icon lit while
+/// the tool is in the editor's hand; the circle, the arc and the fillet open their method menus
+/// instead of toggling.
 ///
 /// Returns the rectangle the row took, which is where a test aims at an icon.
 fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
@@ -1430,18 +1450,26 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
     row.response.rect
 }
 
-/// Draws the second row of the `Geometry` frame: the **`Center on CoG`** icon-only control.
+/// Draws the second row of the `Geometry` frame: the **modifiers** of the section editor - the
+/// icons that act on the draft's geometry instead of drawing new geometry.
 ///
-/// One button on a line of its own, directly under the row of drawing tools and on the same left
-/// edge, queueing `section center cog` - which slides the whole draft so the centroid of its
-/// closed contour lands on the origin of the plane. It is never lit (it is no mode of its own) and
-/// inert while no closed contour encloses an area and while the frame cannot act (the 3D view is
-/// in front), the rule the axes icon of `Section Properties` follows too.
+/// One button per modifier, on a line of its own directly under the row of drawing tools and on
+/// the same left edge, in the order `Move` (`section move`), `Rotate` (`section rotate`), `Delete`
+/// (`section erase`), `Center on CoG` (`section center cog`), `Symmetry` (`section symmetry`),
+/// `Scale` (`section scale`), `Copy` (`section copy`) and `Offset` (`section offset`) - each
+/// icon-only, its translated name the hover text, and lit while the gesture it arms is in hand
+/// (its *select items* step included). The seven that act on a pick are enabled **as soon as the
+/// draft holds one object** - a point, a line or a circle - and inert on an empty draft; with
+/// nothing picked they ask for the items first. `Center on CoG` slides the whole draft and is
+/// inert while no closed contour encloses an area. The row is inert while the frame cannot act
+/// (the 3D view is in front).
 ///
-/// Returns the rectangle the row took, which is where a test aims at the icon.
-fn section_center_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
+/// Returns the rectangle the row took, which is where a test aims at an icon.
+fn section_modifiers_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
     let colors = pane.colors;
     let t = pane.t;
+    let has_objects = pane.section_has_objects;
+    let gesture = pane.section_modifier;
     let centrable = pane
         .section_report
         .and_then(|report| report.measurements)
@@ -1450,14 +1478,104 @@ fn section_center_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect 
     ui.add_space(FRAME_FIELD_GAP);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        section_modifier_button(
+            ui,
+            SectionModifier::Move,
+            gesture == Some(SectionModifier::Move),
+            has_objects,
+            SECTION_MOVE_COMMAND,
+            t,
+            colors,
+            commands,
+        );
+        section_modifier_button(
+            ui,
+            SectionModifier::Rotate,
+            gesture == Some(SectionModifier::Rotate),
+            has_objects,
+            SECTION_ROTATE_COMMAND,
+            t,
+            colors,
+            commands,
+        );
+        section_modifier_button(
+            ui,
+            SectionModifier::Erase,
+            gesture == Some(SectionModifier::Erase),
+            has_objects,
+            SECTION_ERASE_COMMAND,
+            t,
+            colors,
+            commands,
+        );
         ui.add_enabled_ui(centrable, |ui| {
             if section_center_icon(ui, t, colors) {
                 commands.push(SECTION_CENTER_COMMAND.to_owned());
             }
         });
+        section_modifier_button(
+            ui,
+            SectionModifier::Symmetry,
+            gesture == Some(SectionModifier::Symmetry),
+            has_objects,
+            SECTION_SYMMETRY_COMMAND,
+            t,
+            colors,
+            commands,
+        );
+        section_modifier_button(
+            ui,
+            SectionModifier::Scale,
+            gesture == Some(SectionModifier::Scale),
+            has_objects,
+            SECTION_SCALE_COMMAND,
+            t,
+            colors,
+            commands,
+        );
+        section_modifier_button(
+            ui,
+            SectionModifier::Copy,
+            gesture == Some(SectionModifier::Copy),
+            has_objects,
+            SECTION_COPY_COMMAND,
+            t,
+            colors,
+            commands,
+        );
+        section_modifier_button(
+            ui,
+            SectionModifier::Offset,
+            gesture == Some(SectionModifier::Offset),
+            has_objects,
+            SECTION_OFFSET_COMMAND,
+            t,
+            colors,
+            commands,
+        );
     })
     .response
     .rect
+}
+
+/// Draws one modifier button of the `Geometry` frame's second row and queues the line it stands
+/// for when it is clicked; the button is inert (disabled) while `enabled` is false.
+#[allow(clippy::too_many_arguments)]
+fn section_modifier_button(
+    ui: &mut egui::Ui,
+    modifier: SectionModifier,
+    on: bool,
+    enabled: bool,
+    command: &str,
+    t: &Translations,
+    colors: GuiColors,
+    commands: &mut Vec<String>,
+) {
+    ui.add_enabled_ui(enabled, |ui| {
+        if section_modifier_icon(ui, modifier, enabled && on, t, colors) {
+            commands.push(command.to_owned());
+        }
+    });
 }
 
 /// Draws the `Style` group of the `Geometry` frame: the point marker, the drawn line, the ring
@@ -2622,6 +2740,28 @@ fn section_center_icon(ui: &mut egui::Ui, t: &Translations, colors: GuiColors) -
     response.on_hover_text(t.section_center_cog).clicked()
 }
 
+/// Draws one **modifier** control of the `Geometry` frame and returns whether it was clicked.
+///
+/// An icon-only button on the second row of the frame: its translated name is the hover text, it
+/// reads lit while the gesture it arms is in hand, and a click queues the modifier's line.
+fn section_modifier_icon(
+    ui: &mut egui::Ui,
+    modifier: SectionModifier,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
+        paint_section_modifier_icon(painter, modifier, glyph, color);
+    });
+    if !enabled {
+        return false;
+    }
+    response
+        .on_hover_text(t.section_modifier(modifier))
+        .clicked()
+}
+
 /// Draws the **circle** control of the `Geometry` frame: a click opens the menu of its three
 /// construction methods, each queueing its `section tool circle <method>` line.
 ///
@@ -2788,6 +2928,185 @@ fn paint_center_cog_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui
     painter.circle_filled(glyph.center(), glyph.width() * 0.08, color);
 }
 
+/// Paints the glyph of one **modifier** of the section editor inside `glyph`, in `color`: the
+/// move's four-direction arrow with filled heads, the rotate's arc with its arrowhead, the
+/// delete's bin, the symmetry's dashed axis with a shape either side of it, the scale's small
+/// square inside a dotted one on a shared bottom-left corner, the copy's two overlapping
+/// squares, and the offset's dotted L contour with its offset copy solid inside it - every
+/// glyph in the one `color` of the button, like the tools beside them.
+fn paint_section_modifier_icon(
+    painter: &egui::Painter,
+    modifier: SectionModifier,
+    glyph: egui::Rect,
+    color: egui::Color32,
+) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    match modifier {
+        SectionModifier::Move => {
+            // A four-direction arrow: one shaft along each axis, a filled head at each end, the
+            // heads reaching nearly edge to edge of the glyph box.
+            for (from, to) in [
+                (point(0.30, 0.50), point(0.70, 0.50)),
+                (point(0.50, 0.30), point(0.50, 0.70)),
+            ] {
+                painter.line_segment([from, to], stroke);
+            }
+            for (tip, flank, other) in [
+                (point(0.04, 0.50), point(0.30, 0.35), point(0.30, 0.65)),
+                (point(0.96, 0.50), point(0.70, 0.35), point(0.70, 0.65)),
+                (point(0.50, 0.04), point(0.35, 0.30), point(0.65, 0.30)),
+                (point(0.50, 0.96), point(0.35, 0.70), point(0.65, 0.70)),
+            ] {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, flank, other],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+        SectionModifier::Rotate => {
+            // An arc of a circle - most of a turn - with an arrowhead at its open end.
+            let center = point(0.50, 0.54);
+            let radius = glyph.width() * 0.36;
+            let steps = 12;
+            let start = 0.9_f32;
+            let sweep = 4.9_f32;
+            let mut previous = None;
+            let mut end = center;
+            let mut before_end = center;
+            for step in 0..=steps {
+                let angle = start + sweep * step as f32 / steps as f32;
+                let at = center + egui::vec2(angle.cos() * radius, angle.sin() * radius);
+                if let Some(from) = previous {
+                    before_end = from;
+                    painter.line_segment([from, at], stroke);
+                }
+                previous = Some(at);
+                end = at;
+            }
+            let back = -(end - before_end).normalized() * glyph.width() * 0.26;
+            for turn in [0.5_f32, -0.5] {
+                let (sin, cos) = turn.sin_cos();
+                let side = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+                painter.line_segment([end, end + side], stroke);
+            }
+        }
+        SectionModifier::Erase => {
+            // A bin: its lid, a handle over it and the body with its two ribs.
+            painter.line_segment([point(0.16, 0.26), point(0.84, 0.26)], stroke);
+            painter.line_segment([point(0.38, 0.26), point(0.38, 0.13)], stroke);
+            painter.line_segment([point(0.38, 0.13), point(0.62, 0.13)], stroke);
+            painter.line_segment([point(0.62, 0.13), point(0.62, 0.26)], stroke);
+            let body = [
+                point(0.24, 0.26),
+                point(0.76, 0.26),
+                point(0.70, 0.90),
+                point(0.30, 0.90),
+                point(0.24, 0.26),
+            ];
+            for index in 0..body.len() - 1 {
+                painter.line_segment([body[index], body[index + 1]], stroke);
+            }
+            painter.line_segment([point(0.42, 0.42), point(0.42, 0.78)], stroke);
+            painter.line_segment([point(0.58, 0.42), point(0.58, 0.78)], stroke);
+        }
+        SectionModifier::Symmetry => {
+            // A dashed axis with a shape either side of it, mirrored across it.
+            let axis = [point(0.50, 0.04), point(0.50, 0.96)];
+            for shape in egui::Shape::dashed_line(&axis, stroke, 3.0, 3.0) {
+                painter.add(shape);
+            }
+            for side in [-1.0_f32, 1.0] {
+                let x = |u: f32| 0.50 + side * u;
+                let shape = [
+                    point(x(0.10), 0.80),
+                    point(x(0.40), 0.80),
+                    point(x(0.10), 0.22),
+                ];
+                for index in 0..shape.len() {
+                    painter.line_segment([shape[index], shape[(index + 1) % shape.len()]], stroke);
+                }
+            }
+        }
+        SectionModifier::Scale => {
+            // A small solid square inside a dotted one: the shape at its new size in its old,
+            // shrunk towards the bottom-left corner the two squares share.
+            let outer = [
+                point(0.08, 0.08),
+                point(0.92, 0.08),
+                point(0.92, 0.92),
+                point(0.08, 0.92),
+                point(0.08, 0.08),
+            ];
+            for shape in egui::Shape::dashed_line(&outer, stroke, 3.0, 3.0) {
+                painter.add(shape);
+            }
+            let inner = [
+                point(0.08, 0.42),
+                point(0.58, 0.42),
+                point(0.58, 0.92),
+                point(0.08, 0.92),
+                point(0.08, 0.42),
+            ];
+            for index in 0..inner.len() - 1 {
+                painter.line_segment([inner[index], inner[index + 1]], stroke);
+            }
+        }
+        SectionModifier::Copy => {
+            // Two overlapping squares: the copy in front of the original.
+            let back = [
+                point(0.10, 0.10),
+                point(0.64, 0.10),
+                point(0.64, 0.64),
+                point(0.10, 0.64),
+                point(0.10, 0.10),
+            ];
+            for index in 0..back.len() - 1 {
+                painter.line_segment([back[index], back[index + 1]], stroke);
+            }
+            let front = [
+                point(0.36, 0.36),
+                point(0.90, 0.36),
+                point(0.90, 0.90),
+                point(0.36, 0.90),
+                point(0.36, 0.36),
+            ];
+            for index in 0..front.len() - 1 {
+                painter.line_segment([front[index], front[index + 1]], stroke);
+            }
+        }
+        SectionModifier::Offset => {
+            // An L-shaped contour drawn dotted - the geometry there - and the same L offset
+            // inwards, solid: the copy `section offset` adds inside it.
+            let original = [
+                point(0.10, 0.06),
+                point(0.42, 0.06),
+                point(0.42, 0.50),
+                point(0.94, 0.50),
+                point(0.94, 0.94),
+                point(0.10, 0.94),
+                point(0.10, 0.06),
+            ];
+            for shape in egui::Shape::dashed_line(&original, stroke, 2.0, 2.0) {
+                painter.add(shape);
+            }
+            let offset = [
+                point(0.21, 0.17),
+                point(0.31, 0.17),
+                point(0.31, 0.61),
+                point(0.83, 0.61),
+                point(0.83, 0.83),
+                point(0.21, 0.83),
+                point(0.21, 0.17),
+            ];
+            for index in 0..offset.len() - 1 {
+                painter.line_segment([offset[index], offset[index + 1]], stroke);
+            }
+        }
+    }
+}
+
 /// Paints the glyph of one drawing tool of the section editor inside `glyph`, in `color`.
 ///
 /// The same plain painter primitives as [`paint_frame_icon`]: a point, an edge, the same edge
@@ -2828,16 +3147,11 @@ fn paint_section_tool_icon(
             painter.circle_filled(end, dot * 1.3, color);
         }
         SectionTool::Construction => {
-            // A construction line: the same edge, dashed.
+            // A construction line: the same edge, dotted - short marks with gaps, so it reads
+            // as the guide of the outline rather than a drawn edge.
             let (start, end) = (point(0.18, 0.82), point(0.82, 0.18));
-            let at = |t: f32| {
-                egui::pos2(
-                    start.x + (end.x - start.x) * t,
-                    start.y + (end.y - start.y) * t,
-                )
-            };
-            for (from, to) in [(0.0_f32, 0.28), (0.36, 0.64), (0.72, 1.0)] {
-                painter.line_segment([at(from), at(to)], stroke);
+            for shape in egui::Shape::dashed_line(&[start, end], stroke, 1.4, 2.0) {
+                painter.add(shape);
             }
         }
         SectionTool::Rectangle => {
@@ -3309,6 +3623,8 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_has_objects: false,
+                section_modifier: None,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -3364,6 +3680,8 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_has_objects: false,
+                section_modifier: None,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -3428,6 +3746,8 @@ mod tests {
                 section_frames: &mut section_frames,
                 section_active: false,
                 section_tool: None,
+                section_has_objects: false,
+                section_modifier: None,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -3767,6 +4087,8 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: false,
                     section_tool: None,
+                    section_has_objects: false,
+                    section_modifier: None,
                     section_report: None,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -4238,6 +4560,8 @@ mod tests {
                     section_frames,
                     section_active,
                     section_tool: None,
+                    section_has_objects: false,
+                    section_modifier: None,
                     section_report: None,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -4392,6 +4716,8 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: true,
                     section_tool: None,
+                    section_has_objects: false,
+                    section_modifier: None,
                     section_report: report,
                     section_axes: axes,
                     section_mesh: SectionMeshPanel::default(),
@@ -4787,10 +5113,14 @@ mod tests {
         enabled: bool,
         /// What the draft measures, `None` while no closed contour encloses an area.
         report: Option<SectionReport>,
+        /// Whether the draft holds anything to act on: the modifiers are enabled with one object.
+        has_objects: bool,
+        /// The modifier gesture in the editor's hand.
+        modifier: Option<SectionModifier>,
         /// Rectangle the row of drawing tools took in the last frame.
         row: egui::Rect,
-        /// Rectangle the second row - the `Center on CoG` icon - took in the last frame.
-        center: egui::Rect,
+        /// Rectangle the second row - the modifier icons - took in the last frame.
+        modifiers: egui::Rect,
         /// Lines the rows queued.
         commands: Vec<String>,
         /// Every string the last frame painted, with the rectangle it took.
@@ -4804,8 +5134,10 @@ mod tests {
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0)),
                 enabled,
                 report: None,
+                has_objects: false,
+                modifier: None,
                 row: egui::Rect::NOTHING,
-                center: egui::Rect::NOTHING,
+                modifiers: egui::Rect::NOTHING,
                 commands: Vec::new(),
                 texts: Vec::new(),
             }
@@ -4821,11 +5153,13 @@ mod tests {
             )
         }
 
-        /// Centre of the `Center on CoG` icon of the second row.
-        fn center_icon_centre(&self) -> egui::Pos2 {
+        /// Centre of the `index`-th icon of the second row (the modifiers).
+        fn modifier_icon_centre(&self, index: usize) -> egui::Pos2 {
             egui::pos2(
-                self.center.min.x + FRAME_ICON_BUTTON * 0.5,
-                self.center.center().y,
+                self.modifiers.min.x
+                    + index as f32 * (FRAME_ICON_BUTTON + FRAME_ICON_SPACING)
+                    + FRAME_ICON_BUTTON * 0.5,
+                self.modifiers.center().y,
             )
         }
 
@@ -4875,8 +5209,10 @@ mod tests {
             let commands = &mut self.commands;
             let enabled = self.enabled;
             let report = self.report;
+            let has_objects = self.has_objects;
+            let modifier = self.modifier;
             let row = &mut self.row;
-            let center = &mut self.center;
+            let modifiers = &mut self.modifiers;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
@@ -4884,6 +5220,8 @@ mod tests {
                     section_frames: &mut section_frames,
                     section_active: enabled,
                     section_tool: None,
+                    section_has_objects: has_objects,
+                    section_modifier: modifier,
                     section_report: report,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -4905,12 +5243,12 @@ mod tests {
                 let (tools, second) = ui
                     .add_enabled_ui(enabled, |ui| {
                         let tools = section_tools_row(ui, &mut pane);
-                        let second = section_center_row(ui, &mut pane);
+                        let second = section_modifiers_row(ui, &mut pane);
                         (tools, second)
                     })
                     .inner;
                 *row = tools;
-                *center = second;
+                *modifiers = second;
             });
             self.texts = painted_texts(&output);
             // The delta belongs to a renderer this test does not have.
@@ -5116,6 +5454,71 @@ mod tests {
     }
 
     #[test]
+    fn every_modifier_glyph_is_painted_inside_its_box() {
+        // The twin of the tool-glyph test: an offset copy or a filled arrowhead that reaches past
+        // the icon's square would land on its neighbour.
+        let ctx = egui::Context::default();
+        let glyph = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(24.0, 24.0));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let painter = ui.painter().clone();
+            for modifier in SectionModifier::ALL {
+                paint_section_modifier_icon(&painter, modifier, glyph, egui::Color32::WHITE);
+            }
+        });
+        let bounds = glyph.expand(1.0);
+        fn check(shape: &egui::Shape, bounds: egui::Rect, outside: &mut Vec<String>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    for point in points {
+                        if !bounds.contains(*point) {
+                            outside.push(format!("a stroke point {point:?} is outside {bounds:?}"));
+                        }
+                    }
+                }
+                egui::Shape::Path(path) => {
+                    for &point in &path.points {
+                        if !bounds.contains(point) {
+                            outside.push(format!("a fill point {point:?} is outside {bounds:?}"));
+                        }
+                    }
+                }
+                egui::Shape::Circle(circle) => {
+                    let reach = circle.radius + circle.stroke.width;
+                    let corner = egui::vec2(reach, reach);
+                    if !(bounds.contains(circle.center + corner)
+                        && bounds.contains(circle.center - corner))
+                    {
+                        outside.push(format!(
+                            "a circle at {:?} reaches outside {bounds:?}",
+                            circle.center
+                        ));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        check(shape, bounds, outside);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut outside = Vec::new();
+        for clipped in &output.shapes {
+            check(&clipped.shape, bounds, &mut outside);
+        }
+        output.textures_delta.clear();
+        drop(output);
+        assert!(outside.is_empty(), "{outside:#?}");
+    }
+
+    #[test]
     fn the_fillet_icon_opens_the_menu_of_its_two_corners() {
         let mut row = SectionToolRow::new(true);
         row.frame(Vec::new());
@@ -5141,39 +5544,82 @@ mod tests {
     }
 
     #[test]
-    fn the_center_icon_sits_under_the_tools_and_queues_its_line() {
+    fn the_modifier_icons_sit_under_the_tools_and_queue_their_lines() {
         let report = closed_rectangle(DVec2::new(0.0, 0.0), DVec2::new(0.2, 0.1));
         let mut row = SectionToolRow::new(true);
         row.report = Some(report);
+        row.has_objects = true;
         row.frame(Vec::new());
-        // The `Center on CoG` icon is a second row: under the drawing tools, on their left edge.
+        // The eight modifiers are a second row: under the drawing tools, on their left edge.
         assert!(
-            row.center.min.y > row.row.max.y,
-            "the center icon is not on a second row: {:?} vs {:?}",
-            row.center,
+            row.modifiers.min.y > row.row.max.y,
+            "the modifier icons are not on a second row: {:?} vs {:?}",
+            row.modifiers,
             row.row
         );
         assert!(
-            (row.center.min.x - row.row.min.x).abs() < 0.5,
+            (row.modifiers.min.x - row.row.min.x).abs() < 0.5,
             "the two rows do not share their left edge: {:?} vs {:?}",
-            row.center,
+            row.modifiers,
             row.row
         );
-        row.click_at(row.center_icon_centre());
-        assert_eq!(row.commands, ["section center cog"]);
+        let icons = 8;
+        assert!(
+            (row.modifiers.width()
+                - (icons as f32 * FRAME_ICON_BUTTON + (icons - 1) as f32 * FRAME_ICON_SPACING))
+                .abs()
+                < 0.5,
+            "the modifier row is {:?} wide",
+            row.modifiers.width()
+        );
+        // Each icon queues the line of its modifier, in the order Move, Rotate, Delete, Center on
+        // CoG, Symmetry, Scale, Copy, Offset - enabled as soon as the draft holds one object,
+        // without a pick.
+        for (index, expected) in [
+            "section move",
+            "section rotate",
+            "section erase",
+            "section center cog",
+            "section symmetry",
+            "section scale",
+            "section copy",
+            "section offset",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            row.commands.clear();
+            row.click_at(row.modifier_icon_centre(index));
+            assert_eq!(row.commands, [expected], "icon {index}");
+        }
 
-        // Without a closed contour there is no centroid: the icon is inert.
+        // On an empty draft every modifier is inert - Delete included.
         row.commands.clear();
+        row.has_objects = false;
         row.report = None;
         row.frame(Vec::new());
-        row.click_at(row.center_icon_centre());
+        for index in 0..icons {
+            row.click_at(row.modifier_icon_centre(index));
+            assert!(
+                row.commands.is_empty(),
+                "icon {index} queued {:?}",
+                row.commands
+            );
+        }
+        // With one object drawn the seven answer, but Center on CoG still needs a closed contour.
+        row.has_objects = true;
+        row.frame(Vec::new());
+        row.click_at(row.modifier_icon_centre(3));
         assert!(row.commands.is_empty(), "{:?}", row.commands);
 
         // And while the 3D view is the one in front.
         let mut off = SectionToolRow::new(false);
         off.report = Some(report);
+        off.has_objects = true;
         off.frame(Vec::new());
-        off.click_at(off.center_icon_centre());
+        for index in 0..icons {
+            off.click_at(off.modifier_icon_centre(index));
+        }
         assert!(off.commands.is_empty(), "{:?}", off.commands);
     }
 

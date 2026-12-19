@@ -430,12 +430,14 @@ pub(crate) enum Effect {
         /// Where the point is, in the section plane (SI metres).
         at: DVec2,
     },
-    /// Replace the points and lines of the draft the user picked (`section select`).
+    /// Replace the points, lines and circles of the draft the user picked (`section select`).
     SectionSelect {
         /// The picked points, as indices into the draft.
         points: BTreeSet<usize>,
         /// The picked lines, as indices into the draft's lines.
         lines: BTreeSet<usize>,
+        /// The picked circles, as indices into the draft's circles.
+        circles: BTreeSet<usize>,
     },
     /// Translate the picked points of the draft (`section move by`).
     SectionMove {
@@ -470,17 +472,72 @@ pub(crate) enum Effect {
         /// The high corner `(max y, max z)`, in the section plane (SI metres).
         second: DVec2,
     },
-    /// Arm the graphical move of the section draft: the crosshair asks for its origin point.
-    SectionArmMove,
+    /// Arm a modifier gesture of the section draft - the crosshair asks for the point it starts
+    /// from (`section move`, `section rotate`, `section scale`, `section symmetry`,
+    /// `section copy`) or the canvas becomes the pick-to-erase tool (`section erase` with nothing
+    /// picked).
+    SectionArm(SectionModifier),
+    /// Put a modifier gesture down (`section rotate|scale|symmetry|copy|erase off`).
+    SectionModifierOff(SectionModifier),
+    /// Turn the picked geometry of the draft about a point (`section rotate <cy> <cz> <angle>`).
+    SectionRotate {
+        /// The points that travel - the picked ones and both ends of every picked line.
+        points: Vec<usize>,
+        /// The centre of the turn, in the section plane (SI metres).
+        about: DVec2,
+        /// The angle, in radians, positive counter-clockwise.
+        angle: f64,
+    },
+    /// Scale the picked geometry of the draft about a base point (`section scale <by> <bz>
+    /// <factor>`).
+    SectionScale {
+        /// The points that travel - the picked ones and both ends of every picked line.
+        points: Vec<usize>,
+        /// The base point the scale is measured from, in SI metres.
+        about: DVec2,
+        /// The scale factor: a positive number other than 1.
+        factor: f64,
+    },
+    /// Add a **mirrored copy** of the picked geometry (`section symmetry <y1> <z1> <y2> <z2>`).
+    SectionSymmetry {
+        /// The copied picked points, as indices into the draft.
+        points: Vec<usize>,
+        /// The copied picked lines, as indices into the draft's lines.
+        lines: Vec<usize>,
+        /// The two points of the symmetry axis, in SI metres.
+        axis: [DVec2; 2],
+    },
+    /// Add a **translated copy** of the picked geometry (`section copy by <dy> <dz>`).
+    SectionCopy {
+        /// The copied picked points, as indices into the draft.
+        points: Vec<usize>,
+        /// The copied picked lines, as indices into the draft's lines.
+        lines: Vec<usize>,
+        /// The offset of the copy, in SI metres.
+        by: DVec2,
+    },
+    /// Add an **offset copy** of the picked geometry (`section offset <distance>`).
+    SectionOffset {
+        /// The picked points, as indices into the draft.
+        points: Vec<usize>,
+        /// The picked lines, as indices into the draft's lines.
+        lines: Vec<usize>,
+        /// The signed distance of the copy, in SI metres: positive on the outer side, negative
+        /// on the inner one.
+        distance: f64,
+    },
     /// Translate the whole draft so the centroid of its closed contour lands on the origin
     /// (`section center cog`).
     SectionCenter,
-    /// Remove the picked points and lines from the draft (`delete` in the section editor).
+    /// Remove the picked points, lines and circles from the draft (`delete` in the section
+    /// editor).
     SectionRemove {
         /// The picked points, as indices into the draft.
         points: BTreeSet<usize>,
         /// The picked lines, as indices into the draft's lines.
         lines: BTreeSet<usize>,
+        /// The picked circles, as indices into the draft's circles.
+        circles: BTreeSet<usize>,
     },
     /// Arm one creation tool of the section editor, or put it down (`None` = selection mode).
     SectionTool(Option<SectionTool>),
@@ -1228,13 +1285,18 @@ pub(crate) fn section_point_command(at: DVec2) -> String {
     format!("section point {} {}", mm(at.x), mm(at.y))
 }
 
-/// The canonical `section select …` line for `points` and `lines`.
+/// The canonical `section select …` line for `points`, `lines` and `circles`.
 ///
 /// The ids are **1-based** on the command line, like every other id of the application: the draft
-/// stores indices, and `section select` is the one place the two meet. The nodes come first and
-/// the ids ascend, so the line is the one `section select` prints back.
-pub(crate) fn section_select_command(points: &BTreeSet<usize>, lines: &BTreeSet<usize>) -> String {
-    if points.is_empty() && lines.is_empty() {
+/// stores indices, and `section select` is the one place the two meet. The points come first, then
+/// the lines, then the circles, each group's ids ascending, so the line is the one `section
+/// select` prints back.
+pub(crate) fn section_select_command(
+    points: &BTreeSet<usize>,
+    lines: &BTreeSet<usize>,
+    circles: &BTreeSet<usize>,
+) -> String {
+    if points.is_empty() && lines.is_empty() && circles.is_empty() {
         return "section select clear".to_owned();
     }
     let mut line = String::from("section select");
@@ -1250,6 +1312,12 @@ pub(crate) fn section_select_command(points: &BTreeSet<usize>, lines: &BTreeSet<
             line.push_str(&format!(" {}", id + 1));
         }
     }
+    if !circles.is_empty() {
+        line.push_str(" circle");
+        for id in circles {
+            line.push_str(&format!(" {}", id + 1));
+        }
+    }
     line
 }
 
@@ -1260,6 +1328,73 @@ pub(crate) fn section_move_command(by: DVec2) -> String {
         format_number((value * 1e3).round() / 1e3)
     }
     format!("section move by {} {}", mm(by.x), mm(by.y))
+}
+
+/// The command that adds a translated copy of the section draft's picked geometry at `by`, in
+/// millimetres: the line the canvas' copy gesture queues.
+pub(crate) fn section_copy_command(by: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section copy by {} {}", mm(by.x), mm(by.y))
+}
+
+/// The command that adds an offset copy of the section draft's picked geometry at `distance`, in
+/// millimetres (positive on the outer side, negative on the inner one): the line the canvas'
+/// offset gesture queues.
+pub(crate) fn section_offset_command(distance: f64) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!("section offset {}", mm(distance))
+}
+
+/// The command that turns the section draft's picked geometry about `about`, in millimetres, by
+/// `degrees` (positive counter-clockwise): the line the canvas' rotate gesture queues.
+pub(crate) fn section_rotate_command(about: DVec2, degrees: f64) -> String {
+    /// `value` millimetres (or degrees), with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section rotate {} {} {}",
+        mm(about.x),
+        mm(about.y),
+        mm(degrees)
+    )
+}
+
+/// The command that scales the section draft's picked geometry about `base`, in millimetres, by
+/// `factor`: the line the canvas' scale gesture queues.
+pub(crate) fn section_scale_command(base: DVec2, factor: f64) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section scale {} {} {}",
+        mm(base.x),
+        mm(base.y),
+        format_number((factor * 1e3).round() / 1e3)
+    )
+}
+
+/// The command that adds a mirrored copy of the section draft's picked geometry across the axis
+/// through `first` and `second`, in millimetres: the line the canvas' symmetry gesture queues.
+pub(crate) fn section_symmetry_command(first: DVec2, second: DVec2) -> String {
+    /// `value` millimetres, with a thousandth at most and no trailing zeros.
+    fn mm(value: f64) -> String {
+        format_number((value * 1e3).round() / 1e3)
+    }
+    format!(
+        "section symmetry {} {} {} {}",
+        mm(first.x),
+        mm(first.y),
+        mm(second.x),
+        mm(second.y)
+    )
 }
 
 /// The command that moves one handle of the section draft's arc edge `line` (0-based) to `at`,
@@ -1470,14 +1605,15 @@ impl SectionTool {
     /// Every tool, in the order the `Geometry` frame draws them.
     ///
     /// The mesh tool is not one of them: its two methods fill the `Tessellation` frame instead.
+    /// The construction line closes the row: it guides the outline without being part of it.
     pub(crate) const ALL: [Self; 7] = [
         Self::Point,
         Self::Line,
-        Self::Construction,
         Self::Rectangle,
         Self::Circle,
         Self::Arc,
         Self::Fillet,
+        Self::Construction,
     ];
 
     /// The `section tool` argument that names this tool.
@@ -1513,6 +1649,70 @@ impl SectionTool {
     /// action (`.clinerules/20-bevy.md`, *editing tools*).
     pub(crate) fn off_command(self) -> String {
         format!("section tool {} off", self.name())
+    }
+}
+
+/// The **modifiers** of the section editor: the gestures that work on the picked geometry of the
+/// draft rather than drawing new geometry - the icon row under the drawing tools of the
+/// `Geometry` frame and the `section` lines behind it.
+///
+/// Every modifier is a command line (`section move`, `section rotate`, `section scale`,
+/// `section symmetry`, `section copy`, `section erase`), so a click on its icon, the canvas
+/// gesture and a typed line mean the same thing: the bare form arms the gesture and the canvas
+/// ends it as the command with its point, angle, factor or offset. `off` puts the gesture in hand
+/// down - the lines `Esc` queues, so the console records the escape like any other action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionModifier {
+    /// Translates the picked geometry (`section move` / `section move by <dy> <dz>`).
+    Move,
+    /// Turns the picked geometry about a centre (`section rotate` / `section rotate <cy> <cz>
+    /// <angle>`).
+    Rotate,
+    /// Scales the picked geometry about a base point (`section scale` / `section scale <by> <bz>
+    /// <factor>`).
+    Scale,
+    /// Adds a mirrored copy of the picked geometry (`section symmetry` / `section symmetry <y1>
+    /// <z1> <y2> <z2>`).
+    Symmetry,
+    /// Adds a translated copy of the picked geometry (`section copy` / `section copy by <dy>
+    /// <dz>`).
+    Copy,
+    /// Adds an offset copy of the picked geometry (`section offset` / `section offset
+    /// <distance>`): the copy sits `distance` from the original, negative on the inner side.
+    Offset,
+    /// Erases the items clicked on the canvas (`section erase` / `section erase point|line <id>`).
+    Erase,
+}
+
+impl SectionModifier {
+    /// Every modifier, in the order the `Geometry` frame draws its icons.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Move,
+        Self::Rotate,
+        Self::Scale,
+        Self::Symmetry,
+        Self::Copy,
+        Self::Offset,
+        Self::Erase,
+    ];
+
+    /// The word a `section …` line names this modifier with.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Rotate => "rotate",
+            Self::Scale => "scale",
+            Self::Symmetry => "symmetry",
+            Self::Copy => "copy",
+            Self::Offset => "offset",
+            Self::Erase => "erase",
+        }
+    }
+
+    /// The line that puts the gesture in hand down: `section <modifier> off`.
+    pub(crate) fn off_command(self) -> String {
+        format!("section {} off", self.name())
     }
 }
 
@@ -2653,8 +2853,12 @@ pub(crate) fn dispatch_commands(
                     lines.extend(split_lines(&splits));
                     redraw.write(RequestRedraw);
                 }
-                Effect::SectionSelect { points, lines } => {
-                    targets.section_view.set_selection(points, lines);
+                Effect::SectionSelect {
+                    points,
+                    lines,
+                    circles,
+                } => {
+                    targets.section_view.set_selection(points, lines, circles);
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMove { points, by } => {
@@ -2699,8 +2903,84 @@ pub(crate) fn dispatch_commands(
                     lines.extend(split_lines(&splits));
                     redraw.write(RequestRedraw);
                 }
-                Effect::SectionArmMove => {
-                    targets.section_view.arm_move_origin();
+                Effect::SectionArm(modifier) => {
+                    targets.section_view.arm_modifier(modifier);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionModifierOff(modifier) => {
+                    targets.section_view.cancel_modifier(modifier);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionRotate {
+                    points,
+                    about,
+                    angle,
+                } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.rotate_points(&points, about, angle),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionScale {
+                    points,
+                    about,
+                    factor,
+                } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.scale_points(&points, about, factor),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionSymmetry {
+                    points,
+                    lines: picked,
+                    axis,
+                } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.mirror_points(&points, &picked, axis),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionCopy {
+                    points,
+                    lines: picked,
+                    by,
+                } => {
+                    let splits = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.copy_points(&points, &picked, by),
+                    );
+                    lines.extend(split_lines(&splits));
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionOffset {
+                    points,
+                    lines: picked,
+                    distance,
+                } => {
+                    match record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.offset_points(&points, &picked, distance),
+                    ) {
+                        Ok(splits) => lines.extend(split_lines(&splits)),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionCenter => {
@@ -2729,12 +3009,16 @@ pub(crate) fn dispatch_commands(
                     }
                     redraw.write(RequestRedraw);
                 }
-                Effect::SectionRemove { points, lines } => {
+                Effect::SectionRemove {
+                    points,
+                    lines,
+                    circles,
+                } => {
                     record_draft_change(
                         &mut targets.section_view,
                         &mut targets.history,
                         &label,
-                        |view| view.remove(&points, &lines),
+                        |view| view.remove(&points, &lines, &circles),
                     );
                     redraw.write(RequestRedraw);
                 }
@@ -4979,14 +5263,69 @@ mod tests {
             Effect::SectionSelect {
                 points,
                 lines: picked,
+                circles,
             } => {
-                view.set_selection(points, picked);
+                view.set_selection(points, picked, circles);
             }
             Effect::SectionMove { points, by } => {
                 let splits =
                     record_draft_change(view, history, label, |view| view.move_points(&points, by));
                 lines.extend(split_lines(&splits));
             }
+            Effect::SectionArm(modifier) => view.arm_modifier(modifier),
+            Effect::SectionModifierOff(modifier) => {
+                view.cancel_modifier(modifier);
+            }
+            Effect::SectionRotate {
+                points,
+                about,
+                angle,
+            } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.rotate_points(&points, about, angle)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionScale {
+                points,
+                about,
+                factor,
+            } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.scale_points(&points, about, factor)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionSymmetry {
+                points,
+                lines: picked,
+                axis,
+            } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.mirror_points(&points, &picked, axis)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionCopy {
+                points,
+                lines: picked,
+                by,
+            } => {
+                let splits = record_draft_change(view, history, label, |view| {
+                    view.copy_points(&points, &picked, by)
+                });
+                lines.extend(split_lines(&splits));
+            }
+            Effect::SectionOffset {
+                points,
+                lines: picked,
+                distance,
+            } => match record_draft_change(view, history, label, |view| {
+                view.offset_points(&points, &picked, distance)
+            }) {
+                Ok(splits) => lines.extend(split_lines(&splits)),
+                Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+            },
             Effect::SectionArcHandle { line, handle, at } => {
                 match record_draft_change(view, history, label, |view| {
                     view.set_arc_handle(line, handle, at)
@@ -5028,8 +5367,11 @@ mod tests {
             Effect::SectionRemove {
                 points,
                 lines: removed,
+                circles,
             } => {
-                record_draft_change(view, history, label, |view| view.remove(&points, &removed));
+                record_draft_change(view, history, label, |view| {
+                    view.remove(&points, &removed, &circles)
+                });
             }
             Effect::SectionFillet {
                 method,
@@ -5385,6 +5727,357 @@ mod tests {
             assert!((arc.center - DVec2::new(0.05, 0.05)).abs().max_element() < 1e-9);
             assert!((arc.radius - 0.03).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn the_section_rotate_and_scale_edits_are_undone_and_redone() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        // A vertical edge 100 mm long, its top end picked.
+        dispatch_section(
+            "section line 0 0 0 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section select point 2",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        // `section rotate 0 0 -90` turns the picked end a quarter turn clockwise about the origin:
+        // it lands on `+Y` and the edge lies flat.
+        dispatch_section(
+            "section rotate 0 0 -90",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let turned = view.draft().expect("a draft").points()[1];
+        assert!(
+            (turned - DVec2::new(0.1, 0.0)).length() < 1e-12,
+            "{turned:?}"
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section rotate 0 0 -90");
+        assert!(
+            (view.draft().expect("a draft").points()[1] - DVec2::new(0.0, 0.1)).length() < 1e-12
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "redid section rotate 0 0 -90");
+
+        // `section scale 0 0 2` doubles the edge about the origin; undo brings it back.
+        dispatch_section("section scale 0 0 2", &mut view, &mut history, &model, true);
+        let scaled = view.draft().expect("a draft").points()[1];
+        assert!(
+            (scaled - DVec2::new(0.2, 0.0)).length() < 1e-12,
+            "{scaled:?}"
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section scale 0 0 2");
+        assert!(
+            (view.draft().expect("a draft").points()[1] - DVec2::new(0.1, 0.0)).length() < 1e-12
+        );
+    }
+
+    #[test]
+    fn the_section_copy_and_symmetry_edits_are_one_undo_entry_each() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        dispatch_section(
+            "section line 0 0 0 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        // `section copy by 50 0` copies the picked top end 50 mm along `+Y` as a loose point.
+        dispatch_section(
+            "section select point 2",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section copy by 50 0",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.point_count(), 3);
+        assert_eq!(view.line_count(), 1, "the copy adds a point, not an edge");
+        assert!(
+            view.draft()
+                .expect("a draft")
+                .points()
+                .iter()
+                .any(|point| (*point - DVec2::new(0.05, 0.1)).length() < 1e-12)
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section copy by 50 0");
+        assert_eq!(view.point_count(), 2);
+
+        // `section symmetry 50 0 50 100` adds the mirrored copy of the picked edge across the
+        // vertical line 50 mm along `+Y`: the edge at `+Y = 0` has its twin at `+Y = 100`.
+        dispatch_section(
+            "section select clear",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section select line 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section symmetry 50 0 50 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.point_count(), 4);
+        assert_eq!(view.line_count(), 2);
+        let draft = view.draft().expect("a draft");
+        for corner in [DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1)] {
+            assert!(
+                draft
+                    .points()
+                    .iter()
+                    .any(|point| (*point - corner).length() < 1e-12),
+                "the mirrored corner {corner:?} is missing: {:?}",
+                draft.points()
+            );
+        }
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section symmetry 50 0 50 100");
+        assert_eq!(view.point_count(), 2);
+        assert_eq!(view.line_count(), 1);
+    }
+
+    #[test]
+    fn the_section_offset_edit_copies_the_pick_and_is_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in ["section line 0 0 0 100", "section line 0 100 50 100"] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        dispatch_section(
+            "section select line 1 2",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        // `section offset -10` copies the L 10 mm inside its angle: the originals stay and the
+        // copy is the smaller L from (10, 0) to (10, 90) and across to (50, 90).
+        let lines = dispatch_section("section offset -10", &mut view, &mut history, &model, true);
+        assert_eq!(lines[0].text, "section offset -10");
+        assert_eq!(view.point_count(), 6);
+        assert_eq!(view.line_count(), 4);
+        let draft = view.draft().expect("a draft");
+        for corner in [
+            DVec2::new(0.01, 0.0),
+            DVec2::new(0.01, 0.09),
+            DVec2::new(0.05, 0.09),
+        ] {
+            assert!(
+                draft
+                    .points()
+                    .iter()
+                    .any(|point| (*point - corner).length() < 1e-12),
+                "the offset corner {corner:?} is missing: {:?}",
+                draft.points()
+            );
+        }
+        // The offset is one undo entry and redo puts it back.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(undone[0].text, "undid section offset -10");
+        assert_eq!(view.point_count(), 3);
+        assert_eq!(view.line_count(), 2);
+        let mut redone = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut redone),
+            Undone::Draft
+        );
+        assert_eq!(redone[0].text, "redid section offset -10");
+        assert_eq!(view.line_count(), 4);
+        // An offset the geometry cannot take is refused with a console error and changes nothing:
+        // 200 mm inside a 100 mm L turns both lines inside out.
+        let lines = dispatch_section("section offset -200", &mut view, &mut history, &model, true);
+        let refusal = lines
+            .iter()
+            .find(|line| line.kind == LogKind::Error)
+            .unwrap_or_else(|| panic!("no refusal was printed: {lines:?}"));
+        assert_eq!(
+            refusal.text,
+            "the offset is too large for the picked geometry - it would collapse an edge"
+        );
+        assert_eq!(view.point_count(), 6);
+        assert_eq!(view.line_count(), 4);
+    }
+
+    #[test]
+    fn a_picked_circle_takes_every_modifier() {
+        let model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        dispatch_section(
+            "section circle center 0 0 20",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section select circle 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(view.selection().circles(), &BTreeSet::from([0]));
+        let circle = |view: &SectionView| {
+            let draft = view.draft().expect("a draft");
+            let circle = draft.circles()[0];
+            (draft.circle_center(circle), circle.radius)
+        };
+        // Move: the centre travels and the radius is kept.
+        dispatch_section(
+            "section move by 10 5",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let (center, radius) = circle(&view);
+        assert!(
+            (center - DVec2::new(0.01, 0.005)).length() < 1e-12,
+            "{center:?}"
+        );
+        assert!((radius - 0.02).abs() < 1e-12, "{radius}");
+        // Scale about the origin by 2: the centre and the radius double.
+        dispatch_section("section scale 0 0 2", &mut view, &mut history, &model, true);
+        let (center, radius) = circle(&view);
+        assert!(
+            (center - DVec2::new(0.02, 0.01)).length() < 1e-12,
+            "{center:?}"
+        );
+        assert!((radius - 0.04).abs() < 1e-12, "{radius}");
+        // Rotate a quarter turn about the origin: the centre turns, the radius is kept.
+        dispatch_section(
+            "section rotate 0 0 90",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let (center, radius) = circle(&view);
+        assert!(
+            (center - DVec2::new(-0.01, 0.02)).length() < 1e-12,
+            "{center:?}"
+        );
+        assert!((radius - 0.04).abs() < 1e-12, "{radius}");
+        // Symmetry mirrors a copy at the same radius, copy translates one - both apart from the
+        // original, so nothing is cut into arcs.
+        dispatch_section(
+            "section symmetry 100 0 100 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        dispatch_section(
+            "section copy by 0 100",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let draft = view.draft().expect("a draft");
+        assert_eq!(draft.circles().len(), 3);
+        let mirrored = draft.circles()[1];
+        assert!(
+            (mirrored.radius - 0.04).abs() < 1e-12,
+            "{}",
+            mirrored.radius
+        );
+        assert!(
+            (draft.circle_center(mirrored) - DVec2::new(0.21, 0.02)).length() < 1e-9,
+            "{:?}",
+            draft.circle_center(mirrored)
+        );
+        let (center, radius) = circle(&view);
+        assert!(
+            (center - DVec2::new(-0.01, 0.02)).length() < 1e-9,
+            "the original stays where it was: {center:?}"
+        );
+        assert!((radius - 0.04).abs() < 1e-12, "{radius}");
+        let copy = draft.circles()[2];
+        assert!((draft.circle_center(copy) - DVec2::new(-0.01, 0.12)).length() < 1e-9);
+        assert!((copy.radius - 0.04).abs() < 1e-12);
+        // Offset by 5 mm: concentric, the radius grown by the distance.
+        dispatch_section("section offset 5", &mut view, &mut history, &model, true);
+        let draft = view.draft().expect("a draft");
+        assert_eq!(draft.circles().len(), 4);
+        let offset = draft.circles()[3];
+        assert!((offset.radius - 0.045).abs() < 1e-12, "{}", offset.radius);
+        assert!((draft.circle_center(offset) - DVec2::new(-0.01, 0.02)).length() < 1e-9);
+        // `delete` removes the picked circle alone - its centre point stays in the draft.
+        let outcome = dispatch_section("delete", &mut view, &mut history, &model, true);
+        assert!(
+            outcome.iter().any(|line| line.text == "1 circle removed"),
+            "{:?}",
+            outcome.iter().map(|line| &line.text).collect::<Vec<_>>()
+        );
+        assert_eq!(view.draft().expect("a draft").circles().len(), 3);
+        assert_eq!(
+            view.point_count(),
+            3,
+            "the centre point of the circle stays"
+        );
+        assert!(view.selection().is_empty(), "the removal clears the pick");
     }
 
     #[test]

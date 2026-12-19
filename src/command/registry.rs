@@ -136,6 +136,14 @@ pub(crate) struct SectionSnapshot {
     pub(crate) centroid: Option<DVec2>,
 }
 
+impl SectionSnapshot {
+    /// Whether the open draft holds nothing at all - no point, line or circle. A modifier armed
+    /// on an empty draft has nothing to act on and nothing to ask for.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.points == 0 && self.lines == 0 && self.circles == 0
+    }
+}
+
 /// Read-only view of the application state a command may inspect while it runs.
 ///
 /// Commands never receive `Res`/`ResMut`; they get a copy of what they need and

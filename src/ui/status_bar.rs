@@ -30,7 +30,8 @@ use crate::app::settings::{
     SnapSettings, UnitSettings,
 };
 use crate::command::{
-    CommandRequest, MeshMethod, SectionTool, group_current_command, snap_node_radius_command,
+    CommandRequest, MeshMethod, SectionModifier, SectionTool, group_current_command,
+    snap_node_radius_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::Model;
@@ -369,6 +370,7 @@ pub(crate) fn status_bar(
         active: matches!(data.section.pane, PaneSlot::At(_)),
         tool: data.section.armed(),
         radius: data.section.editing_radius(),
+        modifier: data.section.modifier(),
         mesh_method: data.section.mesh_method(),
         warning: data.section.warning(),
     };
@@ -450,6 +452,11 @@ fn tool_readout(
         if section.radius {
             return t.status_editing_radius;
         }
+        // The modifier gestures name themselves too: the creation tool is down while one is in
+        // hand, and the strip must not say `Select` while a rotate or an erase is waiting.
+        if let Some(modifier) = section.modifier {
+            return modifier_text(modifier, t);
+        }
         return match section.tool {
             Some(SectionTool::Point) => t.status_creating_point,
             Some(SectionTool::Rectangle) => t.status_creating_rectangle,
@@ -476,6 +483,20 @@ fn tool_readout(
     }
 }
 
+/// The line the bar shows for a modifier gesture of the section editor in hand: `Moving`,
+/// `Rotating`, `Scaling`, `Symmetry`, `Copying`, `Offsetting` or `Deleting`.
+fn modifier_text(modifier: SectionModifier, t: &Translations) -> &'static str {
+    match modifier {
+        SectionModifier::Move => t.status_moving,
+        SectionModifier::Rotate => t.status_rotating,
+        SectionModifier::Scale => t.status_scaling,
+        SectionModifier::Symmetry => t.status_symmetry,
+        SectionModifier::Copy => t.status_copying,
+        SectionModifier::Offset => t.status_offsetting,
+        SectionModifier::Erase => t.status_deleting,
+    }
+}
+
 /// The 3D read-out of the tool in hand, with no section editor in front - the tests' entry point.
 #[cfg(test)]
 fn active_tool_text(
@@ -496,6 +517,9 @@ pub(crate) struct SectionFront {
     pub(crate) tool: Option<SectionTool>,
     /// Whether a radius edit is in its hand (`section radius circle|line <id>`).
     pub(crate) radius: bool,
+    /// The modifier gesture in its hand, `None` while none is (`section move|rotate|scale|
+    /// symmetry|copy|erase`).
+    pub(crate) modifier: Option<SectionModifier>,
     /// What the mesh tool does when it is the tool in hand (`refine` a node or add one).
     pub(crate) mesh_method: MeshMethod,
     /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
@@ -2254,6 +2278,26 @@ mod tests {
         );
         assert_eq!(tool_readout(none, empty, front(None), false, en), "Select");
         assert_eq!(tool_readout(none, empty, front(None), true, en), "Moving");
+        // A modifier gesture in hand names itself: the strip never says `Select` while a rotate
+        // or an erase is waiting.
+        for (modifier, expected) in [
+            (SectionModifier::Move, "Moving"),
+            (SectionModifier::Rotate, "Rotating"),
+            (SectionModifier::Scale, "Scaling"),
+            (SectionModifier::Symmetry, "Symmetry"),
+            (SectionModifier::Copy, "Copying"),
+            (SectionModifier::Erase, "Deleting"),
+        ] {
+            let state = SectionFront {
+                modifier: Some(modifier),
+                ..front(None)
+            };
+            assert_eq!(
+                tool_readout(none, empty, state, false, en),
+                expected,
+                "{modifier:?}"
+            );
+        }
         // Behind the 3D view it says nothing about the editor, and the 3D tools read as always.
         assert_eq!(
             tool_readout(none, empty, SectionFront::default(), false, en),
