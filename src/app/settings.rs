@@ -1969,6 +1969,55 @@ pub(crate) const SECTION_HANDLE_SIZE_DEFAULT: f32 = 2.5;
 /// handle is neither a point nor an edge of the outline.
 pub(crate) const SECTION_HANDLE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF0, 0xB0, 0x40);
 
+/// Smallest thickness a **construction** object may be painted with, in points.
+pub(crate) const SECTION_CONSTRUCTION_WIDTH_MIN: f32 = 0.0;
+
+/// Largest thickness a construction object may be painted with, in points.
+pub(crate) const SECTION_CONSTRUCTION_WIDTH_MAX: f32 = 8.0;
+
+/// Thickness a construction object starts with, in points - lighter than the `1.6` pt outline.
+pub(crate) const SECTION_CONSTRUCTION_WIDTH_DEFAULT: f32 = 1.0;
+
+/// Colour a construction object starts with.
+///
+/// A muted light grey, lighter than the near-white outline: a construction object guides the
+/// tessellation without being part of the contour, so it reads behind the outline.
+pub(crate) const SECTION_CONSTRUCTION_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x9A, 0xA0, 0xA6);
+
+/// The line type a construction object is painted with when the settings file has none.
+pub(crate) const SECTION_CONSTRUCTION_STYLE_DEFAULT: ConstructionStyle = ConstructionStyle::Dashed;
+
+/// How a construction object of the section editor is drawn along its curve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConstructionStyle {
+    /// An unbroken line.
+    Solid,
+    /// Short dashes with gaps.
+    Dashed,
+    /// Dots with gaps.
+    Dotted,
+}
+
+impl ConstructionStyle {
+    /// Every line type, in the order the `Type:` control of the `Style` group lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::Solid, Self::Dashed, Self::Dotted];
+
+    /// The word a `sections construction style …` line and the settings file spell it with.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+        }
+    }
+
+    /// The line type `text` names, or `None` when it names none.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.name() == text)
+    }
+}
+
 /// How the custom-section editor draws the draft it is being given.
 ///
 /// The draft is **points and the lines between them**, so the editor paints two things of its
@@ -1990,7 +2039,11 @@ pub(crate) const SECTION_HANDLE_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xF0,
 /// (a world size): a filled diamond at the middle of the arc and a thin cross at the centre of
 /// the circle the arc runs on.
 ///
-/// All eleven values are display preferences, not project state: they belong to the user, are
+/// A **construction** object - a line, an arc edge or a circle the user toggled into a guide - is
+/// painted apart, lighter than the outline: `construction_width` points wide in
+/// `construction_color`, drawn `construction_style` (solid, dashed or dotted).
+///
+/// All fourteen values are display preferences, not project state: they belong to the user, are
 /// stored in the `[section-editor]` table of the settings file, and `sections point size 2` /
 /// `sections line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2008,6 +2061,14 @@ pub(crate) struct SectionDisplay {
     /// Colour every drawn line is painted with.
     #[serde(with = "hex_color", default = "section_line_color_default")]
     pub(crate) line_color: Color32,
+    /// Thickness a construction object is painted with, in points, kept inside
+    /// [`SECTION_CONSTRUCTION_WIDTH_MIN`]..=[`SECTION_CONSTRUCTION_WIDTH_MAX`].
+    pub(crate) construction_width: f32,
+    /// Colour a construction object is painted with.
+    #[serde(with = "hex_color", default = "section_construction_color_default")]
+    pub(crate) construction_color: Color32,
+    /// The line type a construction object is painted with.
+    pub(crate) construction_style: ConstructionStyle,
     /// Extra diameter of the ring around an open point, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) ring_diameter: f32,
@@ -2042,6 +2103,11 @@ fn section_line_color_default() -> Color32 {
     SECTION_LINE_COLOR_DEFAULT
 }
 
+/// The construction colour a settings file without a `construction_color` key is drawn with.
+fn section_construction_color_default() -> Color32 {
+    SECTION_CONSTRUCTION_COLOR_DEFAULT
+}
+
 /// The ring colour a settings file without a `ring_color` key is drawn with.
 fn section_ring_color_default() -> Color32 {
     SECTION_RING_COLOR_DEFAULT
@@ -2070,6 +2136,9 @@ impl SectionDisplay {
             point_color: self.point_color,
             line_width: clamp_section_line_width(self.line_width),
             line_color: self.line_color,
+            construction_width: clamp_section_construction_width(self.construction_width),
+            construction_color: self.construction_color,
+            construction_style: self.construction_style,
             ring_diameter: clamp_highlight_diameter(self.ring_diameter),
             ring_color: self.ring_color,
             fill_color: self.fill_color,
@@ -2098,6 +2167,21 @@ impl SectionDisplay {
     /// Colour every drawn line is painted with.
     pub(crate) fn line_color(self) -> Color32 {
         self.line_color
+    }
+
+    /// Thickness a construction object is painted with, in points, inside the allowed range.
+    pub(crate) fn construction_width(self) -> f32 {
+        self.clamped().construction_width
+    }
+
+    /// Colour a construction object is painted with.
+    pub(crate) fn construction_color(self) -> Color32 {
+        self.construction_color
+    }
+
+    /// The line type a construction object is painted with.
+    pub(crate) fn construction_style(self) -> ConstructionStyle {
+        self.construction_style
     }
 
     /// Extra diameter of the ring around an open point, in points, inside the allowed range.
@@ -2140,13 +2224,17 @@ impl SectionDisplay {
 impl Default for SectionDisplay {
     /// The design default: a small red point marker - the brand red of the node markers - a
     /// near-white line of the width the editor has always drawn, a thin red ring 8 points
-    /// beyond a point that is still open, and a soft blue highlight under a closed contour.
+    /// beyond a point that is still open, a soft green highlight under a closed contour, and a
+    /// thin dashed light-grey construction object.
     fn default() -> Self {
         Self {
             point_size: SECTION_POINT_SIZE_DEFAULT,
             point_color: SECTION_POINT_COLOR_DEFAULT,
             line_width: SECTION_LINE_WIDTH_DEFAULT,
             line_color: SECTION_LINE_COLOR_DEFAULT,
+            construction_width: SECTION_CONSTRUCTION_WIDTH_DEFAULT,
+            construction_color: SECTION_CONSTRUCTION_COLOR_DEFAULT,
+            construction_style: SECTION_CONSTRUCTION_STYLE_DEFAULT,
             ring_diameter: SECTION_RING_DIAMETER_DEFAULT,
             ring_color: SECTION_RING_COLOR_DEFAULT,
             fill_color: SECTION_FILL_COLOR_DEFAULT,
@@ -2180,6 +2268,21 @@ pub(crate) fn clamp_section_line_width(width: f32) -> f32 {
         width.clamp(SECTION_LINE_WIDTH_MIN, SECTION_LINE_WIDTH_MAX)
     } else {
         SECTION_LINE_WIDTH_DEFAULT
+    }
+}
+
+/// `width` floored and capped into
+/// [`SECTION_CONSTRUCTION_WIDTH_MIN`]..=[`SECTION_CONSTRUCTION_WIDTH_MAX`].
+///
+/// A non-finite value falls back to [`SECTION_CONSTRUCTION_WIDTH_DEFAULT`].
+pub(crate) fn clamp_section_construction_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.clamp(
+            SECTION_CONSTRUCTION_WIDTH_MIN,
+            SECTION_CONSTRUCTION_WIDTH_MAX,
+        )
+    } else {
+        SECTION_CONSTRUCTION_WIDTH_DEFAULT
     }
 }
 
@@ -3766,6 +3869,43 @@ mod tests {
         assert_eq!(default.fill_opacity(), 0.40);
         assert_eq!(default.mesh_color(), SECTION_MESH_COLOR_DEFAULT);
         assert_eq!(default.mesh_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
+        // A construction object starts lighter than the outline: thinner, a muted grey, dashed.
+        assert_eq!(
+            default.construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_DEFAULT
+        );
+        assert!(default.construction_width() < default.line_width());
+        assert_eq!(
+            default.construction_color(),
+            SECTION_CONSTRUCTION_COLOR_DEFAULT
+        );
+        assert_eq!(default.construction_style(), ConstructionStyle::Dashed);
+        // Its thickness follows the same clamp rule as the line's.
+        let built = |construction_width: f32| SectionDisplay {
+            construction_width,
+            ..default
+        };
+        assert_eq!(
+            built(-4.0).construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_MIN
+        );
+        assert_eq!(
+            built(400.0).construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_MAX
+        );
+        assert_eq!(
+            built(f32::NAN).construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_DEFAULT
+        );
+        // Every line type names itself back, in the order the combo shares: solid, dashed, dotted.
+        assert_eq!(
+            ConstructionStyle::ALL.map(ConstructionStyle::name),
+            ["solid", "dashed", "dotted"]
+        );
+        for style in ConstructionStyle::ALL {
+            assert_eq!(ConstructionStyle::from_name(style.name()), Some(style));
+        }
+        assert_eq!(ConstructionStyle::from_name("wavy"), None);
 
         // Out-of-range values are pulled back in; `0` is allowed - that is how a user hides
         // the point markers or the ring without losing the geometry.

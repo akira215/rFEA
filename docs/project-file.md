@@ -21,11 +21,11 @@ its two line greys are a user setting, its visibility, cell size and subdivision
 model's ground plane and therefore the document's. The same split applies to the **recent
 projects** list of `File ▸ Open recents`: it is stored in `current.toml`, not in the document.
 
-## Layout (version 2)
+## Layout (version 3)
 
 ```toml
 # rFEA project document - see docs/project-file.md
-version = 2
+version = 3
 
 [units]
 length = "m"            # m | cm | mm
@@ -61,6 +61,9 @@ sites = [{ at = [0.02, 0.03], size = 0.002, radius = 0.008 }]
 fixed = [[0.02, 0.03]]
 vertices = [[0.0, 0.0], [0.01, 0.0]]    # metres
 triangles = [[0, 1, 2]]                 # counter-clockwise index triples
+[[sections.construction]]                # optional: construction objects (custom sections)
+from = [0.0, 0.005]                      # an edge, metres - a construction circle is two arcs
+to = [0.01, 0.005]
 
 [[groups]]
 id = 1
@@ -122,6 +125,10 @@ A `[[sections]]` entry is a beam profile the model measured once and carries wit
   `vertices` the mesh nodes (arrays of `[y, z]` metres) and `triangles` its counter-clockwise
   index triples. The **mesh itself** is stored, not just its recipe, so a saved section's nodes and
   elements come back unchanged.
+- `[[sections.construction]]` - optional: the **construction objects** of a custom section that
+  guided its tessellation (`section construction`), each an edge like a contour edge (`from`, `to`,
+  optional `arc`) in metres. A construction circle is stored as its two half-turn arcs; `section
+  edit` folds them back into the circle. Absent for a section without construction objects.
 
 The **outline is authoritative**: the section is measured from it when the document opens, and the
 `shape` + `definition` are the recipe that lets the dialog edit the profile again. A record that
@@ -148,16 +155,16 @@ solver produced, and a project opened without a solver build keeps it.
 
 ## Version and converters
 
-`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `2`).
+`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `3`).
 
 - A file with a **higher** version is refused: `the project file is from a newer rFEA
-  (version N, this build reads 2)`. It is never guessed at, and an open that fails changes
+  (version N, this build reads 3)`. It is never guessed at, and an open that fails changes
   nothing.
 - A **converter** reads an older version and writes the current one. The version is the first
   thing to inspect; every field of the current schema is optional (bar `version`), so a
   layout that only gained keys reads an older file with the defaults. Version 1 files (no
-  `[sections.mesh]`) open unchanged.
-- `file save` always writes `version = 2` and the current key set.
+  `[sections.mesh]`) and version 2 files (no `[[sections.construction]]`) open unchanged.
+- `file save` always writes `version = 3` and the current key set.
 
 ## Validation on open
 

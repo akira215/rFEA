@@ -37,30 +37,30 @@ use super::tool_cursor::{
 };
 use crate::app::settings::AngleUnit;
 use crate::app::settings::{
-    BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, GizmoSettings, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, SectionDisplay, SelectionWindowDisplay,
-    SnapSettings,
+    BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay, GizmoSettings,
+    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, SectionDisplay,
+    SelectionWindowDisplay, SnapSettings,
 };
 use crate::command::{
-    ArcMethod, CircleMethod, CommandRequest, FilletMethod, MeshMethod, RadiusTarget,
-    SECTION_RADIUS_OFF, SectionModifier, SectionTool, section_arc_center_angle_command,
-    section_arc_center_end_command, section_arc_handle_command, section_arc_points_command,
-    section_circle_center_command, section_circle_diameter_command, section_circle_points_command,
-    section_copy_command, section_fillet_command, section_line_command, section_mesh_add_command,
-    section_mesh_refine_command, section_move_command, section_offset_command,
-    section_point_command, section_radius_command, section_radius_edit_command,
-    section_rectangle_command, section_rotate_command, section_scale_command,
-    section_select_command, section_symmetry_command,
+    ArcMethod, CircleMethod, CommandRequest, ConstructionAction, FilletMethod, MeshMethod,
+    RadiusTarget, SECTION_CONSTRUCTION_CANCEL, SECTION_RADIUS_OFF, SectionModifier, SectionTool,
+    section_arc_center_angle_command, section_arc_center_end_command, section_arc_handle_command,
+    section_arc_points_command, section_circle_center_command, section_circle_diameter_command,
+    section_circle_points_command, section_copy_command, section_fillet_command,
+    section_line_command, section_mesh_add_command, section_mesh_refine_command,
+    section_move_command, section_offset_command, section_point_command, section_radius_command,
+    section_radius_edit_command, section_rectangle_command, section_rotate_command,
+    section_scale_command, section_select_command, section_symmetry_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
     ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
-    Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Loop, MeshSummary,
-    OffsetError, PlaneTransform, RadiusError, Section, SectionDraft, SectionError, SectionId,
-    SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation, TessellationError,
-    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
-    arc_through, circle_steps, circumcircle, rectangle_corners,
+    Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Edge, Loop,
+    MeshSummary, OffsetError, PlaneTransform, RadiusError, Section, SectionDraft, SectionError,
+    SectionId, SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation,
+    TessellationError, TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points,
+    arc_steps, arc_through, circle_steps, circumcircle, rectangle_corners,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -182,6 +182,18 @@ const RING_STROKE: f32 = 1.0;
 /// Thin, like the open-point ring: the handle is a control mark of the arc, not an object of the
 /// outline.
 const HANDLE_STROKE: f32 = 1.5;
+
+/// Length of one dash a **dashed** construction object is drawn with, in points.
+const DASH_LENGTH: f32 = 6.0;
+
+/// Gap between two dashes of a dashed construction object, in points.
+const DASH_GAP: f32 = 4.0;
+
+/// Spacing between two dots of a **dotted** construction object, in points.
+const DOT_SPACING: f32 = 4.0;
+
+/// Radius of one dot of a dotted construction object, in points.
+const DOT_RADIUS: f32 = 0.9;
 
 /// Radius around the pointer a draft point or line is picked at, in points.
 ///
@@ -2179,6 +2191,28 @@ impl ModifierEdit {
     }
 }
 
+/// What a *select items* step waits to do once `Enter` confirms the pick: a modifier gesture -
+/// its own first step (or `delete`, for erase) starts on the pick - or the construction toggle -
+/// the line of its action runs on the pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectingFor {
+    /// A modifier gesture armed with nothing picked (`section move|rotate|scale|symmetry|copy|
+    /// offset|erase`).
+    Modifier(SectionModifier),
+    /// The construction toggle armed with nothing picked (`section construction on|off|toggle`).
+    Construction(ConstructionAction),
+}
+
+/// Whether the pick `picked` confirms the *select items* step `pending`: anything picked for a
+/// modifier, and a line or a circle for the construction toggle - the points of the draft have no
+/// construction state.
+fn confirms_selecting(pending: SelectingFor, picked: &SectionSelection) -> bool {
+    match pending {
+        SelectingFor::Modifier(_) => !picked.is_empty(),
+        SelectingFor::Construction(_) => !picked.lines().is_empty() || !picked.circles().is_empty(),
+    }
+}
+
 /// Hands a modifier parked in its *select items* step over to its own gesture once `Enter` has
 /// confirmed the pick: `Move` and `Copy` start their origin pick, a rotate, a scale, a symmetry
 /// and an offset their own step, and the erase gesture is the `delete` line the canvas queues -
@@ -2344,10 +2378,11 @@ pub(crate) struct SectionView {
     /// The modifier gesture in hand that reads a point and a dynamic field - rotate, scale or
     /// symmetry - `None` while none is in hand.
     modifier: Option<ModifierEdit>,
-    /// The modifier parked in its *select items* step - armed while nothing was picked, waiting
-    /// for `Enter` to confirm the pick before its own gesture starts (`section move|rotate|scale|
-    /// symmetry|copy|erase` with no pick).
-    selecting_for: Option<SectionModifier>,
+    /// What is parked in its *select items* step - a modifier or the construction toggle, armed
+    /// while nothing was picked, waiting for `Enter` to confirm the pick before its own gesture or
+    /// action starts (`section move|rotate|scale|symmetry|copy|erase` and `section construction
+    /// on|off|toggle` with no pick).
+    selecting_for: Option<SelectingFor>,
     /// The radius edit in hand, `None` while no circle or arc edge is being re-radiused.
     radius: Option<RadiusEdit>,
     /// The circle or arc the right-click menu's `Radius` item would edit: what the click that
@@ -2513,7 +2548,8 @@ impl SectionView {
             return Err(TessellationError::NoArea);
         };
         draft.tessellation_mut().prune(&regions);
-        Tessellation::of(&regions, draft.tessellation())
+        let constraints = draft.construction_edges();
+        Tessellation::of(&regions, draft.tessellation(), &constraints)
     }
 
     /// Appends one line to the draft, in the section plane (SI metres).
@@ -2683,7 +2719,8 @@ impl SectionView {
         self.tessellation = if state.mesh {
             self.draft.as_ref().and_then(|draft| {
                 let regions = draft.closed_regions()?;
-                Tessellation::of(&regions, draft.tessellation()).ok()
+                let constraints = draft.construction_edges();
+                Tessellation::of(&regions, draft.tessellation(), &constraints).ok()
             })
         } else {
             None
@@ -2886,10 +2923,53 @@ impl SectionView {
         // always asks for the items first; every other modifier asks for them only while nothing
         // is picked.
         if modifier == SectionModifier::Erase || self.selection.is_empty() {
-            self.selecting_for = Some(modifier);
+            self.selecting_for = Some(SelectingFor::Modifier(modifier));
             return;
         }
         self.begin_modifier(modifier);
+    }
+
+    /// Arms the **construction toggle's** *select items* step (`section construction
+    /// on|off|toggle` with nothing picked): the canvas keeps its pick mode, shows the `Select
+    /// items` prompt and `Enter` confirms the pick, queueing the action's own line again with the
+    /// pick in place.
+    ///
+    /// Like a modifier gesture it puts a creation tool and every other gesture in hand down; an
+    /// empty draft holds nothing to act on, so nothing is armed then.
+    pub(crate) fn arm_construction(&mut self, action: ConstructionAction) {
+        if !self.has_geometry() {
+            return;
+        }
+        self.set_tool(None);
+        self.band = None;
+        self.grab = None;
+        self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.radius = None;
+        self.hover = SectionPick::default();
+        self.cursor = None;
+        self.selecting_for = Some(SelectingFor::Construction(action));
+    }
+
+    /// Puts the construction toggle's *select items* step down (`section construction cancel`,
+    /// the line `Esc` queues); answers whether it was in hand. A modifier's select step is left
+    /// alone.
+    pub(crate) fn cancel_construction(&mut self) -> bool {
+        if !matches!(self.selecting_for, Some(SelectingFor::Construction(_))) {
+            return false;
+        }
+        self.selecting_for = None;
+        self.cursor = None;
+        self.band = None;
+        self.hover = SectionPick::default();
+        true
+    }
+
+    /// Whether the construction toggle is waiting for its *select items* step (`section
+    /// construction on|off|toggle` armed with nothing picked).
+    pub(crate) fn selecting_construction(&self) -> bool {
+        matches!(self.selecting_for, Some(SelectingFor::Construction(_)))
     }
 
     /// Starts the first step of `modifier` - the point its crosshair asks for - on the geometry
@@ -2956,7 +3036,12 @@ impl SectionView {
         if self.move_origin.is_some() {
             return Some(SectionModifier::Move);
         }
-        self.selecting_for
+        // The construction toggle's select items step is no modifier gesture: its icon and the
+        // status bar name it on their own.
+        match self.selecting_for {
+            Some(SelectingFor::Modifier(modifier)) => Some(modifier),
+            _ => None,
+        }
     }
 
     /// Arms the radius edit of the circle or arc edge `target` (`section radius circle|line
@@ -3020,7 +3105,10 @@ impl SectionView {
             return Some(SECTION_RADIUS_OFF.to_owned());
         }
         if let Some(pending) = self.selecting_for {
-            return Some(pending.off_command());
+            return Some(match pending {
+                SelectingFor::Modifier(modifier) => modifier.off_command(),
+                SelectingFor::Construction(_) => SECTION_CONSTRUCTION_CANCEL.to_owned(),
+            });
         }
         if let Some(modifier) = self.modifier.as_ref().map(ModifierEdit::modifier) {
             return Some(modifier.off_command());
@@ -3139,6 +3227,76 @@ impl SectionView {
     /// How many circles the draft holds.
     pub(crate) fn circle_count(&self) -> usize {
         self.draft.as_ref().map_or(0, |draft| draft.circles().len())
+    }
+
+    /// Whether each line of the draft is a construction object, in draft order.
+    pub(crate) fn construction_lines(&self) -> Vec<bool> {
+        self.draft
+            .as_ref()
+            .map(|draft| draft.lines().iter().map(|line| line.construction).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether each circle of the draft is a construction object, in draft order.
+    pub(crate) fn construction_circles(&self) -> Vec<bool> {
+        self.draft
+            .as_ref()
+            .map(|draft| {
+                draft
+                    .circles()
+                    .iter()
+                    .map(|circle| circle.construction)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether the pick holds a line or a circle and every picked line and circle is a
+    /// construction object - what the construction toggle icon reads as lit.
+    pub(crate) fn pick_is_construction(&self) -> bool {
+        let Some(draft) = self.draft.as_ref() else {
+            return false;
+        };
+        let lines = self.selection.lines();
+        let circles = self.selection.circles();
+        if lines.is_empty() && circles.is_empty() {
+            return false;
+        }
+        lines
+            .iter()
+            .all(|id| draft.lines().get(*id).is_some_and(|line| line.construction))
+            && circles.iter().all(|id| {
+                draft
+                    .circles()
+                    .get(*id)
+                    .is_some_and(|circle| circle.construction)
+            })
+    }
+
+    /// Marks the lines `lines` and the circles `circles` of the draft as construction objects
+    /// (`construction`) or contour objects; answers whether anything changed
+    /// (`section construction [on|off|toggle]`).
+    ///
+    /// The contour never reads a construction object, so the outline, its fill and its properties
+    /// stay exactly as they were; a tessellation already shown is rebuilt for the new constraint
+    /// set, and the axes gizmo goes as on every edit.
+    pub(crate) fn set_construction(
+        &mut self,
+        lines: &BTreeSet<usize>,
+        circles: &BTreeSet<usize>,
+        construction: bool,
+    ) -> bool {
+        let lines: Vec<usize> = lines.iter().copied().collect();
+        let circles: Vec<usize> = circles.iter().copied().collect();
+        let changed = match &mut self.draft {
+            Some(draft) => draft.set_construction(&lines, &circles, construction),
+            None => false,
+        };
+        if changed {
+            self.refresh_outline();
+            self.axes = false;
+        }
+        changed
     }
 
     /// The lines that are arc edges (fillets and circle segments), as indices into the draft's
@@ -3630,7 +3788,13 @@ impl SectionView {
             return Err(SectionError::Draft(DraftError::Nothing));
         };
         let geometry = Contours::of(draft.loops()?);
-        Section::new_custom(id, name, geometry, self.tessellation.clone())
+        Section::new_custom(
+            id,
+            name,
+            geometry,
+            self.tessellation.clone(),
+            draft.construction_edges(),
+        )
     }
 
     /// Opens a section of the model in the editor (`section edit`): its outline becomes the
@@ -3658,6 +3822,26 @@ impl SectionView {
         if let Some(mesh) = &section.tessellation {
             *draft.tessellation_mut() = mesh.settings.clone();
             self.tessellation = Some(mesh.clone());
+        }
+        // The construction curves the saved section carries come back as construction geometry;
+        // the two half-turn arcs of a construction circle fold back into the circle they were.
+        let mut index = 0;
+        while index < section.construction.len() {
+            let edge = section.construction[index];
+            if let Some(next) = section.construction.get(index + 1)
+                && let Some((center, radius)) = construction_circle_pair(&edge, next)
+            {
+                draft.push_construction_circle(center, radius);
+                index += 2;
+                continue;
+            }
+            let arc = edge.arc.map(|arc| DraftArc {
+                center: arc.center,
+                radius: arc.radius,
+                ccw: arc.ccw,
+            });
+            draft.push_construction_edge(edge.from, edge.to, arc);
+            index += 1;
         }
         // What was loaded is edited with the pointer, so the editor opens in its selection mode.
         self.tool_kind = None;
@@ -3726,6 +3910,25 @@ impl SectionView {
 ///
 /// A circle cut into two arcs at other points is a pair of arcs of the outline, not a circle: the
 /// two vertices are what the cut put there, so `section edit` brings them back.
+/// Whether two consecutive construction curves are the two half-turn arcs of one construction
+/// circle - the form [`SectionDraft::construction_edges`] writes a circle in: same centre, same
+/// radius, each counter-clockwise from one end to the other's start.
+fn construction_circle_pair(first: &Edge, second: &Edge) -> Option<(DVec2, f64)> {
+    let (Some(a), Some(b)) = (first.arc, second.arc) else {
+        return None;
+    };
+    if !a.ccw
+        || !b.ccw
+        || a.center.distance(b.center) > 1e-9
+        || (a.radius - b.radius).abs() > 1e-9
+        || first.to.distance(second.from) > 1e-9
+        || second.to.distance(first.from) > 1e-9
+    {
+        return None;
+    }
+    Some((a.center, a.radius))
+}
+
 fn as_circle(contour: &Loop) -> Option<(DVec2, f64)> {
     let [first, second] = contour.edges.as_slice() else {
         return None;
@@ -5062,18 +5265,28 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
-    // The *select items* step of a modifier parked while nothing was picked: the canvas keeps its
-    // pick mode (click, `Shift`-click, box, lasso) and `Enter` confirms the pick, handing the
-    // gesture over to its own first step - or to `delete` for the erase gesture - on the spot.
+    // The *select items* step of a modifier - or of the construction toggle - parked while
+    // nothing was picked: the canvas keeps its pick mode (click, `Shift`-click, box, lasso) and
+    // `Enter` confirms the pick, handing a modifier over to its own first step - or to `delete`
+    // for the erase gesture - or queueing the construction action's line again, on the spot. A
+    // pick holding only points confirms a modifier but not the construction toggle, which acts on
+    // the lines and circles alone.
     if let Some(pending) = *selecting_for
         && !owns_keyboard
-        && !picked.is_empty()
+        && confirms_selecting(pending, picked)
         && frame_keys
             .iter()
             .any(|key| matches!(key, FrameKey::Stroke(Stroke::Place)))
     {
         *selecting_for = None;
-        if let Some(line) = hand_over_modifier(move_origin, copy_origin, modifier, pending) {
+        let line = match pending {
+            SelectingFor::Modifier(pending_modifier) => {
+                hand_over_modifier(move_origin, copy_origin, modifier, pending_modifier)
+                    .map(str::to_owned)
+            }
+            SelectingFor::Construction(action) => Some(action.command()),
+        };
+        if let Some(line) = line {
             requests.write(CommandRequest::new(line));
         }
         redraw.write(RequestRedraw);
@@ -6128,13 +6341,48 @@ fn paint_draft(
     display: SectionDisplay,
 ) {
     let stroke = egui::Stroke::new(display.line_width(), display.line_color());
+    let construction_stroke =
+        egui::Stroke::new(display.construction_width(), display.construction_color());
+    let construction_style = display.construction_style();
     for line in draft.lines() {
-        paint_draft_edge(painter, view, centre, draft, *line, stroke);
+        if line.construction {
+            paint_draft_edge(
+                painter,
+                view,
+                centre,
+                draft,
+                *line,
+                construction_stroke,
+                construction_style,
+            );
+        } else {
+            paint_draft_edge(
+                painter,
+                view,
+                centre,
+                draft,
+                *line,
+                stroke,
+                ConstructionStyle::Solid,
+            );
+        }
     }
     for circle in draft.circles() {
         let center = draft.circle_center(*circle);
-        let radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
-        painter.circle_stroke(view.screen(center * MM_PER_M, centre), radius, stroke);
+        if circle.construction {
+            paint_circle_curve(
+                painter,
+                view,
+                centre,
+                center,
+                circle.radius,
+                construction_stroke,
+                construction_style,
+            );
+        } else {
+            let radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+            painter.circle_stroke(view.screen(center * MM_PER_M, centre), radius, stroke);
+        }
     }
 
     // The handles of the arc edges: the middle of each arc and the centre of its circle, drawn
@@ -6212,6 +6460,9 @@ fn paint_handle(
 
 /// Paints one edge of the draft: a straight line as the segment between its points, an arc edge
 /// (a fillet) as its sampled curve - the shape the user sees is the geometry the contour reads.
+///
+/// `style` is the line type it is stroked with: solid for the outline, the user's construction
+/// line type for a construction edge.
 fn paint_draft_edge(
     painter: &egui::Painter,
     view: &View2d,
@@ -6219,13 +6470,16 @@ fn paint_draft_edge(
     draft: &SectionDraft,
     line: DraftLine,
     stroke: egui::Stroke,
+    style: ConstructionStyle,
 ) {
     let (start, end) = draft.line_points(line);
-    paint_edge(painter, view, centre, start, end, line.arc, stroke);
+    paint_edge(painter, view, centre, start, end, line.arc, stroke, style);
 }
 
 /// Paints the edge from `from` to `to` (metres, in the section plane): a segment, or the arc `arc`
-/// from `from` to `to` sampled along the circle.
+/// from `from` to `to` sampled along the circle. `style` is the line type: a solid line, dashes or
+/// dots.
+#[allow(clippy::too_many_arguments)]
 fn paint_edge(
     painter: &egui::Painter,
     view: &View2d,
@@ -6234,16 +6488,19 @@ fn paint_edge(
     to: DVec2,
     arc: Option<DraftArc>,
     stroke: egui::Stroke,
+    style: ConstructionStyle,
 ) {
     match arc {
         None => {
-            painter.line_segment(
-                [
-                    view.screen(from * MM_PER_M, centre),
-                    view.screen(to * MM_PER_M, centre),
-                ],
-                stroke,
-            );
+            let points = [
+                view.screen(from * MM_PER_M, centre),
+                view.screen(to * MM_PER_M, centre),
+            ];
+            if style == ConstructionStyle::Solid {
+                painter.line_segment(points, stroke);
+            } else {
+                paint_curve(painter, &points, stroke, style);
+            }
         }
         Some(arc) => {
             // Sampled for the zoom: `arc_steps` keeps every chord within a fifth of a point of the
@@ -6254,7 +6511,73 @@ fn paint_edge(
                 .into_iter()
                 .map(|point| view.screen(point * MM_PER_M, centre))
                 .collect();
-            painter.add(egui::Shape::line(points, stroke));
+            paint_curve(painter, &points, stroke, style);
+        }
+    }
+}
+
+/// Paints a circle of the draft in `stroke` with line type `style`: a solid circle as egui's
+/// circle stroke, a dashed or dotted one as its `circle_steps` screen chords closed on the first
+/// point - so the marks follow the curve.
+fn paint_circle_curve(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    center: DVec2,
+    radius: f64,
+    stroke: egui::Stroke,
+    style: ConstructionStyle,
+) {
+    let screen_radius = (radius * MM_PER_M) as f32 * view.zoom();
+    if screen_radius <= 0.0 {
+        return;
+    }
+    if style == ConstructionStyle::Solid {
+        painter.circle_stroke(
+            view.screen(center * MM_PER_M, centre),
+            screen_radius,
+            stroke,
+        );
+        return;
+    }
+    let steps = circle_steps(screen_radius);
+    let mut points: Vec<egui::Pos2> = (0..=steps)
+        .map(|index| {
+            let angle = std::f64::consts::TAU * index as f64 / steps as f64;
+            let at = center + DVec2::new(angle.cos(), angle.sin()) * radius;
+            view.screen(at * MM_PER_M, centre)
+        })
+        .collect();
+    if let Some(first) = points.first().copied() {
+        points.push(first);
+    }
+    paint_curve(painter, &points, stroke, style);
+}
+
+/// Paints the screen polyline `points` in `stroke` with line type `style`: one unbroken line,
+/// dashes with gaps, or dots with gaps.
+fn paint_curve(
+    painter: &egui::Painter,
+    points: &[egui::Pos2],
+    stroke: egui::Stroke,
+    style: ConstructionStyle,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    match style {
+        ConstructionStyle::Solid => {
+            painter.add(egui::Shape::line(points.to_vec(), stroke));
+        }
+        ConstructionStyle::Dashed => {
+            for shape in egui::Shape::dashed_line(points, stroke, DASH_LENGTH, DASH_GAP) {
+                painter.add(shape);
+            }
+        }
+        ConstructionStyle::Dotted => {
+            for shape in egui::Shape::dotted_line(points, stroke.color, DOT_SPACING, DOT_RADIUS) {
+                painter.add(shape);
+            }
         }
     }
 }
@@ -6280,7 +6603,16 @@ fn paint_corner_ghost(
         } else {
             start
         };
-        paint_edge(painter, view, centre, far, end, None, stroke);
+        paint_edge(
+            painter,
+            view,
+            centre,
+            far,
+            end,
+            None,
+            stroke,
+            ConstructionStyle::Solid,
+        );
     }
     paint_edge(
         painter,
@@ -6290,6 +6622,7 @@ fn paint_corner_ghost(
         corner.second,
         corner.arc,
         stroke,
+        ConstructionStyle::Solid,
     );
 }
 
@@ -6367,7 +6700,16 @@ fn paint_arc_ghost(
     stroke: egui::Stroke,
 ) {
     let (start, end, arc) = arc_ghost_metres(start, end, arc);
-    paint_edge(painter, view, centre, start, end, Some(arc), stroke);
+    paint_edge(
+        painter,
+        view,
+        centre,
+        start,
+        end,
+        Some(arc),
+        stroke,
+        ConstructionStyle::Solid,
+    );
 }
 
 /// The ghost arc of the arc tool in the metres [`paint_edge`] reads: its two ends and its circle
@@ -6427,6 +6769,7 @@ fn paint_radius_ghost(
                 plan.second,
                 Some(plan.arc),
                 stroke,
+                ConstructionStyle::Solid,
             );
         }
     }
@@ -6530,7 +6873,11 @@ fn modifier_fields<'a>(
 /// The 2D answer to the 3D overlay's emphasis: a point wears the node hover or selection ring (the
 /// marker plus the extra diameter the 3D view gives it), a line the beam line's colour at the
 /// line's own width plus the extra one, and a circle its own circumference the same way - so a
-/// pick reads exactly as it does in 3D.
+/// pick reads exactly as it does in 3D. A **construction** object keeps its line type under the
+/// highlight: the pick is painted in the hover or selection colour, over the very dashes (or
+/// dots, or solid line) the user chose for construction objects
+/// (`sections construction style`), so the highlight never turns a construction object into a
+/// contour one.
 #[allow(clippy::too_many_arguments)]
 fn paint_picks(
     painter: &egui::Painter,
@@ -6561,24 +6908,42 @@ fn paint_picks(
         )
     };
     let line_stroke = egui::Stroke::new(display.line_width() + line_extra, line_color);
+    let construction_style = display.construction_style();
     for id in lines {
         let Some(line) = draft.lines().get(id) else {
             continue;
         };
-        paint_draft_edge(painter, view, centre, draft, *line, line_stroke);
+        let style = if line.construction {
+            construction_style
+        } else {
+            ConstructionStyle::Solid
+        };
+        paint_draft_edge(painter, view, centre, draft, *line, line_stroke, style);
     }
     for id in circles {
         let Some(circle) = draft.circles().get(id) else {
             continue;
         };
         let center = draft.circle_center(*circle);
-        let screen_radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
-        if screen_radius > 0.0 {
-            painter.circle_stroke(
-                view.screen(center * MM_PER_M, centre),
-                screen_radius,
+        if circle.construction {
+            paint_circle_curve(
+                painter,
+                view,
+                centre,
+                center,
+                circle.radius,
                 line_stroke,
+                construction_style,
             );
+        } else {
+            let screen_radius = (circle.radius * MM_PER_M) as f32 * view.zoom();
+            if screen_radius > 0.0 {
+                painter.circle_stroke(
+                    view.screen(center * MM_PER_M, centre),
+                    screen_radius,
+                    line_stroke,
+                );
+            }
         }
     }
     let marker = display.point_size() * 0.5 * view.zoom();
@@ -6717,6 +7082,7 @@ fn paint_move_ghost(
             at(line.end, end),
             arc_of(index, line.arc),
             stroke,
+            ConstructionStyle::Solid,
         );
     }
     for circle in draft.circles() {
@@ -6782,6 +7148,7 @@ fn paint_copy_ghost(
             at(line.end),
             line.arc,
             stroke,
+            ConstructionStyle::Solid,
         );
     }
     for circle in &plan.circles {
@@ -6835,6 +7202,7 @@ fn paint_transform_ghost(
             plan.point_at(line.end, end),
             plan.arc_of(index, line.arc),
             stroke,
+            ConstructionStyle::Solid,
         );
     }
     for (index, circle) in draft.circles().iter().enumerate() {
@@ -9381,6 +9749,120 @@ mod tests {
         assert!((rings[0].1 - 4.0).abs() < 1e-3, "8 pt beyond nothing");
     }
 
+    #[test]
+    fn a_picked_construction_object_keeps_its_own_line_type() {
+        // One contour line and one construction line, one contour circle and one construction
+        // circle: the pick wears the hover or selection colour either way, but a construction
+        // object keeps the line type the user chose for construction objects.
+        let mut draft = SectionDraft::new("D".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.1, 0.1));
+        draft.push_circle(DVec2::new(0.05, 0.2), 0.02);
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        assert!(draft.set_construction(&[1], &[1], true));
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let nodes = NodeDisplay::default();
+        let beams = BeamDisplay::default();
+        let base = SectionDisplay::default();
+        let picked = |lines: &[usize], circles: &[usize], style: ConstructionStyle| {
+            let display = SectionDisplay {
+                construction_style: style,
+                ..base
+            };
+            painted(|ui| {
+                paint_picks(
+                    ui.painter(),
+                    &view,
+                    centre,
+                    &draft,
+                    std::iter::empty(),
+                    lines.iter().copied(),
+                    circles.iter().copied(),
+                    nodes,
+                    beams,
+                    display,
+                    false,
+                )
+            })
+        };
+        let stroke = egui::Stroke::new(
+            base.line_width() + beams.selection_width(),
+            beams.selection_color(),
+        );
+        let strokes = |shapes: &[egui::Shape]| -> Vec<(egui::Stroke, f32)> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::LineSegment { points, stroke } => {
+                        Some((*stroke, points[1].distance(points[0])))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let rings = |shapes: &[egui::Shape]| -> Vec<egui::Stroke> {
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Circle(circle) if circle.stroke.width > 0.0 => Some(circle.stroke),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // A picked contour edge and circle are highlighted solid, whatever construction style is
+        // set: one unbroken stroke, one circle.
+        let drawn = strokes(&picked(&[0], &[], ConstructionStyle::Dashed));
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
+        assert_eq!(drawn[0].0, stroke);
+        assert!(drawn[0].1 > 100.0, "the whole edge: {}", drawn[0].1);
+        assert_eq!(
+            rings(&picked(&[], &[0], ConstructionStyle::Dashed)),
+            [stroke]
+        );
+
+        // A picked construction edge is highlighted in dashes - the construction line type - in
+        // the pick colour and width.
+        let drawn = strokes(&picked(&[1], &[], ConstructionStyle::Dashed));
+        assert!(drawn.len() > 10, "{drawn:?}");
+        for (drawn_stroke, length) in &drawn {
+            assert_eq!(*drawn_stroke, stroke);
+            assert!(*length <= DASH_LENGTH + 1e-3, "a dash: {length}");
+        }
+        // A picked construction circle runs along its circumference in dashes too, never as the
+        // solid ring of a contour circle.
+        let dashed_circle = picked(&[], &[1], ConstructionStyle::Dashed);
+        assert!(rings(&dashed_circle).is_empty(), "{dashed_circle:?}");
+        let drawn = strokes(&dashed_circle);
+        assert!(drawn.len() > 10, "{drawn:?}");
+        for (drawn_stroke, length) in &drawn {
+            assert_eq!(*drawn_stroke, stroke);
+            assert!(*length <= DASH_LENGTH + 1e-3, "a dash: {length}");
+        }
+
+        // A dotted construction object is picked as dots in the pick colour, and a solid one as
+        // one stroke again - the style the user set, nothing else.
+        let dotted = picked(&[1], &[], ConstructionStyle::Dotted);
+        assert!(strokes(&dotted).is_empty(), "{dotted:?}");
+        let dots: Vec<egui::Color32> = dotted
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Circle(circle) => Some(circle.fill),
+                _ => None,
+            })
+            .collect();
+        assert!(dots.len() > 10, "{dots:?}");
+        assert!(dots.iter().all(|fill| *fill == stroke.color), "{dots:?}");
+        let drawn = strokes(&picked(&[1], &[], ConstructionStyle::Solid));
+        assert_eq!(drawn.len(), 1, "{drawn:?}");
+        assert_eq!(drawn[0].0, stroke);
+        assert_eq!(
+            rings(&picked(&[], &[1], ConstructionStyle::Solid)),
+            [stroke]
+        );
+    }
+
     /// A draft of one line from the origin to `(100, 0)` millimetres - points `0` and `1`.
     fn line_draft() -> SectionDraft {
         let mut draft = SectionDraft::new("D".to_owned());
@@ -10322,6 +10804,164 @@ mod tests {
             "a loaded section opens in selection mode"
         );
         assert_eq!(reopened.line_count(), 4);
+    }
+
+    #[test]
+    fn toggling_construction_rebuilds_the_mesh_and_keeps_the_contour() {
+        // A circle inside the square is a hole of the contour; toggled into a construction
+        // object the contour is the whole square again and the mesh follows the circle's
+        // constraint.
+        let mut view = square_view();
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        view.generate_mesh()
+            .expect("the square with a circular hole meshes");
+        let ring_mesh = view.tessellation().cloned().expect("a mesh is held");
+        // Nothing picked: the toggle icon reads off.
+        assert!(!view.pick_is_construction());
+        assert!(view.set_construction(&BTreeSet::new(), &BTreeSet::from([0]), true));
+        assert_eq!(view.construction_circles(), [true]);
+        let finish = view
+            .draft()
+            .expect("a draft is open")
+            .finish()
+            .expect("the square still finishes");
+        assert_eq!(finish.regions.regions.len(), 1);
+        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+        let full_mesh = view
+            .tessellation()
+            .cloned()
+            .expect("the mesh follows the toggle");
+        assert_ne!(full_mesh.vertices, ring_mesh.vertices);
+        // The material holds triangles inside the circle and outside it, none crossing it.
+        let (center, radius) = (DVec2::new(0.05, 0.05), 0.02);
+        let (mut inside, mut outside) = (0usize, 0usize);
+        for &[a, b, c] in &full_mesh.triangles {
+            let corners = [
+                full_mesh.vertices[a as usize],
+                full_mesh.vertices[b as usize],
+                full_mesh.vertices[c as usize],
+            ];
+            let within = corners
+                .iter()
+                .filter(|point| point.distance(center) < radius - 1e-9)
+                .count();
+            let beyond = corners
+                .iter()
+                .filter(|point| point.distance(center) > radius + 1e-9)
+                .count();
+            assert!(
+                within == 0 || beyond == 0,
+                "a triangle crosses the construction circle: {corners:?}"
+            );
+            if within > 0 {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(
+            inside > 0 && outside > 0,
+            "{inside} inside, {outside} outside"
+        );
+
+        // Toggling the circle back restores the hole and the mesh of the ring.
+        assert!(view.set_construction(&BTreeSet::new(), &BTreeSet::from([0]), false));
+        assert_eq!(
+            view.tessellation().expect("a mesh is held").vertices,
+            ring_mesh.vertices
+        );
+        // A toggle that changes nothing reports so.
+        assert!(!view.set_construction(&BTreeSet::new(), &BTreeSet::new(), true));
+    }
+
+    #[test]
+    fn a_construction_line_guides_the_mesh_through_the_square() {
+        // A guide across the square: drawn as a line it is a chord of the contour and makes it
+        // a junction (nothing finishes), but toggled into a construction object it leaves the
+        // contour as the whole square and guides the mesh.
+        let mut view = square_view();
+        view.push_line(DVec2::new(-0.05, 0.05), DVec2::new(0.15, 0.05));
+        assert!(
+            view.finish().is_err(),
+            "a chord across the contour is no closed loop"
+        );
+        let horizontal: BTreeSet<usize> = {
+            let draft = view.draft().expect("a draft is open");
+            draft
+                .lines()
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    let (start, end) = draft.line_points(**line);
+                    (start.y - 0.05).abs() < 1e-12 && (end.y - 0.05).abs() < 1e-12
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        assert_eq!(horizontal.len(), 3, "two stubs and the chord");
+        assert!(view.set_construction(&horizontal, &BTreeSet::new(), true));
+        assert_eq!(
+            view.construction_lines()
+                .iter()
+                .filter(|flag| **flag)
+                .count(),
+            3
+        );
+        let finish = view
+            .draft()
+            .expect("a draft is open")
+            .finish()
+            .expect("the square finishes again");
+        assert_eq!(finish.regions.regions.len(), 1);
+        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+        view.generate_mesh().expect("the guided square meshes");
+        let mesh = view.tessellation().expect("a mesh is held");
+        for &[a, b, c] in &mesh.triangles {
+            let ys = [
+                mesh.vertices[a as usize].y,
+                mesh.vertices[b as usize].y,
+                mesh.vertices[c as usize].y,
+            ];
+            let below = ys.iter().filter(|y| **y < 0.05 - 1e-9).count();
+            let above = ys.iter().filter(|y| **y > 0.05 + 1e-9).count();
+            assert!(
+                below == 0 || above == 0,
+                "a triangle crosses the construction line: {ys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_and_reopening_a_custom_section_keeps_its_construction_objects() {
+        let mut view = square_view();
+        view.push_line(DVec2::new(0.02, 0.02), DVec2::new(0.08, 0.02));
+        view.push_circle(DVec2::new(0.05, 0.07), 0.01);
+        assert!(view.set_construction(&BTreeSet::from([4]), &BTreeSet::from([0]), true));
+        view.generate_mesh().expect("the square meshes");
+        let section = view
+            .save_section(SectionId::new(1), "Guided".to_owned())
+            .expect("the draft is a section");
+        assert_eq!(
+            section.construction.len(),
+            3,
+            "one construction line and the two halves of the circle"
+        );
+
+        let mut reopened = SectionView::default();
+        assert_eq!(reopened.open_section(&section), None);
+        assert_eq!(reopened.line_count(), 5);
+        assert_eq!(reopened.circle_count(), 1);
+        assert_eq!(
+            reopened.construction_lines(),
+            [false, false, false, false, true]
+        );
+        assert_eq!(reopened.construction_circles(), [true]);
+        assert_eq!(reopened.tessellation(), section.tessellation.as_ref());
+        // Saving the reopened draft again writes the same construction curves.
+        let again = reopened
+            .save_section(SectionId::new(2), "Guided".to_owned())
+            .expect("the reopened draft is a section");
+        assert_eq!(again.construction, section.construction);
     }
 
     #[test]
@@ -11305,6 +11945,83 @@ mod tests {
         assert!(view.edit_armed(), "a pick arms the rotate gesture at once");
         view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         assert_eq!(view.modifier(), None, "clearing the pick drops the gesture");
+    }
+
+    #[test]
+    fn the_construction_toggle_asks_for_the_items_when_nothing_is_picked() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // An empty draft holds nothing to act on: no step arms.
+        view.arm_construction(ConstructionAction::Toggle);
+        assert!(!view.selecting_construction());
+        assert_ne!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CONSTRUCTION_CANCEL)
+        );
+
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        // With nothing picked the toggle parks in its select items step: the creation tool goes
+        // down, the step is no modifier gesture, and `Esc` queues `section construction cancel`.
+        view.set_tool(Some(SectionTool::Line));
+        view.arm_construction(ConstructionAction::Toggle);
+        assert_eq!(view.armed(), None, "the step puts the creation tool down");
+        assert!(view.selecting_construction());
+        assert_eq!(view.modifier(), None, "not a modifier gesture");
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CONSTRUCTION_CANCEL)
+        );
+
+        // Only a line or a circle confirms it: a pick of points alone keeps the step armed. A
+        // modifier still confirms on a point alone.
+        let pending = SelectingFor::Construction(ConstructionAction::Toggle);
+        let pick = |points: &[usize], lines: &[usize], circles: &[usize]| {
+            let mut selection = SectionSelection::default();
+            selection.replace(
+                points.iter().copied().collect(),
+                lines.iter().copied().collect(),
+                circles.iter().copied().collect(),
+            );
+            selection
+        };
+        assert!(!confirms_selecting(pending, &SectionSelection::default()));
+        assert!(!confirms_selecting(pending, &pick(&[0], &[], &[])));
+        assert!(confirms_selecting(pending, &pick(&[], &[1], &[])));
+        assert!(confirms_selecting(pending, &pick(&[], &[], &[0])));
+        assert!(confirms_selecting(
+            SelectingFor::Modifier(SectionModifier::Move),
+            &pick(&[0], &[], &[])
+        ));
+
+        // `Enter` hands the pick over by queueing the action's own line: `toggle`, `on` or `off`.
+        for (action, line) in [
+            (ConstructionAction::Toggle, "section construction toggle"),
+            (ConstructionAction::On, "section construction on"),
+            (ConstructionAction::Off, "section construction off"),
+        ] {
+            assert_eq!(action.command(), line);
+            // The armed action is remembered, and a second arm replaces it.
+            view.arm_construction(action);
+            assert!(view.selecting_construction());
+        }
+
+        // The step survives an empty pick, a modifier's `off` leaves it alone, and `cancel` puts
+        // it down; a modifier armed over it takes the step, and `cancel` leaves the modifier.
+        view.arm_construction(ConstructionAction::On);
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        assert!(view.selecting_construction(), "survives an empty pick");
+        assert!(!view.cancel_modifier(SectionModifier::Rotate));
+        assert!(view.selecting_construction());
+        assert!(view.cancel_construction());
+        assert!(!view.selecting_construction());
+        assert!(!view.cancel_construction(), "nothing armed any more");
+        assert_eq!(view.escape_command(), None);
+        view.arm_construction(ConstructionAction::Toggle);
+        view.arm_modifier(SectionModifier::Rotate);
+        assert!(!view.selecting_construction());
+        assert!(!view.cancel_construction());
+        assert_eq!(view.modifier(), Some(SectionModifier::Rotate));
     }
 
     #[test]

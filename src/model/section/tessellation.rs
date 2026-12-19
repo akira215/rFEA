@@ -23,7 +23,7 @@ use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
 };
 
-use super::contour::Loop;
+use super::contour::{Edge, Loop};
 use super::mesh::MESH_CHORD;
 use super::region::{Region, Regions, inside};
 use crate::model::triangulate;
@@ -378,7 +378,7 @@ impl Tessellation {
                 reason: other.to_string(),
             },
         })?;
-        Self::of(&regions, settings)
+        Self::of(&regions, settings, &[])
     }
 
     /// Triangulates the material of `regions` at the density `settings` describes.
@@ -390,6 +390,12 @@ impl Tessellation {
     /// excluded from the refinement and dropped from the result, so only the filled area is
     /// meshed.
     ///
+    /// `constraints` are the **construction** curves the mesh may never cross: they are sampled
+    /// at the local target edge length and added to the triangulation as constraint edges after
+    /// the refinement, splitting the boundary or one another where they meet, so no triangle of
+    /// the result crosses a construction line. A construction curve outside the material
+    /// constrains only the faces that are dropped anyway.
+    ///
     /// # Errors
     ///
     /// [`TessellationError`] when a part encloses no area, its boundary crosses itself, the
@@ -398,6 +404,7 @@ impl Tessellation {
     pub(crate) fn of(
         regions: &Regions,
         settings: &TessellationSettings,
+        constraints: &[Edge],
     ) -> Result<Self, TessellationError> {
         if regions.regions.is_empty() {
             return Err(TessellationError::NoArea);
@@ -413,7 +420,7 @@ impl Tessellation {
             triangles: Vec::new(),
         };
         for region in &regions.regions {
-            mesh.add_region(region, &settings)?;
+            mesh.add_region(region, &settings, constraints)?;
         }
         if mesh.triangles.is_empty() {
             return Err(TessellationError::NoArea);
@@ -427,6 +434,7 @@ impl Tessellation {
         &mut self,
         region: &Region,
         settings: &TessellationSettings,
+        constraints: &[Edge],
     ) -> Result<(), TessellationError> {
         let mut rings: Vec<Vec<DVec2>> = Vec::with_capacity(1 + region.holes.len());
         rings.push(sample_loop(&region.outer, settings));
@@ -455,7 +463,7 @@ impl Tessellation {
             });
         }
         let (local_vertices, local_triangles) =
-            triangulate_region(&rings, &points, edges, settings, budget)?;
+            triangulate_region(&rings, &points, edges, settings, budget, constraints)?;
         let area: f64 = local_triangles
             .iter()
             .map(|&[a, b, c]| {
@@ -624,39 +632,64 @@ impl Tessellation {
 fn sample_loop(contour: &Loop, settings: &TessellationSettings) -> Vec<DVec2> {
     let mut points: Vec<DVec2> = Vec::new();
     for edge in &contour.edges {
-        points.push(edge.from);
-        let midpoint = (edge.from + edge.to) * 0.5;
-        let local = [edge.from, midpoint, edge.to]
-            .iter()
-            .map(|point| settings.size_at(*point))
-            .fold(f64::INFINITY, f64::min);
-        match edge.arc {
-            None => {
-                let length = edge.from.distance(edge.to);
-                let steps = (length / local).ceil().clamp(1.0, 4096.0) as usize;
-                for step in 1..steps {
-                    let fraction = step as f64 / steps as f64;
-                    points.push(edge.from + (edge.to - edge.from) * fraction);
-                }
+        points.extend(sample_edge(edge, settings));
+    }
+    clean_ring(points)
+}
+
+/// One edge sampled at the local target edge length of `settings`: the straight edge split so no
+/// segment is longer than the length the field gives there, the arc split for the same spacing
+/// and never coarser than the sagitta `MESH_CHORD` allows. Both ends of the edge are the chain's
+/// first and last point, kept exactly - so the next edge of a curve starts where this one ended
+/// and no sliver is left between two samples.
+fn sample_edge(edge: &Edge, settings: &TessellationSettings) -> Vec<DVec2> {
+    let mut points: Vec<DVec2> = vec![edge.from];
+    let midpoint = (edge.from + edge.to) * 0.5;
+    let local = [edge.from, midpoint, edge.to]
+        .iter()
+        .map(|point| settings.size_at(*point))
+        .fold(f64::INFINITY, f64::min);
+    match edge.arc {
+        None => {
+            let length = edge.from.distance(edge.to);
+            let steps = (length / local).ceil().clamp(1.0, 4096.0) as usize;
+            for step in 1..steps {
+                let fraction = step as f64 / steps as f64;
+                points.push(edge.from + (edge.to - edge.from) * fraction);
             }
-            Some(arc) => {
-                let (start, end) = arc.sweep(edge.from, edge.to);
-                let sweep = (end - start).abs();
-                let arc_length = arc.radius * sweep;
-                let by_size = (arc_length / local).ceil().clamp(1.0, 4096.0) as usize;
-                let by_chord = super::contour::arc_samples(arc.radius, sweep, MESH_CHORD);
-                let steps = by_size.max(by_chord).max(1);
-                for step in 1..steps {
-                    let angle = start + (end - start) * step as f64 / steps as f64;
-                    points.push(DVec2::new(
-                        arc.center.x + arc.radius * angle.cos(),
-                        arc.center.y + arc.radius * angle.sin(),
-                    ));
-                }
+        }
+        Some(arc) => {
+            let (start, end) = arc.sweep(edge.from, edge.to);
+            let sweep = (end - start).abs();
+            let arc_length = arc.radius * sweep;
+            let by_size = (arc_length / local).ceil().clamp(1.0, 4096.0) as usize;
+            let by_chord = super::contour::arc_samples(arc.radius, sweep, MESH_CHORD);
+            let steps = by_size.max(by_chord).max(1);
+            for step in 1..steps {
+                let angle = start + (end - start) * step as f64 / steps as f64;
+                points.push(DVec2::new(
+                    arc.center.x + arc.radius * angle.cos(),
+                    arc.center.y + arc.radius * angle.sin(),
+                ));
             }
         }
     }
-    clean_ring(points)
+    points.push(edge.to);
+    clean_chain(points)
+}
+
+/// `points` without consecutive copies, keeping the first and the last point of the chain.
+fn clean_chain(points: Vec<DVec2>) -> Vec<DVec2> {
+    let mut chain: Vec<DVec2> = Vec::with_capacity(points.len());
+    for point in points {
+        if chain
+            .last()
+            .is_none_or(|last| last.distance(point) > RING_TOUCH)
+        {
+            chain.push(point);
+        }
+    }
+    chain
 }
 
 /// `points` without consecutive copies and without a closing point that repeats the first, so the
@@ -811,14 +844,21 @@ fn force_vertices(
 }
 
 /// Triangulates one region: the constrained Delaunay triangulation of `points` and `edges`,
-/// refined at the density `settings` asks for, with the faces outside the constraint rings - the
-/// exterior and the holes - dropped and the material faces returned counter-clockwise.
+/// refined at the density `settings` asks for, with the construction curves `constraints` added
+/// as constraint edges no triangle may cross, and the material faces returned counter-clockwise.
+///
+/// The material faces are selected by their centroid lying in the material rings, not by spade's
+/// `excluded_faces`: a construction curve added after the refinement (a closed construction
+/// circle, say) sits *inside* the material and would land on the excluded side of spade's
+/// even-odd peeling, and the refinement's face handles are stale once a constraint split is
+/// inserted.
 fn triangulate_region(
     rings: &[Vec<DVec2>],
     points: &[DVec2],
     edges: Vec<[usize; 2]>,
     settings: &TessellationSettings,
     budget: usize,
+    constraints: &[Edge],
 ) -> Result<(Vec<DVec2>, Vec<[u32; 3]>), TessellationError> {
     let vertices: Vec<Point2<f64>> = points.iter().map(|p| Point2::new(p.x, p.y)).collect();
     let mut conflict = false;
@@ -838,7 +878,6 @@ fn triangulate_region(
     // and refinement has to be allowed to fix it (the upper bound is driven locally below, against
     // the size field at each triangle's centroid).
     let min_area = 0.001 * smallest * smallest;
-    let mut excluded: HashSet<FixedFaceHandle<InnerTag>> = HashSet::new();
     for pass in 0..=MAX_REFINE_PASSES {
         // Spade's refinement restores the angle bound on the current triangulation (and re-derives
         // the faces outside the constraint rings, kept out of it).
@@ -854,7 +893,8 @@ fn triangulate_region(
                 limit: MAX_VERTICES,
             });
         }
-        excluded = result.excluded_faces.into_iter().collect();
+        let excluded: HashSet<FixedFaceHandle<InnerTag>> =
+            result.excluded_faces.into_iter().collect();
         // The area-driven pass: every face still larger than its own target area takes one new
         // point, placed where the mesh needs it - the circumcentre when it is safe, the centroid
         // otherwise - so the mesh reads as Delaunay refinement rather than as a lattice.
@@ -899,13 +939,39 @@ fn triangulate_region(
             break;
         }
     }
+    // The construction curves, added once the material is refined: every sampled segment becomes
+    // a constraint edge, splitting an existing constraint edge it crosses (`add_constraint_and_split`
+    // inserts the crossing vertex) - so the boundary ring and other construction curves are cut
+    // where they meet and no triangle can cross the curve afterwards.
+    if !constraints.is_empty() {
+        for edge in constraints {
+            let chain = sample_edge(edge, settings);
+            for pair in chain.windows(2) {
+                let from = cdt
+                    .insert(Point2::new(pair[0].x, pair[0].y))
+                    .map_err(|error| TessellationError::Triangulation {
+                        reason: error.to_string(),
+                    })?;
+                let to = cdt
+                    .insert(Point2::new(pair[1].x, pair[1].y))
+                    .map_err(|error| TessellationError::Triangulation {
+                        reason: error.to_string(),
+                    })?;
+                if from != to {
+                    cdt.add_constraint_and_split(from, to, |point| Point2::new(point.x, point.y));
+                }
+            }
+        }
+        if cdt.num_vertices() > budget {
+            return Err(TessellationError::TooDense {
+                limit: MAX_VERTICES,
+            });
+        }
+    }
     let mut index: HashMap<FixedVertexHandle, u32> = HashMap::new();
     let mut vertices_out: Vec<DVec2> = Vec::new();
     let mut triangles_out: Vec<[u32; 3]> = Vec::new();
     for face in cdt.inner_faces() {
-        if excluded.contains(&face.fix()) {
-            continue;
-        }
         let handles = face.vertices();
         let positions = face.positions().map(|point| DVec2::new(point.x, point.y));
         let [pa, pb, pc] = positions;
@@ -921,9 +987,8 @@ fn triangulate_region(
         };
         let centroid = (points[0] + points[1] + points[2]) / 3.0;
         if !rings_contain(rings, centroid) {
-            return Err(TessellationError::Invalid {
-                reason: "a triangle lies outside the section".to_owned(),
-            });
+            // Exterior, hole or island-gap face: only the material is meshed.
+            continue;
         }
         let mut corners = [0u32; 3];
         for (slot, (handle, point)) in corners.iter_mut().zip(handles.iter().zip(points)) {
@@ -1124,7 +1189,7 @@ mod tests {
     fn a_square_is_meshed_into_good_triangles() {
         let regions = regions(vec![square(0.0, 0.1)]);
         let settings = TessellationSettings::new(0.02);
-        let mesh = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
         assert!(mesh.min_angle() > 20.0, "{}", mesh.min_angle());
@@ -1154,7 +1219,7 @@ mod tests {
         // A 100 x 100 mm square with a 20 x 20 mm hole in the middle.
         let ring = regions(vec![square(0.0, 0.1), square(0.04, 0.06)]);
         let settings = TessellationSettings::new(0.01);
-        let mesh = Tessellation::of(&ring, &settings).expect("the ring meshes");
+        let mesh = Tessellation::of(&ring, &settings, &[]).expect("the ring meshes");
         assert!(mesh.validate(&ring).is_ok());
         assert!(
             (mesh.area() - (0.01 - 0.0004)).abs() < 1e-9,
@@ -1180,7 +1245,7 @@ mod tests {
             square(0.02, 0.08),
             square(0.04, 0.06),
         ]);
-        let mesh = Tessellation::of(&island, &settings).expect("the ring and the island mesh");
+        let mesh = Tessellation::of(&island, &settings, &[]).expect("the ring and the island mesh");
         assert!(mesh.validate(&island).is_ok());
         let expected = 0.01 - 0.0036 + 0.0004;
         assert!((mesh.area() - expected).abs() < 1e-9, "{}", mesh.area());
@@ -1202,7 +1267,7 @@ mod tests {
         outline.line(DVec2::ZERO);
         let regions = regions(vec![outline.close().expect("the L closes")]);
         let settings = TessellationSettings::new(0.02);
-        let mesh = Tessellation::of(&regions, &settings).expect("the L meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the L meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!((mesh.area() - 0.0064).abs() < 1e-9, "{}", mesh.area());
         for point in &mesh.vertices {
@@ -1224,7 +1289,7 @@ mod tests {
         outline.line(DVec2::ZERO);
         let regions = regions(vec![outline.close().expect("the rectangle closes")]);
         let settings = TessellationSettings::new(0.02);
-        let mesh = Tessellation::of(&regions, &settings).expect("the rectangle meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the rectangle meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!((mesh.area() - 0.004).abs() < 1e-9, "{}", mesh.area());
         assert!(mesh.vertices.len() > 4, "interior points were seeded");
@@ -1235,11 +1300,12 @@ mod tests {
     fn refining_a_node_densifies_its_neighbourhood_and_keeps_the_node() {
         let regions = regions(vec![square(0.0, 0.1)]);
         let mut settings = TessellationSettings::new(0.02);
-        let first = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let first = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         let centre = DVec2::new(0.05, 0.05);
         let size = settings.refine_node(centre, None);
         assert!((size - 0.01).abs() < 1e-12, "{size}");
-        let refined = Tessellation::of(&regions, &settings).expect("the refined square meshes");
+        let refined =
+            Tessellation::of(&regions, &settings, &[]).expect("the refined square meshes");
         assert!(refined.validate(&regions).is_ok());
         assert!(
             refined.vertices.len() > first.vertices.len(),
@@ -1266,11 +1332,12 @@ mod tests {
     fn an_added_node_becomes_a_vertex_and_densifies_its_region() {
         let regions = regions(vec![square(0.0, 0.1)]);
         let mut settings = TessellationSettings::new(0.02);
-        let first = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let first = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         let at = DVec2::new(0.03, 0.07);
         let size = settings.add_node(at, None);
         assert_eq!(settings.size_at(at), size);
-        let refined = Tessellation::of(&regions, &settings).expect("the square with a node meshes");
+        let refined =
+            Tessellation::of(&regions, &settings, &[]).expect("the square with a node meshes");
         assert!(refined.validate(&regions).is_ok());
         assert!(
             has_vertex(&refined, at, 1e-9),
@@ -1291,8 +1358,8 @@ mod tests {
         let regions = regions(vec![square(0.0, 0.1), square(0.03, 0.07)]);
         let mut settings = TessellationSettings::new(0.015);
         settings.refine_node(DVec2::new(0.08, 0.02), None);
-        let first = Tessellation::of(&regions, &settings).expect("the ring meshes");
-        let second = Tessellation::of(&regions, &settings).expect("the ring meshes again");
+        let first = Tessellation::of(&regions, &settings, &[]).expect("the ring meshes");
+        let second = Tessellation::of(&regions, &settings, &[]).expect("the ring meshes again");
         assert_eq!(first, second);
     }
 
@@ -1301,7 +1368,7 @@ mod tests {
         let regions = regions(vec![square(0.0, 1.0)]);
         let settings = TessellationSettings::new(MIN_SIZE);
         assert!(matches!(
-            Tessellation::of(&regions, &settings),
+            Tessellation::of(&regions, &settings, &[]),
             Err(TessellationError::TooDense { .. })
         ));
     }
@@ -1310,7 +1377,7 @@ mod tests {
     fn a_stored_mesh_that_does_not_cover_the_section_is_refused() {
         let regions = regions(vec![square(0.0, 0.1)]);
         let settings = TessellationSettings::new(0.02);
-        let mesh = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         // A triangle wound the wrong way.
         let mut reversed = mesh.clone();
         reversed.triangles[0].swap(1, 2);
@@ -1352,7 +1419,7 @@ mod tests {
         // the refined mesh must not: it should read as a Delaunay-refinement pattern (RDM7's look).
         let regions = regions(vec![square(0.0, 0.1)]);
         let settings = TessellationSettings::new(0.01);
-        let mesh = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         let mut edges: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
         for &[a, b, c] in &mesh.triangles {
             for (from, to) in [(a, b), (b, c), (c, a)] {
@@ -1387,7 +1454,7 @@ mod tests {
         let mut settings = TessellationSettings::new(0.02);
         let site = DVec2::new(0.03, 0.03);
         settings.refine_node(site, Some(0.004));
-        let mesh = Tessellation::of(&regions, &settings).expect("the square meshes");
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!(mesh.min_angle() > 20.0, "{}", mesh.min_angle());
         // The mean longest edge of the triangles near the site against the far ones.
@@ -1419,5 +1486,89 @@ mod tests {
             near_mean * 1.6 < far_mean,
             "the site did not densify its region: near {near_mean} vs far {far_mean}"
         );
+    }
+
+    #[test]
+    fn a_construction_line_is_a_constraint_the_triangles_never_cross() {
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let settings = TessellationSettings::new(0.02);
+        // A horizontal construction line through the middle, running past both sides of the
+        // square: it crosses the boundary, which the constraint insertion splits the boundary
+        // ring at.
+        let guide = Edge::line(DVec2::new(-0.05, 0.05), DVec2::new(0.15, 0.05));
+        let mesh = Tessellation::of(&regions, &settings, &[guide]).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+        // No triangle straddles the line: each one keeps all three corners on one side of it.
+        for &[a, b, c] in &mesh.triangles {
+            let ys = [
+                mesh.vertices[a as usize].y,
+                mesh.vertices[b as usize].y,
+                mesh.vertices[c as usize].y,
+            ];
+            let below = ys.iter().filter(|y| **y < 0.05 - 1e-9).count();
+            let above = ys.iter().filter(|y| **y > 0.05 + 1e-9).count();
+            assert!(
+                below == 0 || above == 0,
+                "a triangle crosses the construction line: {ys:?}"
+            );
+        }
+        // The line is covered by mesh edges: its ends on the boundary are vertices.
+        for at in [DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05)] {
+            assert!(has_vertex(&mesh, at, 1e-6), "{at:?} is not a mesh vertex");
+        }
+
+        // A construction line wholly outside the material changes nothing about the mesh.
+        let outside = Edge::line(DVec2::new(-0.05, -0.02), DVec2::new(0.15, -0.02));
+        let mesh = Tessellation::of(&regions, &settings, &[outside]).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+    }
+
+    #[test]
+    fn a_construction_circle_keeps_both_its_sides_meshed() {
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let settings = TessellationSettings::new(0.02);
+        let center = DVec2::new(0.05, 0.05);
+        let radius = 0.025;
+        let right = center + DVec2::new(radius, 0.0);
+        let left = center - DVec2::new(radius, 0.0);
+        // The two half-turn arcs a construction circle is sampled as.
+        let circle = [
+            Edge::arc(right, left, center, radius, true),
+            Edge::arc(left, right, center, radius, true),
+        ];
+        let mesh = Tessellation::of(&regions, &settings, &circle).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+        // No triangle straddles the circle: each keeps all three corners inside it or outside it.
+        let (mut inside_triangles, mut outside_triangles) = (0usize, 0usize);
+        for &[a, b, c] in &mesh.triangles {
+            let corners = [
+                mesh.vertices[a as usize],
+                mesh.vertices[b as usize],
+                mesh.vertices[c as usize],
+            ];
+            let inside = corners
+                .iter()
+                .filter(|point| point.distance(center) < radius - 1e-9)
+                .count();
+            let outside = corners
+                .iter()
+                .filter(|point| point.distance(center) > radius + 1e-9)
+                .count();
+            assert!(
+                inside == 0 || outside == 0,
+                "a triangle crosses the construction circle: {corners:?}"
+            );
+            let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
+            if centroid.distance(center) < radius {
+                inside_triangles += 1;
+            } else {
+                outside_triangles += 1;
+            }
+        }
+        assert!(inside_triangles > 0, "the circle's inside is not meshed");
+        assert!(outside_triangles > 0, "the circle's outside is not meshed");
     }
 }

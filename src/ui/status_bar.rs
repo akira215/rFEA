@@ -371,6 +371,7 @@ pub(crate) fn status_bar(
         tool: data.section.armed(),
         radius: data.section.editing_radius(),
         modifier: data.section.modifier(),
+        construction: data.section.selecting_construction(),
         mesh_method: data.section.mesh_method(),
         warning: data.section.warning(),
     };
@@ -457,6 +458,10 @@ fn tool_readout(
         if let Some(modifier) = section.modifier {
             return modifier_text(modifier, t);
         }
+        // The construction toggle's select items step is no modifier, and names itself as well.
+        if section.construction {
+            return t.status_construction;
+        }
         return match section.tool {
             Some(SectionTool::Point) => t.status_creating_point,
             Some(SectionTool::Rectangle) => t.status_creating_rectangle,
@@ -520,6 +525,9 @@ pub(crate) struct SectionFront {
     /// The modifier gesture in its hand, `None` while none is (`section move|rotate|scale|
     /// symmetry|copy|erase`).
     pub(crate) modifier: Option<SectionModifier>,
+    /// Whether the construction toggle waits for its *select items* step (`section construction
+    /// on|off|toggle` armed with nothing picked).
+    pub(crate) construction: bool,
     /// What the mesh tool does when it is the tool in hand (`refine` a node or add one).
     pub(crate) mesh_method: MeshMethod,
     /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
@@ -2298,6 +2306,15 @@ mod tests {
                 "{modifier:?}"
             );
         }
+        // The construction toggle's select items step names itself too.
+        let waiting = SectionFront {
+            construction: true,
+            ..front(None)
+        };
+        assert_eq!(
+            tool_readout(none, empty, waiting, false, en),
+            "Construction"
+        );
         // Behind the 3D view it says nothing about the editor, and the 3D tools read as always.
         assert_eq!(
             tool_readout(none, empty, SectionFront::default(), false, en),

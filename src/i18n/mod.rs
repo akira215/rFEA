@@ -220,13 +220,19 @@ impl Translations {
         match tool {
             SectionTool::Point => self.section_tool_point,
             SectionTool::Line => self.section_tool_line,
-            SectionTool::Construction => self.section_tool_construction,
             SectionTool::Rectangle => self.section_tool_rectangle,
             SectionTool::Circle => self.section_tool_circle,
             SectionTool::Arc => self.section_tool_arc,
             SectionTool::Fillet => self.section_tool_fillet,
             SectionTool::Mesh => self.section_mesh_refine,
         }
+    }
+
+    /// Display name of the **construction** toggle that closes the `Geometry` row, translated.
+    ///
+    /// The line the icon queues stays English (`section construction toggle`).
+    pub(crate) fn section_construction(&self) -> &'static str {
+        self.section_tool_construction
     }
 
     /// Display name of one **modifier** of the section editor, translated.
@@ -488,10 +494,8 @@ mod tests {
         }
         // A spot check pins the table: the names are translated, not copied.
         assert_eq!(
-            Language::English
-                .translations()
-                .section_tool(SectionTool::Construction),
-            "Construction line"
+            Language::English.translations().section_construction(),
+            "Construction"
         );
         assert_eq!(
             Language::French

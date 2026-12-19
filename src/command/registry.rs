@@ -125,6 +125,11 @@ pub(crate) struct SectionSnapshot {
     pub(crate) fillet_method: FilletMethod,
     /// Whether the section axes gizmo is shown (`section axes on`).
     pub(crate) axes: bool,
+    /// Whether each line of the draft is a construction object, in draft order
+    /// (`section construction`).
+    pub(crate) construction_lines: Vec<bool>,
+    /// Whether each circle of the draft is a construction object, in draft order.
+    pub(crate) construction_circles: Vec<bool>,
     /// Whether the draft holds a tessellation (`section mesh generate`).
     pub(crate) mesh: bool,
     /// Whether the tessellation is painted on the canvas (`section mesh show on`).

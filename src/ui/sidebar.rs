@@ -25,13 +25,14 @@ use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX, BEAM_MIDDLE_SIZE_MIN,
     BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_SNAP_SIZE_MAX, BEAM_SNAP_SIZE_MIN, BEAM_WIDTH_MAX,
-    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
-    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX,
-    NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX,
-    SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN,
-    SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN,
-    SectionDisplay, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
+    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, ConstructionStyle, FontSettings, GHOST_OPACITY_MAX,
+    GHOST_OPACITY_MIN, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings,
+    NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN, SECTION_FILL_OPACITY_MAX,
+    SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN,
+    SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
+    SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SectionDisplay, SidebarLayout, SidebarSide,
+    SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
     ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod,
@@ -40,11 +41,12 @@ use crate::command::{
     beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
     node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
     node_selection_color_command, node_selection_diameter_command, node_size_command,
-    section_fill_color_command, section_fill_opacity_command, section_handle_color_command,
-    section_handle_size_command, section_line_color_command, section_line_width_command,
-    section_mesh_color_command, section_mesh_size_command, section_point_color_command,
-    section_point_size_command, section_ring_color_command, section_ring_diameter_command,
-    sidebar_tab_command,
+    section_construction_color_command, section_construction_style_command,
+    section_construction_width_command, section_fill_color_command, section_fill_opacity_command,
+    section_handle_color_command, section_handle_size_command, section_line_color_command,
+    section_line_width_command, section_mesh_color_command, section_mesh_size_command,
+    section_point_color_command, section_point_size_command, section_ring_color_command,
+    section_ring_diameter_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::units::format_grouped;
@@ -188,6 +190,9 @@ const SECTION_MESH_SHOW_COMMAND: &str = "section mesh show toggle";
 
 /// The line the cursor icon of the `Geometry` frame queues: the editor's selection mode.
 const SECTION_SELECT_COMMAND: &str = "section tool select";
+
+/// The line the **construction** toggle that closes the `Geometry` frame's tool row queues.
+const SECTION_CONSTRUCTION_COMMAND: &str = "section construction toggle";
 
 /// Minimum space between a `Section Properties` label and its number inside one cell, in egui
 /// points.
@@ -480,6 +485,10 @@ struct SectionStyleDrafts {
     line_width: Option<f32>,
     /// Colour every drawn line is painted with.
     line_color: Option<egui::Color32>,
+    /// Thickness a construction object is painted with, in points.
+    construction_width: Option<f32>,
+    /// Colour a construction object is painted with.
+    construction_color: Option<egui::Color32>,
     /// Extra diameter of the ring around an open point, in points.
     ring_diameter: Option<f32>,
     /// Colour of the ring around an open point.
@@ -789,6 +798,8 @@ pub(crate) fn sidebar_panel(
                                 section_tool: modes.section.armed(),
                                 section_has_objects: modes.section.has_geometry(),
                                 section_modifier: modes.section.modifier(),
+                                section_construction: modes.section.pick_is_construction()
+                                    || modes.section.selecting_construction(),
                                 section_report: modes.section.report(),
                                 section_axes: modes.section.axes_shown(),
                                 section_mesh: SectionMeshPanel {
@@ -945,6 +956,9 @@ struct PaneData<'a> {
     section_has_objects: bool,
     /// The modifier gesture in the section editor's hand, `None` while none is.
     section_modifier: Option<SectionModifier>,
+    /// Whether every picked line and circle is a construction object (the pick holds at least
+    /// one): the construction toggle icon reads as lit.
+    section_construction: bool,
     /// What the section draft measures right now, `None` while no draft is open.
     section_report: Option<SectionReport>,
     /// Whether the section axes gizmo is shown (`section axes on`).
@@ -1417,6 +1431,7 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
     let colors = pane.colors;
     let t = pane.t;
     let armed = pane.section_tool;
+    let construction = pane.section_construction;
     let menu = pane.menu;
     let commands = &mut *pane.commands;
     let mut clicked = None;
@@ -1442,6 +1457,12 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
             } else if section_tool_icon(ui, tool, on, t, colors) {
                 clicked = Some(tool);
             }
+        }
+        // The construction toggle closes the row: an action on the pick (`section construction
+        // toggle`), lit while every picked line and circle is a construction object.
+        let construction_on = ui.is_enabled() && construction;
+        if section_construction_icon(ui, construction_on, t, colors) {
+            commands.push(SECTION_CONSTRUCTION_COMMAND.to_owned());
         }
     });
     if let Some(tool) = clicked {
@@ -1659,6 +1680,58 @@ fn section_style_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         pane.commands,
     );
 
+    // A construction object: its thickness, its colour and its line type.
+    let construction_width_width = row_width(
+        ui,
+        [t.sections_frame_width, t.sections_frame_color],
+        [field_width(ui, WIDEST_SECTION_WIDTH), swatch_width(ui)],
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.label(t.sections_frame_construction);
+    ui.add_space(FRAME_FIELD_GAP);
+    style_row(
+        ui,
+        construction_width_width,
+        |ui, commands| {
+            number_control(
+                ui,
+                &mut pane.section_style.construction_width,
+                display.construction_width(),
+                section_construction_width_control(t.sections_frame_width),
+                commands,
+            );
+        },
+        |ui, commands| {
+            color_control(
+                ui,
+                &mut pane.section_style.construction_color,
+                display.construction_color(),
+                t.sections_frame_color,
+                section_construction_color_command,
+                commands,
+            );
+        },
+        pane.commands,
+    );
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        ui.label(t.sections_frame_line_type);
+        let applied = display.construction_style();
+        let mut chosen = applied;
+        egui::ComboBox::from_id_salt("rfea_section_construction_style")
+            .selected_text(construction_style_label(t, applied))
+            .show_ui(ui, |ui| {
+                for style in ConstructionStyle::ALL {
+                    ui.selectable_value(&mut chosen, style, construction_style_label(t, style));
+                }
+            });
+        if chosen != applied {
+            pane.commands
+                .push(section_construction_style_command(chosen));
+        }
+    });
+
     // The ring around a point that fewer than two lines meet: how far it is drawn beyond the
     // marker, and its colour.
     let ring_width = row_width(
@@ -1820,6 +1893,28 @@ fn section_line_width_control(label: &'static str) -> NumberControl<'static> {
         max: SECTION_LINE_WIDTH_MAX,
         decimals: 1,
         command: section_line_width_command,
+    }
+}
+
+/// The `Width:` field of the construction row: points, `0 … 8`.
+fn section_construction_width_control(label: &'static str) -> NumberControl<'static> {
+    NumberControl {
+        label,
+        suffix: NODE_DIAMETER_UNIT,
+        step: NODE_DIAMETER_STEP,
+        min: SECTION_CONSTRUCTION_WIDTH_MIN,
+        max: SECTION_CONSTRUCTION_WIDTH_MAX,
+        decimals: 1,
+        command: section_construction_width_command,
+    }
+}
+
+/// The name of one construction line type, translated.
+fn construction_style_label(t: &Translations, style: ConstructionStyle) -> &'static str {
+    match style {
+        ConstructionStyle::Solid => t.sections_frame_solid,
+        ConstructionStyle::Dashed => t.sections_frame_dashed,
+        ConstructionStyle::Dotted => t.sections_frame_dotted,
     }
 }
 
@@ -2700,6 +2795,24 @@ fn section_tool_icon(
     response.on_hover_text(t.section_tool(tool)).clicked()
 }
 
+/// Draws the **construction** toggle control that closes the `Geometry` frame's tool row and
+/// returns whether it was clicked.
+///
+/// It is an action on the pick (`section construction toggle`): lit while every picked line and
+/// circle is a construction object, and hovering it names it.
+fn section_construction_icon(
+    ui: &mut egui::Ui,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, paint_construction_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_construction()).clicked()
+}
+
 /// Draws the **select** cursor control of the `Geometry` frame - the first icon of the row - and
 /// returns whether it was clicked.
 ///
@@ -2893,6 +3006,17 @@ fn paint_select_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Co
     ];
     for index in 0..arrow.len() {
         painter.line_segment([arrow[index], arrow[(index + 1) % arrow.len()]], stroke);
+    }
+}
+
+/// Paints the glyph of the **construction** toggle that closes the `Geometry` frame's tool row: a
+/// dotted segment - the edge of the outline drawn as its guide, lighter than a drawn edge.
+fn paint_construction_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    let (start, end) = (point(0.18, 0.82), point(0.82, 0.18));
+    for shape in egui::Shape::dashed_line(&[start, end], stroke, 1.4, 2.0) {
+        painter.add(shape);
     }
 }
 
@@ -3145,14 +3269,6 @@ fn paint_section_tool_icon(
             painter.line_segment([start, end], stroke);
             painter.circle_filled(start, dot * 1.3, color);
             painter.circle_filled(end, dot * 1.3, color);
-        }
-        SectionTool::Construction => {
-            // A construction line: the same edge, dotted - short marks with gaps, so it reads
-            // as the guide of the outline rather than a drawn edge.
-            let (start, end) = (point(0.18, 0.82), point(0.82, 0.18));
-            for shape in egui::Shape::dashed_line(&[start, end], stroke, 1.4, 2.0) {
-                painter.add(shape);
-            }
         }
         SectionTool::Rectangle => {
             // A rectangle: its outline, with the two opposite corners it is drawn from marked.
@@ -3605,7 +3721,9 @@ mod tests {
         nodes: NodeDisplay,
     ) -> Vec<String> {
         let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0));
+        // Tall enough for the whole `sections` pane: the style group stacks one more row pair for
+        // the construction object above the `Tessellation` frame.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 700.0));
         let input = egui::RawInput {
             screen_rect: Some(screen),
             ..Default::default()
@@ -3625,6 +3743,7 @@ mod tests {
                 section_tool: None,
                 section_has_objects: false,
                 section_modifier: None,
+                section_construction: false,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -3682,6 +3801,7 @@ mod tests {
                 section_tool: None,
                 section_has_objects: false,
                 section_modifier: None,
+                section_construction: false,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -3748,6 +3868,7 @@ mod tests {
                 section_tool: None,
                 section_has_objects: false,
                 section_modifier: None,
+                section_construction: false,
                 section_report: None,
                 section_axes: false,
                 section_mesh: SectionMeshPanel::default(),
@@ -4089,6 +4210,7 @@ mod tests {
                     section_tool: None,
                     section_has_objects: false,
                     section_modifier: None,
+                    section_construction: false,
                     section_report: None,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -4269,6 +4391,13 @@ mod tests {
                 "1.6".to_owned(),
                 NODE_DIAMETER_UNIT.to_owned(),
                 t.sections_frame_color.to_owned(),
+                t.sections_frame_construction.to_owned(),
+                t.sections_frame_width.to_owned(),
+                "1.0".to_owned(),
+                NODE_DIAMETER_UNIT.to_owned(),
+                t.sections_frame_color.to_owned(),
+                t.sections_frame_line_type.to_owned(),
+                t.sections_frame_dashed.to_owned(),
                 t.sections_frame_ring.to_owned(),
                 t.sections_frame_over_diameter.to_owned(),
                 "8.0".to_owned(),
@@ -4562,6 +4691,7 @@ mod tests {
                     section_tool: None,
                     section_has_objects: false,
                     section_modifier: None,
+                    section_construction: false,
                     section_report: None,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -4718,6 +4848,7 @@ mod tests {
                     section_tool: None,
                     section_has_objects: false,
                     section_modifier: None,
+                    section_construction: false,
                     section_report: report,
                     section_axes: axes,
                     section_mesh: SectionMeshPanel::default(),
@@ -5222,6 +5353,7 @@ mod tests {
                     section_tool: None,
                     section_has_objects: has_objects,
                     section_modifier: modifier,
+                    section_construction: false,
                     section_report: report,
                     section_axes: false,
                     section_mesh: SectionMeshPanel::default(),
@@ -5309,9 +5441,9 @@ mod tests {
     fn a_section_tool_icon_queues_its_line() {
         let mut row = SectionToolRow::new(true);
         row.frame(Vec::new());
-        // Seven icons on one row: the select cursor first, then the six creation tools in
-        // `SectionTool::ALL` order.
-        let icons = 1 + SectionTool::ALL.len();
+        // Eight icons on one row: the select cursor first, then the six creation tools in
+        // `SectionTool::ALL` order, then the construction toggle that closes the row.
+        let icons = 1 + SectionTool::ALL.len() + 1;
         assert!(
             (row.row.width()
                 - (icons as f32 * FRAME_ICON_BUTTON + (icons - 1) as f32 * FRAME_ICON_SPACING))
@@ -5339,6 +5471,11 @@ mod tests {
             row.click(offset + 1);
             assert_eq!(row.commands, [tool.toggle_command()], "{tool:?}");
         }
+
+        // The last icon is the construction toggle: an action on the pick, not a tool in hand.
+        row.commands.clear();
+        row.click(1 + SectionTool::ALL.len());
+        assert_eq!(row.commands, ["section construction toggle"]);
     }
 
     #[test]

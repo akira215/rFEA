@@ -39,10 +39,11 @@ use crate::model::{
 /// Schema version this build writes and reads.
 ///
 /// Version 1 held the sections' outlines and recipes; version 2 adds the optional tessellation
-/// record of a section (`[sections.mesh]`). A file carrying a higher number is refused, never
-/// guessed at: a converter migrates the older direction, the application never has to read a
-/// layout it does not know.
-pub(crate) const PROJECT_VERSION: u32 = 2;
+/// record of a section (`[sections.mesh]`); version 3 adds the optional construction curves of a
+/// custom section (`construction` in the section record). A file carrying a higher number is
+/// refused, never guessed at: a converter migrates the older direction, the application never has
+/// to read a layout it does not know.
+pub(crate) const PROJECT_VERSION: u32 = 3;
 
 /// The file extension of a project document, without the dot.
 pub(crate) const PROJECT_EXTENSION: &str = "rfea";
@@ -452,6 +453,11 @@ pub(crate) struct SectionRecord {
     /// The tessellation of the section, when one was generated and saved with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mesh: Option<MeshRecord>,
+    /// The construction curves of a custom section: the guides the tessellation never lets a
+    /// triangle cross, in metres. Empty for a parametric section or one without construction
+    /// objects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) construction: Vec<EdgeRecord>,
 }
 
 impl From<&Section> for SectionRecord {
@@ -467,6 +473,7 @@ impl From<&Section> for SectionRecord {
                 .collect(),
             contours: contour_records(&section.geometry),
             mesh: section.tessellation.as_ref().map(MeshRecord::from),
+            construction: section.construction.iter().map(edge_record).collect(),
         }
     }
 }
@@ -501,27 +508,26 @@ fn contours_of_records(records: &[LoopRecord]) -> Contours {
         records
             .iter()
             .map(|contour| Loop {
-                edges: contour
-                    .edges
-                    .iter()
-                    .map(|record| {
-                        let from = DVec2::new(record.from[0], record.from[1]);
-                        let to = DVec2::new(record.to[0], record.to[1]);
-                        match record.arc {
-                            Some(arc) => Edge::arc(
-                                from,
-                                to,
-                                DVec2::new(arc.center[0], arc.center[1]),
-                                arc.radius,
-                                arc.ccw,
-                            ),
-                            None => Edge::line(from, to),
-                        }
-                    })
-                    .collect(),
+                edges: contour.edges.iter().map(edge_of_record).collect(),
             })
             .collect(),
     )
+}
+
+/// The edge one document record describes.
+fn edge_of_record(record: &EdgeRecord) -> Edge {
+    let from = DVec2::new(record.from[0], record.from[1]);
+    let to = DVec2::new(record.to[0], record.to[1]);
+    match record.arc {
+        Some(arc) => Edge::arc(
+            from,
+            to,
+            DVec2::new(arc.center[0], arc.center[1]),
+            arc.radius,
+            arc.ccw,
+        ),
+        None => Edge::line(from, to),
+    }
 }
 
 /// The section a record describes.
@@ -563,6 +569,7 @@ fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
     let dimensions = Dimensions::of(shape, pairs)
         .map_err(|error| invalid(format!("section {}: {error}", record.id)))?;
     let tessellation = record.mesh.as_ref().map(tessellation_of);
+    let construction = record.construction.iter().map(edge_of_record).collect();
     Section::restore(
         SectionId::new(record.id),
         record.name,
@@ -570,6 +577,7 @@ fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
         dimensions,
         contours_of_records(&record.contours),
         tessellation,
+        construction,
     )
     .map_err(|error| invalid(format!("section {}: {error}", record.id)))
 }
@@ -1397,6 +1405,7 @@ mod tests {
             "Custom".to_owned(),
             contours,
             Some(mesh.clone()),
+            vec![Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05))],
         )
         .expect("a drawn square is a section");
         let model = Model::from_document(
@@ -1431,6 +1440,10 @@ mod tests {
             .expect("the section is back");
         assert_eq!(restored.shape, Shape::Custom);
         assert_eq!(restored.tessellation.as_ref(), Some(&mesh));
+        assert_eq!(
+            restored.construction,
+            [Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05))]
+        );
         assert!(restored.properties.text().ends_with("(pending)"));
 
         // A file whose mesh does not cover the section is refused.

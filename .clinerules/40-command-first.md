@@ -19,8 +19,8 @@ afterwards. A widget never implements behaviour of its own.
   effect from a `Scope::View` verb, so no change can escape the history.
 - **Section-draft edits are recorded too.** The custom-section editor's draft is transient (not in
   the model until `section save`), yet every edit of it - a line, point, circle, fillet/chamfer,
-  close, move, rotate, scale, symmetry, copy, offset, `delete`, `section center cog`, and the mesh
-  size/generate/clear/density edits -
+  close, move, rotate, scale, symmetry, copy, offset, `section construction`, `delete`,
+  `section center cog`, and the mesh size/generate/clear/density edits -
   goes on the same undo history through `record_draft_change` in `dispatch_commands`: the draft's
   state before and after the edit (`DraftState`) and the line the command printed. `undo`/`redo`
   restore the draft through `SectionView::restore_draft`; a command that changed nothing records

@@ -1649,9 +1649,9 @@ mod tests {
 
     use super::*;
     use crate::app::settings::{
-        BackgroundMode, BackgroundTheme, ConsolePalette, DockSide, FONT_SIZE_MAX, FONT_SIZE_MIN,
-        GizmoCorner, Gradient, GradientDirection, GridColors, PaneKind, PropertiesTab,
-        SECTION_POINT_SIZE_MIN, SidebarSide, SidebarTab, TileNode,
+        BackgroundMode, BackgroundTheme, ConsolePalette, ConstructionStyle, DockSide,
+        FONT_SIZE_MAX, FONT_SIZE_MIN, GizmoCorner, Gradient, GradientDirection, GridColors,
+        PaneKind, PropertiesTab, SECTION_POINT_SIZE_MIN, SidebarSide, SidebarTab, TileNode,
     };
 
     /// An environment lookup over a fixed table of variables.
@@ -1802,14 +1802,17 @@ mod tests {
                 snap_size: 18.0,
                 ghost_opacity: 0.2,
             },
-            // ... and the section editor: the point marker, the drawn line, the ring of an open
-            // point, the highlight of a closed contour, the mesh colour and the arc handles, all
-            // eleven values not the default.
+            // ... and the section editor: the point marker, the drawn line, the construction
+            // object, the ring of an open point, the highlight of a closed contour, the mesh
+            // colour and the arc handles, all fourteen values not the default.
             section_editor: SectionDisplay {
                 point_size: 3.5,
                 point_color: Color32::from_rgb(0x12, 0x34, 0x56),
                 line_width: 2.4,
                 line_color: Color32::from_rgb(0x65, 0x43, 0x21),
+                construction_width: 1.4,
+                construction_color: Color32::from_rgb(0x21, 0x43, 0x65),
+                construction_style: ConstructionStyle::Dotted,
                 ring_diameter: 12.0,
                 ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
                 fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
@@ -2457,6 +2460,9 @@ mod tests {
             point_color: Color32::from_rgb(0x12, 0x34, 0x56),
             line_width: 2.4,
             line_color: Color32::from_rgb(0x65, 0x43, 0x21),
+            construction_width: 1.4,
+            construction_color: Color32::from_rgb(0x21, 0x43, 0x65),
+            construction_style: ConstructionStyle::Dotted,
             ring_diameter: 12.0,
             ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
             fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
@@ -2467,7 +2473,7 @@ mod tests {
         });
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
 
-        // A later start reads all eleven back: how the section editor draws belongs to the
+        // A later start reads all fourteen back: how the section editor draws belongs to the
         // user's settings file, not to the session or to the model.
         let (parsed, status) = read_settings(&dir.current());
         assert_eq!(status, LoadStatus::Loaded);
@@ -2476,6 +2482,12 @@ mod tests {
         assert_eq!(display.point_color(), Color32::from_rgb(0x12, 0x34, 0x56));
         assert_eq!(display.line_width(), 2.4);
         assert_eq!(display.line_color(), Color32::from_rgb(0x65, 0x43, 0x21));
+        assert_eq!(display.construction_width(), 1.4);
+        assert_eq!(
+            display.construction_color(),
+            Color32::from_rgb(0x21, 0x43, 0x65)
+        );
+        assert_eq!(display.construction_style(), ConstructionStyle::Dotted);
         assert_eq!(display.ring_diameter(), 12.0);
         assert_eq!(display.ring_color(), Color32::from_rgb(0x77, 0x00, 0x77));
         assert_eq!(display.fill_color(), Color32::from_rgb(0x11, 0x22, 0x33));

@@ -125,6 +125,10 @@ pub(crate) struct Section {
     pub(crate) properties: SectionProperties,
     /// The quality mesh of the outline, when one was generated and saved with the section.
     pub(crate) tessellation: Option<Tessellation>,
+    /// The **construction** curves of a custom section: guides the tessellation never lets a
+    /// triangle cross, kept apart so `section edit` can restore them to the editor. A parametric
+    /// section has none.
+    pub(crate) construction: Vec<Edge>,
 }
 
 impl Section {
@@ -151,10 +155,12 @@ impl Section {
             geometry,
             properties,
             tessellation: None,
+            construction: Vec::new(),
         })
     }
 
-    /// A custom section `id` named `name`, made of the drawn `geometry` and its `tessellation`.
+    /// A custom section `id` named `name`, made of the drawn `geometry`, its `tessellation` and
+    /// the `construction` curves that guided the mesh.
     ///
     /// The outline is the whole profile: `shape` is [`Shape::Custom`], its dimension table is
     /// empty and its area and second moments are measured from the outline as they are. The
@@ -168,6 +174,7 @@ impl Section {
         name: String,
         geometry: Contours,
         tessellation: Option<Tessellation>,
+        construction: Vec<Edge>,
     ) -> Result<Self, SectionError> {
         let shape = Shape::Custom;
         let dimensions = Dimensions::of(shape, [])?;
@@ -187,6 +194,7 @@ impl Section {
             geometry,
             properties,
             tessellation,
+            construction,
         })
     }
 
@@ -207,6 +215,7 @@ impl Section {
         dimensions: Dimensions,
         geometry: Contours,
         tessellation: Option<Tessellation>,
+        construction: Vec<Edge>,
     ) -> Result<Self, SectionError> {
         let geometry = if geometry.loops.is_empty() {
             shape.build(&dimensions)
@@ -224,6 +233,7 @@ impl Section {
             geometry,
             properties,
             tessellation,
+            construction,
         })
     }
 
@@ -348,6 +358,7 @@ mod tests {
             dimensions(Shape::Rect, &[("h", 0.1), ("b", 0.1)]),
             outline,
             None,
+            Vec::new(),
         )
         .expect("the stored outline is a section");
         assert!((restored.properties.area - 0.25).abs() < 1e-12);
@@ -362,6 +373,7 @@ mod tests {
             dimensions(Shape::Round, &[("d", 0.02)]),
             Contours::of(Vec::new()),
             None,
+            Vec::new(),
         )
         .expect("the dimensions describe a section");
         assert!((restored.properties.area - std::f64::consts::PI * 1e-4).abs() < 1e-12);
@@ -381,6 +393,7 @@ mod tests {
             dimensions(Shape::Round, &[("d", 1.0)]),
             broken,
             None,
+            Vec::new(),
         )
         .expect_err("a line is not a section");
         assert!(matches!(error, SectionError::Contour(ContourError::NoArea)));

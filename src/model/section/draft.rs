@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bevy::math::DVec2;
 
-use super::contour::{Loop, Outline};
+use super::contour::{Edge, Loop, Outline};
 use super::mesh::{MESH_CHORD, MeshError, MeshSummary, SectionMesh};
 use super::region::{RegionError, Regions};
 use super::tessellation::TessellationSettings;
@@ -39,6 +39,10 @@ pub(crate) struct DraftArc {
 /// next edge can start or end on it. A straight edge has no arc (`arc: None`); a **fillet** edge is
 /// the same edge on the circle [`DraftArc`] names, since its two ends are points of the draft like
 /// any other.
+///
+/// A **construction** edge (`construction: true`) is drawn apart (thinner, lighter, dashed or
+/// dotted) and never takes part in the contour: it closes no loop, splits no edge and only
+/// constrains the tessellation, which no triangle may cross it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DraftLine {
     /// Id of the point it starts at.
@@ -47,6 +51,9 @@ pub(crate) struct DraftLine {
     pub(crate) end: usize,
     /// The circle the edge runs on, or `None` for a straight edge.
     pub(crate) arc: Option<DraftArc>,
+    /// Whether the edge is a **construction** object - a guide that guides the tessellation
+    /// without being part of the contour.
+    pub(crate) construction: bool,
 }
 
 impl DraftLine {
@@ -57,6 +64,7 @@ impl DraftLine {
             start,
             end,
             arc: None,
+            construction: false,
         }
     }
 }
@@ -67,12 +75,17 @@ impl DraftLine {
 /// its centre, so the centre is a point like any other - it snaps under `snap node`, it is picked
 /// and moved with the points, and moving it carries the circle along - and the circle is always
 /// a closed loop of its own, built from two half-turn arcs.
+///
+/// A **construction** circle (`construction: true`) is a guide like a construction edge: it is
+/// drawn apart, never part of the contour, and only constrains the tessellation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DraftCircle {
     /// Id of the point the circle is centred on.
     pub(crate) center: usize,
     /// Radius of the circle, in metres.
     pub(crate) radius: f64,
+    /// Whether the circle is a **construction** object.
+    pub(crate) construction: bool,
 }
 
 /// What `snap beam` captured: the drawn line, the arc edge of a fillet or the circumference of a
@@ -817,6 +830,29 @@ impl SectionDraft {
         end: DVec2,
         arc: Option<DraftArc>,
     ) -> Option<DraftLine> {
+        self.push_edge_with(start, end, arc, false)
+    }
+
+    /// Appends one **construction** edge from `start` to `end`, on `arc` when it is curved (a
+    /// stored section read back into the editor, or a piece of a construction circle), resolving
+    /// both ends to points of the draft. Answers the edge, or `None` when it has no length.
+    pub(crate) fn push_construction_edge(
+        &mut self,
+        start: DVec2,
+        end: DVec2,
+        arc: Option<DraftArc>,
+    ) -> Option<DraftLine> {
+        self.push_edge_with(start, end, arc, true)
+    }
+
+    /// Appends one edge of the draft in the given construction state.
+    fn push_edge_with(
+        &mut self,
+        start: DVec2,
+        end: DVec2,
+        arc: Option<DraftArc>,
+        construction: bool,
+    ) -> Option<DraftLine> {
         if start.distance(end) <= 1e-12 {
             return None;
         }
@@ -825,7 +861,12 @@ impl SectionDraft {
         if start == end {
             return None;
         }
-        let line = DraftLine { start, end, arc };
+        let line = DraftLine {
+            start,
+            end,
+            arc,
+            construction,
+        };
         self.lines.push(line);
         Some(line)
     }
@@ -836,20 +877,98 @@ impl SectionDraft {
     /// already holds the same circle (same centre point, same radius), which keeps a double
     /// placement from stacking two identical loops.
     pub(crate) fn push_circle(&mut self, center: DVec2, radius: f64) -> Option<DraftCircle> {
+        self.push_circle_with(center, radius, false)
+    }
+
+    /// Appends a **construction** circle centred at `center` with `radius` (a stored section read
+    /// back into the editor), placing (or reusing) its centre point.
+    pub(crate) fn push_construction_circle(
+        &mut self,
+        center: DVec2,
+        radius: f64,
+    ) -> Option<DraftCircle> {
+        self.push_circle_with(center, radius, true)
+    }
+
+    /// Appends one circle of the draft in the given construction state.
+    fn push_circle_with(
+        &mut self,
+        center: DVec2,
+        radius: f64,
+        construction: bool,
+    ) -> Option<DraftCircle> {
         if !radius.is_finite() || radius <= 0.0 {
             return None;
         }
         let center = self.push_point(center);
-        if self
-            .circles
-            .iter()
-            .any(|circle| circle.center == center && (circle.radius - radius).abs() <= SAME_POINT)
-        {
+        if self.circles.iter().any(|circle| {
+            circle.center == center
+                && (circle.radius - radius).abs() <= SAME_POINT
+                && circle.construction == construction
+        }) {
             return None;
         }
-        let circle = DraftCircle { center, radius };
+        let circle = DraftCircle {
+            center,
+            radius,
+            construction,
+        };
         self.circles.push(circle);
         Some(circle)
+    }
+
+    /// Marks the lines `lines` and the circles `circles` (draft indices) as construction objects
+    /// when `construction` is true, or as contour objects when it is false; answers whether any
+    /// flag changed. Ids the draft does not hold are ignored. Points have no construction state.
+    ///
+    /// The contour never reads a construction object, so the outline, its fill and its properties
+    /// are the same before and after; the tessellation is told apart by the flag.
+    pub(crate) fn set_construction(
+        &mut self,
+        lines: &[usize],
+        circles: &[usize],
+        construction: bool,
+    ) -> bool {
+        let mut changed = false;
+        for &index in lines {
+            if let Some(line) = self.lines.get_mut(index)
+                && line.construction != construction
+            {
+                line.construction = construction;
+                changed = true;
+            }
+        }
+        for &index in circles {
+            if let Some(circle) = self.circles.get_mut(index)
+                && circle.construction != construction
+            {
+                circle.construction = construction;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The construction objects of the draft as the curves the tessellation must never let a
+    /// triangle cross: every construction line (straight or an arc edge) and, for a construction
+    /// circle, its two half-turn arcs - counter-clockwise, so sampling them closes the loop.
+    pub(crate) fn construction_edges(&self) -> Vec<Edge> {
+        let mut edges = Vec::new();
+        for line in self.lines.iter().filter(|line| line.construction) {
+            let (start, end) = self.line_points(*line);
+            edges.push(match line.arc {
+                None => Edge::line(start, end),
+                Some(arc) => Edge::arc(start, end, arc.center, arc.radius, arc.ccw),
+            });
+        }
+        for circle in self.circles.iter().filter(|circle| circle.construction) {
+            let center = self.circle_center(*circle);
+            let right = center + DVec2::new(circle.radius, 0.0);
+            let left = center - DVec2::new(circle.radius, 0.0);
+            edges.push(Edge::arc(right, left, center, circle.radius, true));
+            edges.push(Edge::arc(left, right, center, circle.radius, true));
+        }
+        edges
     }
 
     /// Appends the **rectangle** two opposite corners `first` and `second` span: four straight
@@ -998,6 +1117,9 @@ impl SectionDraft {
     /// is cut at: a circle centred on an edge leaves the edge whole.
     fn point_on_an_edge(&self) -> Option<(usize, usize)> {
         for (index, line) in self.lines.iter().enumerate() {
+            if line.construction {
+                continue;
+            }
             let (start, end) = self.line_points(*line);
             for (id, point) in self.points.iter().enumerate() {
                 if id == line.start || id == line.end {
@@ -1022,7 +1144,13 @@ impl SectionDraft {
     /// the point they cross at, in edge order.
     fn crossing_edges(&self) -> Option<(usize, usize, DVec2)> {
         for (first_index, first) in self.lines.iter().enumerate() {
+            if first.construction {
+                continue;
+            }
             for (offset, second) in self.lines[first_index + 1..].iter().enumerate() {
+                if second.construction {
+                    continue;
+                }
                 // Edges that share an end meet there, not strictly inside: the check of each
                 // curve excludes its own ends, and two curves that cross twice (two arcs or a
                 // line and a circle) still find the other crossing - the halves a first cut
@@ -1064,8 +1192,14 @@ impl SectionDraft {
     /// whole circle with it and crosses nothing.
     fn edge_crossing_circle(&self) -> Option<(usize, DVec2)> {
         for (index, line) in self.lines.iter().enumerate() {
+            if line.construction {
+                continue;
+            }
             let (start, end) = self.line_points(*line);
             for circle in &self.circles {
+                if circle.construction {
+                    continue;
+                }
                 let center = self.circle_center(*circle);
                 let crossing = match line.arc {
                     None => segment_circle(start, end, center, circle.radius)
@@ -1093,8 +1227,14 @@ impl SectionDraft {
     /// index order.
     fn crossing_circles(&self) -> Option<(usize, usize, DVec2, DVec2)> {
         for (first_index, first) in self.circles.iter().enumerate() {
+            if first.construction {
+                continue;
+            }
             let first_center = self.circle_center(*first);
             for (offset, second) in self.circles[first_index + 1..].iter().enumerate() {
+                if second.construction {
+                    continue;
+                }
                 let second_center = self.circle_center(*second);
                 if let Some([first_at, second_at]) =
                     circle_circle(first_center, first.radius, second_center, second.radius)
@@ -1115,6 +1255,9 @@ impl SectionDraft {
     /// are one cut, never a sliver of an arc.
     fn circle_with_points(&self) -> Option<(usize, Vec<usize>)> {
         for (index, circle) in self.circles.iter().enumerate() {
+            if circle.construction {
+                continue;
+            }
             let center = self.circle_center(*circle);
             let mut around: Vec<(f64, usize)> = self
                 .points
@@ -1187,7 +1330,11 @@ impl SectionDraft {
         self.circles.remove(circle);
         for (index, start) in points.iter().enumerate() {
             let end = points[(index + 1) % points.len()];
-            let _ = self.push_edge(*start, end, Some(arc));
+            if target.construction {
+                let _ = self.push_construction_edge(*start, end, Some(arc));
+            } else {
+                let _ = self.push_edge(*start, end, Some(arc));
+            }
         }
         if self.degree(target.center) == 0 && !self.is_circle_center(target.center) {
             self.remove(
@@ -1227,6 +1374,7 @@ impl SectionDraft {
             start: edge.start,
             end: point,
             arc: edge.arc,
+            construction: edge.construction,
         };
         self.lines.insert(
             line + 1,
@@ -1234,6 +1382,7 @@ impl SectionDraft {
                 start: point,
                 end: edge.end,
                 arc: edge.arc,
+                construction: edge.construction,
             },
         );
         true
@@ -1385,6 +1534,12 @@ impl SectionDraft {
     /// Applies a corner [`Self::corner`] computed: the two lines end at the tangent points, the
     /// arc or the straight cut joins them, and the corner point goes once nothing uses it.
     fn apply_corner(&mut self, corner: &Corner) {
+        // A corner rounded between two construction edges stays construction; any other fillet
+        // or chamfer is part of the contour.
+        let construction = corner
+            .lines
+            .iter()
+            .all(|line| self.lines.get(*line).is_some_and(|edge| edge.construction));
         let first = self.push_point(corner.first);
         let second = self.push_point(corner.second);
         for (line, end) in corner.lines.iter().zip([first, second]) {
@@ -1399,6 +1554,7 @@ impl SectionDraft {
             start: first,
             end: second,
             arc: corner.arc,
+            construction,
         });
         let used = self
             .lines
@@ -1845,6 +2001,7 @@ impl SectionDraft {
                     radius: arc.radius * transform.radius_factor(),
                     ccw: arc.ccw != transform.reverses_turn(),
                 }),
+                construction: line.construction,
             });
         }
         for id in points.iter().copied().filter(|id| *id < self.points.len()) {
@@ -1855,6 +2012,7 @@ impl SectionDraft {
                 plan.circles.push(DraftCircle {
                     center,
                     radius: circle.radius * transform.radius_factor(),
+                    construction: circle.construction,
                 });
             }
         }
@@ -1889,12 +2047,14 @@ impl SectionDraft {
                 start: placed[line.start],
                 end: placed[line.end],
                 arc: line.arc,
+                construction: line.construction,
             });
         }
         for circle in &plan.circles {
             self.circles.push(DraftCircle {
                 center: placed[circle.center],
                 radius: circle.radius,
+                construction: circle.construction,
             });
         }
         true
@@ -2028,7 +2188,12 @@ impl SectionDraft {
             if (plan.points[end] - plan.points[start]).dot(along) <= SAME_POINT {
                 return Err(OffsetError::Collapsed);
             }
-            plan.lines.push(DraftLine { start, end, arc });
+            plan.lines.push(DraftLine {
+                start,
+                end,
+                arc,
+                construction: record.construction,
+            });
         }
         // The circles centred on a picked point: concentric copies at their new radius, sharing
         // one centre copy when two circles were centred on the same point.
@@ -2043,7 +2208,11 @@ impl SectionDraft {
                 plan.points.push(self.points[circle.center]);
                 index
             });
-            plan.circles.push(DraftCircle { center, radius });
+            plan.circles.push(DraftCircle {
+                center,
+                radius,
+                construction: circle.construction,
+            });
         }
         Ok(plan)
     }
@@ -2075,12 +2244,14 @@ impl SectionDraft {
                 start: placed[line.start],
                 end: placed[line.end],
                 arc: line.arc,
+                construction: line.construction,
             });
         }
         for circle in &plan.circles {
             self.circles.push(DraftCircle {
                 center: placed[circle.center],
                 radius: circle.radius,
+                construction: circle.construction,
             });
         }
         Ok(true)
@@ -2576,6 +2747,7 @@ impl SectionDraft {
                     start: point_id[line.start],
                     end: point_id[line.end],
                     arc: line.arc,
+                    construction: line.construction,
                 });
             }
         }
@@ -2587,6 +2759,7 @@ impl SectionDraft {
             kept_circles.push(DraftCircle {
                 center: point_id[circle.center],
                 radius: circle.radius,
+                construction: circle.construction,
             });
         }
         let changed = kept_points.len() != self.points.len()
@@ -2777,10 +2950,17 @@ impl SectionDraft {
     /// nothing is closed; a single line is not closed either, because the line back would be the
     /// line itself.
     pub(crate) fn closing_line(&self) -> ContourClose {
-        if self.lines.len() < 2 {
+        let mut count = 0usize;
+        let mut last = 0usize;
+        for (index, line) in self.lines.iter().enumerate() {
+            if !line.construction {
+                count += 1;
+                last = index;
+            }
+        }
+        if count < 2 {
             return ContourClose::Nothing;
         }
-        let last = self.lines.len() - 1;
         let line = self.lines[last];
         match (
             self.chain_walk(last, line.end),
@@ -2811,11 +2991,9 @@ impl SectionDraft {
                 2 => {}
                 _ => return ChainWalk::Junction,
             }
-            let Some(next) =
-                self.lines.iter().enumerate().position(|(index, line)| {
-                    index != through && (line.start == at || line.end == at)
-                })
-            else {
+            let Some(next) = self.lines.iter().enumerate().position(|(index, line)| {
+                index != through && !line.construction && (line.start == at || line.end == at)
+            }) else {
                 // Two lines meet the point and the one arrived on is both of them: a line folded
                 // back onto itself is no chain to walk.
                 return ChainWalk::Junction;
@@ -2833,25 +3011,44 @@ impl SectionDraft {
         }
     }
 
-    /// How many drawn lines meet the point with id `point`.
+    /// How many **contour** lines meet the point with id `point`.
+    ///
+    /// A construction edge is not part of the contour, so it does not count: a corner whose two
+    /// contour edges turned into construction lines is an open end whatever construction lines
+    /// still use the point.
     pub(crate) fn degree(&self, point: usize) -> usize {
         self.lines
             .iter()
-            .filter(|line| line.start == point || line.end == point)
+            .filter(|line| !line.construction && (line.start == point || line.end == point))
             .count()
     }
 
-    /// How many drawn lines meet every point, in [`Self::points`] order.
+    /// How many contour lines meet every point, in [`Self::points`] order.
     ///
     /// This is what the editor paints its open-point rings from: a point fewer than two lines meet
     /// is not part of the outline yet.
     pub(crate) fn degrees(&self) -> Vec<usize> {
         let mut degrees = vec![0; self.points.len()];
-        for line in &self.lines {
+        for line in self.lines.iter().filter(|line| !line.construction) {
             degrees[line.start] += 1;
             degrees[line.end] += 1;
         }
         degrees
+    }
+
+    /// Whether a construction object of the draft uses the point with id `point`: a construction
+    /// edge ends there, or a construction circle is centred there.
+    ///
+    /// Such a point is not a loose point of the contour and is not ringed as one - the
+    /// construction geometry is real geometry, it is just not part of the outline.
+    pub(crate) fn touches_construction(&self, point: usize) -> bool {
+        self.lines
+            .iter()
+            .any(|line| line.construction && (line.start == point || line.end == point))
+            || self
+                .circles
+                .iter()
+                .any(|circle| circle.construction && circle.center == point)
     }
 
     /// The loops the draft has closed so far, with anything still open left out.
@@ -2866,7 +3063,8 @@ impl SectionDraft {
     /// enclose a lens or a circle and are one). Every **circle** is a closed loop of its own and
     /// is always included; its
     /// centre is a point of the draft but never a vertex of the contour, so a centre no line
-    /// uses is not an open end. `open` reports whether anything was left out (or whether a
+    /// uses is not an open end. A construction object is left out entirely - it closes no loop
+    /// and leaves nothing open. `open` reports whether anything was left out (or whether a
     /// point no line uses and no circle is centred on is still in the draft).
     pub(crate) fn closed_loops(&self) -> ClosedLoops {
         let mut open = self
@@ -2874,7 +3072,7 @@ impl SectionDraft {
             .iter()
             .enumerate()
             .any(|(point, &degree)| self.is_open_point(point, degree));
-        let mut active = vec![true; self.lines.len()];
+        let mut active: Vec<bool> = self.lines.iter().map(|line| !line.construction).collect();
         loop {
             let mut degree = vec![0usize; self.points.len()];
             for (line, used) in self.lines.iter().zip(&active) {
@@ -2953,7 +3151,7 @@ impl SectionDraft {
             }
             loops.push(loop_from(&self.points, &corners, &walked_edges));
         }
-        for circle in &self.circles {
+        for circle in self.circles.iter().filter(|circle| !circle.construction) {
             loops.push(Self::circle_loop(
                 self.circle_center(*circle),
                 circle.radius,
@@ -2962,22 +3160,27 @@ impl SectionDraft {
         ClosedLoops { loops, open }
     }
 
-    /// Whether the point with id `point` leaves the outline open, given how many **lines** meet it.
+    /// Whether the point with id `point` leaves the outline open, given how many **contour
+    /// lines** meet it.
     ///
     /// A free end (one line) is open, a corner (two lines) is not, and a junction (three or more)
-    /// is not one contour so it is open too - but a point no line uses is closed when a circle is
-    /// centred on it: the centre is a point of the draft, never a vertex of the contour.
+    /// is not one contour so it is open too - but a point no contour line uses is closed when a
+    /// circle is centred on it (the centre is a point of the draft, never a vertex of the
+    /// contour) or when only construction objects use it (a construction object is not part of
+    /// the contour).
     pub(crate) fn is_open_point(&self, point: usize, degree: usize) -> bool {
-        degree != 2 && !(degree == 0 && self.is_circle_center(point))
+        degree != 2
+            && !(degree == 0 && (self.is_circle_center(point) || self.touches_construction(point)))
     }
 
-    /// Whether the point with id `point` is drawn with an open-point ring, given how many lines
-    /// meet it.
+    /// Whether the point with id `point` is drawn with an open-point ring, given how many
+    /// contour lines meet it.
     ///
-    /// The editor rings a free end and a loose point - never a junction, and never a circle's
-    /// centre that no line uses.
+    /// The editor rings a free end and a loose point - never a junction, never a circle's centre
+    /// that no line uses, and never a point only construction objects use.
     pub(crate) fn rings_open(&self, point: usize, degree: usize) -> bool {
-        degree == 1 || (degree == 0 && !self.is_circle_center(point))
+        degree == 1
+            || (degree == 0 && !self.is_circle_center(point) && !self.touches_construction(point))
     }
 
     /// The inside of the loops the draft has closed so far, `None` while no loop is closed or
@@ -3019,14 +3222,25 @@ impl SectionDraft {
     ///
     /// [`DraftError`] naming what stands between the drawn lines and a section.
     pub(crate) fn loops(&self) -> Result<Vec<Loop>, DraftError> {
-        if self.lines.is_empty() && self.circles.is_empty() {
+        // Construction objects are not part of the contour: they take no part in the walk, cut
+        // nothing and leave no point loose.
+        let contour: Vec<usize> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.construction)
+            .map(|(index, _)| index)
+            .collect();
+        if contour.is_empty() && !self.circles.iter().any(|circle| !circle.construction) {
             return Err(DraftError::Nothing);
         }
         let points = &self.points;
-        let edges: Vec<(usize, usize)> = self
-            .lines
+        let edges: Vec<(usize, usize)> = contour
             .iter()
-            .map(|line| (line.start, line.end))
+            .map(|&index| {
+                let line = self.lines[index];
+                (line.start, line.end)
+            })
             .collect();
         if edges.iter().any(|(start, end)| start == end) {
             return Err(DraftError::TooFewEdges);
@@ -3039,11 +3253,9 @@ impl SectionDraft {
         if degree.iter().any(|count| *count > 2) {
             return Err(DraftError::Junction);
         }
-        if degree
-            .iter()
-            .enumerate()
-            .any(|(point, &count)| count == 0 && !self.is_circle_center(point))
-        {
+        if degree.iter().enumerate().any(|(point, &count)| {
+            count == 0 && !self.is_circle_center(point) && !self.touches_construction(point)
+        }) {
             return Err(DraftError::LoosePoint);
         }
         if degree.contains(&1) {
@@ -3066,7 +3278,7 @@ impl SectionDraft {
             let mut from = start_point;
             loop {
                 used[current] = true;
-                let line = self.lines[current];
+                let line = self.lines[contour[current]];
                 let forward = line.start == from;
                 let next = if forward { line.end } else { line.start };
                 walked_edges.push((line, forward));
@@ -3088,7 +3300,7 @@ impl SectionDraft {
             }
             loops.push(loop_from(points, &corners, &walked_edges));
         }
-        for circle in &self.circles {
+        for circle in self.circles.iter().filter(|circle| !circle.construction) {
             loops.push(Self::circle_loop(
                 self.circle_center(*circle),
                 circle.radius,
@@ -5346,6 +5558,7 @@ mod tests {
                 start: arc_line.start,
                 end: id,
                 arc: Some(arc),
+                construction: false,
             }
         );
         assert_eq!(
@@ -5354,6 +5567,7 @@ mod tests {
                 start: id,
                 end: arc_line.end,
                 arc: Some(arc),
+                construction: false,
             }
         );
         // The rounded contour is still one closed loop of the same area, and it finishes.
@@ -5389,6 +5603,7 @@ mod tests {
                 start: arc_line.start,
                 end: joint,
                 arc: arc_line.arc,
+                construction: false,
             }
         );
         assert_eq!(
@@ -5397,6 +5612,7 @@ mod tests {
                 start: joint,
                 end: arc_line.end,
                 arc: arc_line.arc,
+                construction: false,
             }
         );
     }
@@ -5427,6 +5643,7 @@ mod tests {
                 start: arc_line.start,
                 end: crossing,
                 arc: arc_line.arc,
+                construction: false,
             }
         );
         assert_eq!(
@@ -5435,6 +5652,7 @@ mod tests {
                 start: crossing,
                 end: arc_line.end,
                 arc: arc_line.arc,
+                construction: false,
             }
         );
         // The crossing is a junction: the draft can no longer finish it as one contour.
@@ -6860,5 +7078,101 @@ mod tests {
             1,
             "the loose centre of the first circle stays"
         );
+    }
+
+    #[test]
+    fn a_construction_line_leaves_the_contour_alone() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        // A guide across the square: it crosses the two vertical sides, which a contour line
+        // would be cut at - and it is not part of the contour, so nothing is cut at all.
+        draft.push_line(DVec2::new(-0.05, 0.05), DVec2::new(0.15, 0.05));
+        let guide = draft.lines().len() - 1;
+        assert!(draft.set_construction(&[guide], &[], true));
+        assert!(
+            !draft.set_construction(&[guide], &[], true),
+            "already construction"
+        );
+        assert!(
+            draft.resolve_intersections().is_empty(),
+            "a construction line splits nothing and is split by nothing"
+        );
+        assert_eq!(draft.lines().len(), 5);
+        // The contour is still the square: one closed loop of its own area, nothing open, and
+        // the guide's ends are no loose points.
+        let closed = draft.closed_loops();
+        assert!(!closed.open);
+        assert_eq!(closed.loops.len(), 1);
+        assert!((closed.loops[0].signed_area() - 0.01).abs() < 1e-12);
+        assert_eq!(draft.loops().map(|loops| loops.len()), Ok(1));
+        let finish = draft.finish().expect("the square still finishes");
+        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+        // The corners still meet two contour lines: the guide is not counted.
+        for id in 0..4 {
+            assert_eq!(draft.degree(id), 2);
+        }
+        // Turning it back into a contour line makes the crossings count.
+        assert!(draft.set_construction(&[guide], &[], false));
+        assert_eq!(draft.resolve_intersections().len(), 2);
+    }
+
+    #[test]
+    fn a_construction_circle_is_invisible_to_the_contour() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        let hole = draft.circles().len() - 1;
+        assert!(draft.set_construction(&[], &[hole], true));
+        // Neither cut into the contour nor cut by it.
+        assert!(draft.resolve_intersections().is_empty());
+        assert_eq!(draft.circles().len(), 1);
+        let closed = draft.closed_loops();
+        assert_eq!(closed.loops.len(), 1);
+        assert!(!closed.open);
+        assert!(draft.circles()[hole].construction);
+
+        // A draft of construction geometry alone has no contour to finish, and holds nothing
+        // open.
+        let mut only = SectionDraft::new("D".to_owned());
+        only.push_construction_edge(DVec2::ZERO, DVec2::new(0.1, 0.0), None);
+        assert_eq!(only.loops(), Err(DraftError::Nothing));
+        assert!(!only.closed_loops().open);
+    }
+
+    #[test]
+    fn construction_objects_are_the_constraint_curves_of_the_tessellation() {
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_circle(DVec2::new(0.05, 0.05), 0.01);
+        assert!(draft.construction_edges().is_empty());
+        assert!(draft.set_construction(&[0], &[0], true));
+        let edges = draft.construction_edges();
+        assert_eq!(edges.len(), 3, "one line and the two halves of the circle");
+        assert_eq!(edges[0], Edge::line(DVec2::ZERO, DVec2::new(0.1, 0.0)));
+        // The circle is two counter-clockwise half-turn arcs that meet end to end.
+        let (first, second) = (edges[1], edges[2]);
+        let arc = first.arc.expect("an arc");
+        assert!(arc.ccw && (arc.radius - 0.01).abs() < 1e-12);
+        assert!((arc.center - DVec2::new(0.05, 0.05)).length() < 1e-12);
+        assert!(first.to.distance(second.from) < 1e-12);
+        assert!(second.to.distance(first.from) < 1e-12);
+
+        // A copied construction line stays construction, and so does an offset circle.
+        let plan = draft.copy_plan(
+            &[],
+            &[0],
+            &PlaneTransform::translation(DVec2::new(0.0, 0.1)),
+        );
+        assert_eq!(plan.lines.len(), 1);
+        assert!(plan.lines[0].construction);
+        let centre = draft.circles()[0].center;
+        let offset = draft
+            .offset_plan(&[centre], &[], 0.002)
+            .expect("the circle offsets");
+        assert!(offset.circles[0].construction);
+        // Removing another line renumbers the survivors without losing the flag.
+        draft.push_line(DVec2::new(0.0, 0.2), DVec2::new(0.1, 0.2));
+        assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([1]), &BTreeSet::new()));
+        assert!(draft.lines()[0].construction);
     }
 }

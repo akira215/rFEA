@@ -439,6 +439,23 @@ pub(crate) enum Effect {
         /// The picked circles, as indices into the draft's circles.
         circles: BTreeSet<usize>,
     },
+    /// Mark the picked lines and circles as construction objects, or as contour objects
+    /// (`section construction [on|off|toggle]`).
+    SectionConstruction {
+        /// The picked lines, as indices into the draft's lines.
+        lines: BTreeSet<usize>,
+        /// The picked circles, as indices into the draft's circles.
+        circles: BTreeSet<usize>,
+        /// Whether the picked objects become construction objects (`true`) or contour objects
+        /// (`false`).
+        construction: bool,
+    },
+    /// Park the construction toggle in its *select items* step (`section construction <action>`
+    /// with nothing picked): the canvas keeps its pick mode, shows `Select items`, and `Enter`
+    /// confirms the pick before the action runs.
+    SectionConstructionSelect(ConstructionAction),
+    /// Put the construction toggle's *select items* step down (`section construction cancel`).
+    SectionConstructionCancel,
     /// Translate the picked points of the draft (`section move by`).
     SectionMove {
         /// The points that travel - the picked ones and both ends of every picked line.
@@ -953,6 +970,26 @@ pub(crate) fn section_line_width_command(width: f32) -> String {
     format!("sections line width {}", tenths(width))
 }
 
+/// The command that sets the thickness a construction object is painted with, in points.
+pub(crate) fn section_construction_width_command(width: f32) -> String {
+    format!("sections construction width {}", tenths(width))
+}
+
+/// The command that paints every construction object with `color`.
+pub(crate) fn section_construction_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!(
+        "sections construction color {}",
+        crate::app::settings::format_hex(color)
+    )
+}
+
+/// The command that sets the line type a construction object is painted with.
+pub(crate) fn section_construction_style_command(
+    style: crate::app::settings::ConstructionStyle,
+) -> String {
+    format!("sections construction style {}", style.name())
+}
+
 /// The command that paints every drawn line with `color`.
 pub(crate) fn section_line_color_command(color: bevy_egui::egui::Color32) -> String {
     format!(
@@ -1059,18 +1096,31 @@ pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 2] {
     ]
 }
 
+/// The commands that would restore a construction object of the section editor: its thickness,
+/// its colour, then its line type.
+pub(crate) fn section_construction_commands(display: SectionDisplay) -> [String; 3] {
+    [
+        section_construction_width_command(display.construction_width()),
+        section_construction_color_command(display.construction_color()),
+        section_construction_style_command(display.construction_style()),
+    ]
+}
+
 /// The commands that would restore `display`: the point marker, the line, the ring of an open
-/// point, the highlight of a closed contour, the tessellation's colour, then the arc handles.
+/// point, the highlight of a closed contour, the tessellation's colour, the arc handles, then the
+/// construction object.
 ///
 /// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
 /// exact commands that reproduce what the section editor draws.
-pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 11] {
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 14] {
     let [point_size, point_color] = section_point_commands(display);
     let [line_width, line_color] = section_line_commands(display);
     let [ring_diameter, ring_color] = section_ring_commands(display);
     let [fill_color, fill_opacity] = section_fill_commands(display);
     let [mesh_color] = section_mesh_commands(display);
     let [handle_size, handle_color] = section_handle_commands(display);
+    let [construction_width, construction_color, construction_style] =
+        section_construction_commands(display);
     [
         point_size,
         point_color,
@@ -1083,6 +1133,9 @@ pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 11] {
         mesh_color,
         handle_size,
         handle_color,
+        construction_width,
+        construction_color,
+        construction_style,
     ]
 }
 
@@ -1511,6 +1564,13 @@ pub(crate) fn section_axes_command(shown: bool) -> String {
     format!("section axes {state}")
 }
 
+/// The line that marks the picked geometry as construction objects (or contour objects);
+/// `construction` is the state it prints.
+pub(crate) fn section_construction_command(construction: bool) -> String {
+    let state = if construction { "on" } else { "off" };
+    format!("section construction {state}")
+}
+
 /// The five ways a section can be described - the menu the `Sections` sheet's `+` row opens.
 ///
 /// Every method is a command line (`section dialog`, `section variable`, …), so the menu and the
@@ -1571,13 +1631,13 @@ pub(crate) enum RadiusTarget {
     Line(usize),
 }
 
-/// The seven drawing tools of the section editor - the icons of the `Geometry` frame.
+/// The six drawing tools of the section editor - the icons of the `Geometry` frame.
 ///
 /// Every tool is a command line (`section tool <name>`), so the `Geometry` frame and the console
 /// mean the same thing: a click queues the line the user could have typed. `point`, `line`,
-/// `rectangle`, `circle`, `arc` and `fillet` are the tools the canvas draws with; `construction`
-/// answers with what it will draw (`CommandError::Unavailable`, which the console prints) until
-/// its phase lands.
+/// `rectangle`, `circle`, `arc` and `fillet` are the tools the canvas draws with; the
+/// **construction** toggle that closes the row is an action on the pick (`section construction`),
+/// not a tool in hand.
 ///
 /// The first tool is **`point`**, never `node`: a node belongs to the 3D view's model, while the
 /// section editor places **points** of its draft (`section point <y> <z>`).
@@ -1587,8 +1647,6 @@ pub(crate) enum SectionTool {
     Point,
     /// Draws an edge of the outline.
     Line,
-    /// Draws an edge that guides the outline without being part of it.
-    Construction,
     /// Draws a rectangle from two opposite corners (`section rectangle`).
     Rectangle,
     /// Draws a circular edge.
@@ -1605,15 +1663,15 @@ impl SectionTool {
     /// Every tool, in the order the `Geometry` frame draws them.
     ///
     /// The mesh tool is not one of them: its two methods fill the `Tessellation` frame instead.
-    /// The construction line closes the row: it guides the outline without being part of it.
-    pub(crate) const ALL: [Self; 7] = [
+    /// The construction toggle closes the row after them: it marks the picked geometry, it is not
+    /// a tool in hand.
+    pub(crate) const ALL: [Self; 6] = [
         Self::Point,
         Self::Line,
         Self::Rectangle,
         Self::Circle,
         Self::Arc,
         Self::Fillet,
-        Self::Construction,
     ];
 
     /// The `section tool` argument that names this tool.
@@ -1621,7 +1679,6 @@ impl SectionTool {
         match self {
             Self::Point => "point",
             Self::Line => "line",
-            Self::Construction => "construction",
             Self::Rectangle => "rectangle",
             Self::Circle => "circle",
             Self::Arc => "arc",
@@ -1713,6 +1770,47 @@ impl SectionModifier {
     /// The line that puts the gesture in hand down: `section <modifier> off`.
     pub(crate) fn off_command(self) -> String {
         format!("section {} off", self.name())
+    }
+}
+
+/// What `section construction` asks of the picked lines and circles - the word its line carries
+/// (`on`, `off` or `toggle`).
+///
+/// The action is also what the construction toggle remembers while it waits for its *select items*
+/// step (`Effect::SectionConstructionSelect`): `Enter` confirms the pick by queueing the very line
+/// again ([`Self::command`]), and `Esc` puts the step down with `section construction cancel`
+/// ([`SECTION_CONSTRUCTION_CANCEL`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstructionAction {
+    /// Make the picked objects construction objects (`section construction on`).
+    On,
+    /// Make the picked objects contour objects again (`section construction off`).
+    Off,
+    /// Flip the pick as a group (`section construction toggle`, the icon's line).
+    Toggle,
+}
+
+impl ConstructionAction {
+    /// The word a `section construction …` line spells this action with.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    /// The action `text` names, or `None` when it names none of the three.
+    pub(crate) fn from_name(text: &str) -> Option<Self> {
+        [Self::On, Self::Off, Self::Toggle]
+            .into_iter()
+            .find(|action| action.name() == text)
+    }
+
+    /// The `section construction …` line that runs this action again - what the canvas queues
+    /// when `Enter` confirms the pick of its *select items* step.
+    pub(crate) fn command(self) -> String {
+        format!("section construction {}", self.name())
     }
 }
 
@@ -1990,6 +2088,10 @@ pub(crate) fn section_circle_center_command(center: DVec2, radius: f64) -> Strin
 
 /// The `section radius off` line: what `Esc` queues to put down the radius edit in hand.
 pub(crate) const SECTION_RADIUS_OFF: &str = "section radius off";
+
+/// The `section construction cancel` line: what `Esc` queues to put down the construction
+/// toggle's *select items* step (`section construction on|off|toggle` armed with nothing picked).
+pub(crate) const SECTION_CONSTRUCTION_CANCEL: &str = "section construction cancel";
 
 /// The line that arms the radius edit of one curve of the draft - `section radius circle <id>` or
 /// `section radius line <id>`, the id 1-based - which the `Radius` item of the canvas' right-click
@@ -2513,6 +2615,8 @@ pub(crate) fn dispatch_commands(
                 arc_method: targets.section_view.arc_method(),
                 fillet_method: targets.section_view.fillet_method(),
                 axes: targets.section_view.axes_shown(),
+                construction_lines: targets.section_view.construction_lines(),
+                construction_circles: targets.section_view.construction_circles(),
                 mesh: targets.section_view.tessellation().is_some(),
                 mesh_shown: targets.section_view.mesh_shown(),
                 mesh_method: targets.section_view.mesh_method(),
@@ -2859,6 +2963,27 @@ pub(crate) fn dispatch_commands(
                     circles,
                 } => {
                     targets.section_view.set_selection(points, lines, circles);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionConstruction {
+                    lines: picked_lines,
+                    circles: picked_circles,
+                    construction,
+                } => {
+                    record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.set_construction(&picked_lines, &picked_circles, construction),
+                    );
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionConstructionSelect(action) => {
+                    targets.section_view.arm_construction(action);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionConstructionCancel => {
+                    targets.section_view.cancel_construction();
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMove { points, by } => {
@@ -5179,6 +5304,8 @@ mod tests {
                 arc_method: view.arc_method(),
                 fillet_method: view.fillet_method(),
                 axes: view.axes_shown(),
+                construction_lines: view.construction_lines(),
+                construction_circles: view.construction_circles(),
                 mesh: view.tessellation().is_some(),
                 mesh_shown: view.mesh_shown(),
                 mesh_method: view.mesh_method(),
@@ -5266,6 +5393,19 @@ mod tests {
                 circles,
             } => {
                 view.set_selection(points, picked, circles);
+            }
+            Effect::SectionConstruction {
+                lines: picked_lines,
+                circles: picked_circles,
+                construction,
+            } => {
+                record_draft_change(view, history, label, |view| {
+                    view.set_construction(&picked_lines, &picked_circles, construction)
+                });
+            }
+            Effect::SectionConstructionSelect(action) => view.arm_construction(action),
+            Effect::SectionConstructionCancel => {
+                view.cancel_construction();
             }
             Effect::SectionMove { points, by } => {
                 let splits =
@@ -5515,6 +5655,120 @@ mod tests {
             "redid section line (100, 0) -> (100, 100) added"
         );
         assert_eq!(view.line_count(), 2);
+    }
+
+    #[test]
+    fn toggling_construction_is_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+
+        // Pick the bottom edge and mark it construction: one entry, the flag is set and the
+        // contour is open at its two ends - the picked line is no longer part of it.
+        dispatch_section(
+            "section select line 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section construction toggle",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        // The first line is the command echoed, the second the state it printed.
+        assert_eq!(lines[0].text, "section construction toggle");
+        assert_eq!(lines[1].text, "section construction on");
+        assert_eq!(view.construction_lines(), [true, false, false, false]);
+        assert!(view.report().expect("a report").open, "the contour is open");
+
+        // Undoing the toggle puts the edge back into the contour.
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(undone[0].text, "undid section construction on");
+        assert_eq!(view.construction_lines(), [false, false, false, false]);
+        assert!(!view.report().expect("a report").open);
+    }
+
+    #[test]
+    fn section_construction_parks_in_its_select_items_step_until_enter_confirms() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+
+        // Nothing picked: the toggle parks in its select items step - the step is armed, nothing
+        // is recorded on the history and the line asks for the items.
+        let lines = dispatch_section(
+            "section construction toggle",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, "select the lines or circles to toggle");
+        assert!(view.selecting_construction());
+        let mut undone = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut undone),
+            Undone::Draft
+        );
+        assert_eq!(
+            undone[0].text,
+            "undid section line (0, 100) -> (0, 0) added"
+        );
+
+        // `Esc` queues `section construction cancel`, which puts the step down.
+        let lines = dispatch_section(
+            "section construction cancel",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, "section construction cancel");
+        assert!(!view.selecting_construction());
+
+        // The pick confirmed - `Enter` queues the action's own line again - toggles the edge.
+        dispatch_section(
+            "section select line 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section construction toggle",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert_eq!(lines[1].text, "section construction on");
+        assert_eq!(view.construction_lines(), [true, false, false]);
     }
 
     #[test]

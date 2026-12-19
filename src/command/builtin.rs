@@ -14,23 +14,25 @@ use super::clean;
 use super::parser::{format_color, parse_color};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
-    ArcMethod, BeamHighlight, CircleMethod, CommandError, Effect, ExportRequest, FilletMethod,
-    MeshMethod, OpenSectionEditor, ProjectSaveMode, ProjectSaveRequest, RadiusTarget,
-    SECTION_RADIUS_OFF, SectionModifier, SectionTool,
+    ArcMethod, BeamHighlight, CircleMethod, CommandError, ConstructionAction, Effect,
+    ExportRequest, FilletMethod, MeshMethod, OpenSectionEditor, ProjectSaveMode,
+    ProjectSaveRequest, RadiusTarget, SECTION_CONSTRUCTION_CANCEL, SECTION_RADIUS_OFF,
+    SectionModifier, SectionTool,
 };
 use crate::app::settings::{
-    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, CursorDisplay, DockSide,
-    FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN, GizmoCorner,
-    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors, LengthUnit,
-    MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SectionDisplay, SelectionWindowDisplay,
-    SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile, UnitSettings,
-    clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size, clamp_beam_snap_size,
-    clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size, clamp_cursor_text_size,
-    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
-    clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size, clamp_properties_width,
-    clamp_section_handle_size, clamp_section_line_width, clamp_section_point_size,
-    clamp_selection_window_opacity, clamp_sidebar_width, clamp_snap_radius,
+    AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay,
+    DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
+    GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors,
+    LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
+    PropertiesTab, SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SectionDisplay,
+    SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile,
+    UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
+    clamp_beam_snap_size, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
+    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
+    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
+    clamp_properties_width, clamp_section_construction_width, clamp_section_handle_size,
+    clamp_section_line_width, clamp_section_point_size, clamp_selection_window_opacity,
+    clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
@@ -103,6 +105,8 @@ const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 /// Usage line of the `sections` command.
 const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrggbb>] | \
                               line [width <points> | color <#rrggbb>] | \
+                              construction [width <points> | color <#rrggbb> | \
+                              style <solid|dashed|dotted>] | \
                               ring [diameter <points> | color <#rrggbb>] | \
                               fill [color <#rrggbb> | opacity <0…1>] | \
                               mesh [color <#rrggbb>] | \
@@ -183,7 +187,8 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              tool <point|line|construction|rectangle|circle|arc|fillet|mesh|select> \
                              [<method> | on|off|toggle] | axes [on|off|toggle] | \
                              select [point <id>…] [line <id>…] [circle <id>…] \
-                             [add|remove|toggle] | select clear | move [by <dy> <dz>] | \
+                             [add|remove|toggle] | select clear | \
+                             construction [on|off|toggle|cancel] | move [by <dy> <dz>] | \
                              rotate [<cy> <cz> <angle>] | scale [<by> <bz> <factor>] | \
                              symmetry [<y1> <z1> <y2> <z2>] | copy [by <dy> <dz>] | \
                              offset [<distance>] | \
@@ -218,10 +223,6 @@ const SECTION_LIBRARY_NOT_YET: &str = "the section library is not available yet 
 /// What `section user` answers while there is no user library yet.
 const SECTION_USER_NOT_YET: &str = "the user section library is not available yet - it will hold the profiles the user saved \
      (see docs/sections.md)";
-
-/// What `section tool construction` answers while there are no construction lines yet.
-const SECTION_CONSTRUCTION_NOT_YET: &str = "construction lines are not available yet - they will guide the outline without \
-     being part of it (see docs/sections.md)";
 
 /// Usage line of the `file` command.
 const FILE_USAGE: &str = "file [new | open [<file>] | save [<file>] | save as [<file>] | \
@@ -1074,19 +1075,21 @@ fn describe_beam_highlight(display: BeamDisplay, highlight: BeamHighlight) -> Co
 }
 
 /// `sections [point [size <mm> | color <#rrggbb>] | … | mesh [color <#rrggbb>]
-/// | handle [size <mm> | color <#rrggbb>]]`:
+/// | handle [size <mm> | color <#rrggbb>] | construction [width <points> | color <#rrggbb>
+/// | style <solid|dashed|dotted>]]`:
 /// prints or changes how the section editor draws the draft.
 ///
-/// The draft is **points and the lines between them**, so the editor has six things of its own
+/// The draft is **points and the lines between them**, so the editor has seven things of its own
 /// to paint: the marker of every point (its diameter in millimetres and its colour), every line
-/// (its thickness in points and its colour), the thin ring around a point that fewer than two
-/// lines meet - the mark of an open point, which disappears as the geometry is built - the
-/// highlight of a **closed** contour, the material its loops enclose filled with a colour at a
-/// transparency, the tessellation of the section, its edges and user nodes painted in one
-/// colour, and the **handles of an arc edge** - the diamond at the middle of the arc and the
-/// cross at the centre of its circle. None of the eleven values belongs to the model: they are
-/// display preferences stored per user in the `[section-editor]` table, and the fields of the
-/// `Geometry` frame queue the very lines a user could type.
+/// (its thickness in points and its colour), a **construction** object (its thickness, colour and
+/// line type), the thin ring around a point that fewer than two lines meet - the mark of an open
+/// point, which disappears as the geometry is built - the highlight of a **closed** contour, the
+/// material its loops enclose filled with a colour at a transparency, the tessellation of the
+/// section, its edges and user nodes painted in one colour, and the **handles of an arc edge** -
+/// the diamond at the middle of the arc and the cross at the centre of its circle. None of the
+/// fourteen values belongs to the model: they are display preferences stored per user in the
+/// `[section-editor]` table, and the fields of the `Geometry` frame queue the very lines a user
+/// could type.
 fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.section_display.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1096,6 +1099,7 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     let drawn = match subcommand {
         "point" => Drawn::Point,
         "line" => Drawn::Line,
+        "construction" => Drawn::Construction,
         "ring" => Drawn::Ring,
         "fill" => Drawn::Fill,
         "mesh" => Drawn::Mesh,
@@ -1103,7 +1107,7 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
         _ => return Err(usage(SECTIONS_USAGE)),
     };
     let Some((attribute, value)) = rest.split_first() else {
-        // Naming one of the six without an attribute only asks for what draws it.
+        // Naming one of the seven without an attribute only asks for what draws it.
         return Ok(describe_drawn(display, drawn));
     };
     let [value] = value else {
@@ -1113,13 +1117,15 @@ fn sections(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutc
     Ok(CommandOutcome::text(line).effect(Effect::SectionDisplay(display)))
 }
 
-/// Which of the six things the section editor draws a `sections …` form edits.
+/// Which of the seven things the section editor draws a `sections …` form edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drawn {
     /// The marker of a draft point.
     Point,
     /// The line between two points.
     Line,
+    /// A construction object: its thickness, colour and line type.
+    Construction,
     /// The ring around a point that is still open.
     Ring,
     /// The highlight of the material a closed contour encloses.
@@ -1136,6 +1142,7 @@ impl Drawn {
         match self {
             Self::Point => super::section_point_commands(display).to_vec(),
             Self::Line => super::section_line_commands(display).to_vec(),
+            Self::Construction => super::section_construction_commands(display).to_vec(),
             Self::Ring => super::section_ring_commands(display).to_vec(),
             Self::Fill => super::section_fill_commands(display).to_vec(),
             Self::Mesh => super::section_mesh_commands(display).to_vec(),
@@ -1167,6 +1174,24 @@ impl Drawn {
             (Self::Line, "color") => {
                 display.line_color = parse_color(value)?;
                 super::section_line_color_command(display.line_color())
+            }
+            (Self::Construction, "width") => {
+                display.construction_width = parse_section_construction_width(value)?;
+                super::section_construction_width_command(display.construction_width())
+            }
+            (Self::Construction, "color") => {
+                display.construction_color = parse_color(value)?;
+                super::section_construction_color_command(display.construction_color())
+            }
+            (Self::Construction, "style") => {
+                display.construction_style =
+                    ConstructionStyle::from_name(value).ok_or_else(|| {
+                        CommandError::InvalidValue {
+                            value: value.to_owned(),
+                            expected: "`solid`, `dashed` or `dotted`",
+                        }
+                    })?;
+                super::section_construction_style_command(display.construction_style())
             }
             (Self::Ring, "diameter") => {
                 display.ring_diameter = parse_highlight_diameter(value)?;
@@ -1929,6 +1954,22 @@ fn parse_section_line_width(text: &str) -> Result<f32, CommandError> {
     match text.parse::<f32>() {
         Ok(width) if width.is_finite() => {
             let width = clamp_section_line_width(width);
+            Ok((width * 10.0).round() / 10.0)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Parses a construction object's thickness, in points, clamped into the allowed range and
+/// rounded to a tenth - the resolution the `Width:` field of the `Style` group offers.
+fn parse_section_construction_width(text: &str) -> Result<f32, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a width in points",
+    };
+    match text.parse::<f32>() {
+        Ok(width) if width.is_finite() => {
+            let width = clamp_section_construction_width(width);
             Ok((width * 10.0).round() / 10.0)
         }
         _ => Err(invalid()),
@@ -3031,6 +3072,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "tool" => section_tool(context, rest),
         "axes" => section_axes(context, rest),
         "select" => section_select(context, rest),
+        "construction" => section_construction(context, rest),
         "move" => move_section(context, rest),
         "rotate" => rotate_section(context, rest),
         "scale" => scale_section(context, rest),
@@ -3043,7 +3085,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
     }
 }
 
-/// `section tool <point|line|construction|circle|fillet|select> […]`: the drawing tool in hand.
+/// `section tool <point|line|circle|fillet|select> […]`: the drawing tool in hand.
 ///
 /// The `Geometry` frame of the `Sections` pane queues the `toggle` form of these lines, and `Esc`
 /// queues `… off` - the console records the escape like any other action. Naming a tool without an
@@ -3053,9 +3095,9 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
 /// or `3points` (three points on the circle) - and `fillet` carries its **corner** - `fillet` (an
 /// arc) or `chamfer` (a straight cut): a method word arms the tool with it (the icon's menu queues
 /// those lines), `on`/`toggle` arm it with the method it already holds, `off` puts it down, and
-/// naming it without an action prints its state. `construction` answers what it will draw until
-/// its phase lands. Arming one tool puts the other down: one creation tool is ever in the hand, and
-/// `None` (every tool down) is the selection mode.
+/// naming it without an action prints its state. Arming one tool puts the other down: one
+/// creation tool is ever in the hand, and `None` (every tool down) is the selection mode. The
+/// **construction** toggle that closes the row of the frame is `section construction`.
 fn section_tool(
     context: &CommandContext<'_>,
     args: &[String],
@@ -3068,13 +3110,8 @@ fn section_tool(
     }
     let tool = SectionTool::from_name(name).ok_or_else(|| CommandError::InvalidValue {
         value: name.clone(),
-        expected: "`point`, `line`, `construction`, `rectangle`, `circle`, `arc`, `fillet`, \
-                   `mesh` or `select`",
+        expected: "`point`, `line`, `rectangle`, `circle`, `arc`, `fillet`, `mesh` or `select`",
     })?;
-    // The tool without a phase yet answers what it will draw, with the reference.
-    if let SectionTool::Construction = tool {
-        return Err(CommandError::Unavailable(SECTION_CONSTRUCTION_NOT_YET));
-    }
     if tool == SectionTool::Circle {
         return section_circle_tool(context, rest);
     }
@@ -3964,6 +4001,106 @@ fn section_select(
             },
         ),
     )
+}
+
+/// `section construction [on|off|toggle|cancel]`: marks the picked lines (straight or arc) and
+/// circles of the draft as **construction** objects, or turns them back into contour objects.
+///
+/// The construction toggle icon that closes the `Geometry` row queues `section construction
+/// toggle`. The action reads the pick - `section select line 2 circle 1` first, or pick on the
+/// canvas - and ignores the picked points, which have no construction state. `toggle` flips the
+/// pick as a group: when every picked line and circle is a construction object they all become
+/// contour objects, otherwise they all become construction objects; `on` and `off` set the state
+/// outright. The line prints the state that came of it (`section construction on` /
+/// `section construction off`), like `section axes`. Nothing changes and nothing is recorded when
+/// the pick already holds that state.
+///
+/// With **nothing it acts on picked** the action parks in its *select items* step, like a
+/// modifier: an empty draft is refused (`NO_SECTION_GEOMETRY`), and a draft holding geometry asks
+/// for the items (`select the lines or circles to toggle` and the like) while the canvas keeps
+/// its pick mode with the `Select items` prompt - `Enter` confirms the pick and queues the
+/// action's own line again, with the pick in place. `cancel` puts the step down; `Esc` queues it.
+fn section_construction(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let action = match args {
+        [] => ConstructionAction::Toggle,
+        [word] if word == "cancel" => {
+            return Ok(CommandOutcome::text(SECTION_CONSTRUCTION_CANCEL)
+                .effect(Effect::SectionConstructionCancel));
+        }
+        [word] => ConstructionAction::from_name(word).ok_or_else(|| usage(SECTION_USAGE))?,
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let section = &context.section;
+    let lines: BTreeSet<usize> = section
+        .selection
+        .lines()
+        .iter()
+        .copied()
+        .filter(|id| *id < section.lines)
+        .collect();
+    let circles: BTreeSet<usize> = section
+        .selection
+        .circles()
+        .iter()
+        .copied()
+        .filter(|id| *id < section.circles)
+        .collect();
+    if lines.is_empty() && circles.is_empty() {
+        // Nothing of what the action acts on is picked: it parks in its *select items* step, or
+        // says how to start a draft on an empty one.
+        if section.is_empty() {
+            return Err(CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        }
+        return Ok(CommandOutcome::text(select_items_construction(action))
+            .effect(Effect::SectionConstructionSelect(action)));
+    }
+    let all_construction = lines.iter().all(|id| {
+        section
+            .construction_lines
+            .get(*id)
+            .copied()
+            .unwrap_or(false)
+    }) && circles.iter().all(|id| {
+        section
+            .construction_circles
+            .get(*id)
+            .copied()
+            .unwrap_or(false)
+    });
+    let construction = match action {
+        ConstructionAction::On => true,
+        ConstructionAction::Off => false,
+        ConstructionAction::Toggle => !all_construction,
+    };
+    let line = super::section_construction_command(construction);
+    if construction == all_construction {
+        // Nothing changes: the line still reports the state it found.
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(
+        CommandOutcome::text(line).effect(Effect::SectionConstruction {
+            lines,
+            circles,
+            construction,
+        }),
+    )
+}
+
+/// What `section construction` says while the draft holds geometry and nothing it acts on is
+/// picked: the canvas keeps its pick mode, shows `Select items`, and `Enter` confirms the pick
+/// before the action runs. One line per action, for the console.
+fn select_items_construction(action: ConstructionAction) -> &'static str {
+    match action {
+        ConstructionAction::On => "select the lines or circles to make construction",
+        ConstructionAction::Off => "select the lines or circles to make contour",
+        ConstructionAction::Toggle => "select the lines or circles to toggle",
+    }
 }
 
 /// A 1-based id of the draft, as the index the draft stores; `expected` is what an unreadable
@@ -6378,8 +6515,9 @@ mod tests {
         MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
     use crate::app::settings::{
-        HIGHLIGHT_DIAMETER_MAX, SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN,
-        SECTION_LINE_WIDTH_MAX, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
+        HIGHLIGHT_DIAMETER_MAX, SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN,
+        SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX,
+        SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
     };
     use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
     use crate::command::registry::{CommandRegistry, SectionSnapshot};
@@ -7751,11 +7889,14 @@ mod tests {
                 "sections mesh color #4CF050",
                 "sections handle size 2.5",
                 "sections handle color #F0B040",
+                "sections construction width 1",
+                "sections construction color #9AA0A6",
+                "sections construction style dashed",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
 
-        // Naming one of the five only asks for what draws it.
+        // Naming one of the seven only asks for what draws it.
         assert_eq!(
             run("sections", &["point"]).unwrap().lines,
             ["sections point size 2", "sections point color #E15555"]
@@ -7763,6 +7904,14 @@ mod tests {
         assert_eq!(
             run("sections", &["line"]).unwrap().lines,
             ["sections line width 1.6", "sections line color #FAFAFA"]
+        );
+        assert_eq!(
+            run("sections", &["construction"]).unwrap().lines,
+            [
+                "sections construction width 1",
+                "sections construction color #9AA0A6",
+                "sections construction style dashed",
+            ]
         );
         assert_eq!(
             run("sections", &["ring"]).unwrap().lines,
@@ -7861,6 +8010,35 @@ mod tests {
             sections_of(tinted).handle_color(),
             Color32::from_rgb(0x12, 0x34, 0x56)
         );
+        // A construction object: its thickness in points, its colour and its line type.
+        let built = run("sections", &["construction", "width", "99"]).unwrap();
+        assert_eq!(
+            sections_of(built).construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_MAX
+        );
+        let built = run("sections", &["construction", "width", "-1"]).unwrap();
+        assert_eq!(
+            sections_of(built).construction_width(),
+            SECTION_CONSTRUCTION_WIDTH_MIN
+        );
+        let built = run("sections", &["construction", "width", "1.26"]).unwrap();
+        assert_eq!(built.lines, ["sections construction width 1.3"]);
+        let built = run("sections", &["construction", "color", "#123456"]).unwrap();
+        assert_eq!(built.lines, ["sections construction color #123456"]);
+        assert_eq!(
+            sections_of(built).construction_color(),
+            Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+        for style in ConstructionStyle::ALL {
+            let built = run("sections", &["construction", "style", style.name()]).unwrap();
+            assert_eq!(
+                built.lines,
+                [format!("sections construction style {}", style.name())]
+            );
+            assert_eq!(sections_of(built).construction_style(), style);
+        }
+        let error = run("sections", &["construction", "style", "wavy"]).unwrap_err();
+        assert!(error.to_string().contains("dashed"), "{error}");
         assert_eq!(
             sections_of(run("sections", &["fill", "opacity", "9"]).unwrap()).fill_opacity(),
             SECTION_FILL_OPACITY_MAX
@@ -11000,6 +11178,174 @@ mod tests {
     }
 
     #[test]
+    fn section_construction_toggles_the_picked_lines_and_circles() {
+        let model = Model::default();
+        let mut selection = SectionSelection::default();
+        selection.replace(BTreeSet::new(), BTreeSet::from([0, 2]), BTreeSet::from([1]));
+        let open = SectionSnapshot {
+            open: true,
+            lines: 3,
+            circles: 2,
+            selection: selection.clone(),
+            ..SectionSnapshot::default()
+        };
+
+        // Nothing picked: the action parks in its *select items* step, like the modifiers - the
+        // canvas keeps its pick mode, shows `Select items`, and `Enter` confirms the pick before
+        // the action's own line runs. Every action has its own ask.
+        let idle = SectionSnapshot {
+            open: true,
+            lines: 3,
+            circles: 2,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["construction"], idle.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["select the lines or circles to toggle"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstructionSelect(ConstructionAction::Toggle)
+        );
+        let outcome =
+            run_in_section("section", &["construction", "on"], idle.clone(), &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["select the lines or circles to make construction"]
+        );
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstructionSelect(ConstructionAction::On)
+        );
+        let outcome =
+            run_in_section("section", &["construction", "off"], idle.clone(), &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["select the lines or circles to make contour"]
+        );
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstructionSelect(ConstructionAction::Off)
+        );
+        // A pick of points alone is no pick either: only lines and circles carry a construction
+        // state, so the step is armed just the same.
+        let mut points = SectionSelection::default();
+        points.replace(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        let outcome = run_in_section(
+            "section",
+            &["construction", "on"],
+            SectionSnapshot {
+                selection: points,
+                ..idle.clone()
+            },
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstructionSelect(ConstructionAction::On)
+        );
+        // An empty draft holds nothing to pick: refused, like the modifiers.
+        let error = run_in_section(
+            "section",
+            &["construction"],
+            SectionSnapshot {
+                open: true,
+                ..SectionSnapshot::default()
+            },
+            &model,
+        )
+        .unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        // `cancel` puts the select items step down - the line `Esc` queues.
+        let outcome = run_in_section("section", &["construction", "cancel"], idle, &model).unwrap();
+        assert_eq!(outcome.lines, ["section construction cancel"]);
+        assert_eq!(only_effect(outcome), Effect::SectionConstructionCancel);
+
+        // With something picked the bare line toggles the pick as a group: nothing is
+        // construction yet, so all of it becomes construction.
+        let outcome = run_in_section("section", &["construction"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section construction on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstruction {
+                lines: BTreeSet::from([0, 2]),
+                circles: BTreeSet::from([1]),
+                construction: true,
+            }
+        );
+        // A pick that is construction already holds the state `on` asks for: it reports it and
+        // changes nothing.
+        let built = SectionSnapshot {
+            construction_lines: vec![true, false, true],
+            construction_circles: vec![false, true],
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["construction", "on"], built.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section construction on"]);
+        assert!(outcome.effects.is_empty());
+
+        // That same pick toggles back to contour objects.
+        let outcome = run_in_section(
+            "section",
+            &["construction", "toggle"],
+            built.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section construction off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstruction {
+                lines: BTreeSet::from([0, 2]),
+                circles: BTreeSet::from([1]),
+                construction: false,
+            }
+        );
+        // A partly construction pick toggles to construction: only an all-construction pick
+        // turns off.
+        let mixed = SectionSnapshot {
+            construction_lines: vec![true, false, false],
+            construction_circles: vec![false, true],
+            ..open.clone()
+        };
+        let outcome = run_in_section("section", &["construction"], mixed, &model).unwrap();
+        assert_eq!(outcome.lines, ["section construction on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionConstruction {
+                lines: BTreeSet::from([0, 2]),
+                circles: BTreeSet::from([1]),
+                construction: true,
+            }
+        );
+        // `off` on contour objects is a no-op.
+        let outcome =
+            run_in_section("section", &["construction", "off"], open.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section construction off"]);
+        assert!(outcome.effects.is_empty());
+
+        // A bad action and a closed editor are refused.
+        assert!(
+            run_in_section("section", &["construction", "flip"], open.clone(), &model).is_err()
+        );
+        assert!(run_in_section("section", &["construction", "on", "now"], open, &model).is_err());
+        let error = run_in_section(
+            "section",
+            &["construction", "on"],
+            SectionSnapshot {
+                open: false,
+                ..SectionSnapshot::default()
+            },
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn every_section_tool_arms_and_the_unbuilt_ones_say_so() {
         let model = Model::default();
         let open = SectionSnapshot {
@@ -11068,19 +11414,15 @@ mod tests {
         .unwrap();
         assert_eq!(only_effect(outcome), Effect::SectionTool(None));
 
-        // The tool without a phase yet answers what it will draw, with the reference - whatever
-        // action the line carries.
+        // `construction` is not a tool in hand: `section tool construction` names no tool - the
+        // construction toggle is the action `section construction`.
         for args in [
             vec!["tool", "construction"],
             vec!["tool", "construction", "on"],
         ] {
             let error = run_in_section("section", &args, open.clone(), &model).unwrap_err();
             assert!(
-                error.to_string().contains("construction lines"),
-                "construction: {error}"
-            );
-            assert!(
-                error.to_string().contains("docs/sections.md"),
+                error.to_string().contains("`rectangle`"),
                 "construction: {error}"
             );
         }
@@ -11316,18 +11658,11 @@ mod tests {
         assert!(run_in_section("section", &["tool", "line", "on", "x"], open, &model).is_err());
 
         // Every icon of the `Geometry` frame is one of these tools, in the order it draws them -
-        // the rectangle sits directly left of the circle and the construction line closes the row.
+        // the rectangle sits directly left of the circle, and the construction toggle closes the
+        // row after the fillet.
         assert_eq!(
             SectionTool::ALL.map(SectionTool::name),
-            [
-                "point",
-                "line",
-                "rectangle",
-                "circle",
-                "arc",
-                "fillet",
-                "construction"
-            ]
+            ["point", "line", "rectangle", "circle", "arc", "fillet"]
         );
         for tool in SectionTool::ALL {
             let name = tool.name();

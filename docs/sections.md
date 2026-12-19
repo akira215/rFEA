@@ -387,13 +387,36 @@ warning on the status bar.
   not on the history. Opening another draft (`section custom`, `section edit`) forgets the edits
   of the one it discarded. `section edit <id>` opens a saved section back in the editor with its
   mesh.
+- **Construction objects** guide the tessellation without being part of the contour. The
+  construction toggle that closes the `Geometry` frame's tool row (`section construction
+  [on|off|toggle|cancel]`) marks the **picked lines** (straight or arc edges) and **circles** as
+  construction objects, or turns them back; the pick is the one `section select` names - points
+  are ignored. `toggle` (the icon's line) flips the pick as a
+  group: an all-construction pick returns to contour objects, any other becomes construction. With
+  no line or circle picked the action parks in its *select items* step, like the modifiers: an
+  empty draft is refused, and otherwise the canvas asks `Select items` - the construction icon lit
+  and the status bar reading `Construction` - until `Enter` confirms the pick (a pick of points
+  alone confirms nothing), the lines and circles picked then becoming construction (or contour)
+  objects; `Esc` queues `section construction cancel` to put the step down. A
+  construction object is drawn apart from the outline - lighter, in the user's construction colour,
+  thickness and line type (`sections construction width|color|style`, default 1 pt in the muted
+  grey `#9AA0A6`, dashed) - and a picked or hovered one is highlighted in the hover or selection
+  colour and width over that same line type (dashed stays dashed, dotted stays dotted), so the
+  highlight never turns it into a contour line - and the contour never reads it: it closes no loop,
+  splits no edge, is
+  split by nothing (a line drawn across the outline cuts it as it always did, but toggling it to
+  construction leaves the contour whole again), leaves no point loose and adds nothing to the fill
+  or `Section Properties`; the draft's points, snapping, picking, moves, copies and deletions
+  still see it like any other geometry. Turning a contour edge into construction opens the contour
+  at its ends. A construction object is one draft undo entry, and the tessellation already shown
+  is rebuilt with the new constraint set.
 - **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
   `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
   hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
-  hand), then create point, line, construction line, rectangle, circle, arc, fillet -
+  hand), then create point, line, rectangle, circle, arc, fillet -
   `Tessellation`, the mesh controls below, and `Section Properties`, the read-out below. Every
   creation-tool button queues the `toggle` form of its line -
-  `section tool <point|line|construction|rectangle|circle|arc|fillet> toggle` - so a click and a
+  `section tool <point|line|rectangle|circle|arc|fillet> toggle` - so a click and a
   typed line are one action; the icon of the tool in the editor's hand reads as lit, and a second
   click puts it down, which is how the canvas reaches its selection mode. The **rectangle** icon
   (a rectangle with its two opposite corners marked) toggles like the point and the line; the
@@ -404,10 +427,12 @@ warning on the status bar.
   `Start, center, angle`), queueing `section tool arc 3points`, `section tool arc start-center-end`
   and `section tool arc start-center-angle`; and the **fillet** icon (an `L` corner with a rounded
   turn) the menu of the two corners it makes (`Fillet`, `Chamfer`), queueing `section tool fillet
-  fillet` and `section tool fillet chamfer`. `point`, `line`, `rectangle`, `circle`, `arc` and
-  `fillet` are the tools the canvas draws with today; `construction` answers what it will draw,
-  with this document,
-  until its phase lands. Under that row sits a second one: the icon-only **`Center on CoG`**
+  fillet` and `section tool fillet chamfer`. The **construction** icon (a dotted segment) closes the
+  row: it is an **action on the pick**, not a tool in hand - a click queues `section construction
+  toggle`, which turns the picked lines and circles into construction objects (see *Construction
+  objects* below) or back, and the icon reads lit while every picked line and circle is one - or
+  while the toggle waits for the items (`Select items`, confirmed with `Enter`). Under
+  that row sits a second one: the icon-only **`Center on CoG`**
   button (its name on hover), which queues `section center cog` - the whole draft slides so the
   centroid of its closed contour lands on the origin, without turning anything. The frames are
   **disabled while the 3D view is the one in front**, because their tools act on the section view.
@@ -435,13 +460,15 @@ warning on the status bar.
   tessellation's density edits travel with it) so the centroid read here as `CoG y`/`CoG z` sits
   on the origin and then reads `0.00 mm`.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
-  width|color`, `sections ring diameter|color`, `sections fill color|opacity`,
+  width|color`, `sections construction width|color|style`, `sections ring diameter|color`,
+  `sections fill color|opacity`,
   `sections mesh color` and `sections handle size|color`, queued by the `Style` group of
   `Geometry` and stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red,
-  the line the near-white 1.6 pt the editor has always drawn with, the ring of an open point 8 pt
-  beyond the marker in red, the highlight of a closed contour the bright green `#4CF050`
-  (RGB 76 240 80) at `0.40` transparency, the tessellation the same bright green `#4CF050` and the
-  arc handles 2.5 mm across in the amber `#F0B040`.
+  the line the near-white 1.6 pt the editor has always drawn with, a construction object 1 pt in
+  the muted light grey `#9AA0A6` drawn **dashed** (solid, dashed or dotted), the ring of an open
+  point 8 pt beyond the marker in red, the highlight of a closed contour the bright green
+  `#4CF050` (RGB 76 240 80) at `0.40` transparency, the tessellation the same bright green
+  `#4CF050` and the arc handles 2.5 mm across in the amber `#F0B040`.
   A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
   ring are screen sizes (points), so the ring keeps its weight at any zoom.
 
@@ -459,6 +486,12 @@ it.
   `spade` crate: exact predicates, constraint edges, Ruppert-style refinement with the faces
   outside the outline and inside the holes excluded). Faces outside the material are dropped, and
   the result is checked to cover exactly the section's area before it is kept.
+- **Construction objects are constraints.** Every construction line (straight or arc edge) and
+  every construction circle is sampled at the local target edge length and added to the
+  triangulation as constraint edges after the refinement - a crossing with the boundary ring or
+  with another construction curve splits that constraint edge there - so **no triangle crosses a
+  construction object** and the material on both sides of it is still meshed. A construction
+  curve outside the material constrains only faces that are dropped anyway.
 - **The mesh is unstructured.** The interior is seeded sparsely - a cell of about `1.5×` the local
   target length, its point jittered slightly off the cell centre by a deterministic hash - and the
   triangles are then filled by **area-driven Delaunay refinement**: a face larger than the target
@@ -494,10 +527,13 @@ it.
   are undo entries of the draft, like its outline edits: `undo` rebuilds the mesh of the state it
   returns to.
 - **Saving and loading.** `section save [<name>]` stores the draft as a **section** of the model
-  with its outline and its tessellation together (`shape = "custom"`, one undo entry); the project
-  document writes the tessellation as `[sections.mesh]` (see
-  [`project-file.md`](project-file.md)), so a `file open` restores it, and `section edit <id>`
-  opens a saved section - outline and mesh together - back in the editor. A stored mesh is checked
+  with its outline, its tessellation and its construction curves together (`shape = "custom"`,
+  one undo entry); the project document writes the tessellation as `[sections.mesh]` and the
+  construction curves as `construction` in the section record (see
+  [`project-file.md`](project-file.md)), so a `file open` restores them, and `section edit <id>`
+  opens a saved section - outline, mesh and construction objects together - back in the editor,
+  the two half-turn arcs of a construction circle folding back into the circle they were. A
+  stored mesh is checked
   against the section's outline on load and refused if it does not cover it. The torsion constant
   `J` and the shear factors `ky`/`kz` of a custom section read `(pending)` until the torsion finite
   element computation on the mesh lands; the area and the second moments are measured from the

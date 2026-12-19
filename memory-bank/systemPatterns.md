@@ -33,10 +33,13 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            around a point fewer than two lines meet (extra diameter in points,
                            8 by default, thin and red), the fill of a closed contour (a bright
                            green `#4CF050` = RGB 76 240 80 at `0.40` transparency), the mesh
-                           colour (default the same bright green) and the arc handles (mm, a
-                           world size, amber `#F0B040` by default) -
+                           colour (default the same bright green), the arc handles (mm, a
+                           world size, amber `#F0B040` by default) and a **construction**
+                           object (thickness in points, a muted light grey `#9AA0A6` and a line
+                           type `ConstructionStyle { Solid, Dashed, Dotted }`, default 1 pt
+                           dashed) -
                            `[section-editor]`,
-                           `sections point|line|ring|fill|mesh|handle …`,
+                           `sections point|line|construction|ring|fill|mesh|handle …`,
                            CursorDisplay = the creation crosshair's span and colour, the size and colour
                            of its text and the two plates of the coordinate fields with the transparency
                            they share (persisted too),
@@ -72,7 +75,13 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            + the offset line, `SectionArcHandle { line, handle, at }` -> the view's
                            `set_arc_handle` + the split lines; `section_arc_handle_command` =
                            `section arc line <id> middle|center <y> <z>` the canvas queues and
-                           `sections_commands` now prints eleven lines); `ImportDrawing`/`ExportDrawing` read or
+                           `sections_commands` now prints fourteen lines); `SectionConstruction
+                           { lines, circles, construction }` (`section construction
+                           [on|off|toggle]`: the view's `set_construction` through
+                           `record_draft_change`), `SectionConstructionSelect(ConstructionAction)`
+                           (nothing picked: `arm_construction`) and `SectionConstructionCancel`
+                           (`section construction cancel`: `cancel_construction`);
+                           `ImportDrawing`/`ExportDrawing` read or
                            write a drawing in the dispatcher, next to the history entry the plan
                            becomes (`io::plan_file` + `apply_model_edit`) and the lines it prints;
                            `OpenProject`/`SaveProject` read or write the `.rfea` project document
@@ -103,7 +112,12 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            `section edit <id>`, `section center cog` (`center_section`: the whole
                            draft onto its centroid, `Effect::SectionCenter`), `section arc line
                            <id> middle|center <y> <z>` (`section_arc`: one handle of an arc edge,
-                           validated against `SectionSnapshot::arcs`), `section mesh
+                           validated against `SectionSnapshot::arcs`), `section construction
+                           [on|off|toggle|cancel]` (`section_construction`: the picked lines/circles
+                           flagged as construction or contour objects, `Effect::SectionConstruction`;
+                           nothing picked parks the toggle in its select items step, `cancel` puts
+                           it down),
+                           `section mesh
                            size|generate|clear|show|refine|add|
                            remove node` and `section tool mesh [refine|node]`, and `model group section
                            <group> <section|none>` (the group record carries the section id) -
@@ -132,8 +146,9 @@ src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicat
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            SectionSnapshot (the section editor as a command sees it: open, name,
-                           point/line counts, selection/moved, tool/method/axes/mesh flags and
-                           `centroid: Option<DVec2>` for `section center cog` - `PartialEq`, no
+                           point/line counts, selection/moved, tool/method/axes/mesh flags,
+                           `construction_lines`/`construction_circles` (`section construction`)
+                           and `centroid: Option<DVec2>` for `section center cog` - `PartialEq`, no
                            `Eq`: it carries a float), docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model **and** the section draft
                            (HistoryEntry = the line a command printed + a RecordedChange - a
@@ -159,7 +174,9 @@ src/model/group.rs         GroupId and Group (id + unique user-defined name + co
 src/model/section/mod.rs   SectionId and Section (id, unique name, the parametric family it was
                            built from, its dimensions, the outline, the values measured from it
                            and `tessellation: Option<Tessellation>` - the mesh `section save`
-                           stores), SectionError (Shape/Contour/Region/Tessellation/Draft),
+                           stores - and `construction: Vec<Edge>`, the construction curves the
+                           mesh was built around, restored by `section edit`), SectionError
+                           (Shape/Contour/Region/Tessellation/Draft),
                            `Section::new`/`restore`/`new_custom` (checked_tessellation: a stored
                            mesh must cover the outline) - the profiles of the model
 src/model/section/contour.rs  the section geometry: Edge (straight or on a circular Arc), the
@@ -188,10 +205,18 @@ src/model/section/shapes.rs  the parametric families (Shape::Round/Pipe/Rect) an
                            each takes (name + default), the outline each builds, and the torsion
                            constant and shear factors the outline alone cannot answer
 src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the **lines that
-                           run between them** - each an **edge** `DraftLine { start, end, arc:
-                           Option<DraftArc { center, radius, ccw }> }`, a fillet edge on its own
-                           circle - and the **circles** centred on them: `DraftCircle
-                           { center: usize, radius }`; `push_point`/`push_line`/`push_circle`
+                           run between them** - each an **edge** `DraftLine { start, end, arc,
+                           construction: bool }` (`arc: Option<DraftArc { center, radius, ccw }>`,
+                           a fillet edge on its own circle) - and the **circles** centred on them:
+                           `DraftCircle { center: usize, radius, construction: bool }`
+                           (`construction` marks a **construction object**: `set_construction`,
+                           `touches_construction`, `construction_edges` - each line/arc as an
+                           `Edge` and a circle as two half-turn arcs - and
+                           `push_construction_edge|circle`; a construction line/circle is drawn
+                           apart, never part of the contour: `degree`/`degrees`, `is_open_point`,
+                           `rings_open`, `closed_loops`, `loops`, `closing_line`, `chain_walk`
+                           and `resolve_intersections` skip it; copies inherit the flag);
+                           `push_point`/`push_line`/`push_circle`
                            resolve every end/centre to a point of the draft, reusing one within a
                            nanometre, so a line always starts and ends at a point; `line_points`/
                            `line_middle`/`edge_closest` (arc-aware: a fillet is picked, snapped and
@@ -340,13 +365,19 @@ src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { 
                            length and every site's linear ramp; refine_node/add_node/remove_node,
                            prune to the material, translate: the sites and forced vertices move
                            with the section), Tessellation { settings, vertices, triangles }
-                           with `of(&Regions, settings)` and `from_contours` (test door),
+                           with `of(&Regions, settings, &[Edge])` - the edges are the
+                           **construction** curves, sampled by `sample_edge` and added after the
+                           refinement with `cdt.add_constraint_and_split` (which splits the
+                           boundary ring or another curve where they cross), so no triangle
+                           crosses one - and `from_contours` (test door),
                            `validate(&Regions)` (finite, in range, CCW, centroids in material, area
                            match), `min_angle`, `summary` -> TessellationSummary, `boundary_edges`
                            (cfg(test)); behind it `spade` (ConstrainedDelaunayTriangulation +
                            RefinementParameters: exclude_outer_faces, angle limit 25°, area bounds):
                            boundary sampled at the local length, adaptive seed lattice, fixed
-                           vertices forced, faces outside/holes dropped; MIN_SIZE 0.1 mm,
+                           vertices forced; kept faces are chosen by `rings_contain` on the
+                           centroid (spade's `excluded_faces` is stale after a constraint split
+                           and cannot hold a closed construction loop); MIN_SIZE 0.1 mm,
                            DEFAULT_SIZE 5 mm, MAX_VERTICES 20000
 src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
                            polygon with copies of a point clips), the strict self-intersection
@@ -385,10 +416,11 @@ src/io/export.rs           `file export`: the model as a drawing - one layer per
                            document version is the requested DrawingVersion (DxfWriter::with_version,
                            dwg reads `document.version`), so `file export … R14` down-saves
 src/io/project.rs          the **project document** `file open|save` (`*.rfea`, TOML): the versioned
-                           ProjectFile schema (version = 2, [units], [grid], [model] current-group,
-                           the typed [[sections]] array with its contour/edge/arc records and its
+                           ProjectFile schema (version = 3, [units], [grid], [model] current-group,
+                           the typed [[sections]] array with its contour/edge/arc records, its
                            optional `[sections.mesh]` (MeshRecord: size, sites, fixed, vertices,
-                           triangles; a version-1 file reads without one),
+                           triangles; a version-1 file reads without one) and its optional
+                           `construction` (the construction curves, EdgeRecords):
                            [[groups]]/[[nodes]]/[[beams]] and a group's optional section), the
                            reserved sections ([materials], [supports], [loads], [load-combos],
                            [joints], [results]) kept as opaque toml::Value tables and written back
@@ -555,7 +587,9 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            flight, the gizmo hover and the
                            RollFlight), the Y-Z canvas (background theme, 10 mm/100 mm grid in the
                            grid colours, Y green and Z blue axes, the draft drawn by `paint_draft`
-                           in the user's `SectionDisplay` - every line, every point's marker, and
+                           in the user's `SectionDisplay` - every line (a construction object in
+                           the construction stroke, `paint_curve` solid/dashed/dotted and
+                           `paint_circle_curve`), every point's marker, and
                            the thin ring of every point that fewer than two lines meet - the
                            closed-loop highlight `paint_fill`/`closed_material` in `fill_color`
                            at `fill_opacity`, the preview and the rings of captured points) and its
@@ -672,9 +706,12 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
-                           tab: `New Custom` queues `section custom` -> the name dialog, the seven
+                           tab: `New Custom` queues `section custom` -> the name dialog, the six
                            `section_tool_icon` buttons of `Geometry` queue `section tool
-                           point|line|rectangle|circle|arc|fillet|construction`, the **circle**
+                           point|line|rectangle|circle|arc|fillet`, the construction toggle icon
+                           (`section_construction_icon`/`paint_construction_icon`) closes the row
+                           queueing `section construction toggle` (lit while the pick is
+                           all-construction, `PaneData::section_construction`), the **circle**
                            and the **arc** icons opening the menus of their three methods and
                            the **fillet** icon the menu of the two corners
                            (`section_circle_icon`/`section_arc_icon`/`section_fillet_icon`,
@@ -1577,15 +1614,18 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   **The `sections` pane has its own three frames** (`SectionFrame`/`SectionFrames`, the same
   widget-owned transient): `Geometry`, `Tessellation` and `Properties`. `Geometry` is a row of
   seven icon-only tool
-  buttons in `SectionTool::ALL` order - point, line, rectangle, circle, arc, fillet, construction -
-  the construction line closes the row with a **dotted** segment (a guide, not an edge) -
-  each drawn by `section_tool_icon`/`paint_section_tool_icon` like the `Nodes` mode icons, its
-  translated name as hover text and its click queueing `section tool <name> toggle`; the
+  buttons - the **select** cursor and the six tools in `SectionTool::ALL` order: point, line,
+  rectangle, circle, arc, fillet - each drawn by `section_tool_icon`/`paint_section_tool_icon`
+  like the `Nodes` mode icons, its translated name as hover text and its click queueing
+  `section tool <name> toggle`; the
   **circle** and the **arc** icons open a menu of their three methods instead and the **fillet**
   icon (an `L` corner with a rounded turn) a menu of its two corners (`Fillet`, `Chamfer`), each
   item queueing its `section tool circle|arc|fillet <word>` line; the icon of the tool in the
   editor's hand reads as lit (`PaneData::section_tool`), a second click puts it down, and every tool
-  down is the canvas' selection mode. The row below the tools holds the eight **modifiers**
+  down is the canvas' selection mode. The **construction** toggle closes the row - a **dotted**
+  segment (`section_construction_icon`/`paint_construction_icon`) that is an action on the pick
+  (`section construction toggle`, lit while every picked line and circle is construction or while
+  its select items step is armed, `PaneData::section_construction`), not a tool in hand. The row below the tools holds the eight **modifiers**
   (`section_modifiers_row`: Move, Rotate, Delete, Center on CoG, Symmetry, Scale, Copy, Offset;
   `section_modifier_button`/`section_modifier_icon`/`paint_section_modifier_icon` and
   `section_center_icon`/`paint_center_cog_icon`: an origin cross with the CoG ringed on its
@@ -1961,12 +2001,18 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `SectionRemove`). A bare form is refused on an **empty draft** (`NO_SECTION_GEOMETRY`); with
   nothing picked it prints `select the items to move|rotate|scale|mirror|copy|offset|erase`
   (`section_arm`) and `arm_modifier` parks the gesture in its ***select items* step**
-  (`SectionView::selecting_for`): the canvas keeps its pick mode (click selects or un-picks a
+  (`SectionView::selecting_for: Option<SelectingFor>`): the canvas keeps its pick mode (click selects or un-picks a
   picked object, `Shift` toggles, box/lasso) with the crosshair and the `Select items` prompt
   (`Fields::Prompt`, `cursor_select_items`), the press never grabs a move, and `Enter`
   (`FrameKey::Stroke(Stroke::Place)`) confirms the pick - `hand_over_modifier` then starts the
   gesture's own first step, or answers `delete` for the erase gesture (the canvas writes the
-  command). The canvas holds one gesture at a time (`SectionView::arm_modifier` /
+  command). `SelectingFor::Construction(ConstructionAction)` is the same step for the
+  construction toggle (`section construction on|off|toggle` with nothing picked,
+  `Effect::SectionConstructionSelect`): `arm_construction` parks it, `confirms_selecting` needs a
+  picked **line or circle** (points confirm a modifier only), `Enter` queues
+  `action.command()` (`section construction on|off|toggle`) again with the pick in place, and
+  `Esc` queues `section construction cancel` (`Effect::SectionConstructionCancel`,
+  `cancel_construction`). The canvas holds one gesture at a time (`SectionView::arm_modifier` /
   `cancel_modifier` / `modifier()`, `ModifierEdit { Rotate(RotateEdit), Scale(ScaleEdit),
   Symmetry(SymmetryEdit), Offset(OffsetEdit) }`, the move and the copy on `SectionMove` +
   `SectionMoveKind::{Move, Copy}` with `copy_origin`): the point a modifier asks for is the
@@ -1982,8 +2028,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   flips inner and outer at once. Every edit goes through
   `record_draft_change` (undoable, splits resolved, axes put away; an `OffsetError` is printed as
   a `LogKind::Error` line and records nothing) and the status bar names the gesture
-  (`SectionFront::modifier` → `status_moving|rotating|scaling|symmetry|copying|offsetting|deleting`).
-  `Esc`: the *select items* step queues any modifier's own `off` line, as do rotate/scale/
+  (`SectionFront::modifier` → `status_moving|rotating|scaling|symmetry|copying|offsetting|deleting`;
+  `SectionFront::construction` → `status_construction` for the toggle's select step, which is no
+  modifier).
+  `Esc`: the *select items* step queues any modifier's own `off` line - or
+  `section construction cancel` for the construction toggle - as do rotate/scale/
   symmetry/offset; a move or a copy in flight is dropped without a command like the 3D move; with
   nothing in hand the next `Esc` clears the pick (`section select clear`).
 - **The section properties are derived from the closed loops, never stored**
@@ -2058,9 +2107,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   edits outside the material after an outline edit. The mesh is **derived from the draft's closed
   loops** while it belongs to the draft (`SectionView`, rebuilt by `refresh_outline` when it
   exists, painted by `paint_mesh`, never auto-created), and **stored** once `section save` turns
-  the draft into a `Section` (`shape = "custom"`, `Section::new_custom`, `[sections.mesh]` in
-  `PROJECT_VERSION = 2`); `section edit <id>` rebuilds the draft from the section's loops (arc
-  edges via `push_edge`, a circle loop via `push_circle`) and restores mesh + settings. A stored
+  the draft into a `Section` (`shape = "custom"`, `Section::new_custom`, `[sections.mesh]` and
+  `construction` in `PROJECT_VERSION = 3`); `section edit <id>` rebuilds the draft from the
+  section's loops (arc edges via `push_edge`, a circle loop via `push_circle`), its construction
+  curves via `push_construction_edge|circle` (a two-half-turn arc pair folds back into a circle)
+  and restores mesh + settings. The draft's construction objects are the tessellation constraints
+  (`section construction [on|off|toggle|cancel]`, `Effect::SectionConstruction`, one draft undo
+  entry; nothing picked parks in the select items step);
+  the contour never reads them. A stored
   mesh is validated on load (`Tessellation::validate`); a custom section's `J`/`ky`/`kz` are
   `Method::Pending` until the torsion FEM on the mesh lands.
 
