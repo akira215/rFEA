@@ -44,7 +44,7 @@ use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::properties::PropertiesPanel;
 use crate::ui::section_name_dialog::SectionNameDialog;
-use crate::ui::section_view::{DraftState, SectionView};
+use crate::ui::section_view::{DraftState, SectionView, ZoomAll};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
 use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
@@ -599,6 +599,8 @@ pub(crate) enum Effect {
     },
     /// Show or hide the section axes gizmo of the custom-section editor (`section axes`).
     SectionAxes(bool),
+    /// Fit the custom-section editor's view to everything its draft draws (`section zoom all`).
+    SectionZoomAll,
     /// Set the global target edge length of the tessellation (`section mesh size`), in metres.
     SectionMeshSize(f64),
     /// Build or rebuild the tessellation of the open section draft (`section mesh generate`).
@@ -2886,6 +2888,7 @@ pub(crate) fn dispatch_commands(
                     *targets.menu,
                     *targets.grid,
                     *targets.cursor,
+                    *targets.section_display,
                 ),
                 Effect::OpenHelpDialog => panels.help.open(),
                 Effect::OpenUnitsDialog => panels.units.open(*targets.units),
@@ -3239,6 +3242,12 @@ pub(crate) fn dispatch_commands(
                 }
                 Effect::SectionAxes(on) => {
                     targets.section_view.set_axes(on);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionZoomAll => {
+                    // The camera is the section view's own: the dispatcher prints the zoom it was
+                    // fitted to (or why there was nothing to fit), the view is not on the history.
+                    report_zoom_all(targets.section_view.zoom_all(), &mut lines);
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshSize(size) => {
@@ -3848,6 +3857,31 @@ fn record_draft_edit(
         && before != after
     {
         history.record(HistoryEntry::draft(label, before, after));
+    }
+}
+
+/// Records what `section zoom all` did to the section view: the zoom the camera was fitted to
+/// and the point it is centred on, in the section's millimetres, or why the view could not be
+/// fitted (an empty draft, or a pane that is hidden behind the 3D view).
+fn report_zoom_all(result: ZoomAll, lines: &mut Vec<LogLine>) {
+    match result {
+        ZoomAll::Fitted { focus, zoom } => lines.push(LogLine::new(
+            LogKind::Output,
+            format!(
+                "fitted the section view - zoom {zoom:.2} pt/mm, centred on ({}, {})",
+                // The camera measures in millimetres; `format_length` reads metres.
+                format_length(SECTION_UNIT, focus.x / 1000.0),
+                format_length(SECTION_UNIT, focus.y / 1000.0)
+            ),
+        )),
+        ZoomAll::Empty => lines.push(LogLine::new(
+            LogKind::Error,
+            "the section draft is empty - draw a point or a line first".to_owned(),
+        )),
+        ZoomAll::NoPane => lines.push(LogLine::new(
+            LogKind::Error,
+            "the section view is not shown - bring its tab to the front".to_owned(),
+        )),
     }
 }
 
@@ -5355,6 +5389,63 @@ mod tests {
         lines
     }
 
+    #[test]
+    fn section_zoom_all_fits_the_view_and_prints_the_zoom() {
+        let model = Model::default();
+        let mut view = SectionView::default();
+        let mut history = History::default();
+        view.open("Bar".to_owned());
+        view.pane = crate::ui::tiles::PaneSlot::At(bevy_egui::egui::Rect::from_center_size(
+            bevy_egui::egui::pos2(300.0, 200.0),
+            bevy_egui::egui::vec2(400.0, 300.0),
+        ));
+        // A 100 x 50 mm rectangle from the origin.
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 50",
+            "section line 100 50 0 50",
+            "section line 0 50 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        // It is a view action: a history of its own stays empty and the draft is untouched.
+        let mut zoom_history = History::default();
+        let lines = dispatch_section(
+            "section zoom all",
+            &mut view,
+            &mut zoom_history,
+            &model,
+            true,
+        );
+        let output: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        // 400 * (1 - 2 * 0.08) points for 100 mm, centred on the box's middle.
+        assert!(
+            output
+                .iter()
+                .any(|text| text.starts_with("fitted the section view - zoom 3.36 pt/mm")),
+            "{output:?}"
+        );
+        assert!(
+            output
+                .iter()
+                .any(|text| text.ends_with("centred on (50, 25)")),
+            "{output:?}"
+        );
+        assert_eq!(zoom_history.take_undo(), None);
+        assert_eq!(view.line_count(), 4);
+
+        // A pane hidden behind the 3D view has no size to fit into.
+        view.pane = crate::ui::tiles::PaneSlot::Hidden;
+        let lines = dispatch_section("section zoom all", &mut view, &mut history, &model, true);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.text.contains("the section view is not shown")),
+            "{:?}",
+            lines.iter().map(|line| &line.text).collect::<Vec<_>>()
+        );
+    }
+
     /// Applies one effect of the section editor the way `dispatch_commands` does: a draft edit
     /// is recorded on the undo history, a read-out is printed, and a view effect only changes
     /// the editor.
@@ -5548,6 +5639,7 @@ mod tests {
             Effect::SectionArcMethod(method) => view.set_arc_method(method),
             Effect::SectionFilletMethod(method) => view.set_fillet_method(method),
             Effect::SectionAxes(on) => view.set_axes(on),
+            Effect::SectionZoomAll => report_zoom_all(view.zoom_all(), lines),
             Effect::SectionMeshSize(size) => {
                 let meshed =
                     record_draft_change(view, history, label, |view| view.set_mesh_size(size));

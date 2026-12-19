@@ -129,6 +129,9 @@ const SECTION_MOVE_COMMAND: &str = "section move";
 /// The line the canvas' `Center on CoG` item - and the `Geometry` frame's icon - queues.
 const SECTION_CENTER_COMMAND: &str = "section center cog";
 
+/// The line the canvas' `Zoom All` item queues.
+const SECTION_ZOOM_ALL_COMMAND: &str = "section zoom all";
+
 /// The line the canvas' `Delete` item queues: the global deletion of the picked objects.
 const DELETE_COMMAND: &str = "delete";
 
@@ -238,6 +241,14 @@ const ZOOM_MAX: f32 = 400.0;
 /// How fast the wheel zooms, per scroll line.
 const ZOOM_SPEED: f32 = 0.2;
 
+/// Fraction of the pane a fitted view leaves free on each side of the draft's bounding box, so
+/// the outermost markers and rings never touch the border.
+const FIT_MARGIN: f32 = 0.08;
+
+/// Smallest span a fitted view zooms to, in millimetres: a lone point or a straight line along
+/// one axis still gets a finite zoom instead of the largest one.
+const FIT_MIN_EXTENT: f64 = 10.0;
+
 /// How fast the rotate chord turns the view, in radians per point of drag.
 const ROTATE_SPEED: f32 = 0.01;
 
@@ -324,6 +335,107 @@ impl View2d {
     pub(crate) fn zoom_by(&mut self, lines: f32) {
         self.zoom = (self.zoom * (lines * ZOOM_SPEED).exp()).clamp(ZOOM_MIN, ZOOM_MAX);
     }
+
+    /// Fits the view to the bounding box `bounds` - the low and the high corner, in millimetres -
+    /// in a pane of `pane` points: the centre of the box lands on the centre of the pane and the
+    /// zoom is the largest one that keeps the box inside the pane with a margin of
+    /// [`FIT_MARGIN`] on each side, clamped to [`ZOOM_MIN`]..=[`ZOOM_MAX`]. The roll is kept, so
+    /// the box is measured along the axes the plane is drawn on screen.
+    pub(crate) fn fit_to(&mut self, bounds: (DVec2, DVec2), pane: egui::Vec2) {
+        let (low, high) = bounds;
+        let extent = (high - low).max(DVec2::splat(FIT_MIN_EXTENT));
+        // The box measured in the two screen axes the roll turns the plane onto.
+        let (sin, cos) = (
+            f64::from(self.roll.sin()).abs(),
+            f64::from(self.roll.cos()).abs(),
+        );
+        let width = extent.x * cos + extent.y * sin;
+        let height = extent.x * sin + extent.y * cos;
+        let available = pane * (1.0 - 2.0 * FIT_MARGIN);
+        if !(available.x > 0.0 && available.y > 0.0 && width > 0.0 && height > 0.0) {
+            return;
+        }
+        let zoom = f64::from(available.x) / width;
+        let zoom = zoom.min(f64::from(available.y) / height);
+        self.focus = (low + high) * 0.5;
+        self.zoom = (zoom as f32).clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+}
+
+/// The bounding box of an arc edge from `from` to `to`, in millimetres: its two ends and every
+/// cardinal point of the circle its sweep passes.
+fn arc_bounds(arc: DraftArc, from: DVec2, to: DVec2) -> (DVec2, DVec2) {
+    use std::f64::consts::TAU;
+    let mut low = from.min(to);
+    let mut high = from.max(to);
+    let angle = |point: DVec2| (point.y - arc.center.y).atan2(point.x - arc.center.x);
+    let start = angle(from);
+    let sweep = (angle(to) - start).rem_euclid(TAU);
+    let sweep = if arc.ccw {
+        if sweep == 0.0 { TAU } else { sweep }
+    } else if sweep == 0.0 {
+        -TAU
+    } else {
+        sweep - TAU
+    };
+    // The four cardinal points of the circle: angle `0` is `+Y`, a quarter turn `+Z`, and so on.
+    for quarter in 0..4 {
+        let cardinal = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
+        let along = if arc.ccw {
+            (cardinal - start).rem_euclid(TAU)
+        } else {
+            (start - cardinal).rem_euclid(TAU)
+        };
+        // A cardinal point exactly on an end is on the edge already; a strict test keeps the
+        // box from growing at an end it already holds.
+        if along > 0.0 && along < sweep.abs() {
+            let point = DVec2::new(
+                arc.center.x + arc.radius * cardinal.cos(),
+                arc.center.y + arc.radius * cardinal.sin(),
+            );
+            low = low.min(point);
+            high = high.max(point);
+        }
+    }
+    (low, high)
+}
+
+/// The bounding box of everything the canvas draws, in millimetres: every point of the draft,
+/// every edge - the arc of a fillet or a circle segment checked against the cardinal points of
+/// its circle - and every circle's rim. Construction objects are drawn on the canvas too, so
+/// they are part of the box. `None` while the draft holds nothing at all.
+fn draft_bounds(draft: &SectionDraft) -> Option<(DVec2, DVec2)> {
+    let mut bounds: Option<(DVec2, DVec2)> = None;
+    let mut include = |low: DVec2, high: DVec2| {
+        bounds = Some(match bounds {
+            Some((current_low, current_high)) => (current_low.min(low), current_high.max(high)),
+            None => (low, high),
+        });
+    };
+    for point in draft.points() {
+        let at = *point * MM_PER_M;
+        include(at, at);
+    }
+    for line in draft.lines() {
+        let Some(arc) = line.arc else {
+            continue;
+        };
+        let from = draft.points()[line.start] * MM_PER_M;
+        let to = draft.points()[line.end] * MM_PER_M;
+        let mm = DraftArc {
+            center: arc.center * MM_PER_M,
+            radius: arc.radius * MM_PER_M,
+            ccw: arc.ccw,
+        };
+        let (low, high) = arc_bounds(mm, from, to);
+        include(low, high);
+    }
+    for circle in draft.circles() {
+        let center = draft.points()[circle.center] * MM_PER_M;
+        let radius = DVec2::splat(circle.radius * MM_PER_M);
+        include(center - radius, center + radius);
+    }
+    bounds
 }
 
 /// What the snapping settings let the line tool do this frame: a copy of the flags and of the
@@ -4045,6 +4157,30 @@ impl SectionView {
         self.axes = on;
     }
 
+    /// Fits the canvas' camera to every object the draft draws (`section zoom all`): the
+    /// bounding box of the points, the edges - arc edges included - and the circles is centred
+    /// in the pane and zoomed to fit it with a margin, the plane keeping the roll it has. A
+    /// **view** action: nothing of the draft changes and nothing is recorded on the undo history.
+    pub(crate) fn zoom_all(&mut self) -> ZoomAll {
+        let Some(draft) = self.draft.as_ref() else {
+            return ZoomAll::Empty;
+        };
+        let Some(bounds) = draft_bounds(draft) else {
+            return ZoomAll::Empty;
+        };
+        let PaneSlot::At(rect) = self.pane else {
+            return ZoomAll::NoPane;
+        };
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            return ZoomAll::NoPane;
+        }
+        self.view.fit_to(bounds, rect.size());
+        ZoomAll::Fitted {
+            focus: self.view.focus,
+            zoom: self.view.zoom,
+        }
+    }
+
     /// What the draft measures right now: the properties of its closed loops and whether an
     /// unclosed contour is being edited.
     ///
@@ -4059,6 +4195,23 @@ impl SectionView {
     pub(crate) fn draft(&self) -> Option<&SectionDraft> {
         self.draft.as_ref()
     }
+}
+
+/// What `section zoom all` did to the canvas' camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ZoomAll {
+    /// The view was fitted to the draft's bounding box: centred on `focus` (millimetres) at
+    /// `zoom` points per millimetre.
+    Fitted {
+        /// The section point the pane is centred on, in millimetres.
+        focus: DVec2,
+        /// Points per millimetre the view was zoomed to.
+        zoom: f32,
+    },
+    /// The draft holds nothing to fit.
+    Empty,
+    /// The editor has no pane to fit into - another tab is in front.
+    NoPane,
 }
 
 /// The circle a closed loop is made of, when it is one: the two half-turn arcs a circle of the
@@ -6196,14 +6349,17 @@ pub(crate) fn section_view(
     // a circle's centre or an arc edge - a fillet or a circle segment - it offers `Radius`, which
     // arms the radius edit of that curve; every shape - in the selection mode, with a pick or
     // without, and whichever tool is in hand - carries `Center on CoG`, which acts on the whole
-    // draft and is enabled while a closed contour encloses an area to take a centroid of. Each
-    // item is the command line the user could type; the pointer is not read while it is up -
-    // what the click opened the menu on is kept for as long as it stays open.
+    // draft and is enabled while a closed contour encloses an area to take a centroid of, and
+    // `Zoom All`, which fits the view to everything the draft draws and is enabled while the draft
+    // holds anything. Each item is the command line the user could type; the pointer is not read
+    // while it is up - what the click opened the menu on is kept for as long as it stays open.
     if response.secondary_clicked() {
         *menu_radius = pointer
             .filter(|_| over && !on_gizmo)
             .and_then(|at| radius_target_at(draft, view, centre, at));
     }
+    // The same condition the menu's `Zoom All` item is enabled by: a draft with something to fit.
+    let fittable = !draft.is_empty();
     let (open, command) = section_menu(
         &ctx,
         &response,
@@ -6212,6 +6368,7 @@ pub(crate) fn section_view(
         SectionMenuState {
             selected: !picked.is_empty(),
             centrable: SectionReport::of(draft).measurements.is_some(),
+            fittable,
             radius: *menu_radius,
         },
     );
@@ -6226,17 +6383,42 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
     *menu_open = open;
+
+    // A double click of the middle mouse button fits the view to the whole draft: the very line
+    // the menu's `Zoom All` item queues, so the console records the gesture like any other action.
+    if middle_double_click_zooms(&response, fittable, on_gizmo, menu_was_open) {
+        requests.write(CommandRequest::new(SECTION_ZOOM_ALL_COMMAND));
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Whether this frame's input is the canvas' **Zoom All** gesture: a double click of the middle
+/// mouse button while the draft holds something to fit - the same condition the menu's `Zoom All`
+/// item is enabled by. A double click on the orientation gizmo belongs to the gizmo, and the click
+/// that dismisses the right-click menu fits nothing: both leave the view alone.
+fn middle_double_click_zooms(
+    response: &egui::Response,
+    fittable: bool,
+    on_gizmo: bool,
+    menu_was_open: bool,
+) -> bool {
+    response.double_clicked_by(egui::PointerButton::Middle)
+        && fittable
+        && !on_gizmo
+        && !menu_was_open
 }
 
 /// What the canvas' right-click menu offers this frame: whether something is picked, whether the
-/// draft encloses an area to take a centroid of, and which circle or arc edge the click that
-/// opened it landed on.
+/// draft encloses an area to take a centroid of, whether it holds anything to fit the view to,
+/// and which circle or arc edge the click that opened it landed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SectionMenuState {
     /// Whether a point or line of the draft is picked.
     selected: bool,
     /// Whether a closed contour encloses an area (`Center on CoG` is enabled).
     centrable: bool,
+    /// Whether the draft holds any object (`Zoom All` is enabled).
+    fittable: bool,
     /// The circle or arc edge under the click (`Radius` item), if any.
     radius: Option<RadiusTarget>,
 }
@@ -6246,13 +6428,14 @@ struct SectionMenuState {
 ///
 /// `Close contour` asks for `section close` and `Finish section` for `section finish`; `Move` and
 /// `Delete` act on the pick; `Radius` asks for the radius edit of the circle or arc the click
-/// landed on (`section radius circle|line <id>`). `Center on CoG` is on **every** shape of the
-/// menu - picked or not, in the selection mode or with a tool in hand - since it moves the whole
-/// section, and is inert while `state.centrable` is false; it asks for `section center cog`. The
-/// menu never does the work itself, exactly like every other menu of the shell: the caller writes
-/// the line as a `CommandRequest`. The popup is drawn from the **global** style, so the user's
-/// menu colour, transparency and font size are swapped in for its duration only; the orientation
-/// gizmo's menu gets the same treatment.
+/// landed on (`section radius circle|line <id>`). `Center on CoG` and `Zoom All` are on **every**
+/// shape of the menu - picked or not, in the selection mode or with a tool in hand - since both
+/// act on the whole section rather than the pick: the centring is inert while `state.centrable`
+/// is false and asks for `section center cog`, the fitting is inert while `state.fittable` is
+/// false and asks for `section zoom all`. The menu never does the work itself, exactly like every
+/// other menu of the shell: the caller writes the line as a `CommandRequest`. The popup is drawn
+/// from the **global** style, so the user's menu colour, transparency and font size are swapped
+/// in for its duration only; the orientation gizmo's menu gets the same treatment.
 fn section_menu(
     ctx: &egui::Context,
     response: &egui::Response,
@@ -6286,8 +6469,8 @@ fn section_menu(
                     ui.close();
                 }
             }
-            // The radius edit belongs to the curve the click landed on, and the centring to the
-            // whole section rather than the pick: they are on every menu.
+            // The radius edit belongs to the curve the click landed on, and the centring and the
+            // fitting to the whole section rather than the pick: they are on every menu.
             ui.separator();
             if let Some(target) = state.radius
                 && ui.button(t.section_menu_radius).clicked()
@@ -6300,6 +6483,13 @@ fn section_menu(
                 .clicked()
             {
                 command = Some(SECTION_CENTER_COMMAND.to_owned());
+                ui.close();
+            }
+            if ui
+                .add_enabled(state.fittable, egui::Button::new(t.section_menu_zoom_all))
+                .clicked()
+            {
+                command = Some(SECTION_ZOOM_ALL_COMMAND.to_owned());
                 ui.close();
             }
         });
@@ -8116,6 +8306,166 @@ mod tests {
         assert!(wild.zoom <= ZOOM_MAX);
     }
 
+    #[test]
+    fn fit_to_centres_the_box_and_leaves_a_margin_on_every_side() {
+        let pane = egui::vec2(400.0, 300.0);
+        let mut view = View2d::default();
+        view.fit_to((DVec2::new(0.0, 0.0), DVec2::new(200.0, 100.0)), pane);
+        assert_eq!(view.focus, DVec2::new(100.0, 50.0));
+        // The width is the tight side: the pane less the margin on both sides, over 200 mm.
+        let expected = 400.0 * (1.0 - 2.0 * FIT_MARGIN) / 200.0;
+        assert!(
+            (view.zoom - expected).abs() < 1e-4,
+            "zoom {} is not {expected}",
+            view.zoom
+        );
+        // Both corners stay inside the pane, a margin short of its edges.
+        let bounds = egui::Rect::from_center_size(centre(), pane);
+        for corner in [DVec2::new(0.0, 0.0), DVec2::new(200.0, 100.0)] {
+            let at = view.screen(corner, centre());
+            assert!(
+                at.x >= bounds.left() + 400.0 * FIT_MARGIN - 0.01
+                    && at.x <= bounds.right() - 400.0 * FIT_MARGIN + 0.01,
+                "{corner:?} left the pane's width: {at:?}"
+            );
+            assert!(
+                at.y >= bounds.top() + 300.0 * FIT_MARGIN - 0.01
+                    && at.y <= bounds.bottom() - 300.0 * FIT_MARGIN + 0.01,
+                "{corner:?} left the pane's height: {at:?}"
+            );
+        }
+
+        // A box taller than it is wide is fitted on its height instead.
+        let mut tall = View2d::default();
+        tall.fit_to((DVec2::new(-50.0, 0.0), DVec2::new(50.0, 200.0)), pane);
+        assert_eq!(tall.focus, DVec2::new(0.0, 100.0));
+        let expected = 300.0 * (1.0 - 2.0 * FIT_MARGIN) / 200.0;
+        assert!(
+            (tall.zoom - expected).abs() < 1e-4,
+            "zoom {} is not {expected}",
+            tall.zoom
+        );
+    }
+
+    #[test]
+    fn fit_to_keeps_the_roll_and_measures_the_box_turned() {
+        let pane = egui::vec2(400.0, 300.0);
+        let mut view = View2d {
+            roll: FRAC_PI_2,
+            ..View2d::default()
+        };
+        view.fit_to((DVec2::new(-50.0, -20.0), DVec2::new(50.0, 20.0)), pane);
+        // The fit never turns the plane: the user's roll is the view the box is fitted into.
+        assert_eq!(view.roll, FRAC_PI_2);
+        assert_eq!(view.focus, DVec2::ZERO);
+        // A quarter turn puts the 100 mm width along the pane's height and the 40 mm height
+        // along its width.
+        let expected =
+            (400.0 * (1.0 - 2.0 * FIT_MARGIN) / 40.0).min(300.0 * (1.0 - 2.0 * FIT_MARGIN) / 100.0);
+        assert!(
+            (view.zoom - expected).abs() < 1e-4,
+            "zoom {} is not {expected}",
+            view.zoom
+        );
+    }
+
+    #[test]
+    fn fit_to_a_lone_point_keeps_a_finite_zoom() {
+        let mut view = View2d::default();
+        let at = DVec2::new(35.0, -20.0);
+        view.fit_to((at, at), egui::vec2(400.0, 300.0));
+        assert_eq!(view.focus, at);
+        let expected = 300.0 * (1.0 - 2.0 * FIT_MARGIN) / FIT_MIN_EXTENT as f32;
+        assert!(
+            (view.zoom - expected).abs() < 1e-3,
+            "zoom {} is not {expected}",
+            view.zoom
+        );
+        assert!(view.zoom.is_finite() && view.zoom <= ZOOM_MAX);
+    }
+
+    #[test]
+    fn the_bounds_hold_every_object_the_canvas_draws() {
+        // An empty draft has no bounds at all.
+        assert_eq!(draft_bounds(&SectionDraft::new("E".to_owned())), None);
+
+        // A line to (100, 0) and a circle centred on (200, 50) of radius 30.
+        let mut draft = SectionDraft::new("B".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_circle(DVec2::new(0.2, 0.05), 0.03);
+        assert_eq!(
+            draft_bounds(&draft),
+            Some((DVec2::new(0.0, 0.0), DVec2::new(230.0, 80.0))),
+            "the circle's rim must be inside the box, not only its centre"
+        );
+
+        // An arc edge bulging past its chord: the half turn over the top from (-50, 0) to
+        // (50, 0) reaches (0, 50), which neither end of the chord holds.
+        let mut arc_draft = SectionDraft::new("A".to_owned());
+        let from = DVec2::new(-0.05, 0.0);
+        let to = DVec2::new(0.05, 0.0);
+        let arc = arc_through(from, DVec2::new(0.0, 0.05), to).expect("a half turn");
+        assert!(arc_draft.push_edge(from, to, Some(arc)).is_some());
+        assert_eq!(
+            draft_bounds(&arc_draft),
+            Some((DVec2::new(-50.0, 0.0), DVec2::new(50.0, 50.0))),
+            "the arc's top must be in the box, not only its two ends"
+        );
+
+        // A construction object is drawn on the canvas too, so it is in the box.
+        let mut built = SectionDraft::new("G".to_owned());
+        built.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        built.push_construction_edge(DVec2::ZERO, DVec2::new(0.0, 0.2), None);
+        assert_eq!(
+            draft_bounds(&built),
+            Some((DVec2::new(0.0, 0.0), DVec2::new(100.0, 200.0)))
+        );
+    }
+
+    #[test]
+    fn zoom_all_fits_the_pane_to_the_draft_and_never_changes_it() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        view.pane = PaneSlot::At(egui::Rect::from_center_size(
+            centre(),
+            egui::vec2(400.0, 300.0),
+        ));
+        // Nothing drawn yet: there is nothing to fit.
+        assert_eq!(view.zoom_all(), ZoomAll::Empty);
+
+        // A rectangle of 100 x 50 mm from the origin, as four lines.
+        let corners = [
+            DVec2::ZERO,
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.05),
+            DVec2::new(0.0, 0.05),
+        ];
+        for index in 0..4 {
+            view.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        let before = view.draft_state();
+        let fitted = view.zoom_all();
+        let ZoomAll::Fitted { focus, zoom } = fitted else {
+            panic!("expected a fit, got {fitted:?}");
+        };
+        assert_eq!(focus, DVec2::new(50.0, 25.0));
+        // The width is the tight side of the 400 x 300 pane: 400 * 0.84 for 100 mm.
+        let expected = 400.0 * (1.0 - 2.0 * FIT_MARGIN) / 100.0;
+        assert!(
+            (zoom - expected).abs() < 1e-4,
+            "zoom {zoom} is not {expected}"
+        );
+        // The camera was really written: the box's centre lands on the pane's centre.
+        assert_eq!(view.view.focus, focus);
+        assert_eq!(view.view.zoom, zoom);
+        // Fitting is a view action: the draft is untouched.
+        assert_eq!(view.draft_state(), before);
+
+        // A pane hidden behind the 3D view has no size to fit into.
+        view.pane = PaneSlot::Hidden;
+        assert_eq!(view.zoom_all(), ZoomAll::NoPane);
+    }
+
     /// The modes a test runs the tool under: everything off, nothing capturable.
     fn modes() -> Modes {
         Modes {
@@ -8910,21 +9260,25 @@ mod tests {
             SectionMenuState {
                 selected: false,
                 centrable: true,
+                fittable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: true,
+                fittable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: false,
                 centrable: false,
+                fittable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: false,
+                fittable: true,
                 radius: None,
             },
         ] {
@@ -8971,6 +9325,7 @@ mod tests {
         let state = SectionMenuState {
             selected: true,
             centrable: true,
+            fittable: true,
             radius: None,
         };
         let mut input = egui::RawInput {
@@ -9015,6 +9370,173 @@ mod tests {
             state,
         );
         assert_eq!(asked.as_deref(), Some(SECTION_CENTER_COMMAND));
+    }
+
+    #[test]
+    fn the_zoom_all_item_is_on_every_menu_and_queues_its_line() {
+        let t = Language::English.translations();
+        for state in [
+            SectionMenuState {
+                selected: false,
+                centrable: false,
+                fittable: true,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: true,
+                centrable: false,
+                fittable: true,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: false,
+                centrable: true,
+                fittable: false,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: true,
+                centrable: true,
+                fittable: false,
+                radius: None,
+            },
+        ] {
+            let labels = menu_labels(state);
+            assert!(
+                labels.iter().any(|label| label == t.section_menu_zoom_all),
+                "`{}` is not painted in {state:?}: {labels:?}",
+                t.section_menu_zoom_all
+            );
+        }
+
+        // A left click on the item queues the canonical line - the very line the console takes.
+        let ctx = egui::Context::default();
+        let at = egui::pos2(100.0, 100.0);
+        let modifiers = egui::Modifiers::default();
+        let state = SectionMenuState {
+            selected: false,
+            centrable: true,
+            fittable: true,
+            radius: None,
+        };
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+        menu_pass(&ctx, &mut input, vec![egui::Event::PointerMoved(at)], state);
+        menu_pass(&ctx, &mut input, vec![button(at, secondary, true)], state);
+        menu_pass(&ctx, &mut input, vec![button(at, secondary, false)], state);
+        let (labels, _) = menu_pass(&ctx, &mut input, Vec::new(), state);
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == t.section_menu_zoom_all)
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Zoom All");
+        menu_pass(
+            &ctx,
+            &mut input,
+            vec![egui::Event::PointerMoved(target)],
+            state,
+        );
+        menu_pass(&ctx, &mut input, vec![button(target, primary, true)], state);
+        let (_, asked) = menu_pass(
+            &ctx,
+            &mut input,
+            vec![button(target, primary, false)],
+            state,
+        );
+        assert_eq!(asked.as_deref(), Some(SECTION_ZOOM_ALL_COMMAND));
+    }
+
+    #[test]
+    fn a_middle_double_click_on_the_canvas_asks_for_zoom_all() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(200.0, 150.0);
+        let modifiers = egui::Modifiers::default();
+        let press = |pressed: bool| {
+            vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Middle,
+                pressed,
+                modifiers,
+            }]
+        };
+        let mut time = 0.0_f64;
+        // One pass of the canvas widget: `gap` is the time since the last pass, so the clicks of
+        // one round can be kept apart from those of the next. Answers the gesture predicate with
+        // the guards the canvas hands it.
+        let mut pass = |gap: f64,
+                        events: Vec<egui::Event>,
+                        fittable: bool,
+                        on_gizmo: bool,
+                        menu_was_open: bool| {
+            time += gap;
+            let mut asked = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 300.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = headless_canvas(ui);
+                    asked = middle_double_click_zooms(&response, fittable, on_gizmo, menu_was_open);
+                },
+            );
+            output.textures_delta.clear();
+            asked
+        };
+
+        // A warm-up pass so the hit test knows the canvas widget.
+        assert!(!pass(
+            0.05,
+            vec![egui::Event::PointerMoved(at)],
+            true,
+            false,
+            false
+        ));
+        // The first click of the pair is an ordinary middle click: it fits nothing.
+        assert!(!pass(0.05, press(true), true, false, false));
+        assert!(!pass(0.05, press(false), true, false, false));
+        // The second click, quickly after at the same spot, is the double click: it asks for
+        // the fit line.
+        assert!(!pass(0.05, press(true), true, false, false));
+        assert!(pass(0.05, press(false), true, false, false));
+
+        // The same double click fits nothing on an empty draft, on the orientation gizmo, or as
+        // the click that dismisses the right-click menu. A pause clears egui's click window
+        // between the rounds.
+        for (fittable, on_gizmo, menu_was_open) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            assert!(!pass(1.0, Vec::new(), true, false, false));
+            assert!(!pass(0.05, press(true), true, false, false));
+            assert!(!pass(0.05, press(false), true, false, false));
+            assert!(!pass(0.05, press(true), true, false, false));
+            assert!(
+                !pass(0.05, press(false), fittable, on_gizmo, menu_was_open),
+                "fittable {fittable}, on_gizmo {on_gizmo}, menu_was_open {menu_was_open}"
+            );
+        }
     }
 
     #[test]
@@ -11835,6 +12357,7 @@ mod tests {
         let state = SectionMenuState {
             selected: false,
             centrable: false,
+            fittable: true,
             radius: Some(RadiusTarget::Line(3)),
         };
         let labels = menu_labels(state);
@@ -12020,6 +12543,7 @@ mod tests {
         let state = SectionMenuState {
             selected: true,
             centrable: false,
+            fittable: true,
             radius: None,
         };
         // With something picked the menu offers `Move` and `Delete`, whatever the pointer is on.

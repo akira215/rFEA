@@ -45,7 +45,9 @@ warning on the status bar.
 - **The view** pans, zooms and turns **in its own plane** with the same chords as the 3D camera
   (`UI Settings ▸ Navigation`): the orbit chord turns the canvas, the pan chord pans it and the
   wheel zooms - scrolling up zooms in, the direction the 3D camera's wheel has. It can never tilt
-  out of the plane.
+  out of the plane. A **double click of the middle mouse button** on the canvas fits the view to
+  everything the draft draws (`section zoom all`) - the same line the right-click menu's `Zoom All`
+  item queues, with the roll kept.
 - **The orientation gizmo** sits where `gizmo corner` and `gizmo size` put it - the same place,
   and the same balls, spokes and hover behaviour as the 3D view's (`View ▸ Gizmo` settings). It
   draws the two axes of the plane only: clicking a ball turns the plane until that axis points
@@ -261,7 +263,10 @@ warning on the status bar.
     item is absent everywhere else. **`Center on CoG`** (`section center cog`) ends every shape of
     the menu - with a pick or without one, in the selection mode and with whichever tool is in
     hand - since it acts on the whole section rather than the pick; it is disabled while no closed
-    contour encloses an area.
+    contour encloses an area. **`Zoom All`** (`section zoom all`) sits under it on every shape too:
+    it centres the view on the bounding box of everything the draft draws - points, straight and
+    arc edges, circles and construction objects - and zooms it to fit the pane with a margin on
+    every side, the plane keeping the roll it has; it is disabled while the draft holds nothing.
   - **Changing a radius** is that **`Radius`** item (`section radius circle <id>` / `section
     radius line <id>`): the crosshair then shows a **`Radius`** field, live as the distance from
     the circle's centre (a fillet's corner, the centre of the circle a circle segment runs on) to
@@ -432,10 +437,13 @@ warning on the status bar.
   toggle`, which turns the picked lines and circles into construction objects (see *Construction
   objects* below) or back, and the icon reads lit while every picked line and circle is one - or
   while the toggle waits for the items (`Select items`, confirmed with `Enter`). Under
-  that row sits a second one: the icon-only **`Center on CoG`**
-  button (its name on hover), which queues `section center cog` - the whole draft slides so the
-  centroid of its closed contour lands on the origin, without turning anything. The frames are
-  **disabled while the 3D view is the one in front**, because their tools act on the section view.
+  that row sits a second one of eight icon-only **modifier** buttons: `Move` (`section move`),
+  `Rotate` (`section rotate`), `Delete` (`section erase`), **`Center on CoG`** (`section center cog` -
+  the whole draft slides so the centroid of its closed contour lands on the origin, without turning
+  anything), `Symmetry` (`section symmetry`), `Scale` (`section scale`), `Copy` (`section copy`) and
+  `Offset` (`section offset`). The `Geometry` frame holds those two rows of tools and nothing else:
+  the appearance settings of the editor live in the `Section view` tab of `UI Settings`. The frames
+  are **disabled while the 3D view is the one in front**, because their tools act on the section view.
 - **`Section Properties` reads the closed contour of the draft**: the numbers appear as soon as a
   loop closes and follow every edit, with `Perimeter`, `Area`, the centroid (`CoG y`, `CoG z` in
   mm), the centroidal second-moment matrix (`Iy`, `Iyz`, `Iz`), the **principal** moments (`Iu`,
@@ -462,8 +470,8 @@ warning on the status bar.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
   width|color`, `sections construction width|color|style`, `sections ring diameter|color`,
   `sections fill color|opacity`,
-  `sections mesh color` and `sections handle size|color`, queued by the `Style` group of
-  `Geometry` and stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red,
+  `sections mesh color` and `sections handle size|color`, edited by the `Section view` tab of
+  `UI Settings` (`ui settings`) and stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red,
   the line the near-white 1.6 pt the editor has always drawn with, a construction object 1 pt in
   the muted light grey `#9AA0A6` drawn **dashed** (solid, dashed or dotted), the ring of an open
   point 8 pt beyond the marker in red, the highlight of a closed contour the bright green

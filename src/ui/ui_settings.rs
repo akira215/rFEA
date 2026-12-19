@@ -1,20 +1,20 @@
 //! `Settings ▸ UI Settings…`: a modal with `Colors`, `Fonts`, `Language`,
-//! `View control`, `Gizmo`, `Context menu`, `Grid` and `Crosshair` tabs.
+//! `View control`, `Gizmo`, `Context menu`, `Grid`, `Crosshair` and `Section view` tabs.
 //!
 //! Edits are previewed live: the drafts are copied into [`GuiColors`],
 //! [`FontSettings`], [`Language`], [`NavigationStyle`], [`GizmoSettings`],
-//! [`MenuSettings`], [`GridSettings`] and [`CursorDisplay`] on every change, so the
-//! viewport background, the frame clear color, the console, the size of the menu text,
-//! the language, the mouse bindings of the 3D view, the corner and size of the
-//! orientation gizmo, the appearance of the contextual menus, the ground grid and the
-//! creation crosshair follow the controls while the dialog is open. Cancel - or `Esc`,
-//! or a click on the backdrop - puts back the values that were applied when the dialog
-//! opened.
+//! [`MenuSettings`], [`GridSettings`], [`CursorDisplay`] and [`SectionDisplay`] on every
+//! change, so the viewport background, the frame clear color, the console, the size of the
+//! menu text, the language, the mouse bindings of the 3D view, the corner and size of the
+//! orientation gizmo, the appearance of the contextual menus, the ground grid, the
+//! creation crosshair and the way the section editor draws its draft follow the controls
+//! while the dialog is open. Cancel - or `Esc`, or a click on the backdrop - puts back the
+//! values that were applied when the dialog opened.
 //!
 //! `OK` does not write anything itself: it sends the accepted colors, font sizes,
-//! language, navigation style, gizmo placement, context menu appearance and grid
-//! settings to the command bus, so the console log contains the exact lines that
-//! reproduce them.
+//! language, navigation style, gizmo placement, context menu appearance, grid settings,
+//! crosshair and section view appearance to the command bus, so the console log contains
+//! the exact lines that reproduce them.
 //!
 //! The dialog is a modal, so egui centres it. The user can move it out of the way
 //! by dragging its title bar: that drag writes [`UiSettingsDialog::offset`], a
@@ -28,15 +28,19 @@ use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
     BackgroundMode, CURSOR_OPACITY_MAX, CURSOR_OPACITY_MIN, CURSOR_SIZE_MAX, CURSOR_SIZE_MIN,
-    CURSOR_TEXT_SIZE_MAX, CURSOR_TEXT_SIZE_MIN, CursorDisplay, FONT_SIZE_MAX, FONT_SIZE_MIN,
-    FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_MAX,
-    GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GizmoCorner, GizmoSettings,
-    GradientDirection, GridColorTarget, GridSettings, GuiColors, MENU_OPACITY_MAX,
-    MENU_OPACITY_MIN, MenuSettings, NavigationStyle,
+    CURSOR_TEXT_SIZE_MAX, CURSOR_TEXT_SIZE_MIN, ConstructionStyle, CursorDisplay, FONT_SIZE_MAX,
+    FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN,
+    GRID_SCALE_MAX, GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GizmoCorner,
+    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors,
+    HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
+    MenuSettings, NavigationStyle, SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN,
+    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX,
+    SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN,
+    SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SectionDisplay,
 };
 use crate::command::{
     CommandRequest, color_commands, cursor_commands, font_commands, gizmo_commands, grid_commands,
-    language_command, menu_commands, navigation_command,
+    language_command, menu_commands, navigation_command, sections_commands,
 };
 use crate::i18n::{Language, Translations};
 
@@ -90,11 +94,15 @@ enum SettingsTab {
     Grid,
     /// Span and colour of the creation crosshair, size and colour of its text.
     Crosshair,
+    /// How the custom-section editor draws its draft: the point marker, the line, a
+    /// construction object, the open-point ring, the closed-contour highlight, the
+    /// tessellation and the arc handles.
+    SectionView,
 }
 
 impl SettingsTab {
     /// Every tab, in the order the tab row lists them.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Colors,
         Self::Fonts,
         Self::Language,
@@ -103,6 +111,7 @@ impl SettingsTab {
         Self::ContextMenu,
         Self::Grid,
         Self::Crosshair,
+        Self::SectionView,
     ];
 
     /// Translated label of the tab.
@@ -116,6 +125,7 @@ impl SettingsTab {
             Self::ContextMenu => t.tab_context_menu,
             Self::Grid => t.tab_grid,
             Self::Crosshair => t.tab_crosshair,
+            Self::SectionView => t.tab_section_view,
         }
     }
 }
@@ -175,6 +185,10 @@ pub(crate) struct UiSettingsDialog {
     draft_cursor: CursorDisplay,
     /// Creation crosshair as applied when the dialog opened, restored on cancel.
     applied_cursor: CursorDisplay,
+    /// Section editor appearance being edited, previewed live into [`SectionDisplay`].
+    draft_section: SectionDisplay,
+    /// Section editor appearance as applied when the dialog opened, restored on cancel.
+    applied_section: SectionDisplay,
 }
 
 impl UiSettingsDialog {
@@ -195,6 +209,7 @@ impl UiSettingsDialog {
         menu: MenuSettings,
         grid: GridSettings,
         cursor: CursorDisplay,
+        section: SectionDisplay,
     ) {
         self.open = true;
         self.offset = egui::Vec2::ZERO;
@@ -215,6 +230,8 @@ impl UiSettingsDialog {
         self.applied_grid = grid;
         self.draft_cursor = cursor;
         self.applied_cursor = cursor;
+        self.draft_section = section;
+        self.applied_section = section;
     }
 
     /// Closes the dialog and keeps the edited values.
@@ -238,6 +255,7 @@ impl UiSettingsDialog {
             SettingsTab::ContextMenu => self.draft_menu = MenuSettings::default(),
             SettingsTab::Grid => self.draft_grid = GridSettings::default(),
             SettingsTab::Crosshair => self.draft_cursor = CursorDisplay::default(),
+            SettingsTab::SectionView => self.draft_section = SectionDisplay::default(),
         }
     }
 
@@ -253,6 +271,7 @@ impl UiSettingsDialog {
         menu: &mut MenuSettings,
         grid: &mut GridSettings,
         cursor: &mut CursorDisplay,
+        section: &mut SectionDisplay,
     ) {
         *colors = self.applied;
         *fonts = self.applied_fonts;
@@ -262,6 +281,7 @@ impl UiSettingsDialog {
         *menu = self.applied_menu;
         *grid = self.applied_grid;
         *cursor = self.applied_cursor;
+        *section = self.applied_section;
         self.open = false;
     }
 
@@ -338,6 +358,7 @@ pub(crate) fn ui_settings_dialog(
     mut menu: ResMut<MenuSettings>,
     mut grid: ResMut<GridSettings>,
     mut cursor: ResMut<CursorDisplay>,
+    mut section_display: ResMut<SectionDisplay>,
     mut requests: MessageWriter<CommandRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -413,6 +434,9 @@ pub(crate) fn ui_settings_dialog(
                     SettingsTab::Grid => grid_tab(ui, &mut dialog.draft_grid, scheme, t),
                     SettingsTab::Crosshair => {
                         crosshair_tab(ui, &mut dialog.draft_cursor, scheme, t)
+                    }
+                    SettingsTab::SectionView => {
+                        section_view_tab(ui, &mut dialog.draft_section, scheme, t)
                     }
                 }
 
@@ -496,6 +520,13 @@ pub(crate) fn ui_settings_dialog(
         *cursor = dialog.draft_cursor.clamped();
         redraw.write(RequestRedraw);
     }
+    if dialog.draft_section != *section_display {
+        // The section editor draws from the resource as well, so an open section draft
+        // already follows the new marker, line, fill and handle look; `Cancel` puts the
+        // previous appearance back.
+        *section_display = dialog.draft_section.clamped();
+        redraw.write(RequestRedraw);
+    }
 
     if accept {
         // The accepted values are recorded as commands, so the log always holds
@@ -522,6 +553,9 @@ pub(crate) fn ui_settings_dialog(
         for command in cursor_commands(dialog.draft_cursor) {
             requests.write(CommandRequest::new(command));
         }
+        for command in sections_commands(dialog.draft_section) {
+            requests.write(CommandRequest::new(command));
+        }
         dialog.accept();
     } else if cancel {
         dialog.cancel(
@@ -533,6 +567,7 @@ pub(crate) fn ui_settings_dialog(
             &mut menu,
             &mut grid,
             &mut cursor,
+            &mut section_display,
         );
         redraw.write(RequestRedraw);
     }
@@ -1229,6 +1264,221 @@ fn crosshair_tab(
     });
 }
 
+/// Id of the table of the point controls of the `Section view` tab.
+const SECTION_POINT_FIELDS_ID: &str = "rfea_section_point_fields";
+
+/// Id of the table of the line controls of the `Section view` tab.
+const SECTION_LINE_FIELDS_ID: &str = "rfea_section_line_fields";
+
+/// Id of the table of the construction controls of the `Section view` tab.
+const SECTION_CONSTRUCTION_FIELDS_ID: &str = "rfea_section_construction_fields";
+
+/// Id of the table of the open-point ring controls of the `Section view` tab.
+const SECTION_RING_FIELDS_ID: &str = "rfea_section_ring_fields";
+
+/// Id of the table of the closed-contour fill controls of the `Section view` tab.
+const SECTION_FILL_FIELDS_ID: &str = "rfea_section_fill_fields";
+
+/// Id of the table of the tessellation controls of the `Section view` tab.
+const SECTION_MESH_FIELDS_ID: &str = "rfea_section_mesh_fields";
+
+/// Id of the table of the arc-handle controls of the `Section view` tab.
+const SECTION_HANDLE_FIELDS_ID: &str = "rfea_section_handle_fields";
+
+/// Id of the construction line-type combo box of the `Section view` tab.
+const CONSTRUCTION_STYLE_COMBO_ID: &str = "rfea_ui_section_construction_style";
+
+/// Suffix of the two size fields of the `Section view` tab measured in millimetres - the
+/// section's own length unit, a world size.
+const MILLIMETRE_SUFFIX: &str = " mm";
+
+/// Draws the `Section view` tab: how the custom-section editor draws its draft - the point
+/// marker, the drawn line, a construction object, the ring of an open point, the highlight of a
+/// closed contour, the tessellation and the arc handles.
+///
+/// The tab is its own preview - every control edits the draft that is copied into the
+/// [`SectionDisplay`] the editor draws from, so an open section draft follows the new marker,
+/// line, fill and handle look while the values are being set. Nothing is applied from here: `OK`
+/// sends the fourteen `sections …` lines, so the console keeps the exact commands that reproduce
+/// the editor.
+fn section_view_tab(
+    ui: &mut egui::Ui,
+    display: &mut SectionDisplay,
+    colors: GuiColors,
+    t: &Translations,
+) {
+    chrome::section(ui, colors, t.sections_frame_point, |ui| {
+        egui::Grid::new(SECTION_POINT_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_size);
+                ui.add(
+                    egui::DragValue::new(&mut display.point_size)
+                        .speed(0.1)
+                        .range(SECTION_POINT_SIZE_MIN..=SECTION_POINT_SIZE_MAX)
+                        .max_decimals(1)
+                        .suffix(MILLIMETRE_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.point_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_line, |ui| {
+        egui::Grid::new(SECTION_LINE_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_width);
+                ui.add(
+                    egui::DragValue::new(&mut display.line_width)
+                        .speed(0.1)
+                        .range(SECTION_LINE_WIDTH_MIN..=SECTION_LINE_WIDTH_MAX)
+                        .max_decimals(1)
+                        .suffix(POINTS_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.line_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_construction, |ui| {
+        egui::Grid::new(SECTION_CONSTRUCTION_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_width);
+                ui.add(
+                    egui::DragValue::new(&mut display.construction_width)
+                        .speed(0.1)
+                        .range(SECTION_CONSTRUCTION_WIDTH_MIN..=SECTION_CONSTRUCTION_WIDTH_MAX)
+                        .max_decimals(1)
+                        .suffix(POINTS_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.construction_color, Alpha::Opaque);
+                ui.end_row();
+
+                ui.label(t.sections_frame_line_type);
+                egui::ComboBox::from_id_salt(CONSTRUCTION_STYLE_COMBO_ID)
+                    .selected_text(construction_style_label(t, display.construction_style))
+                    .show_ui(ui, |ui| {
+                        for style in ConstructionStyle::ALL {
+                            ui.selectable_value(
+                                &mut display.construction_style,
+                                style,
+                                construction_style_label(t, style),
+                            );
+                        }
+                    });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_ring, |ui| {
+        egui::Grid::new(SECTION_RING_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_over_diameter);
+                ui.add(
+                    egui::DragValue::new(&mut display.ring_diameter)
+                        .speed(0.1)
+                        .range(HIGHLIGHT_DIAMETER_MIN..=HIGHLIGHT_DIAMETER_MAX)
+                        .max_decimals(1)
+                        .suffix(POINTS_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.ring_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_fill, |ui| {
+        egui::Grid::new(SECTION_FILL_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.fill_color, Alpha::Opaque);
+                ui.end_row();
+
+                ui.label(t.sections_frame_opacity);
+                ui.add(
+                    egui::DragValue::new(&mut display.fill_opacity)
+                        .speed(0.01)
+                        .range(SECTION_FILL_OPACITY_MIN..=SECTION_FILL_OPACITY_MAX)
+                        .max_decimals(2),
+                );
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_mesh, |ui| {
+        egui::Grid::new(SECTION_MESH_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.mesh_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(SECTION_GAP);
+
+    chrome::section(ui, colors, t.sections_frame_handle, |ui| {
+        egui::Grid::new(SECTION_HANDLE_FIELDS_ID)
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(t.sections_frame_size);
+                ui.add(
+                    egui::DragValue::new(&mut display.handle_size)
+                        .speed(0.1)
+                        .range(SECTION_HANDLE_SIZE_MIN..=SECTION_HANDLE_SIZE_MAX)
+                        .max_decimals(1)
+                        .suffix(MILLIMETRE_SUFFIX),
+                );
+                ui.end_row();
+
+                ui.label(t.sections_frame_color);
+                color_edit_button_srgba(ui, &mut display.handle_color, Alpha::Opaque);
+                ui.end_row();
+            });
+    });
+}
+
+/// The name of one construction line type, translated.
+fn construction_style_label(t: &Translations, style: ConstructionStyle) -> &'static str {
+    match style {
+        ConstructionStyle::Solid => t.sections_frame_solid,
+        ConstructionStyle::Dashed => t.sections_frame_dashed,
+        ConstructionStyle::Dotted => t.sections_frame_dotted,
+    }
+}
+
 /// Grows `bounds` - the bounding box of one table row - to cover `response`.
 fn grow(bounds: &mut Option<egui::Rect>, response: &egui::Response) {
     let rect = response.rect;
@@ -1335,6 +1585,26 @@ mod tests {
         }
     }
 
+    /// A section editor appearance that differs from the defaults in every field.
+    fn sample_section() -> SectionDisplay {
+        SectionDisplay {
+            point_size: 4.0,
+            point_color: egui::Color32::from_rgb(10, 20, 30),
+            line_width: 2.5,
+            line_color: egui::Color32::from_rgb(40, 50, 60),
+            construction_width: 3.0,
+            construction_color: egui::Color32::from_rgb(70, 80, 90),
+            construction_style: ConstructionStyle::Dotted,
+            ring_diameter: 12.0,
+            ring_color: egui::Color32::from_rgb(100, 110, 120),
+            fill_color: egui::Color32::from_rgb(130, 140, 150),
+            fill_opacity: 0.6,
+            mesh_color: egui::Color32::from_rgb(160, 170, 180),
+            handle_size: 5.0,
+            handle_color: egui::Color32::from_rgb(190, 200, 210),
+        }
+    }
+
     #[test]
     fn open_starts_from_the_applied_values() {
         let mut dialog = UiSettingsDialog::default();
@@ -1345,6 +1615,7 @@ mod tests {
         let gizmo = sample_gizmo();
         let menu = sample_menu();
         let grid = sample_grid();
+        let section = sample_section();
 
         dialog.open(
             colors,
@@ -1355,6 +1626,7 @@ mod tests {
             menu,
             grid,
             CursorDisplay::default(),
+            section,
         );
 
         assert!(dialog.open);
@@ -1372,6 +1644,8 @@ mod tests {
         assert_eq!(dialog.applied_menu, menu);
         assert_eq!(dialog.draft_grid, grid);
         assert_eq!(dialog.applied_grid, grid);
+        assert_eq!(dialog.draft_section, section);
+        assert_eq!(dialog.applied_section, section);
         // The dialog opens on the first tab.
         assert_eq!(dialog.tab, SettingsTab::Colors);
     }
@@ -1387,8 +1661,9 @@ mod tests {
         let mut menu = MenuSettings::default();
         let mut grid = GridSettings::default();
         let mut cursor = CursorDisplay::default();
+        let mut section = SectionDisplay::default();
         dialog.open(
-            colors, fonts, language, navigation, gizmo, menu, grid, cursor,
+            colors, fonts, language, navigation, gizmo, menu, grid, cursor, section,
         );
 
         dialog.draft = sample_colors();
@@ -1399,6 +1674,7 @@ mod tests {
         dialog.draft_menu = sample_menu();
         dialog.draft_grid = sample_grid();
         dialog.draft_cursor = sample_cursor();
+        dialog.draft_section = sample_section();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
@@ -1407,6 +1683,7 @@ mod tests {
         menu = dialog.draft_menu;
         grid = dialog.draft_grid;
         cursor = dialog.draft_cursor;
+        section = dialog.draft_section;
         dialog.accept();
 
         assert!(!dialog.open);
@@ -1418,6 +1695,7 @@ mod tests {
         assert_eq!(menu, sample_menu());
         assert_eq!(grid, sample_grid());
         assert_eq!(cursor, sample_cursor());
+        assert_eq!(section, sample_section());
     }
 
     #[test]
@@ -1430,6 +1708,7 @@ mod tests {
         let original_menu = MenuSettings::default();
         let original_grid = GridSettings::default();
         let original_cursor = CursorDisplay::default();
+        let original_section = SectionDisplay::default();
         let mut dialog = UiSettingsDialog::default();
         let mut colors = original_colors;
         let mut fonts = original_fonts;
@@ -1439,8 +1718,9 @@ mod tests {
         let mut menu = original_menu;
         let mut grid = original_grid;
         let mut cursor = original_cursor;
+        let mut section = original_section;
         dialog.open(
-            colors, fonts, language, navigation, gizmo, menu, grid, cursor,
+            colors, fonts, language, navigation, gizmo, menu, grid, cursor, section,
         );
 
         // Simulate a live preview of edits that the user then abandons.
@@ -1452,6 +1732,7 @@ mod tests {
         dialog.draft_menu = sample_menu();
         dialog.draft_grid = sample_grid();
         dialog.draft_cursor = sample_cursor();
+        dialog.draft_section = sample_section();
         colors = dialog.draft;
         fonts = dialog.draft_fonts;
         language = dialog.draft_language;
@@ -1460,6 +1741,7 @@ mod tests {
         menu = dialog.draft_menu;
         grid = dialog.draft_grid;
         cursor = dialog.draft_cursor;
+        section = dialog.draft_section;
         dialog.cancel(
             &mut colors,
             &mut fonts,
@@ -1469,6 +1751,7 @@ mod tests {
             &mut menu,
             &mut grid,
             &mut cursor,
+            &mut section,
         );
 
         assert!(!dialog.open);
@@ -1480,6 +1763,7 @@ mod tests {
         assert_eq!(menu, original_menu);
         assert_eq!(grid, original_grid);
         assert_eq!(cursor, original_cursor);
+        assert_eq!(section, original_section);
     }
 
     #[test]
@@ -1494,10 +1778,12 @@ mod tests {
             sample_menu(),
             sample_grid(),
             sample_cursor(),
+            sample_section(),
         );
 
         // Every draft holds something the user edited ...
         dialog.draft_cursor = sample_cursor();
+        dialog.draft_section = sample_section();
         // ... and the `Grid` tab's `Reset to defaults` button (and the dialog's own
         // `Reset` while that tab is visible) goes through this: the grid draft is back to
         // every default value, the other tabs are untouched.
@@ -1515,6 +1801,7 @@ mod tests {
         assert_eq!(dialog.draft_navigation, sample_navigation());
         assert_eq!(dialog.draft_gizmo, sample_gizmo());
         assert_eq!(dialog.draft_menu, sample_menu());
+        assert_eq!(dialog.draft_section, sample_section());
 
         // Every tab resets, and only its own draft.
         for tab in [
@@ -1544,6 +1831,11 @@ mod tests {
         dialog.tab = SettingsTab::Crosshair;
         dialog.reset_draft();
         assert_eq!(dialog.draft_cursor, CursorDisplay::default());
+
+        // The `Section view` tab resets its own draft too - and nothing else.
+        dialog.tab = SettingsTab::SectionView;
+        dialog.reset_draft();
+        assert_eq!(dialog.draft_section, SectionDisplay::default());
     }
 
     #[test]
@@ -1558,6 +1850,7 @@ mod tests {
             MenuSettings::default(),
             GridSettings::default(),
             CursorDisplay::default(),
+            SectionDisplay::default(),
         );
         dialog.tab = SettingsTab::ViewControl;
 
@@ -1573,6 +1866,7 @@ mod tests {
             MenuSettings::default(),
             GridSettings::default(),
             CursorDisplay::default(),
+            SectionDisplay::default(),
         );
         assert_eq!(dialog.draft_navigation, NavigationStyle::Blender);
         assert_eq!(dialog.tab, SettingsTab::ViewControl);
@@ -1590,6 +1884,7 @@ mod tests {
             MenuSettings::default(),
             GridSettings::default(),
             CursorDisplay::default(),
+            SectionDisplay::default(),
         );
         dialog.tab = SettingsTab::Fonts;
         dialog.accept();
@@ -1603,6 +1898,7 @@ mod tests {
             MenuSettings::default(),
             GridSettings::default(),
             CursorDisplay::default(),
+            SectionDisplay::default(),
         );
         assert_eq!(dialog.tab, SettingsTab::Fonts);
     }
@@ -1734,7 +2030,7 @@ mod tests {
     fn every_settings_tab_has_a_distinct_label_in_row_order() {
         let t = Language::English.translations();
         let labels = SettingsTab::ALL.map(|tab| tab.label(t));
-        assert_eq!(labels.len(), 8);
+        assert_eq!(labels.len(), 9);
         for (index, label) in labels.iter().enumerate() {
             assert!(!label.is_empty(), "tab {index} has an empty label");
             let duplicates = labels.iter().filter(|other| *other == label).count();
@@ -1877,6 +2173,74 @@ mod tests {
         assert_eq!(cursor, shown, "the tab changed the crosshair it shows");
     }
 
+    #[test]
+    fn the_section_view_tab_lays_out_its_seven_sections_and_keeps_its_draft() {
+        let ctx = egui::Context::default();
+        let t = Language::English.translations();
+        let mut display = sample_section();
+        let shown = display;
+
+        // A `Grid` discards its first pass while it measures the columns.
+        for pass in 0..2 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                section_view_tab(ui, &mut display, GuiColors::default(), t);
+            });
+            // The glyphs are rasterized by a renderer this test does not have, and a dropped
+            // `textures_delta` aborts the process: it is emptied before anything is asserted.
+            output.textures_delta.clear();
+            let shapes = std::mem::take(&mut output.shapes);
+            assert!(!shapes.is_empty(), "pass {pass} drew nothing");
+
+            // `Point`, `Line`, `Construction`, `Ring`, `Fill`, `Mesh` and `Handle`: seven
+            // sections on the top-level surface.
+            let colors = GuiColors::default();
+            let sections = shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.fill == colors.background_top && rect.rect.width() > 100.0
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(sections, 7, "pass {pass} drew {sections} sections");
+
+            // Every control is labelled with its own name and nothing else.
+            let written: Vec<String> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                t.sections_frame_point,
+                t.sections_frame_line,
+                t.sections_frame_construction,
+                t.sections_frame_ring,
+                t.sections_frame_fill,
+                t.sections_frame_mesh,
+                t.sections_frame_handle,
+                t.sections_frame_size,
+                t.sections_frame_width,
+                t.sections_frame_over_diameter,
+                t.sections_frame_color,
+                t.sections_frame_opacity,
+                t.sections_frame_line_type,
+                // The construction line type combo shows the style in the draft.
+                t.sections_frame_dotted,
+            ] {
+                assert!(
+                    written.iter().any(|text| text == expected),
+                    "pass {pass} did not write {expected:?}: {written:?}"
+                );
+            }
+        }
+
+        // Laying the tab out never changes the settings it shows.
+        assert_eq!(display, shown, "the tab changed the section view it shows");
+    }
+
     /// The screen the headless dialog tests lay out in.
     fn test_screen() -> egui::Rect {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))
@@ -1936,6 +2300,7 @@ mod tests {
                 MenuSettings::default(),
                 GridSettings::default(),
                 CursorDisplay::default(),
+                SectionDisplay::default(),
             );
         };
 
@@ -2049,6 +2414,7 @@ mod tests {
             MenuSettings::default(),
             GridSettings::default(),
             CursorDisplay::default(),
+            SectionDisplay::default(),
         );
 
         // Nothing grabbed: the dialog sits where it was left.

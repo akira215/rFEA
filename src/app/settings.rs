@@ -2000,7 +2000,7 @@ pub(crate) enum ConstructionStyle {
 }
 
 impl ConstructionStyle {
-    /// Every line type, in the order the `Type:` control of the `Style` group lists them.
+    /// Every line type, in the order the `Type:` control of the `Section view` tab lists them.
     pub(crate) const ALL: [Self; 3] = [Self::Solid, Self::Dashed, Self::Dotted];
 
     /// The word a `sections construction style …` line and the settings file spell it with.
@@ -2045,7 +2045,8 @@ impl ConstructionStyle {
 ///
 /// All fourteen values are display preferences, not project state: they belong to the user, are
 /// stored in the `[section-editor]` table of the settings file, and `sections point size 2` /
-/// `sections line color #FFFFFF` mean exactly what the fields of the `Geometry` frame queue.
+/// `sections line color #FFFFFF` mean exactly what the controls of the `Section view` tab of the
+/// `UI Settings` dialog send on `OK`.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SectionDisplay {

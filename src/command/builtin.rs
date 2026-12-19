@@ -198,6 +198,7 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              erase [point <id>…] [line <id>…] [circle <id>…] | \
                              move|rotate|scale|symmetry|copy|offset|erase off | \
                              center cog | \
+                             zoom all | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
                              rename <id> <name> | delete <id> | \
                              radius circle <id> [<radius>] | radius line <id> [<radius>] | \
@@ -3112,6 +3113,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "offset" => offset_section(context, rest),
         "erase" => erase_section(context, rest),
         "center" => center_section(context, rest),
+        "zoom" => section_zoom(context, rest),
         _ => Err(usage(SECTION_USAGE)),
     }
 }
@@ -4370,6 +4372,35 @@ fn center_section(
         return Err(CommandError::Unavailable(NO_SECTION_AREA));
     }
     Ok(CommandOutcome::text("section center cog").effect(Effect::SectionCenter))
+}
+
+/// `section zoom all`: fits the section editor's view to every object the open draft draws.
+///
+/// The canvas is centred on the bounding box of the draft's points, edges (the arc of a fillet or
+/// a circle segment included) and circles - construction objects too, they are drawn as well -
+/// and zoomed so the box fits the pane with a margin on every side; the plane keeps the roll it
+/// has. It is a **view** action: nothing of the draft changes and nothing is recorded on the undo
+/// history. It is the `Zoom All` item of the canvas' right-click menu. The line echoes
+/// `section zoom all`; the dispatcher prints the zoom it fitted to (`fitted the section view -
+/// zoom 12.34 pt/mm, centred on (50, 25)`) and refuses while the section view is not the tab in
+/// front, its pane having no size to fit into.
+fn section_zoom(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [target] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    if target != "all" {
+        return Err(usage(SECTION_USAGE));
+    }
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if context.section.is_empty() {
+        return Err(CommandError::Unavailable(NO_SECTION_GEOMETRY));
+    }
+    Ok(CommandOutcome::text("section zoom all").effect(Effect::SectionZoomAll))
 }
 
 /// What `section symmetry` answers when it arms the symmetry gesture instead of copying anything.
@@ -12402,6 +12433,45 @@ mod tests {
         ] {
             assert!(
                 run_in_section("section", &args, centred.clone(), &model).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_zoom_all_queues_the_view_effect() {
+        let model = Model::default();
+        // A draft holding something to fit: the line echoes itself and asks the view to fit.
+        let drawn = SectionSnapshot {
+            open: true,
+            points: 2,
+            lines: 1,
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["zoom", "all"], drawn.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section zoom all"]);
+        assert_eq!(only_effect(outcome), Effect::SectionZoomAll);
+
+        // An empty draft has nothing to fit the view to.
+        let empty = SectionSnapshot {
+            points: 0,
+            lines: 0,
+            ..drawn.clone()
+        };
+        let error = run_in_section("section", &["zoom", "all"], empty, &model).unwrap_err();
+        assert_eq!(error, CommandError::Unavailable(NO_SECTION_GEOMETRY));
+
+        // No draft open at all.
+        let error = run_with_model("section", &["zoom", "all"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+
+        // The sub-command takes the one word, and it is `all`.
+        for args in [vec!["zoom"], vec!["zoom", "here"], vec!["zoom", "all", "x"]] {
+            assert!(
+                run_in_section("section", &args, drawn.clone(), &model).is_err(),
                 "{args:?}"
             );
         }

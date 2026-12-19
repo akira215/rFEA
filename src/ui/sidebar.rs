@@ -25,14 +25,10 @@ use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX, BEAM_MIDDLE_SIZE_MIN,
     BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_SNAP_SIZE_MAX, BEAM_SNAP_SIZE_MIN, BEAM_WIDTH_MAX,
-    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, ConstructionStyle, FontSettings, GHOST_OPACITY_MAX,
-    GHOST_OPACITY_MIN, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings,
-    NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
-    SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN, SECTION_FILL_OPACITY_MAX,
-    SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN,
-    SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
-    SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SectionDisplay, SidebarLayout, SidebarSide,
-    SidebarTab, clamp_sidebar_width,
+    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
+    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX,
+    NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SIDEBAR_MAX_FRACTION,
+    SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
     ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod,
@@ -41,12 +37,7 @@ use crate::command::{
     beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
     node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
     node_selection_color_command, node_selection_diameter_command, node_size_command,
-    section_construction_color_command, section_construction_style_command,
-    section_construction_width_command, section_fill_color_command, section_fill_opacity_command,
-    section_handle_color_command, section_handle_size_command, section_line_color_command,
-    section_line_width_command, section_mesh_color_command, section_mesh_size_command,
-    section_point_color_command, section_point_size_command, section_ring_color_command,
-    section_ring_diameter_command, sidebar_tab_command,
+    section_mesh_size_command, sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::units::format_grouped;
@@ -150,17 +141,9 @@ const WIDEST_BEAM_SNAP_SIZE: &str = "40.0 pt";
 /// The widest opacity a ghost field ever shows: the range is `0.1 … 1`, in hundredths.
 const WIDEST_OPACITY: &str = "1.00";
 
-/// Millimetres a drag of the section point marker's `Size:` field adds or removes per point.
-const SECTION_SIZE_STEP: f64 = 0.1;
-
-/// Unit suffix of the section point marker's `Size:` field: millimetres, the section's own unit.
+/// Unit suffix of the tessellation's target edge length field: millimetres, the section's own
+/// unit.
 const SECTION_SIZE_UNIT: &str = " mm";
-
-/// The widest section point marker the field ever shows, with its unit.
-const WIDEST_SECTION_SIZE: &str = "20.0 mm";
-
-/// The widest thickness a section line field ever shows, with its unit.
-const WIDEST_SECTION_WIDTH: &str = "8.0 pt";
 
 /// The line the `Section Properties` frame's axes icon queues.
 const SECTION_AXES_COMMAND: &str = "section axes toggle";
@@ -293,7 +276,7 @@ impl Default for GeometryFrames {
 /// The collapsible frames of the `sections` pane, in the order the pane stacks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SectionFrame {
-    /// The drawing tools of the editor's outline.
+    /// The two rows of tools of the editor: the drawing tools, then the modifiers.
     Geometry = 0,
     /// The mesh the finished outline is triangulated into.
     Tessellation = 1,
@@ -470,41 +453,16 @@ struct BeamDrafts {
     ghost_opacity: Option<f32>,
 }
 
-/// The values the `Style` group of the `sections` pane's `Geometry` frame is editing.
+/// The value the `Tessellation` frame's `Size:` field is editing while it is being dragged or
+/// typed in.
 ///
 /// The same rule as [`NodeDrafts`]: egui writes into a `DragValue` only on the frames it is
-/// dragged and a colour picker only while it is open, so a value in flight lives outside the
-/// resource; at rest every draft is `None` and its control follows the applied `SectionDisplay`.
+/// dragged, so a value in flight lives outside the draft; at rest the field follows the draft's
+/// own target edge length again.
 #[derive(Debug, Default)]
-struct SectionStyleDrafts {
-    /// Diameter of a draft point's marker, in millimetres.
-    point_size: Option<f32>,
-    /// Colour every draft point's marker is painted with.
-    point_color: Option<egui::Color32>,
-    /// Thickness of a drawn line, in points.
-    line_width: Option<f32>,
-    /// Colour every drawn line is painted with.
-    line_color: Option<egui::Color32>,
-    /// Thickness a construction object is painted with, in points.
-    construction_width: Option<f32>,
-    /// Colour a construction object is painted with.
-    construction_color: Option<egui::Color32>,
-    /// Extra diameter of the ring around an open point, in points.
-    ring_diameter: Option<f32>,
-    /// Colour of the ring around an open point.
-    ring_color: Option<egui::Color32>,
-    /// Colour the highlight of a closed contour is filled with.
-    fill_color: Option<egui::Color32>,
-    /// Transparency of the highlight of a closed contour.
-    fill_opacity: Option<f32>,
-    /// Colour the tessellation of the section is painted with.
-    mesh_color: Option<egui::Color32>,
-    /// Size of an arc edge's handles, in millimetres.
-    handle_size: Option<f32>,
-    /// Colour every arc edge's handles are painted with.
-    handle_color: Option<egui::Color32>,
+struct SectionMeshDrafts {
     /// Target edge length of the tessellation in flight, in millimetres - the `Tessellation`
-    /// frame's `Size:` field while it is dragged or typed in.
+    /// frame's `Size:` field.
     mesh_size: Option<f32>,
 }
 
@@ -554,8 +512,8 @@ pub(crate) struct SidebarPanel {
     node_style: NodeDrafts,
     /// Values the `Beams` frame's controls are editing, while they are editing them.
     beam_style: BeamDrafts,
-    /// Values the `Style` group of the `sections` pane is editing, while it is editing them.
-    section_style: SectionStyleDrafts,
+    /// The `Tessellation` frame's `Size:` field, while it is being dragged or typed in.
+    section_drafts: SectionMeshDrafts,
     /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
     /// keeps the bar computing its own docked strip.
     pub(crate) pane: PaneSlot,
@@ -613,9 +571,6 @@ pub(crate) struct PaneModes<'w> {
     /// Where the tile workspace put the section editor; the section frames act only while it
     /// is the view in front (`PaneSlot::At`), never on the 3D view.
     section: Res<'w, SectionView>,
-    /// How the section editor draws the draft: its points, its lines and the ring of an open
-    /// point - the values the `Style` group of the `Geometry` frame edits.
-    display: Res<'w, SectionDisplay>,
     /// The contextual-menu look the circle icon's method menu is drawn with.
     menu: Res<'w, MenuSettings>,
 }
@@ -751,7 +706,7 @@ pub(crate) fn sidebar_panel(
     let frames = panel.frames;
     let node_style = &mut panel.node_style;
     let beam_style = &mut panel.beam_style;
-    let section_style = &mut panel.section_style;
+    let section_drafts = &mut panel.section_drafts;
     let section_frames = &mut panel.section_frames;
     // The section frames act on the section editor, so they are usable only while it is
     // the view in front: `publish_slots` hid its pane when the 3D view took the workspace.
@@ -815,10 +770,9 @@ pub(crate) fn sidebar_panel(
                                 properties: *modes.properties,
                                 nodes: *nodes,
                                 beams: *beams,
-                                section_display: *modes.display,
                                 node_style,
                                 beam_style,
-                                section_style,
+                                section_drafts,
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
@@ -978,15 +932,12 @@ struct PaneData<'a> {
     nodes: NodeDisplay,
     /// How the beams and their highlight lines are drawn.
     beams: BeamDisplay,
-    /// How the section editor draws the draft: its points, its lines and the ring of an open
-    /// point.
-    section_display: SectionDisplay,
     /// Values the `Nodes` frame's controls are editing, kept across the frames of a gesture.
     node_style: &'a mut NodeDrafts,
     /// Values the `Beams` frame's controls are editing.
     beam_style: &'a mut BeamDrafts,
-    /// Values the `Style` group of the `sections` pane is editing.
-    section_style: &'a mut SectionStyleDrafts,
+    /// The `Tessellation` frame's `Size:` field, while it is being dragged or typed in.
+    section_drafts: &'a mut SectionMeshDrafts,
     /// Translated chrome.
     t: &'a Translations,
     /// The chrome colours.
@@ -1072,7 +1023,6 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
             SectionFrame::Geometry => {
                 section_tools_row(body, pane);
                 section_modifiers_row(body, pane);
-                section_style_group(body, pane);
             }
             SectionFrame::Tessellation => section_tessellation_group(body, pane),
             SectionFrame::Properties => section_properties_group(body, pane),
@@ -1192,7 +1142,7 @@ fn section_tessellation_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     ui.horizontal(|ui| {
         ui.label(t.section_mesh_size);
         let mut value = pane
-            .section_style
+            .section_drafts
             .mesh_size
             .unwrap_or(pane.section_mesh.size_mm);
         let response = ui.add(
@@ -1203,12 +1153,12 @@ fn section_tessellation_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 .suffix(SECTION_SIZE_UNIT),
         );
         if response.dragged() || response.has_focus() {
-            pane.section_style.mesh_size = Some(value);
+            pane.section_drafts.mesh_size = Some(value);
         } else if response.drag_stopped() || response.lost_focus() {
-            pane.section_style.mesh_size = None;
+            pane.section_drafts.mesh_size = None;
             pane.commands.push(section_mesh_size_command(value));
         } else {
-            pane.section_style.mesh_size = None;
+            pane.section_drafts.mesh_size = None;
         }
     });
 
@@ -1597,338 +1547,6 @@ fn section_modifier_button(
             commands.push(command.to_owned());
         }
     });
-}
-
-/// Draws the `Style` group of the `Geometry` frame: the point marker, the drawn line, the ring
-/// around an open point and the highlight of a closed contour, each with its size and its colour
-/// (the highlight with its transparency).
-///
-/// A field edits its draft across the frames of a gesture and queues one `sections …` line when it
-/// ends, so a drag, a typed edit and a hand-typed line are one command and one log entry - the very
-/// lines the user could have typed.
-fn section_style_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
-    let display = pane.section_display;
-    let t = pane.t;
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_style);
-    ui.add_space(FRAME_FIELD_GAP);
-
-    // The marker of every point: its diameter in millimetres and its colour.
-    let size_width = row_width(
-        ui,
-        [t.sections_frame_size, t.sections_frame_color],
-        [field_width(ui, WIDEST_SECTION_SIZE), swatch_width(ui)],
-    );
-    ui.label(t.sections_frame_point);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        size_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.point_size,
-                display.point_size(),
-                section_point_size_control(t.sections_frame_size),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.point_color,
-                display.point_color(),
-                t.sections_frame_color,
-                section_point_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
-
-    // The line between two points: its thickness in points and its colour.
-    let width_width = row_width(
-        ui,
-        [t.sections_frame_width, t.sections_frame_color],
-        [field_width(ui, WIDEST_SECTION_WIDTH), swatch_width(ui)],
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_line);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        width_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.line_width,
-                display.line_width(),
-                section_line_width_control(t.sections_frame_width),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.line_color,
-                display.line_color(),
-                t.sections_frame_color,
-                section_line_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
-
-    // A construction object: its thickness, its colour and its line type.
-    let construction_width_width = row_width(
-        ui,
-        [t.sections_frame_width, t.sections_frame_color],
-        [field_width(ui, WIDEST_SECTION_WIDTH), swatch_width(ui)],
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_construction);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        construction_width_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.construction_width,
-                display.construction_width(),
-                section_construction_width_control(t.sections_frame_width),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.construction_color,
-                display.construction_color(),
-                t.sections_frame_color,
-                section_construction_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-        ui.label(t.sections_frame_line_type);
-        let applied = display.construction_style();
-        let mut chosen = applied;
-        egui::ComboBox::from_id_salt("rfea_section_construction_style")
-            .selected_text(construction_style_label(t, applied))
-            .show_ui(ui, |ui| {
-                for style in ConstructionStyle::ALL {
-                    ui.selectable_value(&mut chosen, style, construction_style_label(t, style));
-                }
-            });
-        if chosen != applied {
-            pane.commands
-                .push(section_construction_style_command(chosen));
-        }
-    });
-
-    // The ring around a point that fewer than two lines meet: how far it is drawn beyond the
-    // marker, and its colour.
-    let ring_width = row_width(
-        ui,
-        [t.sections_frame_over_diameter, t.sections_frame_color],
-        [field_width(ui, WIDEST_DIAMETER), swatch_width(ui)],
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_ring);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        ring_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.ring_diameter,
-                display.ring_diameter(),
-                ring_diameter_control(
-                    t.sections_frame_over_diameter,
-                    section_ring_diameter_command,
-                ),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.ring_color,
-                display.ring_color(),
-                t.sections_frame_color,
-                section_ring_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
-
-    // The highlight of a closed contour: the colour the material is filled with, and how
-    // transparent that fill is.
-    let fill_width = row_width(
-        ui,
-        [t.sections_frame_color, t.sections_frame_opacity],
-        [swatch_width(ui), field_width(ui, WIDEST_OPACITY)],
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_fill);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        fill_width,
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.fill_color,
-                display.fill_color(),
-                t.sections_frame_color,
-                section_fill_color_command,
-                commands,
-            );
-        },
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.fill_opacity,
-                display.fill_opacity(),
-                section_fill_opacity_control(t.sections_frame_opacity),
-                commands,
-            );
-        },
-        pane.commands,
-    );
-
-    // The tessellation of the section: the colour its edges and its user nodes are painted
-    // with - one swatch, the mesh having no thickness or diameter of its own.
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_mesh);
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
-        color_control(
-            ui,
-            &mut pane.section_style.mesh_color,
-            display.mesh_color(),
-            t.sections_frame_color,
-            section_mesh_color_command,
-            pane.commands,
-        );
-    });
-
-    // The handles of an arc edge: their size in millimetres and their colour.
-    let handle_width = row_width(
-        ui,
-        [t.sections_frame_size, t.sections_frame_color],
-        [field_width(ui, WIDEST_SECTION_SIZE), swatch_width(ui)],
-    );
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.label(t.sections_frame_handle);
-    ui.add_space(FRAME_FIELD_GAP);
-    style_row(
-        ui,
-        handle_width,
-        |ui, commands| {
-            number_control(
-                ui,
-                &mut pane.section_style.handle_size,
-                display.handle_size(),
-                section_handle_size_control(t.sections_frame_size),
-                commands,
-            );
-        },
-        |ui, commands| {
-            color_control(
-                ui,
-                &mut pane.section_style.handle_color,
-                display.handle_color(),
-                t.sections_frame_color,
-                section_handle_color_command,
-                commands,
-            );
-        },
-        pane.commands,
-    );
-}
-
-/// The `Opacity:` field of the section fill row: `0 … 1`, in hundredths, with no unit.
-fn section_fill_opacity_control(label: &'static str) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: "",
-        step: 0.01,
-        min: SECTION_FILL_OPACITY_MIN,
-        max: SECTION_FILL_OPACITY_MAX,
-        decimals: 2,
-        command: section_fill_opacity_command,
-    }
-}
-
-/// The `Size:` field of the section point row: millimetres, `0 … 20`.
-fn section_point_size_control(label: &'static str) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: SECTION_SIZE_UNIT,
-        step: SECTION_SIZE_STEP,
-        min: SECTION_POINT_SIZE_MIN,
-        max: SECTION_POINT_SIZE_MAX,
-        decimals: 1,
-        command: section_point_size_command,
-    }
-}
-
-/// The `Width:` field of the section line row: points, `0 … 8`.
-fn section_line_width_control(label: &'static str) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: NODE_DIAMETER_UNIT,
-        step: NODE_DIAMETER_STEP,
-        min: SECTION_LINE_WIDTH_MIN,
-        max: SECTION_LINE_WIDTH_MAX,
-        decimals: 1,
-        command: section_line_width_command,
-    }
-}
-
-/// The `Width:` field of the construction row: points, `0 … 8`.
-fn section_construction_width_control(label: &'static str) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: NODE_DIAMETER_UNIT,
-        step: NODE_DIAMETER_STEP,
-        min: SECTION_CONSTRUCTION_WIDTH_MIN,
-        max: SECTION_CONSTRUCTION_WIDTH_MAX,
-        decimals: 1,
-        command: section_construction_width_command,
-    }
-}
-
-/// The name of one construction line type, translated.
-fn construction_style_label(t: &Translations, style: ConstructionStyle) -> &'static str {
-    match style {
-        ConstructionStyle::Solid => t.sections_frame_solid,
-        ConstructionStyle::Dashed => t.sections_frame_dashed,
-        ConstructionStyle::Dotted => t.sections_frame_dotted,
-    }
-}
-
-/// The `Size:` field of the section handle row: millimetres, `0 … 20`.
-fn section_handle_size_control(label: &'static str) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: SECTION_SIZE_UNIT,
-        step: SECTION_SIZE_STEP,
-        min: SECTION_HANDLE_SIZE_MIN,
-        max: SECTION_HANDLE_SIZE_MAX,
-        decimals: 1,
-        command: section_handle_size_command,
-    }
 }
 
 /// Draws the four collapsible frames of the `geometry` pane and returns the frame
@@ -3721,8 +3339,8 @@ mod tests {
         nodes: NodeDisplay,
     ) -> Vec<String> {
         let ctx = egui::Context::default();
-        // Tall enough for the whole `sections` pane: the style group stacks one more row pair for
-        // the construction object above the `Tessellation` frame.
+        // Tall enough for the whole `sections` pane: the `Tessellation` frame stacks its fields
+        // and buttons above `Section Properties`.
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 700.0));
         let input = egui::RawInput {
             screen_rect: Some(screen),
@@ -3733,7 +3351,7 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
-        let mut section_style = SectionStyleDrafts::default();
+        let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
             let mut pane = PaneData {
@@ -3755,10 +3373,9 @@ mod tests {
                 properties: PropertiesLayout::default(),
                 nodes,
                 beams: BeamDisplay::default(),
-                section_display: SectionDisplay::default(),
                 node_style: &mut node_style,
                 beam_style: &mut beam_style,
-                section_style: &mut section_style,
+                section_drafts: &mut section_drafts,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -3790,7 +3407,7 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
-        let mut section_style = SectionStyleDrafts::default();
+        let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
@@ -3813,10 +3430,9 @@ mod tests {
                 properties: PropertiesLayout::default(),
                 nodes: NodeDisplay::default(),
                 beams: BeamDisplay::default(),
-                section_display: SectionDisplay::default(),
                 node_style: &mut node_style,
                 beam_style: &mut beam_style,
-                section_style: &mut section_style,
+                section_drafts: &mut section_drafts,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -3857,7 +3473,7 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
-        let mut section_style = SectionStyleDrafts::default();
+        let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
@@ -3880,10 +3496,9 @@ mod tests {
                 properties: PropertiesLayout::default(),
                 nodes: NodeDisplay::default(),
                 beams,
-                section_display: SectionDisplay::default(),
                 node_style: &mut node_style,
                 beam_style: &mut beam_style,
-                section_style: &mut section_style,
+                section_drafts: &mut section_drafts,
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
@@ -4222,10 +3837,9 @@ mod tests {
                     properties: PropertiesLayout::default(),
                     nodes: NodeDisplay::default(),
                     beams: BeamDisplay::default(),
-                    section_display: SectionDisplay::default(),
                     node_style,
                     beam_style: &mut BeamDrafts::default(),
-                    section_style: &mut SectionStyleDrafts::default(),
+                    section_drafts: &mut SectionMeshDrafts::default(),
                     t,
                     colors: GuiColors::default(),
                     commands,
@@ -4377,45 +3991,9 @@ mod tests {
                 t.sidebar_tab(SidebarTab::Sections).to_owned(),
                 t.section_new_custom.to_owned(),
                 t.section_frame_geometry.to_owned(),
-                // The `Geometry` frame's one `Style` group: the point marker, the line and the
-                // ring of an open point, each with its field (value and unit painted apart) and
-                // its colour.
-                t.sections_frame_style.to_owned(),
-                t.sections_frame_point.to_owned(),
-                t.sections_frame_size.to_owned(),
-                "2.0".to_owned(),
-                SECTION_SIZE_UNIT.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_line.to_owned(),
-                t.sections_frame_width.to_owned(),
-                "1.6".to_owned(),
-                NODE_DIAMETER_UNIT.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_construction.to_owned(),
-                t.sections_frame_width.to_owned(),
-                "1.0".to_owned(),
-                NODE_DIAMETER_UNIT.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_line_type.to_owned(),
-                t.sections_frame_dashed.to_owned(),
-                t.sections_frame_ring.to_owned(),
-                t.sections_frame_over_diameter.to_owned(),
-                "8.0".to_owned(),
-                NODE_DIAMETER_UNIT.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_fill.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_opacity.to_owned(),
-                "0.40".to_owned(),
-                // The opacity field carries no unit suffix of its own.
-                String::new(),
-                t.sections_frame_mesh.to_owned(),
-                t.sections_frame_color.to_owned(),
-                t.sections_frame_handle.to_owned(),
-                t.sections_frame_size.to_owned(),
-                "2.5".to_owned(),
-                SECTION_SIZE_UNIT.to_owned(),
-                t.sections_frame_color.to_owned(),
+                // The `Geometry` frame is its two rows of icon-only buttons - the drawing tools
+                // and the modifiers - and no prose: the appearance settings of the editor live
+                // in the `Section view` tab of `UI Settings`.
                 t.section_frame_tessellation.to_owned(),
                 // The `Tessellation` frame: the target edge length field (value and unit painted
                 // apart) and the five buttons of the mesh, with no read-out while it holds none.
@@ -4678,7 +4256,7 @@ mod tests {
             let t = Language::default().translations();
             let mut node_style = NodeDrafts::default();
             let mut beam_style = BeamDrafts::default();
-            let mut section_style = SectionStyleDrafts::default();
+            let mut section_drafts = SectionMeshDrafts::default();
             let commands = &mut self.commands;
             let section_frames = &mut self.section_frames;
             let section_active = self.section_active;
@@ -4702,10 +4280,9 @@ mod tests {
                     properties: PropertiesLayout::default(),
                     nodes: NodeDisplay::default(),
                     beams: BeamDisplay::default(),
-                    section_display: SectionDisplay::default(),
                     node_style: &mut node_style,
                     beam_style: &mut beam_style,
-                    section_style: &mut section_style,
+                    section_drafts: &mut section_drafts,
                     t,
                     colors: GuiColors::default(),
                     commands,
@@ -4830,7 +4407,7 @@ mod tests {
             let t = Language::default().translations();
             let mut node_style = NodeDrafts::default();
             let mut beam_style = BeamDrafts::default();
-            let mut section_style = SectionStyleDrafts::default();
+            let mut section_drafts = SectionMeshDrafts::default();
             let mut section_frames = SectionFrames::default();
             section_frames.toggle(SectionFrame::Geometry);
             section_frames.toggle(SectionFrame::Tessellation);
@@ -4859,10 +4436,9 @@ mod tests {
                     properties: PropertiesLayout::default(),
                     nodes: NodeDisplay::default(),
                     beams: BeamDisplay::default(),
-                    section_display: SectionDisplay::default(),
                     node_style: &mut node_style,
                     beam_style: &mut beam_style,
-                    section_style: &mut section_style,
+                    section_drafts: &mut section_drafts,
                     t,
                     colors: GuiColors::default(),
                     commands,
@@ -5336,7 +4912,7 @@ mod tests {
             let mut node_style = NodeDrafts::default();
             let mut beam_style = BeamDrafts::default();
             let mut section_frames = SectionFrames::default();
-            let mut section_style = SectionStyleDrafts::default();
+            let mut section_drafts = SectionMeshDrafts::default();
             let commands = &mut self.commands;
             let enabled = self.enabled;
             let report = self.report;
@@ -5364,10 +4940,9 @@ mod tests {
                     properties: PropertiesLayout::default(),
                     nodes: NodeDisplay::default(),
                     beams: BeamDisplay::default(),
-                    section_display: SectionDisplay::default(),
                     node_style: &mut node_style,
                     beam_style: &mut beam_style,
-                    section_style: &mut section_style,
+                    section_drafts: &mut section_drafts,
                     t,
                     colors: GuiColors::default(),
                     commands,

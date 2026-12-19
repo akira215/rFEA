@@ -113,7 +113,10 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            group in one batch, `section list|properties|rename|delete` and
                            `section dialog` (Effect::OpenSectionDialog), `section save [<name>]` /
                            `section edit <id>`, `section center cog` (`center_section`: the whole
-                           draft onto its centroid, `Effect::SectionCenter`), `section arc line
+                           draft onto its centroid, `Effect::SectionCenter`), `section zoom all`
+                           (`section_zoom`: fits the section view to the whole draft,
+                           `Effect::SectionZoomAll`; refuses an empty draft with
+                           `NO_SECTION_GEOMETRY`), `section arc line
                            <id> middle|center <y> <z>` (`section_arc`: one handle of an arc edge,
                            validated against `SectionSnapshot::arcs`), `section construction
                            [on|off|toggle|cancel]` (`section_construction`: the picked lines/circles
@@ -643,7 +646,17 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            `Close contour` -> `section close` / `Finish section` -> `section finish`
                            while nothing is, and both shapes end with `Center on CoG` ->
                            `section center cog` (disabled while no closed contour encloses an
-                           area); the menu's `Radius` item (over a circle, a circle's centre or an
+                           area) and `Zoom All` -> `section zoom all` (disabled on an empty draft) -
+                           a double click of the middle mouse button on the canvas
+                           (`middle_double_click_zooms`: `Response::double_clicked_by(Middle)`,
+                           inert on an empty draft, on the gizmo and as the menu-dismissing click)
+                           queues the same line;
+                           the camera fit is `section_view`'s `draft_bounds`/`View2d::fit_to`/
+                           `SectionView::zoom_all` -> `ZoomAll` (`Fitted { focus, zoom }`, `Empty`,
+                           `NoPane`: the box of points, edges - arc extrema - and circles in mm,
+                           centred in the pane's `PaneSlot::At(rect)` with `FIT_MARGIN` 8 % a
+                           side, roll kept, zoom clamped, `FIT_MIN_EXTENT` 10 mm);
+                           the menu's `Radius` item (over a circle, a circle's centre or an
                            arc edge - a fillet or a circle segment, `radius_target_at`) queues
                            `section radius circle|line <id>`; its open flag gates the pointer and
                            `Esc` (`menu_open`, with `menu_radius` keeping the target the opening
@@ -755,11 +768,10 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            arms is in hand (its *select items* step included), the seven enabled as
                            soon as the draft holds one object (`PaneData::section_has_objects`,
                            `SectionView::has_geometry`) and inert on an empty draft, CoG inert
-                           without a closed contour,
-                           and its `Style` group -
-                           `section_style_group` - edits `SectionDisplay`: the point, line,
-                           open-point ring, closed-contour fill, mesh and arc-handle rows queue
-                           `sections point|line|ring|fill|mesh|handle …`;
+                           without a closed contour - and nothing else: the `Geometry` frame is
+                           its two rows of tools, the appearance settings of the draft living in
+                           the `Section view` tab of `ui settings`
+                           (`section_view_tab`/`sections_commands` in `ui_settings.rs`);
                            `section_properties_group` prints the read-only measurements with
                            `format_grouped` in tabulated label/number cells (`property_table`:
                            two columns when they fit, one column, or stacked), the
@@ -811,9 +823,15 @@ src/ui/selection_menu.rs   the selection context menu: right-clicking the 3D vie
                            `Move`/`Delete`/`Orientation…`; mixed: `Move`/`Delete`) whose items only
                            queue commands; SelectionMenu (where it is open), drawn with the
                            contextual-menu look
-src/ui/ui_settings.rs      `ui settings` dialog: seven tabs, live preview, per-tab cancel snapshot,
-                           title-bar move (UiSettingsDialog::offset); the navigation table row and the
-                           gizmo preview are the selectors (no listbox, no corner picker)
+src/ui/ui_settings.rs      `ui settings` dialog: nine tabs (`Colors`, `Fonts`, `Language`, `View control`,
+                           `Gizmo`, `Context menu`, `Grid`, `Crosshair`, `Section view`), live
+                           preview (draughts copied into the resources, `SectionDisplay` included),
+                           per-tab cancel snapshot, title-bar move (UiSettingsDialog::offset); the
+                           navigation table row and the gizmo preview are the selectors (no listbox,
+                           no corner picker); `section_view_tab` holds the section editor's
+                           appearance (seven `chrome::section` groups: `Point`, `Line`,
+                           `Construction`, `Ring`, `Fill`, `Mesh`, `Handle`) and `OK` sends
+                           `sections_commands` (fourteen `sections …` lines)
 src/ui/units_dialog.rs     `Settings ▸ Units…` dialog: project length/angle/force units (UnitsDialog,
                            draggable via modal_drag; OK queues the `units …` lines)
 src/ui/unsaved_dialog.rs   the **"Unsaved changes"** modal: heading, the warning sentence
@@ -1908,9 +1926,10 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   still lacks, and `section finish` refuses a lone point (`DraftError::LoosePoint`) so no ring is
   left when the material is meshed. The point marker is a **world** size (`point_size`, millimetres,
   scaled by the zoom), the line and the ring are **screen** sizes (`line_width`, `ring_diameter`, in
-  points), all nine values are user settings (`[section-editor]` in `current.toml`, `sections point|
-  line|ring|fill|mesh …`), and the `Style` group of the `Sections` pane's `Geometry` frame queues
-  their lines. A **closed contour is highlighted**: its material is filled under the outline with
+  points), all fourteen values are user settings (`[section-editor]` in `current.toml`, `sections
+  point|line|construction|ring|fill|mesh|handle …`), and the `Section view` tab of the `UI Settings`
+  dialog edits them and queues their lines on `OK`. A **closed contour is highlighted**: its material
+  is filled under the outline with
   `fill_color` (default `#4CF050`, RGB 76 240 80) at `fill_opacity` (default `0.40`) as soon as a
   loop closes, refreshed by every edit. The tessellation is painted in `mesh_color` (default the
   same green): every edge, plus a small square on each user (`fixed`) node only.
@@ -1989,7 +2008,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `SectionMove::grab_origin` starts the move with `SectionPivot::Origin`) and `Delete` (`delete`)
   while something is picked, and `Close contour` / `Finish section` while nothing is; both shapes
   end with a separator and `Center on CoG` (`section center cog`), enabled while a closed contour
-  encloses an area (`SectionReport::of(draft).measurements.is_some()`). `section close` closes the
+  encloses an area (`SectionReport::of(draft).measurements.is_some()`), then `Zoom All`
+  (`section zoom all`), enabled while the draft holds anything (`SectionMenuState::fittable`);
+  a **double click of the middle mouse button** on the canvas queues the same line
+  (`middle_double_click_zooms`, `Response::double_clicked_by(PointerButton::Middle)`).
+  `section close` closes the
   chain of the **last** line by connecting its two degree-1 open ends (`closing_line`,
   `chain_walk`), so a line deleted from a closed contour is put back between the points it left
   open. During the
@@ -2100,7 +2123,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   and circle centres included) and `TessellationSettings::translate` the sites and forced
   vertices, `refresh_outline` rebuilds the mesh, the axes go away, and the dispatcher prints
   `centred on its centroid - moved by (…)` in mm. Nothing turns, so area, moments and `α` are
-  unchanged and the `CoG y`/`CoG z` read-out becomes `0.00 mm`.
+  unchanged and the `CoG y`/`CoG z` read-out becomes `0.00 mm`. `section zoom all` (view effect
+  `SectionZoomAll`, `SectionSnapshot` non-empty) calls `SectionView::zoom_all()`, which fits the
+  camera with `View2d::fit_to` to `draft_bounds` (points, straight/arc edges, circles and
+  construction objects, millimetres; `arc_bounds` adds the cardinal points of an arc's circle on
+  its sweep) in the pane's rect - `FIT_MARGIN` 8 % of the pane a side, roll kept, `FIT_MIN_EXTENT`
+  10 mm for a degenerate box - and `report_zoom_all` prints `fitted the section view - zoom … pt/mm,
+  centred on (…)` or `! the section view is not shown - bring its tab to the front` (`NoPane`);
+  never on the undo history.
 - **The status bar names the tool of the view in front** (`tool_readout`, `SectionFront`): the
   section editor's point/line/circle/fillet tools and its selection mode read `Creating Point`/
   `Creating Line`/`Creating Circle`/`Creating Fillet`/`Select`, a move `Moving` (the 3D tools keep
