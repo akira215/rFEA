@@ -15,10 +15,10 @@
 //!
 //! Coordinates are SI metres in the section plane (`Y` right, `Z` up), like the rest of the model.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bevy::math::DVec2;
-use spade::handles::{FixedFaceHandle, FixedVertexHandle, InnerTag};
+use spade::handles::FixedVertexHandle;
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
 };
@@ -40,7 +40,9 @@ pub(crate) const MAX_VERTICES: usize = 20_000;
 /// The interior angle the refinement aims to keep everywhere it can, in degrees.
 ///
 /// Spade's notes put the practical ceiling around 30 degrees - above it every inserted point
-/// creates more skinny triangles than it removes - so the limit stays comfortably below.
+/// creates more skinny triangles than it removes - so the limit stays comfortably below: at 25
+/// degrees the refinement settles to a stable node count, while a target of 28 degrees already
+/// makes it cascade (a denser input can come out with fewer nodes than a coarser one).
 const ANGLE_LIMIT_DEG: f64 = 25.0;
 
 /// Spacing of the interior seed cells, in multiples of the local target edge length.
@@ -77,6 +79,13 @@ const MAX_SEED_DEPTH: u32 = 16;
 
 /// How far inside the material an interior seed must sit, in our local target edge lengths.
 const SEED_INSET: f64 = 0.3;
+
+/// How far an interior seed must sit from a construction curve, in our local target edge lengths.
+///
+/// A construction curve is a constraint edge, and a mesh vertex closer than this to it becomes the
+/// apex of a flat triangle whose base is a segment of the curve: with the seed this far off, the
+/// base angles of those triangles stay above `atan(2 * CONSTRAINT_INSET)` = 35 degrees.
+const CONSTRAINT_INSET: f64 = 0.35;
 
 /// Distance two points of a sampled ring must be apart to count as two, in metres.
 const RING_TOUCH: f64 = 1e-9;
@@ -391,10 +400,12 @@ impl Tessellation {
     /// meshed.
     ///
     /// `constraints` are the **construction** curves the mesh may never cross: they are sampled
-    /// at the local target edge length and added to the triangulation as constraint edges after
-    /// the refinement, splitting the boundary or one another where they meet, so no triangle of
-    /// the result crosses a construction line. A construction curve outside the material
-    /// constrains only the faces that are dropped anyway.
+    /// at the local target edge length and added to the triangulation as constraint edges before
+    /// the refinement, splitting the boundary or one another where they meet. The refinement sees
+    /// them as fixed edges - a point it would put too close to one is not inserted, the segment is
+    /// split instead - so no triangle of the result crosses a construction curve and no flat
+    /// sliver is left along one. A construction curve outside the material constrains only the
+    /// faces that are dropped anyway.
     ///
     /// # Errors
     ///
@@ -428,8 +439,9 @@ impl Tessellation {
         Ok(mesh)
     }
 
-    /// Adds one solid part to the mesh: its sampled rings as constraints, the interior seeds and
-    /// the forced vertices, then the refined triangulation of its material.
+    /// Adds one solid part to the mesh: its sampled rings as constraints, the construction curves
+    /// sampled as chains, the interior seeds and the forced vertices, then the refined
+    /// triangulation of its material.
     fn add_region(
         &mut self,
         region: &Region,
@@ -444,6 +456,10 @@ impl Tessellation {
         if rings.iter().any(|ring| ring.len() < 3) {
             return Err(TessellationError::NoArea);
         }
+        let chains: Vec<Vec<DVec2>> = constraints
+            .iter()
+            .map(|edge| sample_edge(edge, settings))
+            .collect();
         let mut points: Vec<DVec2> = Vec::new();
         let mut edges: Vec<[usize; 2]> = Vec::new();
         for ring in &rings {
@@ -455,7 +471,7 @@ impl Tessellation {
             }
         }
         let budget = MAX_VERTICES.saturating_sub(self.vertices.len());
-        seed_region(&rings, settings, &mut points, budget)?;
+        seed_region(&rings, &chains, settings, &mut points, budget)?;
         force_vertices(&rings, settings, &mut points, budget)?;
         if points.len() > budget {
             return Err(TessellationError::TooDense {
@@ -463,7 +479,7 @@ impl Tessellation {
             });
         }
         let (local_vertices, local_triangles) =
-            triangulate_region(&rings, &points, edges, settings, budget, constraints)?;
+            triangulate_region(&rings, &points, edges, settings, budget, &chains)?;
         let area: f64 = local_triangles
             .iter()
             .map(|&[a, b, c]| {
@@ -713,9 +729,10 @@ fn clean_ring(points: Vec<DVec2>) -> Vec<DVec2> {
 /// Fills the material of `rings` with interior seeds on a lattice at the local target edge
 /// length: cells of the global length are subdivided until the cell is about one local length
 /// across, and a cell's centre becomes a seed when it sits inside the material and clear of its
-/// boundary.
+/// boundary and of every construction curve of `chains`.
 fn seed_region(
     rings: &[Vec<DVec2>],
+    chains: &[Vec<DVec2>],
     settings: &TessellationSettings,
     points: &mut Vec<DVec2>,
     budget: usize,
@@ -771,7 +788,9 @@ fn seed_region(
             continue;
         }
         let inside = |point: DVec2| {
-            rings_contain(rings, point) && boundary_distance(rings, point) > SEED_INSET * local
+            rings_contain(rings, point)
+                && boundary_distance(rings, point) > SEED_INSET * local
+                && chains_distance(chains, point) > CONSTRAINT_INSET * local
         };
         // A jittered seed that lands outside the material or too close to its boundary falls back
         // to the cell centre, and a cell whose centre is out too is simply left empty.
@@ -844,21 +863,26 @@ fn force_vertices(
 }
 
 /// Triangulates one region: the constrained Delaunay triangulation of `points` and `edges`,
-/// refined at the density `settings` asks for, with the construction curves `constraints` added
-/// as constraint edges no triangle may cross, and the material faces returned counter-clockwise.
+/// refined at the density `settings` asks for, with the construction `chains` added as constraint
+/// edges no triangle may cross, and the material faces returned counter-clockwise.
+///
+/// The chains are added *before* the refinement: every sampled segment becomes a constraint edge,
+/// splitting a boundary ring or another curve it crosses (`add_constraint_and_split` inserts the
+/// crossing vertex). The refinement then treats them as fixed edges - a Steiner point that would
+/// encroach a segment is not inserted, the segment is split instead - so the faces along a
+/// construction curve are refined like every other face and no flat sliver is left on it.
 ///
 /// The material faces are selected by their centroid lying in the material rings, not by spade's
-/// `excluded_faces`: a construction curve added after the refinement (a closed construction
-/// circle, say) sits *inside* the material and would land on the excluded side of spade's
-/// even-odd peeling, and the refinement's face handles are stale once a constraint split is
-/// inserted.
+/// `excluded_faces`: spade decides outer/inner by crossing parity, so a closed construction loop
+/// inside the material (a construction circle, say) would land on the excluded side and be dropped
+/// from the refinement.
 fn triangulate_region(
     rings: &[Vec<DVec2>],
     points: &[DVec2],
     edges: Vec<[usize; 2]>,
     settings: &TessellationSettings,
     budget: usize,
-    constraints: &[Edge],
+    chains: &[Vec<DVec2>],
 ) -> Result<(Vec<DVec2>, Vec<[u32; 3]>), TessellationError> {
     let vertices: Vec<Point2<f64>> = points.iter().map(|p| Point2::new(p.x, p.y)).collect();
     let mut conflict = false;
@@ -872,6 +896,19 @@ fn triangulate_region(
     if conflict {
         return Err(TessellationError::Crossing);
     }
+    // The construction curves, added before the refinement: every sampled segment becomes a
+    // constraint edge, splitting a boundary ring or another curve it crosses, so the refinement
+    // sees the curve as a fixed edge and keeps its points clear of it.
+    if !chains.is_empty() {
+        insert_chains(&mut cdt, chains, settings, budget)?;
+    }
+    // Spade's outer-face peeling decides outer/inner by counting constraint crossings, so a
+    // construction curve inside the material - a slit or a closed loop - flips that parity and
+    // makes the refinement skip faces the material is made of. The curved case therefore refines
+    // every face, and the outer/hole faces it also refines are dropped when the material faces are
+    // picked by their centroid; a mesh without construction curves keeps the exclusion, so its
+    // refinement never spends a vertex outside the material.
+    let exclude_outer = chains.is_empty();
     let smallest = settings.min_size();
     // The lower area bound keeps the angle refinement from over-refining the densest regions, and
     // it stays tiny: a sliver between two nearby vertices covers far less than a target triangle,
@@ -883,7 +920,7 @@ fn triangulate_region(
         // the faces outside the constraint rings, kept out of it).
         let remaining = budget.saturating_sub(cdt.num_vertices());
         let parameters = RefinementParameters::<f64>::new()
-            .exclude_outer_faces(true)
+            .exclude_outer_faces(exclude_outer)
             .with_angle_limit(AngleLimit::from_deg(ANGLE_LIMIT_DEG))
             .with_min_required_area(min_area)
             .with_max_additional_vertices(remaining);
@@ -893,8 +930,6 @@ fn triangulate_region(
                 limit: MAX_VERTICES,
             });
         }
-        let excluded: HashSet<FixedFaceHandle<InnerTag>> =
-            result.excluded_faces.into_iter().collect();
         // The area-driven pass: every face still larger than its own target area takes one new
         // point, placed where the mesh needs it - the circumcentre when it is safe, the centroid
         // otherwise - so the mesh reads as Delaunay refinement rather than as a lattice.
@@ -907,8 +942,8 @@ fn triangulate_region(
             .collect();
         let candidates = area_candidates(
             &cdt,
-            &excluded,
             rings,
+            chains,
             settings,
             &existing,
             budget.saturating_sub(cdt.num_vertices()),
@@ -937,35 +972,6 @@ fn triangulate_region(
         if cdt.num_vertices() == before {
             // Coincident candidates added nothing: the mesh is as refined as it will get.
             break;
-        }
-    }
-    // The construction curves, added once the material is refined: every sampled segment becomes
-    // a constraint edge, splitting an existing constraint edge it crosses (`add_constraint_and_split`
-    // inserts the crossing vertex) - so the boundary ring and other construction curves are cut
-    // where they meet and no triangle can cross the curve afterwards.
-    if !constraints.is_empty() {
-        for edge in constraints {
-            let chain = sample_edge(edge, settings);
-            for pair in chain.windows(2) {
-                let from = cdt
-                    .insert(Point2::new(pair[0].x, pair[0].y))
-                    .map_err(|error| TessellationError::Triangulation {
-                        reason: error.to_string(),
-                    })?;
-                let to = cdt
-                    .insert(Point2::new(pair[1].x, pair[1].y))
-                    .map_err(|error| TessellationError::Triangulation {
-                        reason: error.to_string(),
-                    })?;
-                if from != to {
-                    cdt.add_constraint_and_split(from, to, |point| Point2::new(point.x, point.y));
-                }
-            }
-        }
-        if cdt.num_vertices() > budget {
-            return Err(TessellationError::TooDense {
-                limit: MAX_VERTICES,
-            });
         }
     }
     let mut index: HashMap<FixedVertexHandle, u32> = HashMap::new();
@@ -1007,40 +1013,204 @@ fn triangulate_region(
     Ok((vertices_out, triangles_out))
 }
 
+/// Distance two mesh points must be apart to count as two, in metres: a construction curve that
+/// runs within this of an existing vertex is routed through that vertex, so a crossing never
+/// leaves a duplicate node (and with it a zero-area triangle) behind.
+const VERTEX_WELD: f64 = RING_TOUCH;
+
+/// Adds the construction `chains` to `cdt` as constraint edges, before the refinement: every
+/// sampled segment becomes a constraint edge, splitting a boundary ring or another curve it
+/// crosses (`add_constraint_and_split` inserts the crossing vertex).
+///
+/// A segment that passes within [`VERTEX_WELD`] of an existing vertex (a boundary sample, a seed,
+/// a node of another chain) is routed through that vertex: the crossing point spade would compute
+/// for it differs from the vertex by a few units in the last place, and the duplicate node it
+/// leaves makes a triangle of zero area.
+///
+/// # Errors
+///
+/// [`TessellationError::Triangulation`] when spade refuses an insertion, or
+/// [`TessellationError::TooDense`] when the chains push the mesh past its vertex limit.
+fn insert_chains(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    chains: &[Vec<DVec2>],
+    settings: &TessellationSettings,
+    budget: usize,
+) -> Result<(), TessellationError> {
+    let mut grid = VertexGrid::new(clamp_size(settings.size));
+    for vertex in cdt.vertices() {
+        let point = vertex.position();
+        grid.insert(vertex.fix(), DVec2::new(point.x, point.y));
+    }
+    for chain in chains {
+        for pair in chain.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            // The path this segment takes: its two ends, with every existing vertex it passes
+            // within the weld of inserted in order along it.
+            let mut path: Vec<DVec2> = Vec::new();
+            path.push(from);
+            for handle in grid.near_segment(cdt, from, to) {
+                let point = cdt.vertex(handle).position();
+                path.push(DVec2::new(point.x, point.y));
+            }
+            path.push(to);
+            for window in path.windows(2) {
+                let (start, end) = (window[0], window[1]);
+                if start.distance(end) <= VERTEX_WELD {
+                    continue;
+                }
+                let first = insert_vertex(cdt, &mut grid, start)?;
+                let second = insert_vertex(cdt, &mut grid, end)?;
+                if first == second {
+                    continue;
+                }
+                let split = cdt
+                    .add_constraint_and_split(first, second, |point| Point2::new(point.x, point.y));
+                // The vertices spade created at the crossings join the grid too, so a later
+                // segment passing near one snaps onto it.
+                for edge in split {
+                    let edge = cdt.directed_edge(edge);
+                    for vertex in [edge.from(), edge.to()] {
+                        let point = vertex.position();
+                        grid.insert(vertex.fix(), DVec2::new(point.x, point.y));
+                    }
+                }
+            }
+        }
+    }
+    if cdt.num_vertices() > budget {
+        return Err(TessellationError::TooDense {
+            limit: MAX_VERTICES,
+        });
+    }
+    Ok(())
+}
+
+/// Inserts `at` as a vertex of `cdt` - or finds the vertex already there - and files it in the
+/// snapping `grid`.
+///
+/// # Errors
+///
+/// [`TessellationError::Triangulation`] when spade refuses the insertion.
+fn insert_vertex(
+    cdt: &mut ConstrainedDelaunayTriangulation<Point2<f64>>,
+    grid: &mut VertexGrid,
+    at: DVec2,
+) -> Result<FixedVertexHandle, TessellationError> {
+    let handle =
+        cdt.insert(Point2::new(at.x, at.y))
+            .map_err(|error| TessellationError::Triangulation {
+                reason: error.to_string(),
+            })?;
+    let point = cdt.vertex(handle).position();
+    grid.insert(handle, DVec2::new(point.x, point.y));
+    Ok(handle)
+}
+
+/// A lattice hash of the vertices that already exist, so the vertices near one sampled segment of
+/// a construction curve are found without scanning the whole triangulation: a cell is about the
+/// target edge length across, so a segment that is one sample long touches only a few cells.
+struct VertexGrid {
+    /// The side of a cell, in metres.
+    cell: f64,
+    /// The handles held per cell, keyed by the cell's integer coordinates.
+    cells: HashMap<(i64, i64), Vec<FixedVertexHandle>>,
+}
+
+impl VertexGrid {
+    /// An empty grid with cells `cell` metres wide, never finer than [`MIN_SIZE`].
+    fn new(cell: f64) -> Self {
+        Self {
+            cell: cell.max(MIN_SIZE),
+            cells: HashMap::new(),
+        }
+    }
+
+    /// The cell `at` belongs to.
+    fn key(&self, at: DVec2) -> (i64, i64) {
+        (
+            (at.x / self.cell).floor() as i64,
+            (at.y / self.cell).floor() as i64,
+        )
+    }
+
+    /// Files `handle`, which sits at `at`.
+    fn insert(&mut self, handle: FixedVertexHandle, at: DVec2) {
+        self.cells.entry(self.key(at)).or_default().push(handle);
+    }
+
+    /// The vertices of `cdt` within [`VERTEX_WELD`] of the segment `from`-`to`, in order along it.
+    fn near_segment(
+        &self,
+        cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
+        from: DVec2,
+        to: DVec2,
+    ) -> Vec<FixedVertexHandle> {
+        let along = to - from;
+        let length2 = along.length_squared();
+        if length2 <= 0.0 {
+            return Vec::new();
+        }
+        let pad = DVec2::splat(VERTEX_WELD);
+        let (low, high) = (self.key(from.min(to) - pad), self.key(from.max(to) + pad));
+        let mut found: Vec<(f64, FixedVertexHandle)> = Vec::new();
+        for x in low.0..=high.0 {
+            for y in low.1..=high.1 {
+                let Some(handles) = self.cells.get(&(x, y)) else {
+                    continue;
+                };
+                for &handle in handles {
+                    let point = cdt.vertex(handle).position();
+                    let at = DVec2::new(point.x, point.y);
+                    if segment_distance(from, to, at) <= VERTEX_WELD {
+                        let along_segment = (at - from).dot(along) / length2;
+                        found.push((along_segment.clamp(0.0, 1.0), handle));
+                    }
+                }
+            }
+        }
+        found.sort_by(|left, right| left.0.total_cmp(&right.0));
+        found.into_iter().map(|(_, handle)| handle).collect()
+    }
+}
+
 /// The points the local area-driven refinement wants to insert into `cdt`: one per material face
 /// whose area is above the target area of its own size field - the circumcentre when it sits
-/// inside the material and clear of the boundary, the centroid otherwise. Candidates closer than a
-/// quarter of the local target length to an earlier one are dropped, and no more are proposed than
-/// the vertex budget allows.
+/// inside the material and clear of the boundary and of the construction `chains`, the centroid
+/// otherwise. Whether a face is material is decided by its centroid lying in the material rings,
+/// never by spade's `excluded_faces` (which marks the inside of a closed construction loop as
+/// outer). Candidates closer than a quarter of the local target length to an earlier one are
+/// dropped, and no more are proposed than the vertex budget allows.
 fn area_candidates(
     cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>,
-    excluded: &HashSet<FixedFaceHandle<InnerTag>>,
     rings: &[Vec<DVec2>],
+    chains: &[Vec<DVec2>],
     settings: &TessellationSettings,
     existing: &[DVec2],
     budget: usize,
 ) -> Vec<DVec2> {
     let mut candidates: Vec<DVec2> = Vec::new();
     for face in cdt.inner_faces() {
-        if excluded.contains(&face.fix()) {
-            continue;
-        }
         if candidates.len() >= budget {
             break;
         }
         let positions = face.positions().map(|point| DVec2::new(point.x, point.y));
         let [pa, pb, pc] = positions;
-        let area = triangulate::cross(pa, pb, pc).abs() / 2.0;
         let centroid = (pa + pb + pc) / 3.0;
+        if !rings_contain(rings, centroid) {
+            // Exterior, hole or island-gap face: only the material is refined.
+            continue;
+        }
+        let area = triangulate::cross(pa, pb, pc).abs() / 2.0;
         let target = settings.size_at(centroid);
         if area <= TARGET_AREA_FACTOR * target * target {
             continue;
         }
         // A candidate too close to an existing vertex (or to an earlier candidate of this pass)
-        // would only create a sliver; a candidate near the boundary could land on a constraint
-        // edge. The circumcentre - the classical Delaunay-refinement choice, which equalises the
-        // triangle's angles - keeps a wider margin; a face whose circumcircle reaches too far
-        // falls back to its centroid, which is always inside the face.
+        // would only create a sliver; a candidate near the boundary or a construction curve could
+        // land on a constraint edge. The circumcentre - the classical Delaunay-refinement choice,
+        // which equalises the triangle's angles - keeps a wider margin; a face whose circumcircle
+        // reaches too far falls back to its centroid, which is always inside the face.
         let crowded = |point: DVec2| {
             existing
                 .iter()
@@ -1053,6 +1223,7 @@ fn area_candidates(
             point.is_finite()
                 && rings_contain(rings, point)
                 && boundary_distance(rings, point) > margin
+                && chains_distance(chains, point) > margin
                 && !crowded(point)
         };
         let point = circumcentre(pa, pb, pc)
@@ -1106,6 +1277,18 @@ fn boundary_distance(rings: &[Vec<DVec2>], point: DVec2) -> f64 {
                 ring[(index + 1) % count],
                 point,
             ));
+        }
+    }
+    nearest
+}
+
+/// The distance from `point` to the nearest segment of the construction `chains`, in metres;
+/// infinite while there is no construction curve.
+fn chains_distance(chains: &[Vec<DVec2>], point: DVec2) -> f64 {
+    let mut nearest = f64::INFINITY;
+    for chain in chains {
+        for pair in chain.windows(2) {
+            nearest = nearest.min(segment_distance(pair[0], pair[1], point));
         }
     }
     nearest
@@ -1499,6 +1682,7 @@ mod tests {
         let mesh = Tessellation::of(&regions, &settings, &[guide]).expect("the square meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+        assert!(mesh.min_angle() > 20.0, "{}", mesh.min_angle());
         // No triangle straddles the line: each one keeps all three corners on one side of it.
         for &[a, b, c] in &mesh.triangles {
             let ys = [
@@ -1541,8 +1725,10 @@ mod tests {
         let mesh = Tessellation::of(&regions, &settings, &circle).expect("the square meshes");
         assert!(mesh.validate(&regions).is_ok());
         assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+        assert!(mesh.min_angle() > 20.0, "{}", mesh.min_angle());
         // No triangle straddles the circle: each keeps all three corners inside it or outside it.
         let (mut inside_triangles, mut outside_triangles) = (0usize, 0usize);
+        let mut longest_inside = 0.0_f64;
         for &[a, b, c] in &mesh.triangles {
             let corners = [
                 mesh.vertices[a as usize],
@@ -1564,11 +1750,74 @@ mod tests {
             let centroid = (corners[0] + corners[1] + corners[2]) / 3.0;
             if centroid.distance(center) < radius {
                 inside_triangles += 1;
+                longest_inside = longest_inside
+                    .max(corners[0].distance(corners[1]))
+                    .max(corners[1].distance(corners[2]))
+                    .max(corners[2].distance(corners[0]));
             } else {
                 outside_triangles += 1;
             }
         }
         assert!(inside_triangles > 0, "the circle's inside is not meshed");
         assert!(outside_triangles > 0, "the circle's outside is not meshed");
+        // The disk inside the construction circle is refined at the target density, not merely
+        // filled by its outline: spade's parity marks it as "outer", so the face selection has to
+        // come from the material rings.
+        assert!(
+            longest_inside < 2.5 * settings.size,
+            "the circle's inside is coarse: longest edge {longest_inside}"
+        );
+    }
+
+    #[test]
+    fn a_construction_line_at_any_offset_leaves_no_flat_triangle() {
+        // A line carries constraint vertices at the target length; a seed or an existing vertex
+        // landing next to it would be the apex of a flat triangle whose base is a segment of the
+        // line. The offsets sweep the line between the seed rows, so some of them pass right next
+        // to a seed.
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let settings = TessellationSettings::new(0.02);
+        for offset in [0.02, 0.0333, 0.05, 0.0717, 0.08] {
+            let guide = Edge::line(DVec2::new(-0.05, offset), DVec2::new(0.15, offset));
+            let mesh = Tessellation::of(&regions, &settings, &[guide]).expect("the square meshes");
+            assert!(mesh.validate(&regions).is_ok(), "offset {offset}");
+            assert!((mesh.area() - 0.01).abs() < 1e-9, "offset {offset}");
+            assert!(
+                mesh.min_angle() > 20.0,
+                "offset {offset}: a flat triangle survived, min angle {}",
+                mesh.min_angle()
+            );
+        }
+    }
+
+    #[test]
+    fn a_construction_line_close_to_the_boundary_leaves_no_flat_triangle() {
+        // The line runs a tenth of the target length from the bottom edge: the boundary samples
+        // are the mesh vertices nearest to it.
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let settings = TessellationSettings::new(0.02);
+        let guide = Edge::line(DVec2::new(-0.05, 0.002), DVec2::new(0.15, 0.002));
+        let mesh = Tessellation::of(&regions, &settings, &[guide]).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        assert!((mesh.area() - 0.01).abs() < 1e-9, "{}", mesh.area());
+        assert!(
+            mesh.min_angle() > 20.0,
+            "a flat triangle survived, min angle {}",
+            mesh.min_angle()
+        );
+        // No triangle crosses the line.
+        for &[a, b, c] in &mesh.triangles {
+            let ys = [
+                mesh.vertices[a as usize].y,
+                mesh.vertices[b as usize].y,
+                mesh.vertices[c as usize].y,
+            ];
+            let below = ys.iter().filter(|y| **y < 0.002 - 1e-9).count();
+            let above = ys.iter().filter(|y| **y > 0.002 + 1e-9).count();
+            assert!(
+                below == 0 || above == 0,
+                "a triangle crosses the construction line: {ys:?}"
+            );
+        }
     }
 }

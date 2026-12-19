@@ -513,12 +513,25 @@ cargo add <crate>                                  # add deps; never hand-edit v
   faces in `RefinementResult::excluded_faces` (the outside **and** the holes must be filtered from
   `inner_faces()`); `keep_constraint_edges()` stops constraint edges being split - **not** wanted, the
   defaults split them so long boundary segments refine (the two halves stay constraint edges);
-  `with_angle_limit(AngleLimit::from_deg(25.0))` (>30° may not terminate), `with_max_allowed_area` from
+  `with_angle_limit(AngleLimit::from_deg(25.0))` (>30° may not terminate; 28° already cascades),
+  `with_max_allowed_area` from
   the global target length, `with_min_required_area` from the smallest site, and
   `with_max_additional_vertices` relative to the triangulation's own vertex count;
   `refinement_complete == false` means the cap ran out (`TooDense`). `FaceHandle<InnerTag>` has
   `vertices()` (`VertexHandle::fix()`/`position()`) and `positions()`; the `FixedVertexHandle` keys
   the output vertex map, numbered by first use for a deterministic mesh.
+  **Exclusion is crossing parity**: `calculate_outer_faces` peels layer by layer across constraint
+  edges, so an internal constraint (a slit across the material, a closed construction loop) flips
+  the parity and marks material faces as outer -> `refine` skips them. Only usable when the
+  constraints are the material boundary alone. `get_refinement_hint` returns `Ignore` for any face
+  below `min_required_area`; a skinny face is refined by inserting its circumcentre unless that
+  point encroaches a fixed edge (then the edge is split) - an obtuse sliver's circumcentre lies
+  across its base, so refinement never removes a sliver on a constraint; preventing it (constraints
+  in before refining, vertices kept off the curve) is the only cure. `insert` on a constraint edge
+  (`OnEdge`) splits it and `handle_legal_edge_split` keeps both halves constrained;
+  `add_constraint_and_split` returns the new directed edges (their vertex handles are the crossing
+  vertices) and computes an intersection a few ULPs off an existing vertex when the new segment
+  passes right by it - hence the `VERTEX_WELD` snapping of `insert_chains`.
 - **`rfd` 0.18** (MIT, `default-features = false, features = ["xdg-portal"]`): the OS file dialogs of
   `File ▸ Import…`/`Export…` and of `settings load`/`settings save as`. Windows needs no new crates
   (`windows-sys` 0.61, `raw-window-handle`

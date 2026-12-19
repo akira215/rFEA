@@ -366,19 +366,25 @@ src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { 
                            prune to the material, translate: the sites and forced vertices move
                            with the section), Tessellation { settings, vertices, triangles }
                            with `of(&Regions, settings, &[Edge])` - the edges are the
-                           **construction** curves, sampled by `sample_edge` and added after the
-                           refinement with `cdt.add_constraint_and_split` (which splits the
-                           boundary ring or another curve where they cross), so no triangle
-                           crosses one - and `from_contours` (test door),
-                           `validate(&Regions)` (finite, in range, CCW, centroids in material, area
-                           match), `min_angle`, `summary` -> TessellationSummary, `boundary_edges`
-                           (cfg(test)); behind it `spade` (ConstrainedDelaunayTriangulation +
-                           RefinementParameters: exclude_outer_faces, angle limit 25°, area bounds):
-                           boundary sampled at the local length, adaptive seed lattice, fixed
-                           vertices forced; kept faces are chosen by `rings_contain` on the
-                           centroid (spade's `excluded_faces` is stale after a constraint split
-                           and cannot hold a closed construction loop); MIN_SIZE 0.1 mm,
-                           DEFAULT_SIZE 5 mm, MAX_VERTICES 20000
+                           **construction** curves, sampled by `sample_edge` and inserted BEFORE
+                           the refinement by `insert_chains` (`VertexGrid` snaps a segment within
+                           `VERTEX_WELD` = 1 nm onto an existing vertex, then
+                           `cdt.add_constraint_and_split` splits the boundary ring or another curve
+                           where they cross), so no triangle crosses one and none is left flat
+                           along one; `force_vertices` keeps the fixed ones; seeds keep
+                           `SEED_INSET` off the boundary and `CONSTRAINT_INSET = 0.35·h` off the
+                           chains; `area_candidates` skips faces outside the material by
+                           `rings_contain` on the centroid (never spade's `excluded_faces`) and
+                           keeps the same clearance off the chains - and `from_contours` (test
+                           door), `validate(&Regions)` (finite, in range, CCW, centroids in
+                           material, area match), `min_angle`, `summary` -> TessellationSummary,
+                           `boundary_edges` (cfg(test)); behind it `spade`
+                           (ConstrainedDelaunayTriangulation + RefinementParameters: angle limit
+                           25°, area bounds, `exclude_outer_faces(chains.is_empty())` - spade's
+                           crossing-parity peeling misclassifies the faces along an internal
+                           constraint); boundary sampled at the local length, adaptive seed
+                           lattice, fixed vertices forced; kept faces are chosen by `rings_contain`
+                           on the centroid; MIN_SIZE 0.1 mm, DEFAULT_SIZE 5 mm, MAX_VERTICES 20000
 src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
                            polygon with copies of a point clips), the strict self-intersection
                            check, and the geometry predicates `cross`/`point_in_triangle`/
@@ -2083,22 +2089,35 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
 - **The FEA mesh is the tessellation, not the fill's ear-clip** (`src/model/section/tessellation.rs`,
   `spade` 2.15.1 - MIT/Apache-2.0, the only new dependency, `robust` its one new transitive crate):
   `Tessellation::of(&Regions, &TessellationSettings)` meshes each solid part into a constrained
-  Delaunay triangulation refined to a 25° minimum angle (`RefinementParameters::exclude_outer_faces`
-  drops the outside **and the holes** - only the filled area is meshed - no `keep_constraint_edges`,
-  so long boundary segments are split; `with_min_required_area` `0.001·smallest²` (tiny, so
-  refinement can fix slivers), `with_max_additional_vertices` the remaining budget and **no**
-  `with_max_allowed_area`; `refinement_complete == false` is `TooDense`, never a partial mesh). The
-  mesh is **unstructured (RDM7 look)**: the boundary is sampled at the **local** target length
-  (sagitta ≤ `MESH_CHORD` on arcs), interior seeds are **sparse** (`SEED_SPACING = 1.5`, a cell of
-  1.5·h across) and **lightly jittered** (`SEED_JITTER = 0.2`, splitmix64 hash of the cell's bits -
-  no `RandomState`, deterministic; gentle enough to read a little more regular), user `fixed`
-  vertices are forced, and `triangulate_region` loops up
+  Delaunay triangulation refined to a 25° minimum angle (25, not 28: a higher target makes spade's
+  refinement cascade - a denser input came out with fewer nodes - `RefinementParameters::
+  exclude_outer_faces` drops the outside **and the holes** when there is no construction curve, no
+  `keep_constraint_edges`, so long boundary segments are split; `with_min_required_area`
+  `0.001·smallest²` (tiny, so refinement can fix slivers), `with_max_additional_vertices` the
+  remaining budget and **no** `with_max_allowed_area`; `refinement_complete == false` is `TooDense`,
+  never a partial mesh). The mesh is **unstructured (RDM7 look)**: the boundary is sampled at the
+  **local** target length (sagitta ≤ `MESH_CHORD` on arcs), interior seeds are **sparse**
+  (`SEED_SPACING = 1.5`, a cell of 1.5·h across, `SEED_INSET = 0.3·h` off the boundary) and
+  **lightly jittered** (`SEED_JITTER = 0.2`, splitmix64 hash of the cell's bits - no
+  `RandomState`, deterministic; gentle enough to read a little more regular), user `fixed` vertices
+  are forced, and `triangulate_region` loops up
   to `MAX_REFINE_PASSES = 16`: spade `refine` (angle only) → `area_candidates` (one point per kept
-  face with `area > (√3/4)·h(centroid)²`: circumcentre when inside the material, boundary clear
-  >0.5·h and no vertex within 0.35·h, else centroid with a 0.2·h margin; candidates deduped at
-  0.25·h) → `cdt.insert` (splits a constraint only if it lands on it, which the margin avoids) →
-  repeat while anything was inserted; pass cap hit → `Invalid`; `cdt.num_vertices()` against the
-  budget → `TooDense`. Every kept triangle is checked to lie in the material (`rings_contain`) and
+  face with `area > (√3/4)·h(centroid)²`: circumcentre when inside the material, boundary and
+  construction-chain clear >0.5·h and no vertex within 0.35·h, else centroid with a 0.2·h margin;
+  candidates deduped at 0.25·h) → `cdt.insert` (splits a constraint only if it lands on it, which
+  the margin avoids) → repeat while anything was inserted; pass cap hit → `Invalid`;
+  `cdt.num_vertices()` against the budget → `TooDense`. **Construction curves are constraints of
+  the refinement**: the sampled chains go in right after `try_bulk_load_cdt` (before the loop),
+  routed through every existing vertex within `VERTEX_WELD` = 1 nm (a crossing on a boundary vertex
+  would otherwise differ by 1 ulp and leave a zero-area triangle), and seeds/candidates keep
+  `CONSTRAINT_INSET = 0.35·h` off them - the curve is a fixed edge to the refinement (an
+  encroaching circumcentre is not inserted, the segment is split instead), so no triangle crosses
+  it and no flat sliver is left along it (a sliver's circumcentre lies across the constraint, so
+  post-hoc refinement could never remove it). With a chain present spade runs with
+  `exclude_outer_faces(false)` - its peeling counts constraint crossings, so an internal slit or
+  closed loop flips parity and marks material faces outer; outer/hole faces are then refined too
+  and dropped by the `rings_contain` face selection, costing vertices a hollow section would
+  otherwise keep free. Every kept triangle is checked to lie in the material (`rings_contain`) and
   to sum to the region's exact area (`perimeter·MESH_CHORD·2` allowance, factor 4 in `validate`).
   `spade` never leaks out of the module. The size field
   `h(p) = min(H, site.size + (H - site.size)·clamp(d/radius, 0, 1))`,
