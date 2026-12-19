@@ -9,7 +9,7 @@ use super::{ArcMethod, CircleMethod, CommandError, Effect, FilletMethod, MeshMet
 use crate::app::persist::{is_defaults_file, user_path};
 use crate::app::settings::{
     BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings, GizmoSettings, GridSettings,
-    GuiColors, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
+    GuiColors, InputMode, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
     SectionDisplay, SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
@@ -183,6 +183,8 @@ pub(crate) struct CommandContext<'a> {
     pub(crate) grid: GridSettings,
     /// Whether the editing tools snap to the ground grid.
     pub(crate) snap: SnapSettings,
+    /// The input mode of a move's vector fields (`auto`, `polar`, `relative`, `absolute`).
+    pub(crate) input: InputMode,
     /// Which modelling tool is armed in the 3D view.
     pub(crate) tool: NodeTool,
     /// The beam tool: whether it is armed, and the point a beam is being drawn from.

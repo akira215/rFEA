@@ -26,11 +26,11 @@ use super::gizmo::context_menu_style;
 use super::group_table::colour_of;
 use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
-    BeamTool, FontSettings, GuiColors, MenuSettings, NodeTool, SNAP_RADIUS_MAX, SNAP_RADIUS_MIN,
-    SnapSettings, UnitSettings,
+    BeamTool, FontSettings, GuiColors, InputMode, MenuSettings, NodeTool, SNAP_RADIUS_MAX,
+    SNAP_RADIUS_MIN, SnapSettings, UnitSettings,
 };
 use crate::command::{
-    CommandRequest, MeshMethod, SectionModifier, SectionTool, group_current_command,
+    CommandRequest, MeshMethod, SectionModifier, SectionTool, group_current_command, input_command,
     snap_node_radius_command,
 };
 use crate::i18n::{Language, Translations};
@@ -134,6 +134,18 @@ pub(crate) enum StatusIcon {
     TangentSnap,
     /// Toggles the ortho lock of the beam tool.
     Ortho,
+}
+
+/// The translated name of an input mode, drawn as the hover text of its icon.
+///
+/// Like the snapping icons, the control is icon-only and its label is its name: no prose.
+fn input_mode_label(mode: InputMode, t: &Translations) -> &'static str {
+    match mode {
+        InputMode::Auto => t.status_input_auto,
+        InputMode::Polar => t.status_input_polar,
+        InputMode::Relative => t.status_input_relative,
+        InputMode::Absolute => t.status_input_absolute,
+    }
 }
 
 impl StatusIcon {
@@ -319,6 +331,9 @@ impl GroupPicker {
 pub(crate) struct StatusBarData<'w> {
     /// The snapping modes the icon-only controls stand for.
     snap: Res<'w, SnapSettings>,
+    /// The input mode of the move's vector fields (`auto`, `polar`, `relative`, `absolute`),
+    /// shown by its own group left of the snapping icons.
+    input: Res<'w, InputMode>,
     /// The node tool, which names the tool in hand.
     tool: Res<'w, NodeTool>,
     /// The beam tool, which names the tool in hand.
@@ -385,6 +400,7 @@ pub(crate) fn status_bar(
         &ctx,
         status_height(*fonts),
         *data.snap,
+        *data.input,
         *data.tool,
         *data.beam_tool,
         section,
@@ -580,6 +596,7 @@ fn draw_status_bar(
     ctx: &egui::Context,
     height: f32,
     snap: SnapSettings,
+    input: InputMode,
     tool: NodeTool,
     beam_tool: BeamTool,
     section: SectionFront,
@@ -632,6 +649,18 @@ fn draw_status_bar(
                         IconAction::None => {}
                         IconAction::Command(line) => lines.push(line.to_owned()),
                         IconAction::Settings(at) => popup.open(at),
+                    }
+                }
+                // A group of its own, left of the snapping icons: the input mode a move's
+                // vector fields read. It is always one of its four modes - the session's,
+                // kept across gestures and tools - so exactly one icon is lit. The icons
+                // are placed in the reverse of their reading order, like the snap icons.
+                ui.add_space(ICON_SPACING * 1.5);
+                group_divider(ui, colors);
+                ui.add_space(ICON_SPACING * 0.5);
+                for mode in InputMode::ALL.into_iter().rev() {
+                    if input_icon(ui, mode, mode == input, t, colors) {
+                        lines.push(input_command(mode));
                     }
                 }
                 // In the room the controls left, laid out from the left edge.
@@ -770,15 +799,18 @@ fn current_group_section(
 ///
 /// A control whose mode is on is drawn the way an open tab is - the raised surface -
 /// so the state reads at a glance; everything else stays flat on the frame colour.
-fn status_icon(
+///
+/// The frame margin of the bar already keeps the button off the edges, so it takes the full
+/// height the bar leaves for it. `paint` draws the glyph inside the box with the colour derived
+/// from the surface it ended up on, and the translated `label` is the hover text: an icon-only
+/// control names itself and says nothing more.
+fn icon_button(
     ui: &mut egui::Ui,
-    icon: StatusIcon,
     on: bool,
-    t: &Translations,
+    label: &str,
     colors: GuiColors,
-) -> IconAction {
-    // The frame margin of the bar already keeps the button off the edges, so it takes
-    // the full height the bar leaves for it.
+    paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
     let side = ui.available_height().max(ICON_MIN);
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
 
@@ -796,9 +828,21 @@ fn status_icon(
         .rect_filled(rect, egui::CornerRadius::same(ICON_ROUNDING), fill);
 
     let glyph = rect.shrink(side * (1.0 - GLYPH_FRACTION) * 0.5);
-    paint_icon(ui.painter(), icon, glyph, color);
-    // An icon-only control: the label is the hover text.
-    let response = response.on_hover_text(icon.label(t));
+    paint(ui.painter(), glyph, color);
+    response.on_hover_text(label)
+}
+
+/// Draws one snapping icon-only control and reports what the user asked for with it.
+fn status_icon(
+    ui: &mut egui::Ui,
+    icon: StatusIcon,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> IconAction {
+    let response = icon_button(ui, on, icon.label(t), colors, |painter, glyph, color| {
+        paint_icon(painter, icon, glyph, color);
+    });
 
     // A control with a setting of its own opens it on a **right click**, at the pointer, so
     // the popup appears where the user aimed.
@@ -812,6 +856,44 @@ fn status_icon(
         return IconAction::Command(icon.command());
     }
     IconAction::None
+}
+
+/// Draws the thin vertical divider that sets the input-mode group apart from the snapping
+/// icons, in the derived idle foreground of the frame surface.
+fn group_divider(ui: &mut egui::Ui, colors: GuiColors) {
+    let side = ui.available_height().max(ICON_MIN);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, side * 0.55), egui::Sense::hover());
+    let centre = rect.center();
+    let half = rect.height() * 0.5;
+    let color = chrome::foregrounds(colors.background_frame).idle;
+    ui.painter().line_segment(
+        [
+            centre - egui::vec2(0.0, half),
+            centre + egui::vec2(0.0, half),
+        ],
+        egui::Stroke::new(1.0, color),
+    );
+}
+
+/// Draws one input-mode icon of the status bar and reports whether it was clicked.
+///
+/// The active mode takes the raised surface - the same look as a snapping mode that is on - and
+/// the others stay flat; a click queues `input <mode>`, the very line the `input` command takes.
+fn input_icon(
+    ui: &mut egui::Ui,
+    mode: InputMode,
+    active: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    icon_button(
+        ui,
+        active,
+        input_mode_label(mode, t),
+        colors,
+        |painter, glyph, color| paint_input_glyph(painter, mode, glyph, color),
+    )
+    .clicked()
 }
 
 /// Suffix of the radius field: the value is in points, like every other screen-space number.
@@ -1036,6 +1118,98 @@ fn paint_icon(painter: &egui::Painter, icon: StatusIcon, glyph: egui::Rect, colo
     }
 }
 
+/// Paints the glyph of an input mode inside `glyph`, in `color`.
+///
+/// Like [`paint_icon`], every coordinate is a fraction of the box so one drawing serves any bar
+/// height, and the glyphs are painted with egui primitives: crisp at any DPI, following the
+/// colour of the surface they sit on, no asset loading.
+fn paint_input_glyph(
+    painter: &egui::Painter,
+    mode: InputMode,
+    glyph: egui::Rect,
+    color: egui::Color32,
+) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(GLYPH_STROKE, color);
+    let dot = glyph.width() * 0.06;
+    match mode {
+        InputMode::Auto => {
+            // The mode that follows the aim: a circular arrow around a dot.
+            let centre = point(0.50, 0.50);
+            let radius = glyph.width() * 0.30;
+            let steps: usize = 16;
+            let arc: Vec<egui::Pos2> = (0..=steps)
+                .map(|step| {
+                    let t = step as f32 / steps as f32;
+                    let angle = -0.9 + t * 4.4;
+                    centre + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
+            if let (Some(&end), Some(&previous)) = (arc.last(), arc.get(steps - 1)) {
+                let direction = egui::vec2(end.x - previous.x, end.y - previous.y).normalized();
+                let normal = egui::vec2(-direction.y, direction.x);
+                let back = end - direction * (radius * 0.70);
+                painter.line_segment([end, back + normal * (radius * 0.45)], stroke);
+                painter.line_segment([end, back - normal * (radius * 0.45)], stroke);
+            }
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.circle_filled(centre, dot * 1.5, color);
+        }
+        InputMode::Polar => {
+            // Radius and angle from the origin: a ray ending in a dot, and the arc that sweeps
+            // to it from the horizontal.
+            let origin = point(0.18, 0.82);
+            let tip = point(0.82, 0.24);
+            painter.line_segment([origin, tip], stroke);
+            painter.circle_filled(origin, dot * 1.4, color);
+            painter.circle_filled(tip, dot * 1.6, color);
+            let angle = -0.75_f32;
+            let radius = glyph.width() * 0.32;
+            let steps = 8;
+            let arc: Vec<egui::Pos2> = (0..=steps)
+                .map(|step| {
+                    let t = step as f32 / steps as f32;
+                    origin + egui::vec2((angle * t).cos(), (angle * t).sin()) * radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+        }
+        InputMode::Relative => {
+            // A displacement from one point to another: an arrow from the start dot to the end
+            // dot, with the two axis legs that decompose it.
+            let start = point(0.20, 0.80);
+            let end = point(0.80, 0.22);
+            let corner = point(0.80, 0.80);
+            let thin = egui::Stroke::new(GLYPH_STROKE * 0.65, color);
+            painter.line_segment([start, corner], thin);
+            painter.line_segment([corner, end], thin);
+            painter.line_segment([start, end], stroke);
+            let direction = egui::vec2(end.x - start.x, end.y - start.y).normalized();
+            let normal = egui::vec2(-direction.y, direction.x);
+            let arrow = glyph.width() * 0.22;
+            painter.line_segment(
+                [end, end - direction * arrow + normal * (arrow * 0.55)],
+                stroke,
+            );
+            painter.line_segment(
+                [end, end - direction * arrow - normal * (arrow * 0.55)],
+                stroke,
+            );
+            painter.circle_filled(start, dot * 1.5, color);
+        }
+        InputMode::Absolute => {
+            // The absolute position of a point: the axis corner it is measured from and the
+            // ringed point it names.
+            let corner = point(0.18, 0.82);
+            painter.line_segment([corner, point(0.86, 0.82)], stroke);
+            painter.line_segment([corner, point(0.18, 0.14)], stroke);
+            let at = point(0.64, 0.38);
+            painter.circle_stroke(at, dot * 2.6, stroke);
+            painter.circle_filled(at, dot * 1.3, color);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,6 +1310,35 @@ mod tests {
         popup: &mut SnapPopup,
         picker: &mut GroupPicker,
     ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
+        pass_input(
+            ctx,
+            events,
+            InputMode::default(),
+            snap,
+            tool,
+            selected,
+            units,
+            model,
+            popup,
+            picker,
+        )
+    }
+
+    /// One headless pass of the bar in an explicit input mode, with the radius popup and the
+    /// group list outliving the pass.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_input(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        mode: InputMode,
+        snap: SnapSettings,
+        tool: NodeTool,
+        selected: usize,
+        units: UnitSettings,
+        model: &Model,
+        popup: &mut SnapPopup,
+        picker: &mut GroupPicker,
+    ) -> (Vec<String>, egui::Rect, Vec<egui::Shape>) {
         let input = egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -1151,6 +1354,7 @@ mod tests {
                 ui.ctx(),
                 height,
                 snap,
+                mode,
                 tool,
                 BeamTool::default(),
                 SectionFront::default(),
@@ -1197,6 +1401,7 @@ mod tests {
                 ui.ctx(),
                 height,
                 SnapSettings::default(),
+                InputMode::default(),
                 NodeTool::default(),
                 BeamTool::default(),
                 front,
@@ -1318,15 +1523,28 @@ mod tests {
         })
     }
 
-    /// The rectangle of the control the bar painted with the raised surface - the one
-    /// lit control on a bar whose pointer is elsewhere.
+    /// Every rectangle the bar painted with the raised surface - one per lit control.
+    ///
+    /// The input-mode group is always one mode, so the bar always holds at least one lit
+    /// control; each snapping mode that is on adds its own icon. The snapping icons are painted
+    /// before the input-mode group, so the first raised rect is a lit snapping icon while one is
+    /// on, and the input mode in session otherwise.
+    fn lit_controls(shapes: &[egui::Shape]) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) if rect.fill == GuiColors::default().background_dialog => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rectangle of the first control the bar painted with the raised surface - the lit
+    /// snapping icon while one is on, else the input mode in session.
     fn lit_control(shapes: &[egui::Shape]) -> Option<egui::Rect> {
-        shapes.iter().find_map(|shape| match shape {
-            egui::Shape::Rect(rect) if rect.fill == GuiColors::default().background_dialog => {
-                Some(rect.rect)
-            }
-            _ => None,
-        })
+        lit_controls(shapes).into_iter().next()
     }
 
     /// A primary-button event at `pos`.
@@ -1372,15 +1590,16 @@ mod tests {
     #[test]
     fn a_lit_control_takes_the_raised_surface() {
         let ctx = egui::Context::default();
-        let colors = GuiColors::default();
-        // With the mode off the control stays flat on the frame colour; with it on it
-        // is the only dialog-coloured rect on the bar - the open-tab look.
+        // With the snapping modes off the only raised control is the input mode in session
+        // (`Auto`, the default) ...
         let (_, _, off) = pass(&ctx, Vec::new(), SnapSettings::default());
-        assert!(
-            !off.iter().any(|shape| matches!(shape,
-                egui::Shape::Rect(rect) if rect.fill == colors.background_dialog)),
-            "an off control is painted with the raised surface"
+        assert_eq!(
+            lit_controls(&off).len(),
+            1,
+            "the session's input mode is the one lit control"
         );
+        // ... and a snapping mode that is on adds its own icon, painted with the same open-tab
+        // look: one more raised control, never a flat one.
         let (_, _, on) = pass(
             &ctx,
             Vec::new(),
@@ -1389,11 +1608,7 @@ mod tests {
                 ..SnapSettings::default()
             },
         );
-        assert!(
-            on.iter().any(|shape| matches!(shape,
-                egui::Shape::Rect(rect) if rect.fill == colors.background_dialog)),
-            "a lit control does not take the raised surface"
-        );
+        assert_eq!(lit_controls(&on).len(), 2);
     }
 
     #[test]
@@ -1945,6 +2160,95 @@ mod tests {
     }
 
     #[test]
+    fn the_input_mode_icons_read_auto_polar_relative_absolute_left_of_the_snaps() {
+        // The group sits left of the snapping icons and reads Auto, Polar, Relative, Absolute
+        // from the left: the session's mode is the one lit control of the bar when no snapping
+        // mode is on.
+        let ctx = egui::Context::default();
+        let lit = |mode: InputMode| {
+            let (_, _, shapes) = pass_input(
+                &ctx,
+                Vec::new(),
+                mode,
+                SnapSettings::default(),
+                NodeTool::default(),
+                0,
+                UnitSettings::default(),
+                &Model::default(),
+                &mut SnapPopup::default(),
+                &mut GroupPicker::default(),
+            );
+            lit_control(&shapes)
+                .expect("the input mode in session is lit")
+                .center()
+                .x
+        };
+        let auto = lit(InputMode::Auto);
+        let polar = lit(InputMode::Polar);
+        let relative = lit(InputMode::Relative);
+        let absolute = lit(InputMode::Absolute);
+        assert!(
+            auto < polar && polar < relative && relative < absolute,
+            "the input-mode icons do not read Auto, Polar, Relative, Absolute: \
+             {auto} {polar} {relative} {absolute}"
+        );
+
+        // ... and every one of them is left of the leftmost snapping icon (`Node`).
+        let (_, _, shapes) = pass(
+            &ctx,
+            Vec::new(),
+            SnapSettings {
+                node: true,
+                ..SnapSettings::default()
+            },
+        );
+        let node = lit_control(&shapes)
+            .expect("the node icon is lit")
+            .center()
+            .x;
+        assert!(
+            absolute < node,
+            "the input-mode group is not on the left of the snapping icons: {absolute} vs {node}"
+        );
+    }
+
+    #[test]
+    fn clicking_an_input_mode_icon_queues_its_command() {
+        let ctx = egui::Context::default();
+        // The mode in session is the one lit control when no snapping mode is on, so a test
+        // aims at it and reads the line the click queues.
+        for mode in InputMode::ALL {
+            let run = |events: Vec<egui::Event>| {
+                pass_input(
+                    &ctx,
+                    events,
+                    mode,
+                    SnapSettings::default(),
+                    NodeTool::default(),
+                    0,
+                    UnitSettings::default(),
+                    &Model::default(),
+                    &mut SnapPopup::default(),
+                    &mut GroupPicker::default(),
+                )
+            };
+            let (_, _, shapes) = run(Vec::new());
+            let target = lit_control(&shapes).expect("the mode in session is lit");
+            let pos = target.center();
+            // egui hit-tests against the previous pass, so the pointer needs a warm-up.
+            assert!(run(Vec::new()).0.is_empty());
+            run(vec![egui::Event::PointerMoved(pos)]);
+            run(vec![button(pos, true)]);
+            let (hit, _, _) = run(vec![button(pos, false)]);
+            assert_eq!(
+                hit,
+                [input_command(mode)],
+                "the click on the {mode:?} input-mode icon was not reported"
+            );
+        }
+    }
+
+    #[test]
     fn the_snap_icons_queue_typeable_commands() {
         assert_eq!(
             StatusIcon::ALL,
@@ -2429,6 +2733,98 @@ mod tests {
                 count_at.x > tool_at.x && count_at.x < 120.0,
                 "the count is not beside the tool read-out: {count_at:?} vs {tool_at:?}"
             );
+        }
+    }
+
+    #[test]
+    fn every_input_mode_glyph_is_painted_inside_its_box() {
+        // The four glyphs share the snapping icons' square: a stroke outside it would land on
+        // the neighbouring icon.
+        let ctx = egui::Context::default();
+        let glyph = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(24.0, 24.0));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let painter = ui.painter().clone();
+            for mode in InputMode::ALL {
+                paint_input_glyph(&painter, mode, glyph, egui::Color32::WHITE);
+            }
+        });
+        let bounds = glyph.expand(1.0);
+        fn check(shape: &egui::Shape, bounds: egui::Rect, outside: &mut Vec<String>) {
+            match shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    for point in points {
+                        if !bounds.contains(*point) {
+                            outside.push(format!("a stroke point {point:?} is outside {bounds:?}"));
+                        }
+                    }
+                }
+                egui::Shape::Circle(circle) => {
+                    let reach = circle.radius + circle.stroke.width;
+                    let corner = egui::vec2(reach, reach);
+                    if !(bounds.contains(circle.center + corner)
+                        && bounds.contains(circle.center - corner))
+                    {
+                        outside.push(format!(
+                            "a circle at {:?} reaches outside {bounds:?}",
+                            circle.center
+                        ));
+                    }
+                }
+                egui::Shape::Path(path) => {
+                    for point in &path.points {
+                        if !bounds.contains(*point) {
+                            outside.push(format!("a path point {point:?} is outside {bounds:?}"));
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        check(shape, bounds, outside);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut outside = Vec::new();
+        for clipped in &output.shapes {
+            check(&clipped.shape, bounds, &mut outside);
+        }
+        // The frame's texture delta is cleared before the output is dropped (a dropped delta is
+        // a debug assertion in `epaint`), and the output goes before the assertion so a failure
+        // is a plain test failure rather than a crash while unwinding.
+        output.textures_delta.clear();
+        drop(output);
+        assert!(outside.is_empty(), "{outside:#?}");
+    }
+
+    #[test]
+    fn the_input_mode_names_are_translated() {
+        for language in Language::ALL {
+            let t = language.translations();
+            for mode in InputMode::ALL {
+                assert!(
+                    !input_mode_label(mode, t).is_empty(),
+                    "{mode:?} has no name in {language:?}"
+                );
+            }
+        }
+        // The four names are distinct, so the hover text tells the icons apart.
+        let t = Language::English.translations();
+        let names: Vec<&str> = InputMode::ALL
+            .into_iter()
+            .map(|mode| input_mode_label(mode, t))
+            .collect();
+        for (index, name) in names.iter().enumerate() {
+            for other in &names[index + 1..] {
+                assert_ne!(name, other);
+            }
         }
     }
 }

@@ -27,7 +27,7 @@ use bevy::window::RequestRedraw;
 use crate::app::persist::{ApplyWindow, ConfigStore, LoadedSettings};
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BeamDisplay, BeamTool, ConsoleLayout, CursorDisplay, FontSettings,
-    GizmoSettings, GridColorTarget, GridSettings, GuiColors, LengthUnit, MenuSettings,
+    GizmoSettings, GridColorTarget, GridSettings, GuiColors, InputMode, LengthUnit, MenuSettings,
     NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SectionDisplay,
     SelectionWindowDisplay, SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
@@ -348,6 +348,9 @@ pub(crate) enum Effect {
     Grid(GridSettings),
     /// Replace the snapping modes of the editing tools.
     Snap(SnapSettings),
+    /// Replace the input mode of the move's vector fields (`auto`, `polar`, `relative`,
+    /// `absolute`).
+    InputMode(InputMode),
     /// Replace the display units of the project (length, angle, force).
     Units(UnitSettings),
     /// Arm or disarm a modelling tool of the 3D view.
@@ -2416,6 +2419,14 @@ pub(crate) fn snap_commands(snap: SnapSettings) -> [String; 7] {
     ]
 }
 
+/// The line that puts the input mode of the move's vector fields back to `mode`.
+///
+/// The status bar's input-mode group, the `!`/`@`/`#` keys of a move and the `input` command
+/// all speak this one line, so a click, a key and a typed command are the same action.
+pub(crate) fn input_command(mode: InputMode) -> String {
+    format!("input {}", mode.token())
+}
+
 /// The commands that would restore the project's display `units`, length first.
 ///
 /// Like [`grid_commands`], these are the lines the console prints and the lines
@@ -2465,6 +2476,8 @@ pub(crate) struct CommandTargets<'w> {
     grid: ResMut<'w, GridSettings>,
     /// Snapping modes of the editing tools.
     snap: ResMut<'w, SnapSettings>,
+    /// The input mode of the move's vector fields (`auto`, `polar`, `relative`, `absolute`).
+    input: ResMut<'w, InputMode>,
     /// Which modelling tool is armed in the 3D view.
     tool: ResMut<'w, NodeTool>,
     /// The beam tool: armed flag and the point a beam is being drawn from.
@@ -2590,6 +2603,7 @@ pub(crate) fn dispatch_commands(
             menu: *targets.menu,
             grid: *targets.grid,
             snap: *targets.snap,
+            input: *targets.input,
             tool: *targets.tool,
             beam_tool: *targets.beam_tool,
             beams: *targets.beams,
@@ -2663,6 +2677,7 @@ pub(crate) fn dispatch_commands(
                     *targets.grid = next;
                 }
                 Effect::Snap(next) => *targets.snap = next.clamped(),
+                Effect::InputMode(next) => *targets.input = next,
                 Effect::Tool(next) => {
                     // One tool is ever in the user's hand.
                     if next.armed {
@@ -4202,6 +4217,7 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
+            input: InputMode::default(),
             tool: NodeTool::default(),
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),

@@ -44,13 +44,12 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::gizmo::PanelBands;
 use super::tool_cursor::{
-    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, VectorMode, anchor, block_size,
-    field_row, fresh, mode_key_of, paint_crosshair, pointer_in_window, screen_point, stroke_of,
-    types,
+    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, anchor, block_size, field_row,
+    fresh, mode_key_of, paint_crosshair, pointer_in_window, screen_point, stroke_of, types,
 };
 use crate::app::input::UiPointerCapture;
-use crate::app::settings::{CursorDisplay, FontSettings, GuiColors, UnitSettings};
-use crate::command::{CommandRequest, node_move_by_command};
+use crate::app::settings::{CursorDisplay, FontSettings, GuiColors, InputMode, UnitSettings};
+use crate::command::{CommandRequest, input_command, node_move_by_command};
 use crate::i18n::Language;
 use crate::model::units::{format_angle, format_length, parse_angle, parse_length};
 use crate::viewport::{
@@ -110,16 +109,16 @@ enum MoveFields {
 }
 
 impl MoveFields {
-    /// The fields `vector_mode` asks for over the geometry that aimed the move (`aim`).
+    /// The fields `input` asks for over the geometry that aimed the move (`aim`).
     ///
-    /// `Auto` follows the aim; a manual mode (`!`, `@`, `#`) overrides the aim's own presentation,
-    /// so the fields stay what the user chose whatever snapping mode is on.
-    fn of(vector_mode: VectorMode, aim: MoveMode) -> Self {
-        match vector_mode {
-            VectorMode::Polar => Self::Plane,
-            VectorMode::Relative => Self::Relative,
-            VectorMode::Absolute => Self::Absolute,
-            VectorMode::Auto => match aim {
+    /// `Auto` follows the aim; a manual mode (`!`, `@`, `#`) overrides the aim's own
+    /// presentation, so the fields stay what the user chose whatever snapping mode is on.
+    fn of(input: InputMode, aim: MoveMode) -> Self {
+        match input {
+            InputMode::Polar => Self::Plane,
+            InputMode::Relative => Self::Relative,
+            InputMode::Absolute => Self::Absolute,
+            InputMode::Auto => match aim {
                 MoveMode::Plane => Self::Plane,
                 MoveMode::Snapped => Self::Relative,
                 MoveMode::Axis => Self::Axis,
@@ -178,8 +177,6 @@ pub(crate) struct MoveBlock {
     /// the origin's three coordinates, two polar values, three deltas, three positions or one
     /// distance.
     mode: Option<BlockMode>,
-    /// The manual vector presentation chosen with `!`, `@` or `#`; `Auto` follows the aim.
-    vector_mode: VectorMode,
     /// The fields, left to right.
     fields: [Axis; 3],
     /// How many of them the mode uses.
@@ -191,7 +188,6 @@ impl Default for MoveBlock {
     fn default() -> Self {
         Self {
             mode: None,
-            vector_mode: VectorMode::Auto,
             fields: fresh(),
             len: 0,
         }
@@ -210,10 +206,13 @@ impl MoveBlock {
         self.len = 3;
     }
 
-    /// Seeds the fields for the move aimed by `aim` - in the layout the vector mode asks for; a
-    /// change of layout throws the typed values away.
-    fn seed_move(&mut self, aim: MoveMode) {
-        let fields = MoveFields::of(self.vector_mode, aim);
+    /// Seeds the fields for the move aimed by `aim` - in the layout the session's input `mode`
+    /// asks for; a change of layout throws the typed values away.
+    ///
+    /// The input mode is a session setting, not part of the gesture, so a new gesture keeps the
+    /// layout the user chose: only the fields themselves are fresh.
+    fn seed_move(&mut self, aim: MoveMode, input: InputMode) {
+        let fields = MoveFields::of(input, aim);
         if self.mode == Some(BlockMode::Move(fields)) {
             return;
         }
@@ -222,23 +221,10 @@ impl MoveBlock {
         self.len = fields.field_count();
     }
 
-    /// Chooses the manual vector mode (`!`, `@`, `#`); a change restarts the fields in the new
-    /// layout.
-    fn set_vector_mode(&mut self, mode: VectorMode) {
-        if self.vector_mode == mode {
-            return;
-        }
-        self.vector_mode = mode;
-        self.mode = None;
-        self.fields = fresh();
-        self.len = 0;
-    }
-
-    /// Forgets the entry: the next gesture starts from a fresh set of fields and the automatic
-    /// vector mode.
+    /// Forgets the entry: the next gesture starts from a fresh set of fields, in the session's
+    /// input mode.
     fn forget(&mut self) {
         self.mode = None;
-        self.vector_mode = VectorMode::Auto;
         self.fields = fresh();
         self.len = 0;
     }
@@ -631,6 +617,9 @@ pub(crate) struct MoveScene<'w> {
     bands: PanelBands<'w>,
     /// The panels' hit test: a panel under the pointer owns it, not the block.
     capture: Res<'w, UiPointerCapture>,
+    /// The input mode of the move's vector fields (`auto` follows the aim); the choice is the
+    /// session's, so it survives the end of a gesture and a change of tool.
+    input: Res<'w, InputMode>,
 }
 
 /// Draws the move's crosshair and block, and turns the keys and the click into the command the
@@ -678,8 +667,12 @@ pub(crate) fn move_block(
                 if !key.state.is_pressed() || key.repeat {
                     continue;
                 }
-                // A mode key belongs to the move's vector, not to the origin's coordinate fields.
-                if mode_key_of(key).is_some() {
+                // A mode key belongs to the move's vector, not to the origin's coordinate
+                // fields: it queues the line that makes the choice the default of the move
+                // that follows, and types nothing into a coordinate.
+                if let Some(mode) = mode_key_of(key) {
+                    requests.write(CommandRequest::new(input_command(mode)));
+                    redraw.write(RequestRedraw);
                     continue;
                 }
                 if let Some(stroke) = stroke_of(key.key_code) {
@@ -775,19 +768,20 @@ pub(crate) fn move_block(
     let away = !pointer_in_window(&windows) || scene.capture.over_ui();
     // The press that started the gesture is not the click that ends it: the flag is consumed on
     // the frame the grab appears, so a click starts the move and lets go without validating it.
-    // A new gesture also starts from fresh fields and the automatic vector mode.
+    // A new gesture starts from fresh fields, in the input mode the session is in.
     let fresh = grab.fresh;
     if fresh {
         scene.tool.settle();
         scene.block.forget();
     }
-    scene.block.seed_move(grab.mode);
+    scene.block.seed_move(grab.mode, *scene.input);
     let live = Live::of(&grab);
 
     // The keys belong to the block unless the UI owns the keyboard - a dialog, a popup or the
     // console prompt - and they are drained either way, so a keystroke typed into the prompt is
     // never replayed into a field once the prompt is gone. `!`, `@` and `#` choose how the move's
-    // vector is read, whatever geometry is aiming the pointer.
+    // vector is read - as the session's input mode, so the choice outlives the gesture and every
+    // tool - whatever geometry is aiming the pointer.
     let mut apply_now = false;
     if away || egui_wants.wants_any_keyboard_input() {
         keyboard.clear();
@@ -797,8 +791,7 @@ pub(crate) fn move_block(
                 continue;
             }
             if let Some(mode) = mode_key_of(key) {
-                scene.block.set_vector_mode(mode);
-                scene.block.seed_move(grab.mode);
+                requests.write(CommandRequest::new(input_command(mode)));
                 redraw.write(RequestRedraw);
                 continue;
             }
@@ -885,7 +878,7 @@ mod tests {
     /// The block a mode starts with, its fields seeded and none typed in.
     fn block_of(mode: MoveMode) -> MoveBlock {
         let mut block = MoveBlock::default();
-        block.seed_move(mode);
+        block.seed_move(mode, InputMode::Auto);
         block
     }
 
@@ -1020,10 +1013,10 @@ mod tests {
         assert_eq!(block.len, 2);
         type_text(&mut block, "3", &live);
         // Seeding the same mode keeps what was typed ...
-        block.seed_move(MoveMode::Plane);
+        block.seed_move(MoveMode::Plane, InputMode::Auto);
         assert!(matches!(block.fields[0], Axis::Entering(Some(_))));
         // ... and another mode means another question, so the fields start over.
-        block.seed_move(MoveMode::Snapped);
+        block.seed_move(MoveMode::Snapped, InputMode::Auto);
         assert_eq!(block.len, 3);
         assert_eq!(block.fields[0], Axis::Entering(None));
         block.forget();
@@ -1041,45 +1034,44 @@ mod tests {
         );
     }
 
-    /// The block a forced vector mode starts with over `aim`, its fields seeded.
-    fn block_with(vector: VectorMode, aim: MoveMode) -> MoveBlock {
+    /// The block a forced input mode starts with over `aim`, its fields seeded.
+    fn block_with(input: InputMode, aim: MoveMode) -> MoveBlock {
         let mut block = MoveBlock::default();
-        block.set_vector_mode(vector);
-        block.seed_move(aim);
+        block.seed_move(aim, input);
         block
     }
 
     #[test]
     fn the_mode_keys_pick_the_three_manual_layouts() {
-        assert_eq!(VectorMode::from_key('!'), Some(VectorMode::Polar));
-        assert_eq!(VectorMode::from_key('@'), Some(VectorMode::Relative));
-        assert_eq!(VectorMode::from_key('#'), Some(VectorMode::Absolute));
-        assert_eq!(VectorMode::from_key('1'), None);
-        assert_eq!(VectorMode::from_key(','), None);
+        assert_eq!(InputMode::from_key('!'), Some(InputMode::Polar));
+        assert_eq!(InputMode::from_key('@'), Some(InputMode::Relative));
+        assert_eq!(InputMode::from_key('#'), Some(InputMode::Absolute));
+        assert_eq!(InputMode::from_key('1'), None);
+        assert_eq!(InputMode::from_key(','), None);
 
         // A manual mode overrides the layout the snapping mode would have chosen ...
         for aim in [MoveMode::Plane, MoveMode::Snapped, MoveMode::Axis] {
-            assert_eq!(MoveFields::of(VectorMode::Polar, aim), MoveFields::Plane);
+            assert_eq!(MoveFields::of(InputMode::Polar, aim), MoveFields::Plane);
             assert_eq!(
-                MoveFields::of(VectorMode::Relative, aim),
+                MoveFields::of(InputMode::Relative, aim),
                 MoveFields::Relative
             );
             assert_eq!(
-                MoveFields::of(VectorMode::Absolute, aim),
+                MoveFields::of(InputMode::Absolute, aim),
                 MoveFields::Absolute
             );
         }
         // ... while the automatic one follows the aim geometry.
         assert_eq!(
-            MoveFields::of(VectorMode::Auto, MoveMode::Plane),
+            MoveFields::of(InputMode::Auto, MoveMode::Plane),
             MoveFields::Plane
         );
         assert_eq!(
-            MoveFields::of(VectorMode::Auto, MoveMode::Snapped),
+            MoveFields::of(InputMode::Auto, MoveMode::Snapped),
             MoveFields::Relative
         );
         assert_eq!(
-            MoveFields::of(VectorMode::Auto, MoveMode::Axis),
+            MoveFields::of(InputMode::Auto, MoveMode::Axis),
             MoveFields::Axis
         );
     }
@@ -1100,7 +1092,7 @@ mod tests {
         assert_eq!(MoveFields::Relative.live(2, &live, origin), 3.0);
         assert_eq!(MoveFields::Absolute.live(0, &live, origin), 11.0);
         assert_eq!(MoveFields::Absolute.live(2, &live, origin), 6.0);
-        let polar = block_with(VectorMode::Polar, MoveMode::Snapped);
+        let polar = block_with(InputMode::Polar, MoveMode::Snapped);
         assert_eq!(polar.len, 2);
         let delta = displacement(&polar, &live, origin, units, AxisDirection::PlusX)
             .expect("both fields are live");
@@ -1108,7 +1100,7 @@ mod tests {
         assert!((delta - DVec3::new(5.0 * 0.5f64.cos(), 5.0 * 0.5f64.sin(), 0.0)).length() < 1e-12);
 
         // `@` relative: the three deltas read from the live offset.
-        let relative = block_with(VectorMode::Relative, MoveMode::Plane);
+        let relative = block_with(InputMode::Relative, MoveMode::Plane);
         assert_eq!(relative.len, 3);
         assert_eq!(
             displacement(&relative, &live, origin, units, AxisDirection::PlusX),
@@ -1117,7 +1109,7 @@ mod tests {
 
         // `#` absolute: the fields show the origin moved by the offset and the delta is the
         // difference from the origin.
-        let mut absolute = block_with(VectorMode::Absolute, MoveMode::Axis);
+        let mut absolute = block_with(InputMode::Absolute, MoveMode::Axis);
         assert_eq!(absolute.len, 3);
         assert_eq!(
             displacement(&absolute, &live, origin, units, AxisDirection::PlusX),
@@ -1130,7 +1122,7 @@ mod tests {
             displacement(&absolute, &live, origin, units, AxisDirection::PlusX),
             Some(DVec3::new(10.0, -2.0, 3.0))
         );
-        let wrong = block_with(VectorMode::Absolute, MoveMode::Plane);
+        let wrong = block_with(InputMode::Absolute, MoveMode::Plane);
         assert_eq!(
             displacement(&wrong, &live, origin, units, AxisDirection::PlusX),
             Some(offset)
@@ -1138,22 +1130,26 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_mode_survives_a_change_of_aim_and_a_new_gesture_resets_it() {
+    fn the_input_mode_is_the_session_default_for_every_gesture() {
         let live = Live::default();
-        let mut block = block_with(VectorMode::Absolute, MoveMode::Plane);
+        let mut block = block_with(InputMode::Absolute, MoveMode::Plane);
         type_text(&mut block, "3", &live);
         // The aim geometry changing does not throw the chosen layout away ...
-        block.seed_move(MoveMode::Snapped);
+        block.seed_move(MoveMode::Snapped, InputMode::Absolute);
         assert_eq!(block.len, 3);
         assert!(matches!(block.fields[0], Axis::Entering(Some(_))));
-        // ... another manual mode starts the fields over ...
-        block.set_vector_mode(VectorMode::Polar);
-        block.seed_move(MoveMode::Snapped);
+        // ... another input mode starts the fields over ...
+        block.seed_move(MoveMode::Snapped, InputMode::Polar);
         assert_eq!(block.len, 2);
         assert_eq!(block.fields[0], Axis::Entering(None));
-        // ... and forgetting the gesture brings the automatic layout back.
+        // ... and forgetting the gesture keeps the session's mode, so the next gesture reads
+        // the same layout with fresh fields.
         block.forget();
-        block.seed_move(MoveMode::Snapped);
+        block.seed_move(MoveMode::Snapped, InputMode::Polar);
+        assert_eq!(block.len, 2);
+        assert_eq!(block.mode, Some(BlockMode::Move(MoveFields::Plane)));
+        // Only `Auto` follows the aim geometry again.
+        block.seed_move(MoveMode::Snapped, InputMode::Auto);
         assert_eq!(block.len, 3);
         assert_eq!(block.mode, Some(BlockMode::Move(MoveFields::Relative)));
     }
@@ -1216,14 +1212,14 @@ mod tests {
     /// A brand-new `egui::Area` is laid out on the first pass and painted from the second one on,
     /// so the block is drawn twice and the second pass is the one that is read.
     fn captions(mode: MoveMode, live: &Live) -> Vec<String> {
-        captions_for(VectorMode::Auto, mode, live)
+        captions_for(InputMode::Auto, mode, live)
     }
 
-    /// The text the block paints for `vector` over `aim`, after the area has run its passes.
-    fn captions_for(vector: VectorMode, aim: MoveMode, live: &Live) -> Vec<String> {
+    /// The text the block paints for `input` over `aim`, after the area has run its passes.
+    fn captions_for(input: InputMode, aim: MoveMode, live: &Live) -> Vec<String> {
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let block = block_with(vector, aim);
+        let block = block_with(input, aim);
         let mode = match block.mode {
             Some(BlockMode::Move(fields)) => fields,
             _ => panic!("the move layout is seeded"),
@@ -1290,7 +1286,7 @@ mod tests {
         assert!(!axis.contains(&THETA.to_owned()), "{axis:?}");
 
         // The manual modes name their own fields, whatever the aim geometry is.
-        let absolute = captions_for(VectorMode::Absolute, MoveMode::Axis, &live);
+        let absolute = captions_for(InputMode::Absolute, MoveMode::Axis, &live);
         for letter in ORIGIN_AXES {
             assert!(
                 absolute.contains(&letter.to_owned()),
@@ -1298,10 +1294,10 @@ mod tests {
             );
         }
         assert!(!absolute.contains(&"+ΔX".to_owned()), "{absolute:?}");
-        let polar = captions_for(VectorMode::Polar, MoveMode::Snapped, &live);
+        let polar = captions_for(InputMode::Polar, MoveMode::Snapped, &live);
         assert!(polar.contains(&"Dist".to_owned()), "{polar:?}");
         assert!(polar.contains(&THETA.to_owned()), "{polar:?}");
-        let relative = captions_for(VectorMode::Relative, MoveMode::Axis, &live);
+        let relative = captions_for(InputMode::Relative, MoveMode::Axis, &live);
         for letter in DELTAS {
             assert!(
                 relative.contains(&letter.to_owned()),

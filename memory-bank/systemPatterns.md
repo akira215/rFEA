@@ -46,7 +46,10 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            UnitSettings = project display units, SnapSettings (grid snapping, node
                            snapping with its capture radius, middle snapping and beam snapping of the two
                            creation tools, tangent snapping of the section editor's line tool, and the
-                           ortho lock of the beam tool) and the two armed tools
+                           ortho lock of the beam tool), InputMode (the input mode of a move's vector
+                           fields: `Auto` follows the aim geometry, `Polar`/`Relative`/`Absolute` are
+                           the `!`/`@`/`#` layouts; session state like SnapSettings, the default of
+                           every move in both views until the user changes it) and the two armed tools
                            NodeTool / BeamTool (the last three session-only, not persisted; both publish
                            the point the next click would use, the middle each captured (`middle`), the
                            member's point `snap beam` captured (`beam_snap`, a `BeamSnap` with the
@@ -488,8 +491,17 @@ src/ui/status_bar.rs       bottom status strip (status_height = bar_height): the
                            at 45 degrees, `snap_glyph::paint_tangent_glyph`) `snap tangent toggle`,
                            StatusIcon::Ortho (the perpendicular-lines glyph)
                            `snap ortho toggle`, StatusIcon::GridSnap (the lattice with its node ringed)
-                           `snap grid toggle`; StatusBarData bundles the resources it reads, because a
-                           Bevy system holds at most sixteen parameters. `SectionFront` carries
+                           `snap grid toggle`; the **input-mode group** sits left of the snapping icons
+                           behind a one-point derived divider (`group_divider`): `InputMode::ALL` laid
+                           out in reverse (read left to right `Auto`, `Polar`, `Relative`, `Absolute`),
+                           each an `icon_button` whose glyph `paint_input_glyph` paints (a circular
+                           arrow around a dot, a ray with its swept arc, a displacement arrow with its
+                           axis legs, an axis corner with a ringed point), the mode in session lit and
+                           a click queueing `input <mode>` (`input_command`); every icon-only control
+                           goes through `icon_button` (`status_icon` / `input_icon`), so the raised
+                           tab look and the derived glyph colour have one owner. StatusBarData bundles
+                           the resources it reads (including `input: Res<InputMode>`), because a Bevy
+                           system holds at most sixteen parameters. `SectionFront` carries
                            the editor's tool, its mesh method (`Refining Mesh` / `Adding Mesh Node`)
                            and its warning for `tool_readout`; `StatusBarData::section_name` carries
                            the Custom section name dialog, whose `warning(t)` (`bar_warning`) wins
@@ -509,8 +521,9 @@ src/ui/selection_overlay.rs the selection overlay: a filled ring around every se
                            the background layer, projected with `OrbitCamera::project`, clipped to the
                            band the panels leave)
 src/ui/tool_cursor.rs      the creation crosshair, and the gesture that places a point; `Stroke`/
-                           `stroke_of` are the shared field vocabulary (and `VectorMode`/`mode_key_of`
-                           the move's `!`/`@`/`#` modes read from the layout's produced character):
+                           `stroke_of` are the shared field vocabulary (and `mode_key_of` reads the
+                           move's `!`/`@`/`#` keys as an `InputMode` from the layout's produced
+                           character):
                            while a tool is
                            armed the pointer over the 3D view becomes a painted crosshair on the point
                            the tool published, with its name (`Node`/`Beam`) and three fields
@@ -613,7 +626,16 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            a captured line), `snap tangent` (the tangent point of the circle or arc
                            edge under the pointer, measured from the line's first point and marked by
                            `paint_tangent_capture` = `snap_glyph::paint_tangent_glyph`), `snap node`
-                           (the nearest point of the draft) and `snap grid`; every line is one
+                           (the nearest point of the draft) and `snap grid`; and the session's
+                           `InputMode` on every creation tool's point picker (`LineTool::vector_origin`
+                           / `mode_origin`): once a point stands as the next point's origin - the line
+                           tool's first point, the rectangle's first corner, the last point of a
+                           circle or arc - the next point reads `Dist`/`θ` (`!`), `ΔY`/`ΔZ` (`@`) or
+                           `Y`/`Z` (`#`) from it (`LineFields`, `set_vector_mode`/`fields_mode`/
+                           `reading`), while `Auto` keeps the aim geometry's layouts; the first
+                           point, the point tool, the circle's `Radius` step and the arc's `Angle`
+                           step keep their own fields, and `!`/`@`/`#` queue `input <mode>` from the
+                           armed tool too; every line is one
                            `section line …` command, `Esc` drops the
                            line in hand (`cancel_line` via `escape_tool`); the right-click menu
                            (`section_menu`, the gizmo's context-menu style) offers `Move` ->
@@ -638,9 +660,11 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            the other modifier gestures - see the modifiers bullet below): the
                            `Select Origin` crosshair with the live `Y`/`Z` fields, node/middle/beam/grid
                            captures and field locks, validated into `SectionMove::grab_origin`; the
-                           move's `!`/`@`/`#` `VectorMode` picks `SectionFields` (polar `Dist`/`θ`,
-                           relative `ΔY`/`ΔZ`, absolute `Y`/`Z` of the origin); its keys are read from
-                           `KeyboardInput` into a `FrameKey` buffer; `fill` is the
+                           move's `InputMode` (the session's `InputMode` resource, stamped on every
+                           running move) picks `SectionFields` (polar `Dist`/`θ`, relative `ΔY`/`ΔZ`,
+                           absolute `Y`/`Z` of the origin); the `!`/`@`/`#` keys are read from
+                           `KeyboardInput` into a `FrameKey` buffer and queue `input polar|relative|
+                           absolute`, so the choice outlives the gesture; `fill` is the
                            material the closed loops enclose (`SectionDraft::closed_material`,
                            refreshed by every edit) painted by `paint_fill` under the draft in the
                            user's fill colour/opacity, and `finish()` only reports the summary;
@@ -759,9 +783,11 @@ src/ui/move_block.rs       the move block: two stages. The **origin pick** (`Sel
                            (free plane), `ΔX`/`ΔY`/`ΔZ` (a capture) or one `+ΔX`/`-ΔY`/… field (ortho) -
                            live and typable, publishing the displacement they describe into
                            `MoveTool::delta` and queueing one `model node move by <dx> <dy> <dz>` on
-                           `Enter`, a click or `,`/`Tab` on the last field; `!`/`@`/`#` set the
-                           `VectorMode` (`MoveFields`: polar `Dist`/`θ`, relative `ΔX/ΔY/ΔZ`, absolute
-                           `X/Y/Z` of the origin) for the rest of the gesture
+                           `Enter`, a click or `,`/`Tab` on the last field; the session's `InputMode`
+                           (`MoveFields`: `Auto` follows the aim, polar `Dist`/`θ`, relative
+                           `ΔX/ΔY/ΔZ`, absolute `X/Y/Z` of the origin) seeds every gesture and
+                           `!`/`@`/`#` queue `input polar|relative|absolute` through the command bus,
+                           so the choice sticks across gestures and tools
 src/ui/beam_orientation_dialog.rs `Orientation…`: the modal that turns the selected beams to a typed
                            angle - one `model beam orientation` per beam the angle really turns
 src/ui/native_file_dialog.rs `File ▸ Open… / Save / Save as…`, `File ▸ Import…` / `File ▸ Export…`
@@ -1420,7 +1446,11 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   by `snap grid|node|middle|beam|ortho on|off|toggle`, with the beam tool's capture radius in points
   (`snap node radius <points>`, clamped `1 … 60` and rounded to a tenth, no `Eq`), read by the node tool
   (grid) and both creation tools (middle and beam) and the beam tool (node, ortho) and shown by the
-  icons of the status bar. `NodeTool` (`armed`)
+  icons of the status bar. `InputMode` (`auto`, `polar`, `relative`, `absolute`) is the input mode of
+  a move's vector fields - project state like `SnapSettings`, set only by `input auto|polar|relative|
+  absolute` (`!`/`@`/`#` queue the same three lines while a move is in flight): the move block and the
+  section editor seed every gesture from it, so the choice is the default until the user changes it,
+  and the status bar's input-mode group shows it. `NodeTool` (`armed`)
   is project state too: `model node tool on|off|toggle` switches it, the node tool reads it and the
   `Nodes` frame's first icon shows it. `Model` owns the structure itself, and `PropertiesLayout`
   (`visible`, `tab`, `width`) is **view** state persisted with the other panel layouts. `NodeDisplay`
@@ -1562,9 +1592,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   its translated name is the hover text. `StatusIcon::ALL` is the placement order **from the right
   edge**, so it is the reverse of the row on screen: `Node`, `Middle`, `Beam`, `Tangent`, `Ortho`,
   `Grid`, then
-  the units plate. `draw_status_bar` returns the *lines* a gesture queued - a
+  the units plate. Left of the snapping icons, behind a thin divider (`group_divider`), a separate
+  **input-mode group** lists `InputMode::ALL` (read left to right `Auto`, `Polar`, `Relative`,
+  `Absolute`), painted by `paint_input_glyph` through the shared `icon_button`: the mode in session is
+  lit and a click queues `input <mode>` (`input_command`), the default of every move until changed.
+  `draw_status_bar` returns the *lines* a gesture queued - a
   `StatusIcon`'s command (`snap node toggle`, `snap middle toggle`, `snap beam toggle`,
-  `snap tangent toggle`, `snap ortho toggle`, `snap grid toggle`), `units dialog`, or a
+  `snap tangent toggle`, `snap ortho toggle`, `snap grid toggle`), an input-mode `input auto` /
+  `input polar` / `input relative` / `input absolute`, `units dialog`, or a
   `snap node radius <points>` released by the popup - never a behaviour, and the bar publishes
   `UiPointerCapture` like every other panel (the popup's own rect included), so the camera ignores the
   pointer over it. `status_icon` reports an `IconAction` (`None`/`Command`/`Settings(at)`): a **right
@@ -1958,8 +1993,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   chain of the **last** line by connecting its two degree-1 open ends (`closing_line`,
   `chain_walk`), so a line deleted from a closed contour is put back between the points it left
   open. During the
-  move `!`/`@`/`#` set its `VectorMode` (`SectionFields`: polar `Dist`/`θ`, relative `ΔY`/`ΔZ`,
-  absolute `Y`/`Z` of the origin), overriding the aim geometry's layout; the system drains
+  move `!`/`@`/`#` queue `input polar|relative|absolute` - the session's `InputMode`, stamped on
+  the running move (`SectionFields`: polar `Dist`/`θ`, relative `ΔY`/`ΔZ`, absolute `Y`/`Z` of
+  the origin), overriding the aim geometry's layout - and the same keys queue the mode while a
+  creation tool is armed, where it reads the **next point of every point picker** (`LineFields`:
+  `Dist`/`θ`, `ΔY`/`ΔZ` or `Y`/`Z` from the point just placed - the line's far end, the
+  rectangle's second corner, the later points of a circle or an arc, the centre and end picks of
+  the start-centre arcs; `Auto` keeps the ortho field, `From start` or `Y`/`Z`; the circle's
+  `Radius` step and the arc's `Angle` step keep their own fields); the system drains
   `KeyboardInput` into a `FrameKey` buffer so the modes read the layout's produced character and
   the other blocks read the same strokes.
   `SectionSelection { points, lines, circles }` names **indices into the draft** and `moved` adds

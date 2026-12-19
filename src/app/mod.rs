@@ -33,7 +33,7 @@ pub(crate) mod settings;
 use icon::AppIconPlugin;
 use input::UiPointerCapture;
 use persist::{ConfigStore, PersistPlugin};
-use settings::{BeamTool, GridSettings, NodeTool, SnapSettings, UnitSettings};
+use settings::{BeamTool, GridSettings, InputMode, NodeTool, SnapSettings, UnitSettings};
 
 /// Folder that holds every runtime resource (icons today, meshes/shaders/fonts
 /// later). Setting it explicitly keeps a single `res/` tree instead of a second
@@ -174,6 +174,10 @@ impl Plugin for AppShellPlugin {
             // they start switched off and `io/` will save them with the project; the
             // status bar's first icon shows the grid mode.
             .insert_resource(SnapSettings::default())
+            // The input mode of a move's vector fields (auto, polar, relative,
+            // absolute). Project state like the snapping modes: it starts at `Auto`
+            // and stays what the user picked, whatever tool is armed.
+            .insert_resource(InputMode::default())
             // Which modelling tool is armed in the 3D view. Project state too: the
             // node tool starts disarmed.
             .insert_resource(NodeTool::default())

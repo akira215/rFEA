@@ -32,25 +32,26 @@ use bevy_egui::{EguiContexts, egui};
 use super::gizmo::{DrawnAxis, context_menu_style, gizmo_hit, gizmo_rect, paint_gizmo};
 use super::tiles::PaneSlot;
 use super::tool_cursor::{
-    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, VectorMode, anchor, block_size,
-    field_row, mode_key_of, paint_crosshair, prompt_row, stroke_of, types,
+    Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, anchor, block_size, field_row,
+    mode_key_of, paint_crosshair, prompt_row, stroke_of, types,
 };
 use crate::app::settings::AngleUnit;
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay, GizmoSettings,
-    GridSettings, GuiColors, MenuSettings, NavigationStyle, NodeDisplay, SectionDisplay,
+    GridSettings, GuiColors, InputMode, MenuSettings, NavigationStyle, NodeDisplay, SectionDisplay,
     SelectionWindowDisplay, SnapSettings,
 };
 use crate::command::{
     ArcMethod, CircleMethod, CommandRequest, ConstructionAction, FilletMethod, MeshMethod,
     RadiusTarget, SECTION_CONSTRUCTION_CANCEL, SECTION_RADIUS_OFF, SectionModifier, SectionTool,
-    section_arc_center_angle_command, section_arc_center_end_command, section_arc_handle_command,
-    section_arc_points_command, section_circle_center_command, section_circle_diameter_command,
-    section_circle_points_command, section_copy_command, section_fillet_command,
-    section_line_command, section_mesh_add_command, section_mesh_refine_command,
-    section_move_command, section_offset_command, section_point_command, section_radius_command,
-    section_radius_edit_command, section_rectangle_command, section_rotate_command,
-    section_scale_command, section_select_command, section_symmetry_command,
+    input_command, section_arc_center_angle_command, section_arc_center_end_command,
+    section_arc_handle_command, section_arc_points_command, section_circle_center_command,
+    section_circle_diameter_command, section_circle_points_command, section_copy_command,
+    section_fillet_command, section_line_command, section_mesh_add_command,
+    section_mesh_refine_command, section_move_command, section_offset_command,
+    section_point_command, section_radius_command, section_radius_edit_command,
+    section_rectangle_command, section_rotate_command, section_scale_command,
+    section_select_command, section_symmetry_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
@@ -530,17 +531,48 @@ fn move_lands(pressed: bool, fresh: bool) -> bool {
     pressed && !fresh
 }
 
+/// Which fields the line tool shows for the point in hand, and how it reads them.
+///
+/// The first point of an edge has no origin to measure from, so it is always the two absolute
+/// coordinates. Once it is placed the session's [`InputMode`] chooses how the far end is read:
+/// `Auto` follows the aim geometry - the plain `Y`/`Z` block, the one ortho field or `From start`
+/// along a captured curve - and the three manual modes override it (`!` polar, `@` relative, `#`
+/// absolute), exactly as they do in the move block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineFields {
+    /// `Y` + `Z`: the point's absolute coordinates (the first point, `#` absolute, or the free
+    /// point in `Auto`).
+    Absolute,
+    /// `Dist` + `θ` from the first point (`!` polar), `θ` in degrees from `+Y` towards `+Z`.
+    Polar,
+    /// `ΔY` + `ΔZ` from the first point (`@` relative).
+    Relative,
+    /// One signed distance along the axis `snap ortho` confines the edge to.
+    Ortho,
+    /// One `From start` distance along the drawn curve `snap beam` captured.
+    FromStart,
+}
+
 /// The line in hand: its first point, the field entry and what the snapping locks captured.
 ///
 /// The 2D twin of `ToolCursor`: the same left-to-right field locks (`Y`, then `Z`), the same
 /// one-field entries while `snap ortho` pins the direction or `snap beam` captured an edge, and
-/// every placement leaves as one `section line …` command.
+/// every placement leaves as one `section line …` command. After the first point the session's
+/// input mode (`!`, `@`, `#`, the status bar's group) also chooses how the far end is read.
 #[derive(Debug, Clone, PartialEq)]
 struct LineTool {
     /// The first point of the edge in hand, in section millimetres.
     first: Option<DVec2>,
-    /// The two fields, `Y` then `Z`.
+    /// The point the polar and relative layouts measure from, for a tool that shares this
+    /// picker without an edge of its own (the rectangle, the circle and the arc): the last point
+    /// it placed. The line tool leaves it `None` and its first point is the origin; `ortho_origin`
+    /// still reads `first` alone, so a multi-point tool's origin never turns an ortho lock on.
+    vector_origin: Option<DVec2>,
+    /// The two fields, `Y` then `Z` - or `Dist`/`θ`, `ΔY`/`ΔZ` in the manual input modes.
     fields: [Axis; 2],
+    /// The session's input mode, stamped on the tool by the canvas. `Auto` follows the aim
+    /// geometry; the three manual modes choose the next point's layout once an origin stands.
+    vector_mode: InputMode,
     /// The axis the ortho lock is on, kept from the last pointer sample: a pointer standing on
     /// the first point proposes none, and the label must not blink out.
     direction: AxisDirection,
@@ -562,7 +594,9 @@ impl Default for LineTool {
     fn default() -> Self {
         Self {
             first: None,
+            vector_origin: None,
             fields: fresh(),
+            vector_mode: InputMode::Auto,
             direction: AxisDirection::PlusY,
             node: None,
             middle: None,
@@ -584,6 +618,40 @@ impl LineTool {
         if self.ortho != modes.ortho {
             self.ortho = modes.ortho;
             self.fields = fresh();
+        }
+    }
+
+    /// Stamps the session's input mode on the tool. Once a point stands as the next point's
+    /// origin the mode chooses how that point is read, so a change restarts the fields - what
+    /// was typed for the other meaning is thrown away, like a change of the ortho lock.
+    fn set_vector_mode(&mut self, mode: InputMode) {
+        if self.vector_mode == mode {
+            return;
+        }
+        self.vector_mode = mode;
+        if self.mode_origin().is_some() {
+            self.fields = fresh();
+        }
+    }
+
+    /// The point the polar and relative layouts measure from: the last point a multi-point tool
+    /// placed, or the line tool's own first point.
+    fn mode_origin(&self) -> Option<DVec2> {
+        self.vector_origin.or(self.first)
+    }
+
+    /// The fields the point in hand reads: the session's input mode over the aim geometry, or
+    /// the plain `Y`/`Z` pair (or the captured curve's `From start`) before a point stands to
+    /// measure from, where the polar and relative layouts have no origin yet.
+    fn fields_mode(&self) -> LineFields {
+        match self.vector_mode {
+            InputMode::Polar if self.mode_origin().is_some() => LineFields::Polar,
+            InputMode::Relative if self.mode_origin().is_some() => LineFields::Relative,
+            InputMode::Polar | InputMode::Relative | InputMode::Absolute => LineFields::Absolute,
+            // `Auto` follows the aim geometry, as the creation tools always have.
+            InputMode::Auto if self.line.is_some() => LineFields::FromStart,
+            InputMode::Auto if self.ortho_origin().is_some() => LineFields::Ortho,
+            InputMode::Auto => LineFields::Absolute,
         }
     }
 
@@ -678,11 +746,44 @@ impl LineTool {
 
     /// Where the crosshair stands: the pointer's point through the locks and the captures.
     ///
-    /// A locked field pins its coordinate and leaves the other to the pointer; the ortho lock
-    /// keeps the point on its axis, on the side the field names and never behind the first point;
-    /// a captured middle, tangent point or edge is the point itself; `snap grid` rounds only the
-    /// coordinates the user has not locked, and never a captured point.
+    /// The aim geometry comes first ([`Self::geometry_aim`]), and the fields then pin what they
+    /// lock: in the two-coordinate block `Y` and `Z` themselves, in `!` polar the distance and
+    /// the angle from the first point, in `@` relative the two offsets from it. A locked field
+    /// therefore holds the crosshair on what it names while the other keeps following the
+    /// pointer; nothing locked and nothing typed leaves it on the aim geometry itself.
     fn aim(&self, raw: DVec2, modes: Modes) -> DVec2 {
+        let base = self.geometry_aim(raw, modes);
+        match self.fields_mode() {
+            LineFields::Ortho | LineFields::FromStart => base,
+            LineFields::Absolute => DVec2::new(
+                self.locked(0).unwrap_or(base.x),
+                self.locked(1).unwrap_or(base.y),
+            ),
+            LineFields::Relative if self.is_free() => base,
+            LineFields::Relative => {
+                let origin = self.mode_origin().unwrap_or(DVec2::ZERO);
+                let dy = self.locked(0).unwrap_or(base.x - origin.x);
+                let dz = self.locked(1).unwrap_or(base.y - origin.y);
+                DVec2::new(origin.x + dy, origin.y + dz)
+            }
+            LineFields::Polar if self.is_free() => base,
+            LineFields::Polar => {
+                let origin = self.mode_origin().unwrap_or(DVec2::ZERO);
+                let offset = base - origin;
+                let distance = self.locked(0).unwrap_or(offset.length());
+                let angle = self
+                    .locked(1)
+                    .unwrap_or(offset.y.atan2(offset.x).to_degrees());
+                let radians = angle.to_radians();
+                origin + DVec2::new(distance * radians.cos(), distance * radians.sin())
+            }
+        }
+    }
+
+    /// The point the snapping geometry gives the pointer: the ortho axis, on the side the field
+    /// names and never behind the first point; a captured end, middle, tangent point or curve;
+    /// or the pointer itself on the 10 mm lattice `snap grid` rounds it to.
+    fn geometry_aim(&self, raw: DVec2, modes: Modes) -> DVec2 {
         if let Some(origin) = self.ortho_origin() {
             let unit = direction_unit(self.direction);
             let distance = (raw - origin).dot(unit).max(0.0);
@@ -705,22 +806,11 @@ impl LineTool {
         if let Some(line) = self.line {
             return line.point();
         }
-        let mut point = raw;
-        if let Some(value) = self.locked(0) {
-            point.x = value;
-        }
-        if let Some(value) = self.locked(1) {
-            point.y = value;
-        }
         if modes.grid {
-            if self.locked(0).is_none() {
-                point.x = grid_value(point.x);
-            }
-            if self.locked(1).is_none() {
-                point.y = grid_value(point.y);
-            }
+            DVec2::new(grid_value(raw.x), grid_value(raw.y))
+        } else {
+            raw
         }
-        point
     }
 
     /// The one distance the ortho lock reads: the direction, and how far along it the crosshair
@@ -736,34 +826,87 @@ impl LineTool {
     /// The point the fields describe, in millimetres, or `None` when one is not a number.
     ///
     /// The one field of the ortho lock is a distance from the first point along the picked axis;
-    /// the one field of a captured edge is a distance from the edge's start.
+    /// the one field of a captured edge is a distance from the edge's start; the two fields read
+    /// the absolute coordinates, the polar pair or the two deltas from the first point, as the
+    /// session's input mode asks.
     fn point(&self, live: DVec2) -> Option<DVec2> {
-        if let Some(origin) = self.ortho_origin() {
-            let unit = direction_unit(self.direction);
-            let distance =
-                self.fields[0].parsed((live - origin).dot(unit).max(0.0), parse_millimetres)?;
-            return Some(origin + unit * distance);
+        match self.fields_mode() {
+            LineFields::Ortho => {
+                let origin = self.ortho_origin()?;
+                let unit = direction_unit(self.direction);
+                let distance =
+                    self.fields[0].parsed((live - origin).dot(unit).max(0.0), parse_millimetres)?;
+                Some(origin + unit * distance)
+            }
+            LineFields::FromStart => {
+                let line = self.line?;
+                let distance = self.fields[0].parsed(line.distance(), parse_millimetres)?;
+                line.point_at(distance)
+            }
+            LineFields::Absolute => {
+                let (y, parse_y) = self.reading(0, live);
+                let (z, parse_z) = self.reading(1, live);
+                Some(DVec2::new(
+                    self.fields[0].parsed(y, parse_y)?,
+                    self.fields[1].parsed(z, parse_z)?,
+                ))
+            }
+            LineFields::Relative => {
+                let origin = self.mode_origin()?;
+                let (dy, parse_y) = self.reading(0, live);
+                let (dz, parse_z) = self.reading(1, live);
+                Some(
+                    origin
+                        + DVec2::new(
+                            self.fields[0].parsed(dy, parse_y)?,
+                            self.fields[1].parsed(dz, parse_z)?,
+                        ),
+                )
+            }
+            LineFields::Polar => {
+                let origin = self.mode_origin()?;
+                let (live_distance, parse_distance) = self.reading(0, live);
+                let (live_angle, parse_angle) = self.reading(1, live);
+                let distance = self.fields[0].parsed(live_distance, parse_distance)?;
+                let angle = self.fields[1].parsed(live_angle, parse_angle)?;
+                let radians = angle.to_radians();
+                Some(origin + DVec2::new(distance * radians.cos(), distance * radians.sin()))
+            }
         }
-        if let Some(line) = self.line {
-            let distance = self.fields[0].parsed(line.distance(), parse_millimetres)?;
-            return line.point_at(distance);
+    }
+
+    /// The live value field `index` reads for the point `live`, and how a typed value is parsed:
+    /// millimetres for every length, degrees for the polar angle. [`Self::mode_origin`] is the
+    /// origin of the polar and relative readings.
+    fn reading(&self, index: usize, live: DVec2) -> (f64, fn(&str) -> Option<f64>) {
+        let origin = self.mode_origin().unwrap_or(DVec2::ZERO);
+        match self.fields_mode() {
+            LineFields::Polar if index == 0 => ((live - origin).length(), parse_millimetres),
+            LineFields::Polar => (
+                (live - origin).y.atan2((live - origin).x).to_degrees(),
+                parse_degrees,
+            ),
+            LineFields::Relative if index == 0 => (live.x - origin.x, parse_millimetres),
+            LineFields::Relative => (live.y - origin.y, parse_millimetres),
+            LineFields::Absolute if index == 0 => (live.x, parse_millimetres),
+            _ => (live.y, parse_millimetres),
         }
-        Some(DVec2::new(
-            self.fields[0].parsed(live.x, parse_millimetres)?,
-            self.fields[1].parsed(live.y, parse_millimetres)?,
-        ))
     }
 
     /// Applies one keystroke; `true` when it asks for the point to be placed.
     ///
     /// `,` (and `Tab`) locks the field it was typed in and hands the keystrokes to the next one,
-    /// and on the last field (`Z`) it **places** the point like `Enter`. The one-field entries do
-    /// not lock: `,` means nothing to them, and `Enter` or a click places.
+    /// and on the last field (`Z`) it **places** the point like `Enter`. The one-field entries
+    /// (the ortho lock's axis distance, a captured edge's `From start`) do not lock: `,` means
+    /// nothing to them, and `Enter` or a click places.
     fn apply(&mut self, stroke: Stroke, live: DVec2) -> bool {
         if stroke == Stroke::Place {
             return true;
         }
-        if self.ortho_origin().is_some() || self.line.is_some() {
+        if matches!(
+            self.fields_mode(),
+            LineFields::Ortho | LineFields::FromStart
+        ) {
             if stroke == Stroke::Next {
                 return false;
             }
@@ -774,8 +917,8 @@ impl LineTool {
             return stroke == Stroke::Next;
         };
         if stroke == Stroke::Next {
-            let Some(value) = self.fields[index].parsed(coordinate(live, index), parse_millimetres)
-            else {
+            let (base, parse) = self.reading(index, live);
+            let Some(value) = self.fields[index].parsed(base, parse) else {
                 // What was typed is not a number: nothing is locked, so the field stays the one
                 // taking the keystrokes and the user can fix it.
                 return false;
@@ -945,6 +1088,8 @@ impl CircleTool {
             }
             (CircleMethod::Diameter, 0) => {
                 self.points.push(point);
+                // The second end reads the session's input mode from the first one.
+                self.pick.vector_origin = Some(point);
                 None
             }
             (CircleMethod::Diameter, _) => {
@@ -960,6 +1105,8 @@ impl CircleTool {
                     return None;
                 }
                 self.points.push(point);
+                // The next point reads the session's input mode from the one just placed.
+                self.pick.vector_origin = Some(point);
                 None
             }
             (CircleMethod::ThreePoints, _) => {
@@ -1120,6 +1267,8 @@ impl ArcTool {
                     return None;
                 }
                 self.points.push(point);
+                // The next point reads the session's input mode from the one just placed.
+                self.pick.vector_origin = Some(point);
                 None
             }
             (ArcMethod::ThreePoints, _) => {
@@ -1134,6 +1283,8 @@ impl ArcTool {
             }
             (ArcMethod::StartCenterEnd | ArcMethod::StartCenterAngle, 0) => {
                 self.points.push(point);
+                // The centre reads the session's input mode from the start point.
+                self.pick.vector_origin = Some(point);
                 None
             }
             (ArcMethod::StartCenterEnd | ArcMethod::StartCenterAngle, 1) => {
@@ -1142,8 +1293,10 @@ impl ArcTool {
                 }
                 self.points.push(point);
                 // The last step reads the ortho axis through the centre, like the circle's
-                // radius step reads it through its centre.
+                // radius step reads it through its centre - and reads the session's input mode
+                // from it too.
                 self.pick.first = Some(point);
+                self.pick.vector_origin = Some(point);
                 self.angle = Axis::Entering(None);
                 None
             }
@@ -1217,6 +1370,8 @@ impl RectangleTool {
         self.pick.restart_fields();
         let Some(first) = self.first else {
             self.first = Some(point);
+            // The second corner reads the session's input mode from the first one.
+            self.pick.vector_origin = Some(point);
             return None;
         };
         rectangle_corners(first, point)?;
@@ -1643,16 +1798,16 @@ enum SectionFields {
 }
 
 impl SectionFields {
-    /// The fields `vector_mode` asks for over the aim geometry `aim`.
+    /// The fields `input` asks for over the aim geometry `aim`.
     ///
     /// `Auto` follows the aim; `!`, `@` and `#` override its own presentation, whatever snapping
     /// mode is on.
-    fn of(vector_mode: VectorMode, aim: SectionMoveMode) -> Self {
-        match vector_mode {
-            VectorMode::Polar => Self::Plane,
-            VectorMode::Relative => Self::Relative,
-            VectorMode::Absolute => Self::Absolute,
-            VectorMode::Auto => match aim {
+    fn of(input: InputMode, aim: SectionMoveMode) -> Self {
+        match input {
+            InputMode::Polar => Self::Plane,
+            InputMode::Relative => Self::Relative,
+            InputMode::Absolute => Self::Absolute,
+            InputMode::Auto => match aim {
                 SectionMoveMode::Free => Self::Plane,
                 SectionMoveMode::Snapped => Self::Relative,
                 SectionMoveMode::Axis => Self::Axis,
@@ -1677,8 +1832,8 @@ impl SectionFields {
 pub(crate) enum FrameKey {
     /// A field stroke: a digit, `.`, `,`/`Tab`, `Enter` or `Backspace`.
     Stroke(Stroke),
-    /// A move-vector mode key.
-    Mode(VectorMode),
+    /// A move-vector input mode key.
+    Mode(InputMode),
 }
 
 /// What the user grabbed for a move: a point, a line grabbed by its middle, a handle of an arc
@@ -1897,8 +2052,10 @@ pub(crate) struct SectionMove {
     capture: Option<DVec2>,
     /// Which geometry the target came from.
     mode: SectionMoveMode,
-    /// The manual vector presentation chosen with `!`, `@` or `#`; `Auto` follows the aim.
-    vector_mode: VectorMode,
+    /// The manual vector presentation chosen with `!`, `@` or `#`; `Auto` follows the aim. The
+    /// production system syncs it from the session's `InputMode` every frame, so it is the default
+    /// of every gesture.
+    vector_mode: InputMode,
     /// Whether the press that started the grab is this very frame's - it must not also end it.
     fresh: bool,
     /// The block's fields: `Dist`/`θ`, `ΔY`/`ΔZ`, `Y`/`Z` or one axis `Dist`.
@@ -1945,7 +2102,7 @@ impl SectionMove {
             axis: AxisDirection::default(),
             capture: None,
             mode: SectionMoveMode::Free,
-            vector_mode: VectorMode::Auto,
+            vector_mode: InputMode::Auto,
             fresh: true,
             fields: fresh(),
             seeded: Some(SectionFields::Plane),
@@ -1959,7 +2116,7 @@ impl SectionMove {
 
     /// Chooses the manual vector mode (`!`, `@`, `#`); a change restarts the fields in the new
     /// layout.
-    fn set_vector_mode(&mut self, mode: VectorMode) {
+    fn set_vector_mode(&mut self, mode: InputMode) {
         if self.vector_mode == mode {
             return;
         }
@@ -4520,6 +4677,9 @@ pub(crate) struct SectionScene<'w> {
     /// The snapping modes of the editing tools: `node`, `middle`, `beam` (the line lock),
     /// `ortho` and `grid`.
     snap: Res<'w, SnapSettings>,
+    /// The session's input mode of the move's vector fields (`auto`, `polar`, `relative`,
+    /// `absolute`), the default of every move and copy gesture.
+    input: Res<'w, InputMode>,
     /// Where the orientation gizmo is placed and how big it is.
     gizmo: Res<'w, GizmoSettings>,
     /// The crosshair and plate settings of the fields.
@@ -4827,6 +4987,12 @@ pub(crate) fn section_view(
             }
         };
         gesture.hand(modes);
+        // The session's input mode is the creation tools' own: once a point stands as the next
+        // point's origin - the line tool's first point, the rectangle's first corner, the
+        // previous point of a circle or an arc - the next point reads `!` polar, `@` relative
+        // or `#` absolute, or follows the aim in `auto`. Every point picker is stamped, so the
+        // choice is the same in all of them.
+        gesture.set_vector_mode(*scene.input);
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
             // The ortho axis is the pointer's answer, read on the screen before the keys - so this
             // frame's label and this frame's `Enter` agree, exactly like the 3D crosshair.
@@ -4866,9 +5032,14 @@ pub(crate) fn section_view(
             || rectangle.is_busy())
     {
         let mut validate = false;
+        let mut requested_mode = None;
         for key in frame_keys.iter() {
-            let FrameKey::Stroke(stroke) = *key else {
-                continue;
+            let stroke = match *key {
+                FrameKey::Mode(mode) => {
+                    requested_mode = Some(mode);
+                    continue;
+                }
+                FrameKey::Stroke(stroke) => stroke,
             };
             match armed {
                 Some(SectionTool::Circle) if circle.radius_step().is_some() => match stroke {
@@ -4890,6 +5061,13 @@ pub(crate) fn section_view(
                 Some(SectionTool::Rectangle) => validate |= rectangle.pick.apply(stroke, live),
                 _ => validate |= tool.apply(stroke, live),
             }
+        }
+        if let Some(mode) = requested_mode {
+            // `!`, `@` and `#` choose the session's input mode - the same line the status bar's
+            // group queues - so the line tool's far end reads the layout the user picked, and
+            // every following gesture in either view keeps it.
+            requests.write(CommandRequest::new(input_command(mode)));
+            redraw.write(RequestRedraw);
         }
         if response.clicked() && !on_gizmo && !menu_was_open {
             validate = true;
@@ -5363,6 +5541,10 @@ pub(crate) fn section_view(
                 *grab = None;
                 redraw.write(RequestRedraw);
             } else {
+                // The input mode is the session's, not part of the gesture: every gesture reads
+                // it, and a change while the move is in hand restarts the fields in the new
+                // layout.
+                running.set_vector_mode(*scene.input);
                 let (moved, own) = move_exclusions(draft, running.pivot, picked);
                 if let Some(at) = here {
                     let raw = view.section(at, centre);
@@ -5375,9 +5557,10 @@ pub(crate) fn section_view(
                     for key in frame_keys.iter() {
                         match *key {
                             // `!`, `@` and `#` choose how the vector is read, whatever geometry
-                            // aims the pointer; the fields start over in the new layout.
+                            // aims the pointer; the choice is the session's input mode, so it
+                            // outlives the gesture and every tool.
                             FrameKey::Mode(mode) => {
-                                running.set_vector_mode(mode);
+                                requests.write(CommandRequest::new(input_command(mode)));
                                 redraw.write(RequestRedraw);
                             }
                             FrameKey::Stroke(stroke) => {
@@ -6801,17 +6984,18 @@ struct FieldStyle<'a> {
 /// The gesture whose fields the block beside the crosshair shows.
 #[derive(Debug, Clone, Copy)]
 enum Fields<'a> {
-    /// The line or point tool: `Y`/`Z`, the ortho axis distance or `From start`.
+    /// The line or point tool: `Y`/`Z`, the ortho axis distance, `From start` - or the polar or
+    /// delta pair the session's input mode asks for after the first point.
     Line(&'a LineTool),
-    /// The rectangle tool: `Y`/`Z` for the two opposite corners, `From start` on a dragged edge's
-    /// capture - the ordinary point block.
+    /// The rectangle tool: `Y`/`Z` for the two opposite corners (or the input mode's pair from
+    /// the first corner), `From start` on a dragged edge's capture.
     Rectangle(&'a RectangleTool),
-    /// The circle tool: `Y`/`Z` while it picks a point, or the one `Radius` field of the
-    /// centre+radius method's second step.
+    /// The circle tool: the point block while it picks a point (the input mode's pair from the
+    /// point before it), or the one `Radius` field of the centre+radius method's second step.
     Circle(&'a CircleTool),
-    /// The arc tool: `Y`/`Z` while it picks a point, or the one `Angle` field of the
-    /// start-centre-angle method's last step with the live sweep from the start ray to the
-    /// crosshair ray, in degrees.
+    /// The arc tool: the point block while it picks a point (the input mode's pair from the
+    /// point before it), or the one `Angle` field of the start-centre-angle method's last step
+    /// with the live sweep from the start ray to the crosshair ray, in degrees.
     Arc(&'a ArcTool, Option<f64>),
     /// The fillet tool: the prompt of the line it asks for, or its one `Radius`/`Distance` field
     /// with the live distance from the corner to the crosshair, in millimetres.
@@ -7500,17 +7684,22 @@ fn paint_fields(
         | Fields::Value(..)
         | Fields::Prompt(_) => None,
     };
+    // Every point block - the line tool's far end and the picks of the rectangle, the circle
+    // and the arc - reads the session's input mode (`Auto` follows the aim geometry).
+    let layout = tool.map(|tool| tool.fields_mode());
     let ortho = tool.and_then(|tool| tool.ortho_row(live));
     // The fillet tool's block is always one row (a prompt or its size), the radius edit's is its
     // one `Radius` field, the arc tool's angle step its one `Angle` field, a modifier's value is
     // its one field, the `Select items` prompt is one row, and a point pick's is the prompt and
-    // its two coordinates.
+    // its two coordinates. A point block is one row under the ortho lock or on a captured curve,
+    // and two rows otherwise.
     let rows = match (fields, tool) {
         (Fields::Pick(..), _) => ORIGIN_ROWS,
         (Fields::Value(..), _) | (Fields::Prompt(_), _) => ONE_ROW,
         (Fields::Arc(_, Some(_)), _) => ONE_ROW,
         (Fields::Fillet(..), None) | (Fields::Radius(..), None) => ONE_ROW,
-        (_, Some(tool)) if radius.is_some() || tool.line.is_some() || ortho.is_some() => ONE_ROW,
+        _ if radius.is_some() => ONE_ROW,
+        _ if matches!(layout, Some(LineFields::Ortho | LineFields::FromStart)) => ONE_ROW,
         _ => FIELD_ROWS,
     };
     let gap = display.half_span().max(CROSSHAIR_GAP) + BLOCK_GAP;
@@ -7603,28 +7792,77 @@ fn paint_fields(
                 row(ui, style.radius, &circle.radius, distance, display, colors);
                 return;
             }
-            match (tool.line, ortho) {
-                // One field, named `From start`: the distance from the start of the edge the
-                // line lock captured, live while the crosshair slides along it.
-                (Some(line), _) => row(
-                    ui,
-                    style.from_start,
-                    &tool.fields[0],
-                    line.distance(),
-                    display,
-                    colors,
-                ),
-                // One field, labelled with the axis and the direction the edge is taking: the
-                // number is the distance from its first point, which is what the user types.
-                (None, Some((direction, distance))) => row(
-                    ui,
-                    direction.label(),
-                    &tool.fields[0],
-                    distance,
-                    display,
-                    colors,
-                ),
-                (None, None) => {
+            let Some(layout) = layout else {
+                return;
+            };
+            match layout {
+                LineFields::FromStart => {
+                    let Some(line) = tool.line else {
+                        return;
+                    };
+                    row(
+                        ui,
+                        style.from_start,
+                        &tool.fields[0],
+                        line.distance(),
+                        display,
+                        colors,
+                    );
+                }
+                LineFields::Ortho => {
+                    let Some((direction, distance)) = ortho else {
+                        return;
+                    };
+                    row(
+                        ui,
+                        direction.label(),
+                        &tool.fields[0],
+                        distance,
+                        display,
+                        colors,
+                    );
+                }
+                LineFields::Polar => {
+                    let origin = tool.mode_origin().unwrap_or(DVec2::ZERO);
+                    let offset = live - origin;
+                    row(
+                        ui,
+                        MOVE_DISTANCE,
+                        &tool.fields[0],
+                        offset.length(),
+                        display,
+                        colors,
+                    );
+                    row(
+                        ui,
+                        MOVE_ANGLE,
+                        &tool.fields[1],
+                        offset.y.atan2(offset.x).to_degrees(),
+                        display,
+                        colors,
+                    );
+                }
+                LineFields::Relative => {
+                    let origin = tool.mode_origin().unwrap_or(DVec2::ZERO);
+                    let offset = live - origin;
+                    row(
+                        ui,
+                        MOVE_OFFSETS[0],
+                        &tool.fields[0],
+                        offset.x,
+                        display,
+                        colors,
+                    );
+                    row(
+                        ui,
+                        MOVE_OFFSETS[1],
+                        &tool.fields[1],
+                        offset.y,
+                        display,
+                        colors,
+                    );
+                }
+                LineFields::Absolute => {
                     row(ui, "Y", &tool.fields[0], live.x, display, colors);
                     row(ui, "Z", &tool.fields[1], live.y, display, colors);
                 }
@@ -8366,6 +8604,117 @@ mod tests {
     }
 
     #[test]
+    fn the_line_tool_reads_the_far_end_in_the_input_mode() {
+        // Once the first point stands, the session's input mode chooses how the far end is
+        // read: `!` polar (Dist/θ from the first point), `@` relative (ΔY/ΔZ) or `#` absolute
+        // (Y/Z). `Auto` follows the aim geometry (`Y`/`Z` on the free plane).
+        let first = DVec2::new(10.0, 20.0);
+        let live = DVec2::new(40.0, 60.0); // 30 mm in Y and 40 mm in Z from the first point
+        let mut tool = LineTool {
+            first: Some(first),
+            ..LineTool::default()
+        };
+        assert_eq!(tool.fields_mode(), LineFields::Absolute);
+        assert_eq!(tool.point(live), Some(live));
+
+        // `!` polar: `Dist` + `θ`, the angle in degrees from `+Y` towards `+Z`.
+        tool.set_vector_mode(InputMode::Polar);
+        assert_eq!(tool.fields_mode(), LineFields::Polar);
+        let point = tool.point(live).expect("both polar fields are live");
+        assert!((point - live).length() < 1e-9, "{point:?} vs {live:?}");
+        // A typed distance and angle place the polar point ...
+        tool.fields[0] = Axis::Locked(50.0);
+        tool.fields[1] = Axis::Locked(90.0);
+        let point = tool.point(live).expect("both polar fields are locked");
+        let expected = DVec2::new(first.x, first.y + 50.0);
+        assert!((point - expected).length() < 1e-9, "{point:?}");
+        // ... and the locked fields hold the crosshair on it.
+        assert!((tool.aim(live, modes()) - expected).length() < 1e-9);
+        // One locked field leaves the other to the pointer: Dist 50 at the pointer's angle.
+        tool.fields[1] = Axis::Entering(None);
+        let aimed = tool.aim(live, modes());
+        assert!(((aimed - first).length() - 50.0).abs() < 1e-9, "{aimed:?}");
+        let point = tool.point(aimed).expect("both polar fields are numbers");
+        assert!((point - aimed).length() < 1e-9, "{point:?} vs {aimed:?}");
+
+        // `@` relative: `ΔY` + `ΔZ` from the first point; a typed delta wins for its field.
+        tool.fields = fresh();
+        tool.set_vector_mode(InputMode::Relative);
+        assert_eq!(tool.fields_mode(), LineFields::Relative);
+        assert_eq!(tool.point(live), Some(live));
+        tool.fields[0] = Axis::Entering(Some("-15".to_owned()));
+        assert_eq!(tool.point(live), Some(DVec2::new(first.x - 15.0, live.y)));
+        // `,` locks `ΔY` at what is typed and hands over; `,` on `ΔZ` places.
+        tool.fields = fresh();
+        assert!(!tool.apply(Stroke::Type('7'), live));
+        assert!(!tool.apply(Stroke::Next, live));
+        assert_eq!(tool.fields[0], Axis::Locked(7.0));
+        assert_eq!(tool.fields[1], Axis::Entering(None));
+        assert!(tool.apply(Stroke::Next, live));
+        let point = tool.point(live).expect("both deltas are locked");
+        assert_eq!(point, DVec2::new(first.x + 7.0, live.y));
+
+        // `#` absolute: the `Y`/`Z` block.
+        tool.fields = fresh();
+        tool.set_vector_mode(InputMode::Absolute);
+        assert_eq!(tool.fields_mode(), LineFields::Absolute);
+        tool.fields[0] = Axis::Locked(15.0);
+        assert_eq!(tool.point(live), Some(DVec2::new(15.0, live.y)));
+
+        // A change of mode restarts the fields once the first point stands; before it there
+        // is no origin, so the mode changes nothing and the block stays `Y`/`Z`.
+        let mut open = LineTool::default();
+        assert!(!open.apply(Stroke::Type('5'), live));
+        open.set_vector_mode(InputMode::Polar);
+        assert_eq!(open.fields[0], Axis::Entering(Some("5".to_owned())));
+        assert_eq!(open.fields_mode(), LineFields::Absolute);
+        open.first = Some(first);
+        open.set_vector_mode(InputMode::Relative);
+        assert_eq!(open.fields, fresh());
+        assert_eq!(open.fields_mode(), LineFields::Relative);
+    }
+
+    #[test]
+    fn a_manual_input_mode_overrides_the_aim_geometry_of_the_line_tool() {
+        // `Auto` keeps the line tool's own layouts: `From start` on a captured curve, the ortho
+        // field on the axis, and `Y`/`Z` free. A manual mode replaces them, while the pointer
+        // still aims through the snapping geometry.
+        let first = DVec2::new(10.0, 20.0);
+        let mut tool = LineTool {
+            first: Some(first),
+            line: Some(CurveSnap::Line {
+                start: DVec2::ZERO,
+                end: DVec2::new(100.0, 0.0),
+                point: DVec2::new(30.0, 0.0),
+            }),
+            ..LineTool::default()
+        };
+        assert_eq!(tool.fields_mode(), LineFields::FromStart);
+        tool.set_vector_mode(InputMode::Polar);
+        assert_eq!(tool.fields_mode(), LineFields::Polar);
+        tool.set_vector_mode(InputMode::Auto);
+        tool.line = None;
+        tool.ortho = true;
+        tool.direction = AxisDirection::PlusZ;
+        assert_eq!(tool.fields_mode(), LineFields::Ortho);
+
+        // `snap ortho` still aims the pointer on its axis under a manual mode; the fields read
+        // that aim relative to the first point.
+        tool.set_vector_mode(InputMode::Relative);
+        assert_eq!(tool.fields_mode(), LineFields::Relative);
+        let aimed = tool.aim(DVec2::new(first.x + 25.0, first.y + 40.0), modes());
+        assert_eq!(aimed, DVec2::new(first.x, first.y + 40.0));
+        assert_eq!(tool.point(aimed), Some(aimed));
+
+        // Without a first point every mode is the plain block: the point tool and the other
+        // picks (whose own line tools are never stamped) keep their point block.
+        let mut tool = LineTool::default();
+        tool.set_vector_mode(InputMode::Polar);
+        assert_eq!(tool.fields_mode(), LineFields::Absolute);
+        assert_eq!(tool.point(DVec2::new(3.0, 4.0)), Some(DVec2::new(3.0, 4.0)));
+    }
+
+    #[test]
     fn the_menu_queues_the_documented_lines() {
         // The menu is a binding, never a back door: each item is the line a user can type.
         assert_eq!(SECTION_CLOSE_COMMAND, "section close");
@@ -8383,6 +8732,98 @@ mod tests {
             egui::Id::new("test_section_canvas"),
             egui::Sense::click_and_drag(),
         )
+    }
+
+    /// The text the fields block paints for `fields` over the point `live`, after the area has
+    /// run its passes.
+    fn field_captions(fields: Fields<'_>, live: DVec2) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput {
+            screen_rect: Some(area),
+            ..Default::default()
+        };
+        let t = Language::English.translations();
+        let mut painted = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                paint_fields(
+                    ui.ctx(),
+                    area,
+                    egui::pos2(300.0, 300.0),
+                    fields,
+                    live,
+                    FieldStyle {
+                        display: CursorDisplay::default(),
+                        colors: GuiColors::default(),
+                        from_start: t.cursor_from_start,
+                        radius: t.cursor_radius,
+                        angle: t.cursor_angle,
+                        distance: t.cursor_distance,
+                        select_first: t.cursor_select_first_line,
+                        select_second: t.cursor_select_second_line,
+                    },
+                );
+            });
+            output.textures_delta.clear();
+            painted = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+        }
+        painted
+    }
+
+    #[test]
+    fn the_line_tool_block_names_the_fields_of_its_input_mode() {
+        let first = DVec2::new(10.0, 20.0);
+        let live = DVec2::new(40.0, 60.0);
+        let mut tool = LineTool {
+            first: Some(first),
+            ..LineTool::default()
+        };
+        // `Auto` free: the two absolute coordinates.
+        let absolute = field_captions(Fields::Line(&tool), live);
+        assert!(absolute.contains(&"Y".to_owned()), "{absolute:?}");
+        assert!(absolute.contains(&"Z".to_owned()), "{absolute:?}");
+
+        // `!` polar: `Dist` and `θ`.
+        tool.set_vector_mode(InputMode::Polar);
+        let polar = field_captions(Fields::Line(&tool), live);
+        assert!(polar.contains(&MOVE_DISTANCE.to_owned()), "{polar:?}");
+        assert!(polar.contains(&MOVE_ANGLE.to_owned()), "{polar:?}");
+        assert!(!polar.contains(&"Y".to_owned()), "{polar:?}");
+
+        // `@` relative: the two deltas.
+        tool.set_vector_mode(InputMode::Relative);
+        let relative = field_captions(Fields::Line(&tool), live);
+        for letter in MOVE_OFFSETS {
+            assert!(
+                relative.contains(&letter.to_owned()),
+                "{letter} is missing: {relative:?}"
+            );
+        }
+        assert!(
+            !relative.contains(&MOVE_DISTANCE.to_owned()),
+            "{relative:?}"
+        );
+
+        // `#` absolute: `Y` and `Z`.
+        tool.set_vector_mode(InputMode::Absolute);
+        let absolute = field_captions(Fields::Line(&tool), live);
+        assert!(absolute.contains(&"Y".to_owned()), "{absolute:?}");
+        assert!(absolute.contains(&"Z".to_owned()), "{absolute:?}");
+
+        // The first point has no origin: a manual mode still shows `Y` and `Z` there.
+        let mut open = LineTool::default();
+        open.set_vector_mode(InputMode::Polar);
+        let first_point = field_captions(Fields::Line(&open), live);
+        assert!(first_point.contains(&"Y".to_owned()), "{first_point:?}");
+        assert!(first_point.contains(&"Z".to_owned()), "{first_point:?}");
     }
 
     /// The text labels of one headless egui pass, each with the rectangle it took.
@@ -8992,6 +9433,146 @@ mod tests {
         assert!(!tool.is_busy());
         assert_eq!(tool.first, None);
         assert_eq!(tool.ghost(DVec2::new(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn the_point_tools_read_their_next_point_in_the_input_mode() {
+        // Every multi-point creation tool reads the session's input mode once a point stands as
+        // the next point's origin: the rectangle's second corner, the circle's diameter and
+        // three-point picks, and the arc's three-point and start-centre picks. The origin is the
+        // point just placed, and `Auto` keeps the aim geometry's layouts.
+        // --- rectangle: the second corner from the first ---
+        let mut rectangle = RectangleTool::new();
+        assert_eq!(rectangle.place(DVec2::new(10.0, 20.0)), None);
+        assert_eq!(rectangle.pick.vector_origin, Some(DVec2::new(10.0, 20.0)));
+        rectangle.pick.set_vector_mode(InputMode::Relative);
+        assert_eq!(rectangle.pick.fields_mode(), LineFields::Relative);
+        // `ΔY` 30 and `ΔZ` 40 from the first corner land on `(40, 60)`.
+        rectangle.pick.fields[0] = Axis::Locked(30.0);
+        rectangle.pick.fields[1] = Axis::Locked(40.0);
+        assert_eq!(
+            rectangle.pick.point(DVec2::new(110.0, 70.0)),
+            Some(DVec2::new(40.0, 60.0))
+        );
+        assert_eq!(
+            rectangle.place(DVec2::new(110.0, 70.0)),
+            Some("section rectangle 10 20 40 60".to_owned())
+        );
+        // The rectangle restarts the picker, origin and mode included.
+        assert_eq!(rectangle.pick.vector_origin, None);
+        assert_eq!(rectangle.pick.vector_mode, InputMode::Auto);
+
+        // --- circle by diameter: the second end from the first ---
+        let mut circle = CircleTool::new(CircleMethod::Diameter);
+        assert_eq!(circle.place(DVec2::new(10.0, 20.0)), None);
+        circle.pick.set_vector_mode(InputMode::Polar);
+        assert_eq!(circle.pick.fields_mode(), LineFields::Polar);
+        // Dist 50 at 90° from the first point is `(10, 70)`.
+        circle.pick.fields[0] = Axis::Locked(50.0);
+        circle.pick.fields[1] = Axis::Locked(90.0);
+        assert_eq!(
+            circle.place(DVec2::new(400.0, -100.0)),
+            Some("section circle diameter 10 20 10 70".to_owned())
+        );
+
+        // --- circle by three points: every point reads the mode from the one before it ---
+        let mut circle = CircleTool::new(CircleMethod::ThreePoints);
+        assert_eq!(circle.place(DVec2::ZERO), None);
+        circle.pick.set_vector_mode(InputMode::Relative);
+        assert_eq!(circle.pick.vector_origin, Some(DVec2::ZERO));
+        circle.pick.fields[0] = Axis::Locked(100.0);
+        circle.pick.fields[1] = Axis::Locked(0.0);
+        assert_eq!(circle.place(DVec2::new(500.0, 500.0)), None);
+        assert_eq!(circle.points, [DVec2::ZERO, DVec2::new(100.0, 0.0)]);
+        // The origin follows the last placed point: the third reads from `(100, 0)`.
+        assert_eq!(circle.pick.vector_origin, Some(DVec2::new(100.0, 0.0)));
+        circle.pick.set_vector_mode(InputMode::Polar);
+        circle.pick.fields[0] = Axis::Locked(100.0);
+        circle.pick.fields[1] = Axis::Locked(90.0);
+        assert_eq!(
+            circle.place(DVec2::new(-50.0, -50.0)),
+            Some("section circle 3points 0 0 100 0 100 100".to_owned())
+        );
+
+        // --- arc by three points ---
+        let mut arc = ArcTool::new(ArcMethod::ThreePoints);
+        assert_eq!(arc.place(DVec2::new(1.0, 1.0)), None);
+        arc.pick.set_vector_mode(InputMode::Relative);
+        arc.pick.fields[0] = Axis::Locked(99.0);
+        arc.pick.fields[1] = Axis::Locked(-1.0);
+        assert_eq!(arc.place(DVec2::ZERO), None);
+        assert_eq!(arc.points[1], DVec2::new(100.0, 0.0));
+        assert_eq!(arc.pick.vector_origin, Some(DVec2::new(100.0, 0.0)));
+        arc.pick.set_vector_mode(InputMode::Polar);
+        arc.pick.fields[0] = Axis::Locked(100.0);
+        arc.pick.fields[1] = Axis::Locked(180.0);
+        assert_eq!(
+            arc.place(DVec2::ZERO),
+            Some("section arc 3points 1 1 100 0 0 0".to_owned())
+        );
+
+        // --- arc start, centre, end: the centre from the start, the end from the centre ---
+        let mut arc = ArcTool::new(ArcMethod::StartCenterEnd);
+        assert_eq!(arc.place(DVec2::new(10.0, 5.0)), None);
+        assert_eq!(arc.pick.vector_origin, Some(DVec2::new(10.0, 5.0)));
+        arc.pick.set_vector_mode(InputMode::Relative);
+        arc.pick.fields[0] = Axis::Locked(-10.0);
+        arc.pick.fields[1] = Axis::Locked(-5.0);
+        assert_eq!(arc.place(DVec2::new(999.0, 999.0)), None);
+        assert_eq!(arc.points[1], DVec2::ZERO);
+        // The centre carries both the ortho axis and the input-mode origin for the end pick.
+        assert_eq!(arc.pick.first, Some(DVec2::ZERO));
+        assert_eq!(arc.pick.vector_origin, Some(DVec2::ZERO));
+        arc.pick.set_vector_mode(InputMode::Polar);
+        arc.pick.fields[0] = Axis::Locked(100.0);
+        arc.pick.fields[1] = Axis::Locked(90.0);
+        let line = arc.place(DVec2::ZERO).expect("the arc completes");
+        assert!(
+            line.starts_with("section arc start center end 10 5 0 0"),
+            "{line}"
+        );
+
+        // --- arc start, centre, angle: the centre from the start reads the mode too ---
+        let mut arc = ArcTool::new(ArcMethod::StartCenterAngle);
+        assert_eq!(arc.place(DVec2::ZERO), None);
+        arc.pick.set_vector_mode(InputMode::Polar);
+        arc.pick.fields[0] = Axis::Locked(50.0);
+        arc.pick.fields[1] = Axis::Locked(0.0);
+        assert_eq!(arc.place(DVec2::new(200.0, 200.0)), None);
+        assert_eq!(arc.points[1], DVec2::new(50.0, 0.0));
+        // The last step is the `Angle` field, not a point pick.
+        assert!(arc.angle_step().is_some());
+    }
+
+    #[test]
+    fn the_point_tool_blocks_name_the_fields_of_the_input_mode() {
+        let live = DVec2::new(40.0, 60.0);
+        // The rectangle's second corner block, the circle's point block and the arc's point
+        // block all paint the session input mode's labels once an origin stands.
+        let mut rectangle = RectangleTool::new();
+        assert_eq!(rectangle.place(DVec2::new(10.0, 20.0)), None);
+        rectangle.pick.set_vector_mode(InputMode::Polar);
+        let captions = field_captions(Fields::Rectangle(&rectangle), live);
+        assert!(captions.contains(&MOVE_DISTANCE.to_owned()), "{captions:?}");
+        assert!(captions.contains(&MOVE_ANGLE.to_owned()), "{captions:?}");
+
+        let mut circle = CircleTool::new(CircleMethod::Diameter);
+        assert_eq!(circle.place(DVec2::new(10.0, 20.0)), None);
+        circle.pick.set_vector_mode(InputMode::Relative);
+        let captions = field_captions(Fields::Circle(&circle), live);
+        for letter in MOVE_OFFSETS {
+            assert!(
+                captions.contains(&letter.to_owned()),
+                "{letter} is missing: {captions:?}"
+            );
+        }
+
+        let mut arc = ArcTool::new(ArcMethod::ThreePoints);
+        assert_eq!(arc.place(DVec2::new(10.0, 20.0)), None);
+        arc.pick.set_vector_mode(InputMode::Absolute);
+        let captions = field_captions(Fields::Arc(&arc, None), live);
+        assert!(captions.contains(&"Y".to_owned()), "{captions:?}");
+        assert!(captions.contains(&"Z".to_owned()), "{captions:?}");
     }
 
     #[test]
@@ -10315,28 +10896,28 @@ mod tests {
             SectionMoveMode::Axis,
         ] {
             assert_eq!(
-                SectionFields::of(VectorMode::Polar, aim),
+                SectionFields::of(InputMode::Polar, aim),
                 SectionFields::Plane
             );
             assert_eq!(
-                SectionFields::of(VectorMode::Relative, aim),
+                SectionFields::of(InputMode::Relative, aim),
                 SectionFields::Relative
             );
             assert_eq!(
-                SectionFields::of(VectorMode::Absolute, aim),
+                SectionFields::of(InputMode::Absolute, aim),
                 SectionFields::Absolute
             );
         }
         assert_eq!(
-            SectionFields::of(VectorMode::Auto, SectionMoveMode::Free),
+            SectionFields::of(InputMode::Auto, SectionMoveMode::Free),
             SectionFields::Plane
         );
         assert_eq!(
-            SectionFields::of(VectorMode::Auto, SectionMoveMode::Snapped),
+            SectionFields::of(InputMode::Auto, SectionMoveMode::Snapped),
             SectionFields::Relative
         );
         assert_eq!(
-            SectionFields::of(VectorMode::Auto, SectionMoveMode::Axis),
+            SectionFields::of(InputMode::Auto, SectionMoveMode::Axis),
             SectionFields::Axis
         );
     }
@@ -10351,21 +10932,21 @@ mod tests {
 
         // `!` polar over any aim: distance and angle from the origin reconstruct the offset.
         movement.mode = SectionMoveMode::Snapped;
-        movement.set_vector_mode(VectorMode::Polar);
+        movement.set_vector_mode(InputMode::Polar);
         assert_eq!(movement.fields_mode(), SectionFields::Plane);
         let delta = movement.delta(&live).expect("a number");
         assert!((delta - offset).length() < 1e-9);
 
         // `@` relative over the ortho aim: the two deltas straight.
         movement.mode = SectionMoveMode::Axis;
-        movement.set_vector_mode(VectorMode::Relative);
+        movement.set_vector_mode(InputMode::Relative);
         assert_eq!(movement.fields_mode(), SectionFields::Relative);
         let delta = movement.delta(&live).expect("a number");
         assert!((delta - offset).length() < 1e-9);
 
         // `#` absolute: live fields show the origin moved by the offset.
         movement.mode = SectionMoveMode::Free;
-        movement.set_vector_mode(VectorMode::Absolute);
+        movement.set_vector_mode(InputMode::Absolute);
         assert_eq!(movement.fields_mode(), SectionFields::Absolute);
         assert_eq!(
             movement.reading(0, &live).0,
@@ -10384,13 +10965,14 @@ mod tests {
         let delta = movement.delta(&live).expect("a number");
         assert!((delta - DVec2::new(25.0, 40.0)).length() < 1e-9);
 
-        // The aim changing does not throw the chosen layout away; a new gesture starts automatic.
+        // The aim changing does not throw the chosen layout away; a new gesture starts from the
+        // default mode until the system stamps the session's input mode on it.
         movement.mode = SectionMoveMode::Snapped;
         movement.seed();
         assert_eq!(movement.fields_mode(), SectionFields::Absolute);
         assert_eq!(movement.fields[0], Axis::Locked(35.0));
         let fresh = SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO);
-        assert_eq!(fresh.vector_mode, VectorMode::Auto);
+        assert_eq!(fresh.vector_mode, InputMode::Auto);
     }
 
     #[test]

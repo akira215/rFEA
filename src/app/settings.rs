@@ -2886,6 +2886,65 @@ impl Default for SnapSettings {
     }
 }
 
+/// How the vector fields of a move read the displacement the user aims.
+///
+/// **Project** state like [`SnapSettings`]: which input mode the user works in describes
+/// the session being edited, so it lives in the session and is **not** written to
+/// `current.toml`. The four modes are the three manual ones the move gesture has always
+/// had - `!` polar, `@` relative, `#` absolute - plus [`Self::Auto`], which lets the
+/// geometry that aimed the move pick the layout. The choice is the **default** of every
+/// move (the 3D view and the section editor alike): it stays until the user changes it,
+/// whatever tool is armed, and `input polar|relative|absolute|auto` - the status bar's
+/// group, or the three keys while a move is in flight - is the only way it changes.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InputMode {
+    /// Follow the aim geometry: `Dist`/`θ` on the free plane, deltas on a capture, one
+    /// axis field under `snap ortho`.
+    #[default]
+    Auto,
+    /// `!`: polar - `Dist` and `θ` relative to the move origin.
+    Polar,
+    /// `@`: a relative vector - `ΔX`/`ΔY`/`ΔZ` (or `ΔY`/`ΔZ`) from the move origin.
+    Relative,
+    /// `#`: the new absolute coordinates of the move origin - `X`/`Y`/`Z` (or `Y`/`Z`).
+    Absolute,
+}
+
+impl InputMode {
+    /// Every mode, in the order the status bar's group reads from the left.
+    pub(crate) const ALL: [Self; 4] = [Self::Auto, Self::Polar, Self::Relative, Self::Absolute];
+
+    /// The token the command line spells the mode with (`auto`, `polar`, …).
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Polar => "polar",
+            Self::Relative => "relative",
+            Self::Absolute => "absolute",
+        }
+    }
+
+    /// The mode `word` names, ignoring case; `None` for anything else.
+    pub(crate) fn from_token(word: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.token().eq_ignore_ascii_case(word))
+    }
+
+    /// The mode `character` selects, if it is one of the three mode keys.
+    ///
+    /// A geometry-free symbol, like the axis letters: `!`, `@` and `#` are the same in
+    /// every language and on every layout. [`Self::Auto`] has no key.
+    pub(crate) fn from_key(character: char) -> Option<Self> {
+        match character {
+            '!' => Some(Self::Polar),
+            '@' => Some(Self::Relative),
+            '#' => Some(Self::Absolute),
+            _ => None,
+        }
+    }
+}
+
 /// Smallest node-snap radius, in points.
 pub(crate) const SNAP_RADIUS_MIN: f32 = 1.0;
 

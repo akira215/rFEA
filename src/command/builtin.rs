@@ -23,7 +23,7 @@ use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay,
     DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
     GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors,
-    LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
+    InputMode, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
     PropertiesTab, SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SectionDisplay,
     SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile,
     UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
@@ -140,6 +140,9 @@ const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <
 /// Usage line of the `snap` command.
 const SNAP_USAGE: &str =
     "snap [grid|node|middle|beam|tangent|ortho [on|off|toggle] | node radius <points>]";
+
+/// Usage line of the `input` command.
+const INPUT_USAGE: &str = "input [auto|polar|relative|absolute]";
 
 /// Usage line of the `units` command.
 const UNITS_USAGE: &str = "units [length <m|cm|mm> | angle <deg|rad> | force <N|daN|kN> | dialog]";
@@ -470,6 +473,13 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             summary: "Print or change the snapping and ortho modes of the editing tools.",
             scope: Scope::View,
             run: snap,
+        },
+        CommandSpec {
+            name: "input",
+            usage: INPUT_USAGE,
+            summary: "Print or change the input mode of a move's vector fields.",
+            scope: Scope::View,
+            run: input,
         },
         CommandSpec {
             name: "units",
@@ -2768,6 +2778,27 @@ fn snap(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
         },
     }
     Ok(describe_snap(settings).effect(Effect::Snap(settings)))
+}
+
+/// `input [auto|polar|relative|absolute]`: prints or changes the input mode of a move's
+/// vector fields.
+///
+/// The mode decides how the move block reads its displacement: `auto` follows the geometry
+/// that aimed the move (`Dist`/`θ` on the free plane, deltas on a capture, one signed axis
+/// field under `snap ortho`), `polar` reads `Dist` and `θ` from the move origin, `relative`
+/// the `ΔX`/`ΔY`/`ΔZ` vector and `absolute` the new `X`/`Y`/`Z` of the move origin - the three
+/// layouts `!`, `@` and `#` pick while a move is in flight. The choice is the **default of
+/// every following move** in the 3D view and the section editor alike, whatever tool is
+/// armed, until the user changes it again; `input auto` returns to the aim geometry. Nothing
+/// here touches the model, so it is not on the undo history; the status bar's input-mode
+/// group and the three keys are its GUI controls.
+fn input(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(word) = args.first() else {
+        return Ok(CommandOutcome::text(super::input_command(context.input)));
+    };
+    no_more_args(&args[1..], INPUT_USAGE)?;
+    let mode = InputMode::from_token(word).ok_or_else(|| usage(INPUT_USAGE))?;
+    Ok(CommandOutcome::text(super::input_command(mode)).effect(Effect::InputMode(mode)))
 }
 
 /// The mode `action` asks for: `on`, `off`, the opposite of `current` for `toggle`, or
@@ -6571,6 +6602,7 @@ mod tests {
             menu: MenuSettings::default(),
             grid: GridSettings::default(),
             snap: SnapSettings::default(),
+            input: InputMode::default(),
             tool: NodeTool::default(),
             beam_tool: BeamTool::default(),
             beams: BeamDisplay::default(),
@@ -8648,6 +8680,73 @@ mod tests {
         // A radius that is not a number names what was expected.
         let error = run("snap", &["node", "radius", "wide"]).unwrap_err();
         assert!(error.to_string().contains("a radius in points"), "{error}");
+    }
+
+    /// The input mode an outcome applies.
+    fn input_of(outcome: CommandOutcome) -> InputMode {
+        match only_effect(outcome) {
+            Effect::InputMode(mode) => mode,
+            other => panic!("unexpected effect {other:?}"),
+        }
+    }
+
+    /// Runs `input` against a snapshot in `mode`, so its bare form can print it.
+    fn run_input(mode: InputMode, args: &[&str]) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let model = Model::default();
+        let context = CommandContext {
+            input: mode,
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find("input").expect("command is registered");
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (spec.run)(&context, &args)
+    }
+
+    #[test]
+    fn input_prints_its_mode_and_sets_it() {
+        // The bare form prints the line that reproduces the mode the session is in.
+        for mode in InputMode::ALL {
+            let printed = run_input(mode, &[]).unwrap();
+            assert_eq!(printed.lines, [format!("input {}", mode.token())]);
+            assert!(printed.effects.is_empty(), "printing must change nothing");
+        }
+        // Every mode has its line, and the line carries the mode it sets.
+        for (word, mode, line) in [
+            ("auto", InputMode::Auto, "input auto"),
+            ("polar", InputMode::Polar, "input polar"),
+            ("relative", InputMode::Relative, "input relative"),
+            ("absolute", InputMode::Absolute, "input absolute"),
+        ] {
+            let outcome = run("input", &[word]).unwrap();
+            assert_eq!(outcome.lines, [line]);
+            assert_eq!(input_of(outcome), mode);
+        }
+        // The word is read the way every other command reads it: ignoring case.
+        assert_eq!(
+            input_of(run("input", &["POLAR"]).unwrap()),
+            InputMode::Polar
+        );
+        // The default mode is Auto, which follows the geometry that aimed the move.
+        assert_eq!(InputMode::default(), InputMode::Auto);
+        // The keys of a move name the same three manual modes.
+        for (character, mode) in [
+            ('!', InputMode::Polar),
+            ('@', InputMode::Relative),
+            ('#', InputMode::Absolute),
+        ] {
+            assert_eq!(InputMode::from_key(character), Some(mode));
+        }
+        assert_eq!(InputMode::from_key('a'), None);
+    }
+
+    #[test]
+    fn input_rejects_bad_arguments() {
+        for args in [vec!["cartesian"], vec!["polar", "extra"], vec!["!"]] {
+            assert!(run("input", &args).is_err(), "accepted {args:?}");
+        }
+        let error = run("input", &["cartesian"]).unwrap_err();
+        assert!(error.to_string().contains(INPUT_USAGE), "{error}");
     }
 
     /// The contextual menu appearance an outcome applies.
