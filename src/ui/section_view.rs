@@ -48,20 +48,21 @@ use crate::command::{
     section_arc_handle_command, section_arc_points_command, section_circle_center_command,
     section_circle_diameter_command, section_circle_points_command, section_copy_command,
     section_fillet_command, section_line_command, section_mesh_add_command,
-    section_mesh_refine_command, section_move_command, section_offset_command,
-    section_point_command, section_radius_command, section_radius_edit_command,
-    section_rectangle_command, section_rotate_command, section_scale_command,
-    section_select_command, section_symmetry_command,
+    section_mesh_density_command, section_mesh_refine_command, section_move_command,
+    section_offset_command, section_point_command, section_radius_command,
+    section_radius_edit_command, section_rectangle_command, section_rotate_command,
+    section_scale_command, section_select_command, section_symmetry_command,
 };
 use crate::i18n::Language;
 use crate::model::units::{format_number, parse_angle};
 use crate::model::{
     ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
-    Corner, CornerError, CornerKind, CurveSnap, DraftArc, DraftError, DraftLine, Edge, Loop,
-    MeshSummary, OffsetError, PlaneTransform, RadiusError, Section, SectionDraft, SectionError,
-    SectionId, SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation,
-    TessellationError, TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points,
-    arc_steps, arc_through, circle_steps, circumcircle, rectangle_corners,
+    Corner, CornerError, CornerKind, CurveSnap, DEFAULT_DENSITY_DISTANCE, DEFAULT_DENSITY_FACTOR,
+    DensityTarget, DraftArc, DraftError, DraftLine, Edge, Loop, MeshSummary, OffsetError,
+    PlaneTransform, RadiusError, Section, SectionDraft, SectionError, SectionId,
+    SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation, TessellationError,
+    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
+    arc_through, circle_steps, circumcircle, rectangle_corners,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -138,6 +139,10 @@ const DELETE_COMMAND: &str = "delete";
 /// The line `Esc` queues in the plain selection mode while something is picked: the pick is
 /// cleared - the twin of the 3D view's `select clear`.
 const SECTION_CLEAR_SELECTION: &str = "section select clear";
+
+/// The line `Esc` queues while the local-density gesture is in hand - its *select items* step or
+/// its `Factor` field.
+const SECTION_MESH_DENSITY_OFF: &str = "section mesh density off";
 
 /// How many rows the origin pick's block has: `Select Origin`, then `Y` and `Z`.
 const ORIGIN_ROWS: f32 = 3.0;
@@ -1696,6 +1701,94 @@ impl RadiusEdit {
     }
 }
 
+/// The local-density gesture's two steps beside the crosshair: the `Factor` field - how much
+/// denser the mesh becomes against the picked objects - and then the `Distance` field - how far
+/// that density reaches, in **multiples of the global target edge length**
+/// (`section mesh density <factor> [<distance>]`).
+///
+/// Entered once the pick is confirmed (`Enter` in the *select items* step) or armed at once by
+/// `section mesh density` with a pick in hand. Each field shows its default while nothing is typed
+/// ([`DEFAULT_DENSITY_FACTOR`], twice as dense, then [`DEFAULT_DENSITY_DISTANCE`], six global
+/// target lengths). `Enter`, `,`/`Tab` or a click takes the factor and opens the `Distance`
+/// field; the same strokes there apply the edit: the gesture ends as one
+/// `section mesh density <factor> <distance>` line.
+#[derive(Debug, Clone, PartialEq)]
+struct DensityEdit {
+    /// The `Factor` field: what the user typed, or the default factor.
+    factor: Axis,
+    /// The `Distance` field once the factor is taken: what the user typed, or the default
+    /// distance; `None` while the `Factor` field still holds the keystrokes.
+    distance: Option<Axis>,
+}
+
+impl DensityEdit {
+    /// The `Factor` step, with both fields empty.
+    fn new() -> Self {
+        Self {
+            factor: Axis::Entering(None),
+            distance: None,
+        }
+    }
+
+    /// Applies one keystroke of the field in hand; `true` when it asks for the density to be
+    /// applied.
+    ///
+    /// On the `Factor` field `Enter` and `,`/`Tab` open the `Distance` field (a factor of one or
+    /// less keeps the factor field in hand); on the `Distance` field they apply the edit, with
+    /// what was typed or with the default distance. Typing edits the field in hand.
+    fn apply(&mut self, stroke: Stroke) -> bool {
+        let on_distance = self.distance.is_some();
+        match (on_distance, stroke) {
+            (false, Stroke::Place | Stroke::Next) => {
+                if self.factor().is_some() {
+                    self.distance = Some(Axis::Entering(None));
+                }
+                false
+            }
+            (true, Stroke::Place | Stroke::Next) => self.distance().is_some(),
+            (false, Stroke::Type(_) | Stroke::Erase) => {
+                edit_field(&mut self.factor, stroke);
+                false
+            }
+            (true, Stroke::Type(_) | Stroke::Erase) => {
+                if let Some(field) = self.distance.as_mut() {
+                    edit_field(field, stroke);
+                }
+                false
+            }
+        }
+    }
+
+    /// The factor the edit would apply, from the `Factor` field or the default: a number greater
+    /// than one, `None` while what is typed is no increase.
+    fn factor(&self) -> Option<f64> {
+        let factor = self
+            .factor
+            .parsed(DEFAULT_DENSITY_FACTOR, parse_density_factor)?;
+        (factor.is_finite() && factor > 1.0).then_some(factor)
+    }
+
+    /// The distance the edit would apply, from the `Distance` field or the default: how many
+    /// global target edge lengths the density reaches - a positive number, and `None` while the
+    /// factor is no increase, the `Distance` field has not been reached, or what is typed is no
+    /// distance.
+    fn distance(&self) -> Option<f64> {
+        self.factor()?;
+        let field = self.distance.as_ref()?;
+        let distance = field.parsed(DEFAULT_DENSITY_DISTANCE, parse_density_distance)?;
+        (distance.is_finite() && distance > 0.0).then_some(distance)
+    }
+
+    /// The command line the edit ends as, or `None` while the factor is no increase or the
+    /// `Distance` field has not been reached.
+    fn command(&self) -> Option<String> {
+        Some(section_mesh_density_command(
+            self.factor()?,
+            self.distance()?,
+        ))
+    }
+}
+
 /// The custom-section editor's own selection: the draft's points, lines and circles the user
 /// picked.
 ///
@@ -2462,7 +2555,8 @@ impl ModifierEdit {
 
 /// What a *select items* step waits to do once `Enter` confirms the pick: a modifier gesture -
 /// its own first step (or `delete`, for erase) starts on the pick - or the construction toggle -
-/// the line of its action runs on the pick.
+/// the line of its action runs on the pick - or the local-density gesture, which asks for its
+/// factor on the pick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectingFor {
     /// A modifier gesture armed with nothing picked (`section move|rotate|scale|symmetry|copy|
@@ -2470,14 +2564,16 @@ enum SelectingFor {
     Modifier(SectionModifier),
     /// The construction toggle armed with nothing picked (`section construction on|off|toggle`).
     Construction(ConstructionAction),
+    /// The local-density gesture armed with nothing picked (`section mesh density`).
+    Density,
 }
 
 /// Whether the pick `picked` confirms the *select items* step `pending`: anything picked for a
-/// modifier, and a line or a circle for the construction toggle - the points of the draft have no
-/// construction state.
+/// modifier or the local-density gesture, and a line or a circle for the construction toggle -
+/// the points of the draft have no construction state.
 fn confirms_selecting(pending: SelectingFor, picked: &SectionSelection) -> bool {
     match pending {
-        SelectingFor::Modifier(_) => !picked.is_empty(),
+        SelectingFor::Modifier(_) | SelectingFor::Density => !picked.is_empty(),
         SelectingFor::Construction(_) => !picked.lines().is_empty() || !picked.circles().is_empty(),
     }
 }
@@ -2588,18 +2684,35 @@ fn parse_factor(text: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
+/// A typed density factor: a number greater than one. A factor of one or less asks for no
+/// increase, so `section mesh density` refuses it too.
+fn parse_density_factor(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 1.0)
+}
+
+/// A typed density distance: a positive number of global target edge lengths - how far the
+/// density an edit places reaches from the object it was placed on. Zero or less reaches nowhere,
+/// so `section mesh density` refuses it too.
+fn parse_density_distance(text: &str) -> Option<f64> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
 /// The part of the custom-section editor a draft edit changes, for the undo history: the draft
-/// itself and whether a tessellation was built for it.
+/// itself.
 ///
-/// The tessellation is derived from the draft and deterministic, so an undo entry keeps only
-/// whether one existed and [`SectionView::restore_draft`] rebuilds it - the stacks never store a
-/// mesh of tens of thousands of vertices.
+/// The fill and the tessellation are derived from the draft and deterministic, so an undo entry
+/// keeps only the draft and [`SectionView::restore_draft`] rebuilds both from it - the stacks
+/// never store a mesh of tens of thousands of vertices.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DraftState {
     /// The draft: its points, lines, circles, tessellation settings and name.
     draft: SectionDraft,
-    /// Whether a tessellation had been built for it.
-    mesh: bool,
 }
 
 /// The custom-section editor: its pane, the draft, the view and the line tool.
@@ -2647,13 +2760,16 @@ pub(crate) struct SectionView {
     /// The modifier gesture in hand that reads a point and a dynamic field - rotate, scale or
     /// symmetry - `None` while none is in hand.
     modifier: Option<ModifierEdit>,
-    /// What is parked in its *select items* step - a modifier or the construction toggle, armed
-    /// while nothing was picked, waiting for `Enter` to confirm the pick before its own gesture or
-    /// action starts (`section move|rotate|scale|symmetry|copy|erase` and `section construction
-    /// on|off|toggle` with no pick).
+    /// What is parked in its *select items* step - a modifier, the construction toggle or the
+    /// local-density gesture, armed while nothing was picked, waiting for `Enter` to confirm the
+    /// pick before its own gesture or action starts (`section move|rotate|scale|symmetry|copy|
+    /// erase`, `section construction on|off|toggle` and `section mesh density` with no pick).
     selecting_for: Option<SelectingFor>,
     /// The radius edit in hand, `None` while no circle or arc edge is being re-radiused.
     radius: Option<RadiusEdit>,
+    /// The local-density gesture's factor step in hand, `None` while no `Factor` field is being
+    /// asked for (`section mesh density` on a pick).
+    density: Option<DensityEdit>,
     /// The circle or arc the right-click menu's `Radius` item would edit: what the click that
     /// opened the menu landed on, kept while the pointer travels to an item over the menu.
     menu_radius: Option<RadiusTarget>,
@@ -2675,8 +2791,8 @@ pub(crate) struct SectionView {
     /// closed contour at its centroid. Any edit of the draft puts it away, because the axes it
     /// describes no longer hold.
     axes: bool,
-    /// The tessellation of the draft, `None` until `section mesh generate` (or a density edit)
-    /// builds one. Every outline edit rebuilds it while it exists.
+    /// The tessellation of the draft, derived from it: built as soon as a contour is closed and
+    /// rebuilt by every outline edit, `None` while nothing is closed.
     tessellation: Option<Tessellation>,
     /// Whether the tessellation is painted under the outline (`section mesh show`).
     mesh_shown: bool,
@@ -2707,6 +2823,7 @@ impl Default for SectionView {
             modifier: None,
             selecting_for: None,
             radius: None,
+            density: None,
             menu_radius: None,
             cursor: None,
             gizmo_hovered: None,
@@ -2746,6 +2863,19 @@ impl SectionView {
         self.draft.as_ref().map(SectionDraft::name)
     }
 
+    /// Gives the draft another name (`section name <name>`, the `Rename` item of the editor tab's
+    /// menu): the tab shows it and `section save` writes the section under it. Answers whether a
+    /// draft was open; the name is made unique in the model before it gets here.
+    pub(crate) fn rename_draft(&mut self, name: String) -> bool {
+        match self.draft.as_mut() {
+            Some(draft) => {
+                draft.set_name(name);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Starts a fresh draft named `name`, answering the name of the draft it replaced.
     ///
     /// Only a draft that had edges is reported: replacing an empty one loses nothing.
@@ -2772,6 +2902,7 @@ impl SectionView {
         self.modifier = None;
         self.selecting_for = None;
         self.radius = None;
+        self.density = None;
         self.menu_radius = None;
         self.cursor = None;
         self.gizmo_hovered = None;
@@ -2793,26 +2924,30 @@ impl SectionView {
         self.fill = self.draft.as_ref().and_then(SectionDraft::closed_material);
     }
 
-    /// Re-reads the fill and the tessellation after an outline edit: the fill always follows the
-    /// closed loops, and a tessellation already shown is rebuilt for the new outline with its
-    /// density edits pruned to the material. No mesh appears on its own - `section mesh generate`
-    /// builds the first one.
+    /// Re-reads the fill and the tessellation after an outline edit: both are derived from the
+    /// draft, so they follow the closed loops - the fill highlight and the quality mesh appear the
+    /// moment a contour closes and are rebuilt for every later edit (with the density edits pruned
+    /// to the material). While nothing is closed there is neither: `mesh_from_draft` answers
+    /// `NoArea`.
     fn refresh_outline(&mut self) {
         // The radius edit in hand names an index into the draft, which an outline edit may
-        // renumber: it goes with the geometry it was asked on.
+        // renumber: it goes with the geometry it was asked on. The local-density `Factor` field
+        // goes too: its pick describes the outline as it was.
         self.radius = None;
+        self.density = None;
         self.refresh_fill();
-        if self.tessellation.is_some() {
-            self.tessellation = self.mesh_from_draft().ok();
-        }
+        self.tessellation = self.mesh_from_draft().ok();
     }
 
     /// The tessellation of the closed loops of the draft with the settings the draft holds, or
-    /// why it could not be built. The density edits that left the material are dropped first.
+    /// why it could not be built. The density edits attached to a draft object are put back onto
+    /// the object as it stands now (they follow it while the outline is edited); the unattached
+    /// ones that left the material are dropped.
     fn mesh_from_draft(&mut self) -> Result<Tessellation, TessellationError> {
         let Some(draft) = self.draft.as_mut() else {
             return Err(TessellationError::NoArea);
         };
+        draft.reattach_density();
         let Some(regions) = draft.closed_regions() else {
             return Err(TessellationError::NoArea);
         };
@@ -2942,18 +3077,17 @@ impl SectionView {
         splits
     }
 
-    /// The draft state an undo entry keeps: the draft as it stands and whether a tessellation
-    /// exists for it; `None` while no draft is open.
+    /// The draft state an undo entry keeps: the draft as it stands; `None` while no draft is
+    /// open.
     pub(crate) fn draft_state(&self) -> Option<DraftState> {
         self.draft.as_ref().map(|draft| DraftState {
             draft: draft.clone(),
-            mesh: self.tessellation.is_some(),
         })
     }
 
     /// Puts the draft back on `state` - what `undo` and `redo` of a draft edit do: the outline
-    /// and the tessellation settings as they were, the fill and (when one existed) the
-    /// tessellation rebuilt from them. Answers whether a draft was open to restore into.
+    /// and the tessellation settings as they were, the fill and the tessellation rebuilt from
+    /// them. Answers whether a draft was open to restore into.
     ///
     /// Everything that describes the geometry as it was goes with the edit: the line, circle or
     /// fillet in hand, the hover, the selection gesture, a move in flight, the warning and the
@@ -2979,21 +3113,13 @@ impl SectionView {
         self.modifier = None;
         self.selecting_for = None;
         self.radius = None;
+        self.density = None;
         self.cursor = None;
         self.warning = None;
-        self.refresh_fill();
-        // The mesh is derived and deterministic: rebuild it rather than storing it in the
-        // history. `Tessellation::of` leaves the restored settings alone - a state that held a
-        // mesh was built with these very settings.
-        self.tessellation = if state.mesh {
-            self.draft.as_ref().and_then(|draft| {
-                let regions = draft.closed_regions()?;
-                let constraints = draft.construction_edges();
-                Tessellation::of(&regions, draft.tessellation(), &constraints).ok()
-            })
-        } else {
-            None
-        };
+        // The fill and the mesh are derived and deterministic: rebuild them rather than storing
+        // them in the history. `Tessellation::of` leaves the restored settings alone - the state
+        // holds the very settings its mesh was built with.
+        self.refresh_outline();
         self.axes = false;
         true
     }
@@ -3147,13 +3273,14 @@ impl SectionView {
             self.warning = None;
         }
         // The move's origin pick, the copy's, the other modifier gestures - the select step
-        // included - and the radius edit are gestures: putting a creation tool in hand (or
-        // picking the select tool again) drops them.
+        // included - the radius edit and the local-density gesture are gestures: putting a
+        // creation tool in hand (or picking the select tool again) drops them.
         self.move_origin = None;
         self.copy_origin = None;
         self.modifier = None;
         self.selecting_for = None;
         self.radius = None;
+        self.density = None;
         self.tool_kind = tool;
         if changed && tool == Some(SectionTool::Fillet) {
             self.seed_fillet();
@@ -3186,6 +3313,7 @@ impl SectionView {
         self.copy_origin = None;
         self.modifier = None;
         self.radius = None;
+        self.density = None;
         self.hover = SectionPick::default();
         self.cursor = None;
         // The erase gesture has no step of its own - the selection is what it removes - so it
@@ -3217,6 +3345,7 @@ impl SectionView {
         self.modifier = None;
         self.radius = None;
         self.hover = SectionPick::default();
+        self.density = None;
         self.cursor = None;
         self.selecting_for = Some(SelectingFor::Construction(action));
     }
@@ -3344,6 +3473,7 @@ impl SectionView {
         self.grab = None;
         self.hover = SectionPick::default();
         self.cursor = None;
+        self.density = None;
         self.radius = Some(RadiusEdit::new(target));
         Ok(())
     }
@@ -3362,21 +3492,163 @@ impl SectionView {
         self.radius.is_some()
     }
 
+    /// Arms the **local-density gesture's** *select items* step (`section mesh density` with
+    /// nothing picked): the canvas keeps its pick mode, shows the `Select items` prompt and
+    /// `Enter` confirms the pick, which opens the `Factor` field on it.
+    ///
+    /// Like a modifier gesture it puts a creation tool and every other gesture in hand down; an
+    /// empty draft holds nothing to act on, so nothing is armed then.
+    pub(crate) fn arm_density_selection(&mut self) {
+        if !self.has_geometry() {
+            return;
+        }
+        self.set_tool(None);
+        self.band = None;
+        self.grab = None;
+        self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.radius = None;
+        self.hover = SectionPick::default();
+        self.density = None;
+        self.cursor = None;
+        self.selecting_for = Some(SelectingFor::Density);
+    }
+
+    /// Arms the **local-density gesture's** `Factor` field on the pick in hand (`section mesh
+    /// density` with something picked): the crosshair asks how much denser the mesh becomes and
+    /// then how far that density reaches, and the gesture ends as one
+    /// `section mesh density <factor> <distance>` line.
+    ///
+    /// A pick holding nothing asks for the items first, exactly as the bare gesture does; an
+    /// empty draft arms nothing.
+    pub(crate) fn arm_density_factor(&mut self) {
+        if !self.has_geometry() {
+            return;
+        }
+        if self.selection.is_empty() {
+            self.arm_density_selection();
+            return;
+        }
+        self.set_tool(None);
+        self.band = None;
+        self.grab = None;
+        self.move_origin = None;
+        self.copy_origin = None;
+        self.modifier = None;
+        self.radius = None;
+        self.hover = SectionPick::default();
+        self.cursor = None;
+        self.selecting_for = None;
+        self.density = Some(DensityEdit::new());
+    }
+
+    /// Puts the local-density gesture down - its *select items* step or its `Factor` field
+    /// (`section mesh density off`, the line `Esc` queues); answers whether it was in hand.
+    pub(crate) fn cancel_density(&mut self) -> bool {
+        let selecting = matches!(self.selecting_for, Some(SelectingFor::Density));
+        let editing = self.density.take().is_some();
+        if selecting {
+            self.selecting_for = None;
+            self.band = None;
+            self.hover = SectionPick::default();
+        }
+        if selecting || editing {
+            self.cursor = None;
+        }
+        selecting || editing
+    }
+
+    /// Whether the local-density gesture is in hand - its *select items* step or its `Factor`
+    /// field (`section mesh density`).
+    pub(crate) fn densifying(&self) -> bool {
+        matches!(self.selecting_for, Some(SelectingFor::Density)) || self.density.is_some()
+    }
+
+    /// Densifies the mesh along the picked objects by `factor`, reaching `distance` global target
+    /// edge lengths away (`section mesh density <factor> [<distance>]`): every picked point
+    /// anchors a size site, every picked line (straight or arc edge) and every picked circle - as
+    /// its two half-turn arcs - becomes a density curve at `size / factor`, ramping back to the
+    /// global target edge length over that distance. The density edits that left
+    /// the material are dropped first and the mesh is rebuilt around the new ones; the gesture in
+    /// hand ends on the edit. Answers the summary of the rebuilt mesh.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError`] when no contour is closed, or when the mesh the density asks for is
+    /// too dense.
+    pub(crate) fn densify_selection(
+        &mut self,
+        factor: f64,
+        distance: f64,
+    ) -> Result<TessellationSummary, TessellationError> {
+        self.cancel_density();
+        let picked = self.selection.clone();
+        let Some(draft) = self.draft.as_mut() else {
+            return Err(TessellationError::NoArea);
+        };
+        let Some(regions) = draft.closed_regions() else {
+            return Err(TessellationError::NoArea);
+        };
+        draft.tessellation_mut().prune(&regions);
+        // Every edit is attached to the object it was placed on, so it follows that object when
+        // the outline is edited (moved, rotated, re-radiused ...).
+        let points: Vec<(DVec2, Option<DensityTarget>)> = picked
+            .points()
+            .iter()
+            .filter_map(|id| {
+                draft
+                    .points()
+                    .get(*id)
+                    .map(|at| (*at, Some(DensityTarget::Point(*id))))
+            })
+            .collect();
+        let mut edges: Vec<(Edge, Option<DensityTarget>)> = Vec::new();
+        for id in picked.lines() {
+            let Some(line) = draft.lines().get(*id) else {
+                continue;
+            };
+            edges.push((draft.line_edge(*line), Some(DensityTarget::Line(*id))));
+        }
+        for id in picked.circles() {
+            let Some(circle) = draft.circles().get(*id) else {
+                continue;
+            };
+            let center = draft.circle_center(*circle);
+            let right = center + DVec2::new(circle.radius, 0.0);
+            let left = center - DVec2::new(circle.radius, 0.0);
+            let upper = Edge::arc(right, left, center, circle.radius, true);
+            let lower = Edge::arc(left, right, center, circle.radius, true);
+            let target = |half| Some(DensityTarget::Circle { id: *id, half });
+            edges.push((upper, target(0)));
+            edges.push((lower, target(1)));
+        }
+        draft
+            .tessellation_mut()
+            .densify(&points, &edges, factor, distance);
+        self.rebuild_mesh()
+    }
+
     /// The line `Esc` queues to put down what the editor holds in its hand: `section radius off`
-    /// for an armed radius edit, `section <modifier> off` for a modifier gesture - its *select
-    /// items* step included - otherwise the creation tool's own `section tool … off`. With
-    /// **nothing in hand** the selection goes next: `section select clear` while something is
-    /// picked - the twin of the 3D view's `select clear` - and `None` in an empty selection mode
-    /// (and while a move or a copy is in flight, which [`Self::cancel_gesture`] drops without a
-    /// command).
+    /// for an armed radius edit, `section mesh density off` for the local-density gesture - its
+    /// *select items* step or its `Factor` field - `section <modifier> off` for a modifier
+    /// gesture - its *select items* step included - otherwise the creation tool's own
+    /// `section tool … off`. With **nothing in hand** the selection goes next: `section select
+    /// clear` while something is picked - the twin of the 3D view's `select clear` - and `None` in
+    /// an empty selection mode (and while a move or a copy is in flight, which
+    /// [`Self::cancel_gesture`] drops without a command).
     pub(crate) fn escape_command(&self) -> Option<String> {
         if self.radius.is_some() {
             return Some(SECTION_RADIUS_OFF.to_owned());
+        }
+        if self.density.is_some() {
+            return Some(SECTION_MESH_DENSITY_OFF.to_owned());
         }
         if let Some(pending) = self.selecting_for {
             return Some(match pending {
                 SelectingFor::Modifier(modifier) => modifier.off_command(),
                 SelectingFor::Construction(_) => SECTION_CONSTRUCTION_CANCEL.to_owned(),
+                SelectingFor::Density => SECTION_MESH_DENSITY_OFF.to_owned(),
             });
         }
         if let Some(modifier) = self.modifier.as_ref().map(ModifierEdit::modifier) {
@@ -3935,30 +4207,50 @@ impl SectionView {
     /// Builds the tessellation of the closed contour of the draft (`section mesh generate`) and
     /// answers its summary. The mesh is painted again from that moment on.
     ///
+    /// The mesh itself is derived from the draft - [`Self::refresh_outline`] builds it the moment
+    /// a contour closes and rebuilds it for every edit - so this only rebuilds it on demand, shows
+    /// it again and answers its summary.
+    ///
     /// # Errors
     ///
     /// [`TessellationError`] when no contour is closed, the contour cannot be meshed, or the
     /// requested density is too fine.
     pub(crate) fn generate_mesh(&mut self) -> Result<TessellationSummary, TessellationError> {
-        let mesh = self.mesh_from_draft()?;
-        let summary = mesh.summary();
-        self.tessellation = Some(mesh);
+        let summary = self.rebuild_mesh()?;
         self.mesh_shown = true;
         Ok(summary)
     }
 
-    /// Drops the tessellation (`section mesh clear`): the density settings stay, so the next
-    /// `section mesh generate` rebuilds the same mesh.
-    pub(crate) fn clear_mesh(&mut self) {
-        self.tessellation = None;
-    }
-
-    /// Sets the global target edge length (`section mesh size`), in metres. A mesh already shown
-    /// is rebuilt; answers the summary of the rebuilt mesh, or `None` while none was shown.
+    /// Rebuilds the tessellation of the closed contour of the draft and answers its summary,
+    /// leaving the `Show` flag alone: the density edits follow the draft, they do not choose what
+    /// the canvas paints.
     ///
     /// # Errors
     ///
-    /// [`TessellationError`] when the rebuild fails (a mesh now too dense or the contour gone).
+    /// [`TessellationError`] when no contour is closed, the contour cannot be meshed, or the
+    /// requested density is too fine.
+    fn rebuild_mesh(&mut self) -> Result<TessellationSummary, TessellationError> {
+        match self.mesh_from_draft() {
+            Ok(mesh) => {
+                let summary = mesh.summary();
+                self.tessellation = Some(mesh);
+                Ok(summary)
+            }
+            Err(error) => {
+                // A mesh the edit can no longer hold describes the section as it was: it goes.
+                self.tessellation = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Sets the global target edge length (`section mesh size`), in metres. The tessellation of
+    /// the closed contour is rebuilt with it; answers its summary, or `None` while no contour is
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// [`TessellationError`] when the rebuild fails (a mesh now too dense).
     pub(crate) fn set_mesh_size(
         &mut self,
         size: f64,
@@ -3967,10 +4259,12 @@ impl SectionView {
             return Ok(None);
         };
         draft.tessellation_mut().set_size(size);
-        if self.tessellation.is_none() {
-            return Ok(None);
+        match self.rebuild_mesh() {
+            Ok(summary) => Ok(Some(summary)),
+            // Nothing is closed: the size is taken, there is no contour to mesh yet.
+            Err(TessellationError::NoArea) => Ok(None),
+            Err(error) => Err(error),
         }
-        self.generate_mesh().map(Some)
     }
 
     /// Increases the density at the mesh node nearest `at` (`section mesh refine node`), in the
@@ -4010,7 +4304,7 @@ impl SectionView {
             return Err(TessellationError::NoNode);
         };
         draft.tessellation_mut().refine_node(node, size);
-        self.generate_mesh()
+        self.rebuild_mesh()
     }
 
     /// Adds a mesh node at `at` (`section mesh add node`), in the section plane (SI metres): the
@@ -4037,7 +4331,7 @@ impl SectionView {
         }
         draft.tessellation_mut().prune(&regions);
         draft.tessellation_mut().add_node(at, size);
-        self.generate_mesh()
+        self.rebuild_mesh()
     }
 
     /// The section the open draft describes: its closed loops as the outline and the tessellation
@@ -4057,18 +4351,19 @@ impl SectionView {
             return Err(SectionError::Draft(DraftError::Nothing));
         };
         let geometry = Contours::of(draft.loops()?);
-        Section::new_custom(
-            id,
-            name,
-            geometry,
-            self.tessellation.clone(),
-            draft.construction_edges(),
-        )
+        // A section keeps its density as geometry alone: the objects an edit follows in this draft
+        // mean nothing to a draft opened from the saved section later on.
+        let mut mesh = self.tessellation.clone();
+        if let Some(mesh) = mesh.as_mut() {
+            mesh.settings.detach_density();
+        }
+        Section::new_custom(id, name, geometry, mesh, draft.construction_edges())
     }
 
     /// Opens a section of the model in the editor (`section edit`): its outline becomes the
-    /// draft and the tessellation it carries the draft's mesh and density settings. Answers the
-    /// name of the draft it discarded, like [`Self::open`].
+    /// draft and the tessellation it carries the draft's mesh and density settings; a section
+    /// with no stored mesh (a parametric profile) is meshed from its outline. Answers the name of
+    /// the draft it discarded, like [`Self::open`].
     pub(crate) fn open_section(&mut self, section: &Section) -> Option<String> {
         let discarded = self.open(section.name.clone());
         let Some(draft) = self.draft.as_mut() else {
@@ -4115,6 +4410,13 @@ impl SectionView {
         // What was loaded is edited with the pointer, so the editor opens in its selection mode.
         self.tool_kind = None;
         self.tool = LineTool::default();
+        // The fill and the tessellation are derived from the draft: a stored mesh is kept exactly
+        // as it was saved, and a section that carries none (a parametric profile) is meshed as
+        // soon as it is open, like a contour just drawn.
+        self.refresh_fill();
+        if self.tessellation.is_none() {
+            self.tessellation = self.mesh_from_draft().ok();
+        }
         discarded
     }
 
@@ -4139,7 +4441,7 @@ impl SectionView {
         if !draft.tessellation_mut().remove_node(at, tolerance) {
             return Err(TessellationError::NoNode);
         }
-        self.generate_mesh()
+        self.rebuild_mesh()
     }
 
     /// Whether the canvas' right-click menu is open; it owns the keyboard while it is.
@@ -4950,6 +5252,7 @@ pub(crate) fn section_view(
         modifier,
         selecting_for,
         radius: radius_edit,
+        density: density_edit,
         menu_radius,
         cursor,
         gizmo_hovered,
@@ -4976,6 +5279,7 @@ pub(crate) fn section_view(
     let fillet_mode = armed == Some(SectionTool::Fillet);
     let mesh_mode = armed == Some(SectionTool::Mesh);
     let radius_mode = radius_edit.is_some();
+    let density_mode = density_edit.is_some();
     // The menu opened last frame owns the pointer this frame: the click that dismisses it must
     // not also place a point, pan the view or start a drag.
     let menu_was_open = *menu_open;
@@ -5072,6 +5376,12 @@ pub(crate) fn section_view(
         // The *select items* step of a modifier: the crosshair stands on the raw pointer, beside
         // the `Select items` prompt, while the canvas keeps its pick mode.
         *cursor = Some(view.section(position, centre));
+    } else if density_mode {
+        // The local-density `Factor` field reads the pointer itself: the crosshair stands on it
+        // and nothing snaps.
+        if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
+            *cursor = Some(view.section(position, centre));
+        }
     } else if radius_mode {
         // The radius edit reads the pointer itself: the crosshair stands on it, and the `Radius`
         // field is the distance from the curve's centre to it - nothing snaps.
@@ -5409,6 +5719,34 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
+    // The local-density fields in hand: `Enter`, `,`/`Tab` or a click takes the `Factor` field,
+    // showing the default increase until something is typed, and goes on to the `Distance` field
+    // the density reaches, showing the default six global target edge lengths; the same strokes
+    // there densify the mesh at the picked objects - one `section mesh density <factor>
+    // <distance>` line. A field the gesture cannot read leaves it in hand.
+    let mut placed_density = None;
+    if let Some(edit) = density_edit.as_mut()
+        && !owns_keyboard
+    {
+        let mut validate = false;
+        for key in frame_keys.iter() {
+            if let FrameKey::Stroke(stroke) = *key {
+                validate |= edit.apply(stroke);
+            }
+        }
+        if over && response.clicked() && !on_gizmo && !menu_was_open {
+            validate |= edit.apply(Stroke::Place);
+        }
+        if validate {
+            placed_density = edit.command();
+        }
+    }
+    if let Some(line) = placed_density {
+        *density_edit = None;
+        requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+
     // The move's or the copy's origin pick: the fields and the click take the one point the move
     // measures from. `Enter`, a left click or `,` on the last field takes it, and the move (or
     // the copy) then starts from that point on the picked geometry - exactly as a click on a
@@ -5596,11 +5934,12 @@ pub(crate) fn section_view(
         redraw.write(RequestRedraw);
     }
 
-    // The *select items* step of a modifier - or of the construction toggle - parked while
-    // nothing was picked: the canvas keeps its pick mode (click, `Shift`-click, box, lasso) and
-    // `Enter` confirms the pick, handing a modifier over to its own first step - or to `delete`
-    // for the erase gesture - or queueing the construction action's line again, on the spot. A
-    // pick holding only points confirms a modifier but not the construction toggle, which acts on
+    // The *select items* step of a modifier, of the construction toggle or of the local-density
+    // gesture - parked while nothing was picked: the canvas keeps its pick mode (click,
+    // `Shift`-click, box, lasso) and `Enter` confirms the pick, handing a modifier over to its own
+    // first step - or to `delete` for the erase gesture - queueing the construction action's line
+    // again, or opening the local-density `Factor` field, on the spot. A pick holding only points
+    // confirms a modifier and the density gesture but not the construction toggle, which acts on
     // the lines and circles alone.
     if let Some(pending) = *selecting_for
         && !owns_keyboard
@@ -5616,6 +5955,12 @@ pub(crate) fn section_view(
                     .map(str::to_owned)
             }
             SelectingFor::Construction(action) => Some(action.command()),
+            // The local-density gesture goes on to its `Factor` field on the spot: the pick is
+            // made, and the field asks how much denser the mesh becomes against it.
+            SelectingFor::Density => {
+                *density_edit = Some(DensityEdit::new());
+                None
+            }
         };
         if let Some(line) = line {
             requests.write(CommandRequest::new(line));
@@ -5631,7 +5976,7 @@ pub(crate) fn section_view(
     // next click lands it (the 3D view's own move gesture). Every gesture ends as the
     // `section select …` / `section move by …` line the user could have typed, so the pointer and
     // the console mean the same thing.
-    if armed.is_some() || radius_mode || modifier.is_some() {
+    if armed.is_some() || radius_mode || density_mode || modifier.is_some() {
         // A tool, the radius edit or a modifier gesture that reads its point and its field owns
         // the canvas: the highlight and the select gestures go.
         let had_band = band.take().is_some();
@@ -6125,12 +6470,14 @@ pub(crate) fn section_view(
         }
     }
     // The crosshair, its fields and the capture rings belong to the creation tool in hand, to the
-    // move's or the copy's origin pick, to a modifier gesture or to a modifier's *select items*
-    // step: with none of them the canvas is in its selection mode and nothing of them is painted.
+    // move's or the copy's origin pick, to a modifier gesture, to a modifier's or the density
+    // gesture's *select items* step or to the local-density `Factor` field: with none of them the
+    // canvas is in its selection mode and nothing of them is painted.
     if armed.is_some()
         || move_origin.is_some()
         || copy_origin.is_some()
         || radius_mode
+        || density_mode
         || modifier.is_some()
         || selecting_for.is_some()
     {
@@ -6277,6 +6624,16 @@ pub(crate) fn section_view(
             } else if let Some(fields) = modifier_fields(draft, picked, modifier.as_ref(), live, t)
             {
                 fields
+            } else if let Some(edit) = density_edit.as_ref() {
+                // The local-density gesture: the `Factor` field first, then the `Distance` the
+                // density reaches, in multiples of the mesh size - each showing its default until
+                // something is typed.
+                match edit.distance.as_ref() {
+                    None => Fields::Value(t.cursor_factor, &edit.factor, DEFAULT_DENSITY_FACTOR),
+                    Some(field) => {
+                        Fields::Value(t.cursor_distance, field, DEFAULT_DENSITY_DISTANCE)
+                    }
+                }
             } else if let Some(edit) = radius_edit.as_ref() {
                 // The live radius of the edit: the distance from the curve's centre to the
                 // crosshair, in millimetres.
@@ -7197,7 +7554,8 @@ enum Fields<'a> {
     /// base, an axis point of the symmetry: the translated prompt and the live `Y`/`Z`.
     Pick(&'a SectionOrigin, &'a str),
     /// One named field whose value the crosshair drives - the rotate's `Angle`, the scale's
-    /// `Factor` or the offset's `Dist`.
+    /// `Factor` or the offset's `Dist` - or a field the crosshair does not drive, such as the
+    /// local-density `Factor` (the field is the default increase until something is typed).
     Value(&'a str, &'a Axis, f64),
     /// One prompt row alone - the `Select items` a modifier parked in its *select items* step
     /// asks for, with no field to type into.
@@ -8239,7 +8597,7 @@ fn paint_axes(painter: &egui::Painter, view: &View2d, centre: egui::Pos2, min: D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SplitKind;
+    use crate::model::{MESH_CHORD, SplitKind};
 
     /// The centre of the test pane.
     fn centre() -> egui::Pos2 {
@@ -10274,7 +10632,8 @@ mod tests {
     fn a_draft_state_restores_the_outline_and_rebuilds_its_mesh() {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
-        // A 100 mm square, closed, with a 20 mm mesh built on it.
+        // A 100 mm square, closed: its contour meshes itself as the last line lands, and the
+        // 20 mm target edge length is the draft's setting.
         let corners = [
             DVec2::new(0.0, 0.0),
             DVec2::new(0.1, 0.0),
@@ -10285,15 +10644,12 @@ mod tests {
             view.push_line(corners[index], corners[(index + 1) % 4]);
         }
         view.set_mesh_size(0.02).expect("the size is taken");
-        view.generate_mesh().expect("the square meshes");
         let saved = view.draft_state().expect("a draft is open");
         assert!(view.tessellation().is_some());
 
-        // Edits after the snapshot: a moved corner, the mesh cleared and the axes armed.
+        // Edits after the snapshot: a moved corner and the axes armed.
         view.move_points(&[2], DVec2::new(0.05, 0.0));
-        view.clear_mesh();
         view.set_axes(true);
-        assert!(view.tessellation().is_none());
         assert_ne!(view.draft_state(), Some(saved.clone()));
 
         // Restoring brings the outline, the settings, the fill and the mesh back - and the axes
@@ -10303,6 +10659,16 @@ mod tests {
         assert!(view.tessellation().is_some(), "the mesh is rebuilt");
         assert!(view.fill.is_some());
         assert!(!view.axes_shown());
+
+        // A state whose contour was still open holds neither fill nor mesh, and restoring it
+        // builds none.
+        let mut drafting = SectionView::default();
+        drafting.open("Draft".to_owned());
+        let open_state = drafting.draft_state().expect("a draft is open");
+        drafting.push_line(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0));
+        assert!(drafting.restore_draft(&open_state));
+        assert!(drafting.fill.is_none());
+        assert!(drafting.tessellation().is_none());
 
         // Nothing to restore into without a draft: the editor does not open one from the
         // history.
@@ -11783,16 +12149,275 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_contour_is_meshed_the_moment_it_closes() {
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        // An open chain encloses nothing: neither the fill nor the mesh is there.
+        view.push_line(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0));
+        view.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1));
+        view.push_line(DVec2::new(0.1, 0.1), DVec2::new(0.0, 0.1));
+        assert!(view.fill.is_none());
+        assert!(view.tessellation().is_none(), "an open chain is not meshed");
+
+        // The closing line encloses the square: the highlight and the mesh appear on that very
+        // edit, with no command asked for.
+        view.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.0, 0.0));
+        let closed = view.mesh_summary().expect("the closed square is meshed");
+        assert!(closed.nodes > 4, "{}", closed.nodes);
+        assert!(closed.min_angle > 20.0, "{}", closed.min_angle);
+        assert!(view.fill.is_some());
+
+        // Deleting a line opens the contour again: the fill and the mesh go with it.
+        view.remove(&BTreeSet::new(), &BTreeSet::from([3]), &BTreeSet::new());
+        assert!(view.fill.is_none());
+        assert!(view.tessellation().is_none(), "the mesh is derived");
+
+        // A circle is a closed loop on its own: it is meshed the moment it is drawn.
+        view.push_circle(DVec2::new(0.05, 0.05), 0.04);
+        assert!(view.tessellation().is_some(), "the circle is meshed");
+    }
+
+    #[test]
+    fn the_density_gesture_parks_picks_and_ends_through_its_own_line() {
+        let mut view = square_view();
+        // A pick of any object - a point, a line or a circle - confirms the *select items* step;
+        // an empty pick does not.
+        assert!(!confirms_selecting(
+            SelectingFor::Density,
+            &SectionSelection::default()
+        ));
+        let mut picked = SectionSelection::default();
+        picked.replace(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        assert!(confirms_selecting(SelectingFor::Density, &picked));
+        view.set_tool(None);
+        // Nothing picked: the gesture parks in its *select items* step, and Esc puts it down
+        // through its own line.
+        view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        view.arm_density_selection();
+        assert!(view.densifying());
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_MESH_DENSITY_OFF)
+        );
+        assert!(view.cancel_density());
+        assert!(!view.densifying());
+        assert_eq!(view.escape_command(), None);
+        assert!(!view.cancel_density());
+
+        // With a pick in hand the gesture opens its `Factor` field at once (and one armed with
+        // nothing picked on a command asks for the items instead).
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
+        view.arm_density_factor();
+        assert!(view.densifying());
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_MESH_DENSITY_OFF)
+        );
+        // The `Factor` field shows the default increase until something is typed; `Enter`, `,`/`Tab`
+        // take the factor and go on to the `Distance` field, which shows the default six global
+        // target lengths and ends the gesture as the line the console could have taken.
+        let mut edit = DensityEdit::new();
+        assert_eq!(edit.factor(), Some(DEFAULT_DENSITY_FACTOR));
+        assert_eq!(
+            edit.distance(),
+            None,
+            "the distance is asked after the factor"
+        );
+        assert_eq!(edit.command(), None);
+        assert!(!edit.apply(Stroke::Type('3')));
+        assert_eq!(edit.factor(), Some(3.0));
+        assert!(!edit.apply(Stroke::Place), "Enter opens the Distance field");
+        assert_eq!(edit.distance(), Some(DEFAULT_DENSITY_DISTANCE));
+        assert_eq!(edit.command().as_deref(), Some("section mesh density 3"));
+        // Typing the distance sets how far the density reaches; the line carries it.
+        assert!(!edit.apply(Stroke::Type('1')));
+        assert!(!edit.apply(Stroke::Type('0')));
+        assert_eq!(edit.distance(), Some(10.0));
+        assert_eq!(edit.command().as_deref(), Some("section mesh density 3 10"));
+        assert!(
+            edit.apply(Stroke::Next),
+            "`,`/`Tab` applies on the Distance field"
+        );
+        assert!(
+            edit.apply(Stroke::Place),
+            "Enter applies on the Distance field"
+        );
+        // A factor of one or less asks for no increase and keeps the `Factor` field in hand; a
+        // distance of zero asks for no distance and keeps the `Distance` field in hand.
+        let mut one = DensityEdit::new();
+        one.apply(Stroke::Type('1'));
+        assert_eq!(one.factor(), None);
+        assert!(!one.apply(Stroke::Place));
+        assert_eq!(one.distance(), None);
+        assert_eq!(one.command(), None);
+        let mut none = DensityEdit::new();
+        assert!(!none.apply(Stroke::Place));
+        none.apply(Stroke::Type('0'));
+        assert_eq!(none.distance(), None);
+        assert_eq!(none.command(), None);
+        assert!(
+            !none.apply(Stroke::Place),
+            "a distance of zero keeps the Distance field in hand"
+        );
+        // Putting the gesture down leaves the selection mode; the pick stays, so Esc goes on to
+        // clear it.
+        assert!(view.cancel_density());
+        assert!(!view.densifying());
+        assert_eq!(
+            view.escape_command().as_deref(),
+            Some(SECTION_CLEAR_SELECTION)
+        );
+    }
+
+    #[test]
+    fn the_draft_takes_the_name_the_rename_command_gives_it() {
+        // The tab is titled with the draft's name (`section custom <name>`, `section name <name>`):
+        // renaming the draft renames the tab, and nothing else about the draft changes.
+        let mut view = square_view();
+        assert_eq!(view.title(), Some("Bar"));
+        let lines = view.draft().expect("a draft").lines().len();
+        assert!(view.rename_draft("Build".to_owned()));
+        assert_eq!(view.title(), Some("Build"));
+        assert_eq!(view.draft().expect("a draft").name(), "Build");
+        assert_eq!(view.draft().expect("a draft").lines().len(), lines);
+        // Without a draft there is nothing to rename.
+        let mut empty = SectionView::default();
+        assert!(!empty.rename_draft("Build".to_owned()));
+        assert_eq!(empty.title(), None);
+    }
+
+    #[test]
+    fn densifying_the_selection_follows_the_picked_objects() {
+        let mut view = square_view();
+        let coarse = view.mesh_summary().expect("the closed square is meshed");
+        // Pick the bottom edge and densify three times against it.
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
+        view.arm_density_factor();
+        let summary = view
+            .densify_selection(3.0, DEFAULT_DENSITY_DISTANCE)
+            .expect("the square meshes");
+        assert!(
+            summary.nodes > coarse.nodes,
+            "{} vs {}",
+            summary.nodes,
+            coarse.nodes
+        );
+        let settings = view.draft().expect("a draft").tessellation();
+        assert_eq!(settings.curves.len(), 1);
+        assert!((settings.curves[0].size - 0.005 / 3.0).abs() < 1e-12);
+        assert!(!view.densifying(), "the gesture in hand ended on the edit");
+
+        // A picked circle is densified as its two half-turn arcs; a picked point anchors a size
+        // site instead of a curve.
+        let mut circle = SectionView::default();
+        circle.open("C".to_owned());
+        circle.push_circle(DVec2::new(0.05, 0.05), 0.04);
+        let base = circle.mesh_summary().expect("the circle is meshed");
+        circle.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::from([0]));
+        let denser = circle
+            .densify_selection(2.0, DEFAULT_DENSITY_DISTANCE)
+            .expect("the circle meshes");
+        assert!(
+            denser.nodes > base.nodes,
+            "{} vs {}",
+            denser.nodes,
+            base.nodes
+        );
+        assert_eq!(
+            circle.draft().expect("a draft").tessellation().curves.len(),
+            2
+        );
+
+        let mut point = square_view();
+        point.set_selection(BTreeSet::from([1]), BTreeSet::new(), BTreeSet::new());
+        point
+            .densify_selection(2.0, DEFAULT_DENSITY_DISTANCE)
+            .expect("the square meshes");
+        let settings = point.draft().expect("a draft").tessellation();
+        assert_eq!(settings.sites.len(), 1);
+        assert!(settings.curves.is_empty());
+    }
+
+    #[test]
+    fn the_local_density_keeps_affecting_the_same_object_when_the_outline_is_edited() {
+        let mut view = square_view();
+        // Densify the bottom edge (line 0) three times against it.
+        view.set_selection(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
+        view.densify_selection(3.0, DEFAULT_DENSITY_DISTANCE)
+            .expect("the square meshes");
+        let start = view.draft().expect("a draft").tessellation().curves[0].points[0];
+
+        // Dragging the bottom edge's right corner (point 1) 100 mm down moves the edge - and the
+        // density band travels with it instead of staying where the edge used to be: the edit is
+        // attached to the line.
+        view.move_points(&[1], DVec2::new(0.0, -0.1));
+        let settings = view.draft().expect("a draft").tessellation();
+        assert_eq!(settings.curves.len(), 1, "the edit is still there, once");
+        let edge = view
+            .draft()
+            .expect("a draft")
+            .line_edge(view.draft().expect("a draft").lines()[0]);
+        assert!(settings.curves[0].points[0].distance(edge.from) < 1e-12);
+        assert!(settings.curves[0].points[1].distance(edge.to) < 1e-12);
+        assert!(
+            start.distance(edge.from) < 1e-12,
+            "the edge still starts at the same corner"
+        );
+        assert!((settings.size_at((edge.from + edge.to) / 2.0) - 0.005 / 3.0).abs() < 1e-12);
+        assert!(
+            (settings.size_at(DVec2::new(0.05, 0.0)) - 0.005).abs() < 1e-12,
+            "35 mm above the moved edge is outside the 6 x 5 mm zone"
+        );
+        // The mesh follows the edit: it is denser around the moved edge than where the old one
+        // used to run.
+        let mesh = view.tessellation().expect("the moved square meshes");
+        let near = |at: DVec2| {
+            mesh.vertices
+                .iter()
+                .filter(|point| point.distance(at) <= 0.01)
+                .count()
+        };
+        let moved = near(DVec2::new(0.05, -0.05));
+        let old = near(DVec2::new(0.05, 0.0));
+        assert!(moved > old, "{moved} vs {old}");
+
+        // `section save` stores the density as geometry alone: a draft opened from the saved
+        // section carries no object attachment.
+        let saved = view
+            .save_section(SectionId::new(7), "Bar".to_owned())
+            .expect("the square saves");
+        let stored = &saved
+            .tessellation
+            .as_ref()
+            .expect("the mesh was saved")
+            .settings
+            .curves;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].target.is_none());
+        assert!(
+            view.draft().expect("a draft").tessellation().curves[0]
+                .target
+                .is_some(),
+            "the open draft keeps its attachment"
+        );
+    }
+
+    #[test]
     fn the_tessellation_follows_the_density_and_the_local_edits() {
         let mut view = square_view();
-        // Nothing is meshed until the mesh is asked for.
-        assert!(view.tessellation().is_none());
-        let coarse = view.generate_mesh().expect("the square meshes");
+        // A closed contour meshes itself: the tessellation is derived from the draft, so it is
+        // there without a command - and `generate` rebuilds the very same mesh.
+        let coarse = view.mesh_summary().expect("the closed square is meshed");
         assert!(coarse.nodes > 4, "{}", coarse.nodes);
         assert!(coarse.min_angle > 20.0, "{}", coarse.min_angle);
         assert!(view.mesh_shown());
+        assert_eq!(
+            view.generate_mesh().expect("the square meshes"),
+            coarse,
+            "generating again builds the same mesh"
+        );
 
-        // A finer target edge length rebuilds the mesh already shown with more nodes.
+        // A finer target edge length rebuilds the mesh with more nodes.
         let fine = view
             .set_mesh_size(0.0025)
             .expect("the size rebuilds")
@@ -11803,14 +12428,20 @@ mod tests {
             fine.nodes,
             coarse.nodes
         );
-        // A size change with no mesh queues no rebuild.
-        view.clear_mesh();
-        assert!(view.tessellation().is_none());
-        assert_eq!(view.set_mesh_size(0.02).expect("no mesh to rebuild"), None);
-        assert!((view.mesh_size() - 0.02).abs() < 1e-12);
+        // An open contour holds no mesh: the size is taken and nothing is meshed.
+        let mut open = SectionView::default();
+        open.open("Open".to_owned());
+        open.push_line(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0));
+        assert_eq!(
+            open.set_mesh_size(0.02).expect("no contour is closed"),
+            None
+        );
+        assert!((open.mesh_size() - 0.02).abs() < 1e-12);
+        assert!(open.tessellation().is_none());
 
-        // The local edits work on a mesh: refining a node densifies its neighbourhood.
-        let base = view.generate_mesh().expect("the square meshes");
+        // The local edits work on the mesh: back to a coarse one, so the refinement shows.
+        view.set_mesh_size(0.02).expect("the size is taken");
+        let base = view.mesh_summary().expect("a mesh is held");
         assert_eq!(
             view.refine_mesh_node(DVec2::new(0.5, 0.5), None),
             Err(TessellationError::NoNode)
@@ -11852,17 +12483,18 @@ mod tests {
             removed.nodes,
             added.nodes
         );
-        // Clearing keeps the settings: generating again rebuilds the same mesh.
-        view.clear_mesh();
+        // The settings stay on the draft: a mesh built from them again is the same mesh.
         let again = view.generate_mesh().expect("the square meshes again");
         assert_eq!(again, removed);
     }
 
     #[test]
-    fn an_outline_edit_rebuilds_a_mesh_already_shown() {
+    fn the_mesh_follows_the_outline() {
         let mut view = square_view();
-        view.generate_mesh().expect("the square meshes");
-        let before = view.tessellation().cloned().expect("a mesh is held");
+        let before = view
+            .tessellation()
+            .cloned()
+            .expect("the closed square is meshed");
         // A zero-length line changes nothing and leaves the mesh as it was.
         view.push_line(DVec2::new(0.1, 0.1), DVec2::new(0.1, 0.1));
         assert_eq!(view.tessellation(), Some(&before));
@@ -11945,13 +12577,15 @@ mod tests {
                 full_mesh.vertices[b as usize],
                 full_mesh.vertices[c as usize],
             ];
+            // The circle is a chain of chords whose sagitta is at most `MESH_CHORD`, so a
+            // triangle may poke that far across the exact circle - the constraint is the chords.
             let within = corners
                 .iter()
-                .filter(|point| point.distance(center) < radius - 1e-9)
+                .filter(|point| point.distance(center) < radius - MESH_CHORD)
                 .count();
             let beyond = corners
                 .iter()
-                .filter(|point| point.distance(center) > radius + 1e-9)
+                .filter(|point| point.distance(center) > radius + MESH_CHORD)
                 .count();
             assert!(
                 within == 0 || beyond == 0,

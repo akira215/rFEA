@@ -14,6 +14,7 @@
 //! pane body, so no UI logic lives here twice.
 
 use bevy::camera::{Projection, Viewport};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy_egui::{EguiContexts, egui};
@@ -25,15 +26,17 @@ use egui_tiles::{
 use super::app_bar::bar_height;
 use super::chrome;
 use super::console::ConsolePanel;
+use super::gizmo::context_menu_style;
 use super::properties::PropertiesPanel;
 use super::section_view::SectionView;
 use super::sidebar::SidebarPanel;
 use super::status_bar::status_height;
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{
-    ConsoleLayout, DockSide, FontSettings, GuiColors, PaneKind, PropertiesLayout, SidebarLayout,
-    SidebarSide, TileNode, TilesFile,
+    ConsoleLayout, DockSide, FontSettings, GuiColors, MenuSettings, PaneKind, PropertiesLayout,
+    SidebarLayout, SidebarSide, TileNode, TilesFile,
 };
+use crate::command::{CommandRequest, section_name_command};
 use crate::i18n::{Language, Translations};
 
 /// Id of the root ui the tree is built in.
@@ -41,6 +44,17 @@ const ROOT_UI_ID: &str = "rfea_tiles_root";
 
 /// Id of the tree itself, used by egui to track a tab drag.
 const TREE_ID: &str = "rfea_workspace";
+
+/// Id of the section editor tab's rename field, so its text cursor and selection survive the
+/// frames of one rename.
+const TAB_RENAME_ID: &str = "rfea_section_tab_rename";
+
+/// Narrowest the rename field's tab gets, in egui points, so an empty buffer is still a target.
+const TAB_RENAME_MIN_WIDTH: f32 = 80.0;
+
+/// Space to the left and right of a tab's title, in egui points (`egui_tiles`' own default
+/// `tab_title_spacing`, which the stock tab keeps): the rename field sits in the same margins.
+const TAB_TITLE_SPACING: f32 = 8.0;
 
 /// One pane of the workspace.
 ///
@@ -923,6 +937,136 @@ struct TilesBehavior<'a> {
     /// The custom-section draft the editor tab is titled with; `None` while none is open, where
     /// the pane's own translated title stands.
     editor_title: Option<&'a str>,
+    /// The in-place rename of the editor tab, while the tab strip hands one [`TabRename`] in.
+    rename: Option<&'a mut TabRename>,
+    /// The name the rename field committed this frame (`Enter`, or the keyboard taken away):
+    /// read after the tree is drawn, and queued as `section name "<name>"`.
+    renamed: Option<String>,
+    /// The user's menu look, for the tab's context menu.
+    menu: MenuSettings,
+}
+
+/// The in-place rename of the section editor's tab: the title field the `Rename` item of the
+/// tab's context menu opens.
+///
+/// It is the tab strip's own transient, like the console prompt's buffer: the field's text, and
+/// whether it has been given the keyboard yet. The name it commits is the `section name` command
+/// line - the draft's name, made unique among the sections of the project by the command.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct TabRename {
+    /// The text the field holds, or `None` while no tab is being renamed.
+    text: Option<String>,
+    /// Whether the field was given the keyboard: it takes the focus - and selects the whole name,
+    /// so typing replaces it - on the first frame of the rename only.
+    focused: bool,
+}
+
+impl TabRename {
+    /// Opens the field on `name`, the name the draft carries now.
+    fn begin(&mut self, name: &str) {
+        self.text = Some(name.to_owned());
+        self.focused = false;
+    }
+
+    /// Puts the field down, committing nothing (`Esc`, the name committed, or the draft closed).
+    pub(crate) fn cancel(&mut self) {
+        self.text = None;
+        self.focused = false;
+    }
+
+    /// Whether the title is a text field right now.
+    pub(crate) fn active(&self) -> bool {
+        self.text.is_some()
+    }
+}
+
+/// What the rename field asked for on one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenameOutcome {
+    /// Still typing: the field stays in the tab.
+    Editing,
+    /// `Enter`, or a click that took the keyboard away: the name typed, ready to be queued.
+    Commit(String),
+    /// `Esc`, a blank name or no field at all: the rename ends, the name stays as it was.
+    Cancel,
+}
+
+/// What the tab strip reads and writes besides its panes: the in-place rename of the section
+/// editor's tab, the command requests the tabs queue and the user's menu look.
+///
+/// Grouped into one [`SystemParam`] so the system keeps a handful of parameters - a Bevy system
+/// holds at most sixteen.
+#[derive(SystemParam)]
+pub(crate) struct TabStrip<'w> {
+    /// The in-place rename of a tab's title (`Rename` of the section editor tab's menu).
+    rename: ResMut<'w, TabRename>,
+    /// The command requests the tab strip queues: the name a rename commits is the `section
+    /// name` line, like every other action of the interface.
+    requests: MessageWriter<'w, CommandRequest>,
+    /// The contextual-menu look the tab's menu is drawn with.
+    menu: Res<'w, MenuSettings>,
+}
+
+/// The stock `egui_tiles` tab - a title on a flat button - reached through a wrapper that only
+/// forwards the workspace's look and its [`Behavior::on_tab_button`], so the section editor's tab
+/// can put a rename field in place of its title while every other tab keeps the stock one.
+struct StockTab<'a, 'b> {
+    /// The workspace's behaviour the look and the tab button come from.
+    behavior: &'a mut TilesBehavior<'b>,
+}
+
+impl Behavior<Pane> for StockTab<'_, '_> {
+    fn pane_ui(&mut self, _ui: &mut egui::Ui, _tile_id: TileId, _pane: &mut Pane) -> UiResponse {
+        UiResponse::None
+    }
+
+    fn tab_title_for_pane(&mut self, pane: &Pane) -> egui::WidgetText {
+        self.behavior.tab_title_for_pane(pane)
+    }
+
+    fn tab_hover_cursor_icon(&self) -> egui::CursorIcon {
+        self.behavior.tab_hover_cursor_icon()
+    }
+
+    fn tab_bg_color(
+        &self,
+        visuals: &egui::Visuals,
+        tiles: &Tiles<Pane>,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> egui::Color32 {
+        self.behavior.tab_bg_color(visuals, tiles, tile_id, state)
+    }
+
+    fn tab_text_color(
+        &self,
+        visuals: &egui::Visuals,
+        tiles: &Tiles<Pane>,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> egui::Color32 {
+        self.behavior.tab_text_color(visuals, tiles, tile_id, state)
+    }
+
+    fn tab_outline_stroke(
+        &self,
+        visuals: &egui::Visuals,
+        tiles: &Tiles<Pane>,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> egui::Stroke {
+        self.behavior
+            .tab_outline_stroke(visuals, tiles, tile_id, state)
+    }
+
+    fn on_tab_button(
+        &mut self,
+        tiles: &mut Tiles<Pane>,
+        tile_id: TileId,
+        response: egui::Response,
+    ) -> egui::Response {
+        self.behavior.on_tab_button(tiles, tile_id, response)
+    }
 }
 
 impl Behavior<Pane> for TilesBehavior<'_> {
@@ -939,6 +1083,73 @@ impl Behavior<Pane> for TilesBehavior<'_> {
             Pane::SectionEditor => self.editor_title.unwrap_or(self.t.pane_section).into(),
             other => other.title(self.t).into(),
         }
+    }
+
+    fn tab_ui(
+        &mut self,
+        tiles: &mut Tiles<Pane>,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> egui::Response {
+        // The section editor's tab while its title is being renamed: the title is a text field
+        // in the tab (`Rename` of the tab's menu). Every other tab keeps the stock look, and so
+        // does the editor's once the rename is over.
+        let editor = matches!(tiles.get(tile_id), Some(Tile::Pane(Pane::SectionEditor)));
+        if editor && self.rename.as_ref().is_some_and(|rename| rename.active()) {
+            let Some(rename) = self.rename.take() else {
+                return StockTab { behavior: self }.tab_ui(tiles, ui, id, tile_id, state);
+            };
+            let (response, outcome) = rename_tab_ui(self.colors, ui, rename, state);
+            match outcome {
+                RenameOutcome::Editing => {}
+                RenameOutcome::Commit(name) => {
+                    rename.cancel();
+                    self.renamed = Some(name);
+                }
+                RenameOutcome::Cancel => rename.cancel(),
+            }
+            self.rename = Some(rename);
+            return response;
+        }
+        StockTab { behavior: self }.tab_ui(tiles, ui, id, tile_id, state)
+    }
+
+    fn on_tab_button(
+        &mut self,
+        tiles: &mut Tiles<Pane>,
+        tile_id: TileId,
+        button_response: egui::Response,
+    ) -> egui::Response {
+        // Only the section editor's tab has a menu, and only while a draft is open: `Rename` -
+        // its first item - turns the title into a text field in the tab. The menu is drawn from
+        // the global style, so the user's menu look is swapped in for its duration only, like
+        // the canvas' own context menu.
+        let editor = matches!(tiles.get(tile_id), Some(Tile::Pane(Pane::SectionEditor)));
+        let (Some(rename), Some(title)) = (self.rename.as_deref(), self.editor_title) else {
+            return button_response;
+        };
+        if !editor || rename.active() {
+            return button_response;
+        }
+        let ctx = button_response.ctx.clone();
+        let previous = ctx.global_style();
+        let theme = ctx.theme();
+        ctx.set_style_of(theme, context_menu_style(&previous, self.menu));
+        let label = self.t.tab_rename;
+        let mut chosen = false;
+        let _ = button_response.context_menu(|ui| {
+            if ui.button(label).clicked() {
+                chosen = true;
+                ui.close();
+            }
+        });
+        ctx.set_style_of(theme, previous);
+        if chosen && let Some(rename) = self.rename.as_deref_mut() {
+            rename.begin(title);
+        }
+        button_response
     }
 
     fn tab_hover_cursor_icon(&self) -> egui::CursorIcon {
@@ -1030,6 +1241,81 @@ impl Behavior<Pane> for TilesBehavior<'_> {
     }
 }
 
+/// The section editor's tab while its title is being renamed: a text field in the tab, sized to
+/// the name being typed, on the tab's own background (`Rename` of the tab's menu opened it).
+///
+/// `Enter` - or a click that takes the keyboard away - commits the name; `Esc`, or a blank one,
+/// puts the rename down and keeps the name as it was.
+fn rename_tab_ui(
+    colors: GuiColors,
+    ui: &mut egui::Ui,
+    rename: &mut TabRename,
+    state: &TabState,
+) -> (egui::Response, RenameOutcome) {
+    let Some(mut text) = rename.text.take() else {
+        return (
+            ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()),
+            RenameOutcome::Cancel,
+        );
+    };
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let fill = chrome::tab_fill(state.active, false, colors);
+    let text_color = chrome::foregrounds(fill).strong;
+    let field_id = egui::Id::new(TAB_RENAME_ID);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font.clone(), text_color);
+    let width = (galley.size().x + 2.0 * TAB_TITLE_SPACING).max(TAB_RENAME_MIN_WIDTH);
+    let (_, tab_rect) = ui.allocate_space(egui::vec2(width, ui.available_height()));
+    if ui.is_rect_visible(tab_rect) && !state.is_being_dragged {
+        ui.painter().rect_filled(tab_rect.shrink(0.5), 0.0, fill);
+    }
+    let edit = egui::TextEdit::singleline(&mut text)
+        .id(field_id)
+        .font(font)
+        .text_color(text_color)
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO)
+        .desired_width(width - 2.0 * TAB_TITLE_SPACING);
+    let inner = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(tab_rect.shrink2(egui::vec2(TAB_TITLE_SPACING, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| ui.add(edit),
+    );
+    let response = inner.inner;
+    if !rename.focused {
+        // The first frame of the rename: the field takes the keyboard with the whole name
+        // selected, so typing replaces it.
+        rename.focused = true;
+        response.request_focus();
+        let mut state = egui::TextEdit::load_state(ui.ctx(), field_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(text.chars().count()),
+            )));
+        egui::TextEdit::store_state(ui.ctx(), field_id, state);
+    }
+    let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let outcome = if escape {
+        RenameOutcome::Cancel
+    } else if enter || response.lost_focus() {
+        let name = text.trim().to_owned();
+        if name.is_empty() {
+            RenameOutcome::Cancel
+        } else {
+            RenameOutcome::Commit(name)
+        }
+    } else {
+        rename.text = Some(text);
+        RenameOutcome::Editing
+    };
+    (response, outcome)
+}
+
 /// Draws the workspace and publishes where each pane ended up.
 ///
 /// Runs first among the panels: the tile tree decides the rectangles, then the
@@ -1051,6 +1337,7 @@ pub(crate) fn tiles_panel(
     mut properties: ResMut<PropertiesPanel>,
     mut view: ResMut<TilesView>,
     mut editor: ResMut<SectionView>,
+    mut tabs: TabStrip,
     mut capture: ResMut<UiPointerCapture>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -1103,15 +1390,24 @@ pub(crate) fn tiles_panel(
     // The tab title has to outlive the behaviour: it keeps a slice while the tree draws, and the
     // pane slots below borrow the same resource mutably.
     let editor_title = editor.title().map(str::to_owned);
+    // A rename belongs to the draft the tab was titled with: a draft closed (or replaced) while
+    // its title is a text field takes the field with it.
+    if editor_title.is_none() {
+        tabs.rename.cancel();
+    }
     let mut behavior = TilesBehavior {
         t: language.translations(),
         colors: *colors,
         edited: false,
         resizing: std::cell::Cell::new(false),
         editor_title: editor_title.as_deref(),
+        rename: Some(&mut tabs.rename),
+        renamed: None,
+        menu: *tabs.menu,
     };
     state.tree.ui(&mut behavior, &mut root);
     edited |= behavior.edited;
+    let committed = behavior.renamed.take();
     state.record_rects();
     // A redraw is asked for only when the arrangement really moved: a request kept
     // for a hidden pane is not a change, and must not keep the shell awake.
@@ -1137,6 +1433,16 @@ pub(crate) fn tiles_panel(
     let pointer = ctx.input(|input| input.pointer.hover_pos());
     let captured = pointer_is_captured(pointer, behavior.resizing.get(), area, &view);
     capture.capture(captured);
+
+    // The name the tab's field committed is the command line every other rename takes: the
+    // command makes it unique among the sections of the project and puts it on the draft. It is
+    // queued once the tree's borrows are done with.
+    if let Some(name) = committed {
+        tabs.rename.cancel();
+        tabs.requests
+            .write(CommandRequest::new(section_name_command(&name)));
+        redraw.write(RequestRedraw);
+    }
 }
 
 /// Whether the workspace owns the pointer this frame.
@@ -1388,6 +1694,9 @@ mod tests {
                 edited: false,
                 resizing: std::cell::Cell::new(false),
                 editor_title: None,
+                rename: None,
+                renamed: None,
+                menu: MenuSettings::default(),
             };
             state.tree.ui(&mut behavior, &mut root);
             edited = behavior.edited;
@@ -1615,6 +1924,9 @@ mod tests {
             edited: false,
             resizing: std::cell::Cell::new(false),
             editor_title: None,
+            rename: None,
+            renamed: None,
+            menu: MenuSettings::default(),
         };
         assert_eq!(behavior.tab_hover_cursor_icon(), egui::CursorIcon::Default);
     }
@@ -1631,6 +1943,9 @@ mod tests {
             edited: false,
             resizing: std::cell::Cell::new(false),
             editor_title: None,
+            rename: None,
+            renamed: None,
+            menu: MenuSettings::default(),
         };
         let style = egui::Style::default();
         assert!(
@@ -1723,6 +2038,9 @@ mod tests {
             edited: false,
             resizing: std::cell::Cell::new(false),
             editor_title: Some("Bar 2"),
+            rename: None,
+            renamed: None,
+            menu: MenuSettings::default(),
         };
         assert_eq!(
             behavior.tab_title_for_pane(&Pane::SectionEditor).text(),
@@ -1742,5 +2060,196 @@ mod tests {
             behavior.tab_title_for_pane(&Pane::SectionEditor).text(),
             "Section"
         );
+    }
+
+    #[test]
+    fn the_editor_tab_offers_rename_and_the_item_opens_the_title_field() {
+        // One headless pass of a stand-in tab button handed to the behaviour as the editor's tab:
+        // answers the labels painted and the button's rectangle.
+        fn pass(
+            ctx: &egui::Context,
+            state: &mut TilesState,
+            rename: &mut TabRename,
+            events: Vec<egui::Event>,
+        ) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let t = Language::English.translations();
+            let editor = state
+                .pane_id(Pane::SectionEditor)
+                .expect("the editor pane is in the tree");
+            let tiles = &mut state.tree.tiles;
+            let mut behavior = TilesBehavior {
+                t,
+                colors: GuiColors::default(),
+                edited: false,
+                resizing: std::cell::Cell::new(false),
+                editor_title: Some("Bar 2"),
+                rename: Some(rename),
+                renamed: None,
+                menu: MenuSettings::default(),
+            };
+            let button = std::cell::Cell::new(egui::Rect::NOTHING);
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = ui.button("Bar 2");
+                button.set(response.rect);
+                let _ = behavior.on_tab_button(tiles, editor, response);
+            });
+            output.textures_delta.clear();
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (labels, button.get())
+        }
+        let ctx = egui::Context::default();
+        let mut state = TilesState::default();
+        let mut rename = TabRename::default();
+        let modifiers = egui::Modifiers::default();
+        let click = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+
+        // Hover, the right press and its release, then a pass with the menu open.
+        let at = pass(&ctx, &mut state, &mut rename, Vec::new()).1.center();
+        let mut labels = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![click(at, secondary, true)],
+            vec![click(at, secondary, false)],
+            Vec::new(),
+        ] {
+            labels = pass(&ctx, &mut state, &mut rename, events).0;
+        }
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == "Rename")
+            .map(|(_, rect)| rect.center())
+            .expect("the tab's menu offers Rename");
+        assert!(
+            !rename.active(),
+            "the menu alone opens no field: {labels:?}"
+        );
+
+        // A left click on `Rename` opens the title field on the draft's name.
+        pass(
+            &ctx,
+            &mut state,
+            &mut rename,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        pass(
+            &ctx,
+            &mut state,
+            &mut rename,
+            vec![click(target, primary, true)],
+        );
+        pass(
+            &ctx,
+            &mut state,
+            &mut rename,
+            vec![click(target, primary, false)],
+        );
+        assert!(rename.active(), "Rename opens the title field");
+        assert_eq!(rename.text.as_deref(), Some("Bar 2"));
+    }
+
+    #[test]
+    fn the_tab_rename_field_takes_the_keyboard_and_commits_its_name() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 80.0));
+        let state = TabState {
+            active: true,
+            is_being_dragged: false,
+            closable: false,
+        };
+        // One pass of the field: what it asked for, and whether it holds the keyboard.
+        let run = |ctx: &egui::Context,
+                   rename: &mut TabRename,
+                   events: Vec<egui::Event>|
+         -> (RenameOutcome, bool) {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut outcome = RenameOutcome::Editing;
+            let mut focused = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                let (response, next) = rename_tab_ui(GuiColors::default(), ui, rename, &state);
+                focused = response.has_focus();
+                outcome = next;
+            });
+            output.textures_delta.clear();
+            (outcome, focused)
+        };
+        let key = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        // No field while no tab is being renamed.
+        let mut rename = TabRename::default();
+        assert!(!rename.active());
+        let (outcome, focused) = run(&ctx, &mut rename, Vec::new());
+        assert_eq!(outcome, RenameOutcome::Cancel);
+        assert!(!focused);
+
+        // `Rename` opens the field on the draft's name; it takes the keyboard on the first pass
+        // and is the field in hand on the next.
+        rename.begin("Bar");
+        assert!(rename.active());
+        let (outcome, _) = run(&ctx, &mut rename, Vec::new());
+        assert_eq!(outcome, RenameOutcome::Editing);
+        assert!(rename.text.is_some(), "the field stays in the tab");
+        let (outcome, focused) = run(&ctx, &mut rename, Vec::new());
+        assert_eq!(outcome, RenameOutcome::Editing);
+        assert!(focused, "the field holds the keyboard");
+
+        // The whole name is selected, so typing replaces it; `Enter` commits the typed name.
+        let (outcome, _) = run(
+            &ctx,
+            &mut rename,
+            vec![
+                egui::Event::Text("Build".to_owned()),
+                key(egui::Key::Enter, true),
+                key(egui::Key::Enter, false),
+            ],
+        );
+        assert_eq!(outcome, RenameOutcome::Commit("Build".to_owned()));
+        assert!(!rename.active(), "the title is a title again");
+
+        // `Esc` puts the rename down without committing anything.
+        rename.begin("Bar");
+        let _ = run(&ctx, &mut rename, Vec::new());
+        let _ = run(&ctx, &mut rename, Vec::new());
+        let (outcome, _) = run(
+            &ctx,
+            &mut rename,
+            vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false)],
+        );
+        assert_eq!(outcome, RenameOutcome::Cancel);
+        assert!(!rename.active());
     }
 }

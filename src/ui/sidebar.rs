@@ -31,13 +31,13 @@ use crate::app::settings::{
     SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
-    ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, MeshMethod,
-    SectionMethod, SectionModifier, SectionTool, beam_ghost_opacity_command,
-    beam_gizmo_size_command, beam_highlight_color_command, beam_middle_size_command,
-    beam_size_command, beam_snap_size_command, beam_width_command, node_color_command,
-    node_ghost_opacity_command, node_hover_color_command, node_hover_diameter_command,
-    node_selection_color_command, node_selection_diameter_command, node_size_command,
-    section_mesh_size_command, sidebar_tab_command,
+    ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, SectionMethod,
+    SectionModifier, SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command,
+    beam_highlight_color_command, beam_middle_size_command, beam_size_command,
+    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_opacity_command,
+    node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
+    node_selection_diameter_command, node_size_command, section_mesh_size_command,
+    sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::units::format_grouped;
@@ -166,10 +166,12 @@ const SECTION_OFFSET_COMMAND: &str = "section offset";
 const SECTION_MESH_SIZE_MIN: f32 = 0.1;
 const SECTION_MESH_SIZE_MAX: f32 = 1000.0;
 
-/// The lines the `Tessellation` frame's buttons queue.
-const SECTION_MESH_GENERATE_COMMAND: &str = "section mesh generate";
-const SECTION_MESH_CLEAR_COMMAND: &str = "section mesh clear";
+/// The line the `Tessellation` frame's eye icon queues: it shows or hides the mesh.
 const SECTION_MESH_SHOW_COMMAND: &str = "section mesh show toggle";
+
+/// The line the `Tessellation` frame's local-density icon queues: it arms or puts down the
+/// gesture that densifies the mesh along picked objects.
+const SECTION_MESH_DENSITY_COMMAND: &str = "section mesh density toggle";
 
 /// The line the cursor icon of the `Geometry` frame queues: the editor's selection mode.
 const SECTION_SELECT_COMMAND: &str = "section tool select";
@@ -466,8 +468,8 @@ struct SectionMeshDrafts {
     mesh_size: Option<f32>,
 }
 
-/// What the `Tessellation` frame draws from: the mesh summary, the draft's target edge length and
-/// whether the mesh is shown or the mesh tool is in hand.
+/// What the `Tessellation` frame draws from: the mesh summary, the draft's target edge length,
+/// whether the mesh is painted on the canvas and whether the local-density gesture is in hand.
 #[derive(Debug, Clone, Copy)]
 struct SectionMeshPanel {
     /// The summary of the mesh, `None` while no mesh exists.
@@ -476,20 +478,20 @@ struct SectionMeshPanel {
     size_mm: f32,
     /// Whether the mesh is painted on the canvas (`section mesh show`).
     shown: bool,
-    /// The mesh tool's method while it is the tool in hand.
-    tool: Option<MeshMethod>,
+    /// Whether the local-density gesture is in hand (`section mesh density`): its icon reads lit.
+    density: bool,
 }
 
 impl Default for SectionMeshPanel {
-    /// The values a fresh draft has: no mesh yet, the default target edge length, the mesh
-    /// shown, no mesh tool in hand.
+    /// The values a fresh draft has: no mesh yet, the default target edge length, the mesh shown
+    /// and no local-density gesture in hand.
     fn default() -> Self {
         Self {
             summary: None,
             // The default target edge length of a draft, in millimetres.
             size_mm: (crate::model::DEFAULT_MESH_SIZE * 1000.0) as f32,
             shown: true,
-            tool: None,
+            density: false,
         }
     }
 }
@@ -761,8 +763,7 @@ pub(crate) fn sidebar_panel(
                                     summary: modes.section.mesh_summary(),
                                     size_mm: (modes.section.mesh_size() * 1000.0) as f32,
                                     shown: modes.section.mesh_shown(),
-                                    tool: (modes.section.armed() == Some(SectionTool::Mesh))
-                                        .then(|| modes.section.mesh_method()),
+                                    density: modes.section.densifying(),
                                 },
                                 menu: *modes.menu,
                                 tool: *modes.tool,
@@ -1119,23 +1120,40 @@ fn section_properties_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     }
 }
 
-/// Draws the `Tessellation` frame: the target edge length of the mesh, the buttons that build,
-/// clear and show it, the two mesh-tool buttons and the read-out of what the mesh holds.
+/// Draws the `Tessellation` frame: the icons that show or hide the mesh and arm the local-density
+/// gesture, the target edge length of the mesh and the read-out of what the mesh holds.
 ///
-/// The `Size:` field is a draft across the gesture (like the `Style` fields) and queues one
-/// `section mesh size` line when it ends; `Generate`, `Clear` and `Show` queue their own lines;
-/// `Refine` and `Add Node` arm the mesh tool on the canvas (`section tool mesh refine|node
-/// toggle`). The read-out below prints the numbers the mesh holds - names and numbers only, no
-/// prose.
+/// The mesh itself is derived from the draft - the editor builds it the moment a contour closes
+/// and rebuilds it for every edit - so the frame holds no button that builds or drops it. Two
+/// icon-only controls head the body, flush under the frame title (their translated names are the
+/// hover text, both inert while the draft holds no mesh): the **eye**, lit while the mesh is
+/// painted, which queues `section mesh show toggle`, then the **local-density** tool, lit while
+/// its gesture is in hand, which queues `section mesh density toggle` - the gesture asks for the
+/// objects to densify and then for the increase factor. The `Size:` field is a draft across the
+/// gesture (like the `Style` fields) and queues one `section mesh size` line when it ends. The
+/// read-out below prints the numbers the mesh holds - names and numbers only, no prose.
 fn section_tessellation_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
     let t = pane.t;
-    let enabled = ui.is_enabled();
-    let foregrounds = chrome::foregrounds(pane.colors.background_top);
-    let color = if enabled {
-        foregrounds.strong
-    } else {
-        foregrounds.idle.gamma_multiply(FRAME_GLYPH_DISABLED)
-    };
+    let colors = pane.colors;
+    let summary = pane.section_mesh.summary;
+    let shown = pane.section_mesh.shown;
+    let density = pane.section_mesh.density;
+
+    // The eye and the local-density tool are the first controls of the frame body, flush under
+    // the frame title, like the axes icon of `Section Properties`. Both are drawn by
+    // `section_frame_icon`, which takes the frame's own foregrounds - so a hovered control never
+    // letters itself with the drag-edge colour.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        ui.add_enabled_ui(summary.is_some(), |ui| {
+            if section_mesh_eye_icon(ui, shown, t, colors) {
+                pane.commands.push(SECTION_MESH_SHOW_COMMAND.to_owned());
+            }
+            if section_mesh_density_icon(ui, density, t, colors) {
+                pane.commands.push(SECTION_MESH_DENSITY_COMMAND.to_owned());
+            }
+        });
+    });
 
     // The `Size:` field: the global target edge length in millimetres, one line when it ends.
     ui.add_space(FRAME_FIELD_GAP);
@@ -1162,56 +1180,8 @@ fn section_tessellation_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
         }
     });
 
-    // `Generate`, `Clear` and `Show`: one command line per click, `Show` lit while the mesh is
-    // painted.
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.horizontal(|ui| {
-        let generate = egui::RichText::new(t.section_mesh_generate).color(color);
-        if ui
-            .add_enabled(enabled, egui::Button::new(generate))
-            .clicked()
-        {
-            pane.commands.push(SECTION_MESH_GENERATE_COMMAND.to_owned());
-        }
-        let clear = egui::RichText::new(t.section_mesh_clear).color(color);
-        if ui.add_enabled(enabled, egui::Button::new(clear)).clicked() {
-            pane.commands.push(SECTION_MESH_CLEAR_COMMAND.to_owned());
-        }
-        let show = egui::RichText::new(t.section_mesh_show).color(color);
-        if ui
-            .add_enabled(
-                enabled,
-                egui::Button::new(show).selected(pane.section_mesh.shown),
-            )
-            .clicked()
-        {
-            pane.commands.push(SECTION_MESH_SHOW_COMMAND.to_owned());
-        }
-    });
-
-    // `Refine` and `Add Node`: the mesh tool on the canvas, each lit while its method is in hand.
-    ui.add_space(FRAME_FIELD_GAP);
-    ui.horizontal(|ui| {
-        let refine = egui::RichText::new(t.section_mesh_refine).color(color);
-        let refine_on = enabled && pane.section_mesh.tool == Some(MeshMethod::Refine);
-        if ui
-            .add_enabled(enabled, egui::Button::new(refine).selected(refine_on))
-            .clicked()
-        {
-            pane.commands.push(MeshMethod::Refine.toggle_command());
-        }
-        let add = egui::RichText::new(t.section_mesh_add_node).color(color);
-        let add_on = enabled && pane.section_mesh.tool == Some(MeshMethod::Node);
-        if ui
-            .add_enabled(enabled, egui::Button::new(add).selected(add_on))
-            .clicked()
-        {
-            pane.commands.push(MeshMethod::Node.toggle_command());
-        }
-    });
-
     // The read-out of the mesh: nodes, triangles and the smallest interior angle.
-    if let Some(summary) = pane.section_mesh.summary {
+    if let Some(summary) = summary {
         ui.add_space(FRAME_FIELD_GAP);
         let rows = [
             (t.section_mesh_nodes.to_owned(), summary.nodes.to_string()),
@@ -2458,6 +2428,39 @@ fn section_axes_icon(ui: &mut egui::Ui, on: bool, t: &Translations, colors: GuiC
     response.on_hover_text(t.section_properties_axes).clicked()
 }
 
+/// Draws the **mesh eye** control of the `Tessellation` frame and returns whether it was clicked.
+///
+/// It is the frame's one control: an icon-only button - its translated name is the hover text -
+/// that shows or hides the tessellation on the canvas (`section mesh show toggle`), lit while the
+/// mesh is painted. The mesh itself follows the draft, so there is no button that builds or drops
+/// it.
+fn section_mesh_eye_icon(ui: &mut egui::Ui, on: bool, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, paint_mesh_eye_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_mesh_show).clicked()
+}
+
+/// Draws the **local-density** control of the `Tessellation` frame and returns whether it was
+/// clicked.
+///
+/// An icon-only button - its translated name is the hover text - that arms or puts down the
+/// gesture which densifies the mesh along the picked objects (`section mesh density toggle`), lit
+/// while the gesture - its *select items* step or its `Factor` field - is in hand.
+fn section_mesh_density_icon(
+    ui: &mut egui::Ui,
+    on: bool,
+    t: &Translations,
+    colors: GuiColors,
+) -> bool {
+    let (response, enabled) = section_frame_icon(ui, on, colors, paint_density_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_mesh_density).clicked()
+}
+
 /// Draws the **`Center on CoG`** control of the `Geometry` frame and returns whether it was
 /// clicked.
 ///
@@ -2635,6 +2638,62 @@ fn paint_construction_icon(painter: &egui::Painter, glyph: egui::Rect, color: eg
     let (start, end) = (point(0.18, 0.82), point(0.82, 0.18));
     for shape in egui::Shape::dashed_line(&[start, end], stroke, 1.4, 2.0) {
         painter.add(shape);
+    }
+}
+
+/// Paints the glyph of the mesh eye control of the `Tessellation` frame: an open eye - two curved
+/// lids meeting at the corners of the box, with the pupil ringed on their crossing and a dot at
+/// its centre.
+fn paint_mesh_eye_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    // Each lid is a sampled arc through the middle of the box: the upper one bows up to 0.16,
+    // the lower one down to 0.84, and both end on the corners at 0.04 and 0.96.
+    let steps = 10;
+    let mut previous_upper = point(0.04, 0.50);
+    let mut previous_lower = previous_upper;
+    for step in 1..=steps {
+        let across = step as f32 / steps as f32;
+        let x = 0.04 + 0.92 * across;
+        let bow = (std::f32::consts::PI * across).sin() * 0.34;
+        let upper = point(x, 0.50 - bow);
+        let lower = point(x, 0.50 + bow);
+        painter.line_segment([previous_upper, upper], stroke);
+        painter.line_segment([previous_lower, lower], stroke);
+        previous_upper = upper;
+        previous_lower = lower;
+    }
+    // The pupil: a ring on the crossing with a dot at its centre.
+    painter.circle_stroke(glyph.center(), glyph.width() * 0.17, stroke);
+    painter.circle_filled(glyph.center(), glyph.width() * 0.07, color);
+}
+
+/// Paints the glyph of the local-density control of the `Tessellation` frame: a square mesh with
+/// both diagonals (four triangles meeting at its centre) and one quadrant subdivided again - the
+/// mesh made locally denser.
+fn paint_density_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    let square = egui::Rect::from_two_pos(point(0.10, 0.10), point(0.90, 0.90));
+    painter.rect_stroke(
+        square,
+        egui::CornerRadius::ZERO,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    for (from, to) in [
+        (point(0.10, 0.10), point(0.90, 0.90)),
+        (point(0.10, 0.90), point(0.90, 0.10)),
+    ] {
+        painter.line_segment([from, to], stroke);
+    }
+    // The lower-left triangle of the square split again: its two midlines turn it into four finer
+    // triangles, so the mesh reads as denser there than on the rest of the square.
+    for (from, to) in [
+        (point(0.30, 0.10), point(0.30, 0.50)),
+        (point(0.10, 0.30), point(0.50, 0.30)),
+    ] {
+        painter.line_segment([from, to], stroke);
     }
 }
 
@@ -3996,15 +4055,11 @@ mod tests {
                 // in the `Section view` tab of `UI Settings`.
                 t.section_frame_tessellation.to_owned(),
                 // The `Tessellation` frame: the target edge length field (value and unit painted
-                // apart) and the five buttons of the mesh, with no read-out while it holds none.
+                // apart) and no read-out while it holds none - its one control, the mesh eye, is a
+                // glyph, not prose (the mesh itself follows the draft, so no button builds it).
                 t.section_mesh_size.to_owned(),
                 "5.0".to_owned(),
                 SECTION_SIZE_UNIT.to_owned(),
-                t.section_mesh_generate.to_owned(),
-                t.section_mesh_clear.to_owned(),
-                t.section_mesh_show.to_owned(),
-                t.section_mesh_refine.to_owned(),
-                t.section_mesh_add_node.to_owned(),
                 // The `Section Properties` frame: its title alone - its axes control is a glyph,
                 // not prose, and the frame has nothing to read out without a draft.
                 t.section_frame_properties.to_owned()
@@ -4615,6 +4670,315 @@ mod tests {
             painted.width() > box_.width() * 0.6 && painted.height() > box_.height() * 0.6,
             "the axes glyph only paints {painted:?}"
         );
+    }
+
+    #[test]
+    fn the_mesh_eye_glyph_stays_inside_its_box() {
+        let ctx = egui::Context::default();
+        let box_ = egui::Rect::from_min_size(egui::pos2(4.0, 6.0), egui::Vec2::splat(20.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_mesh_eye_icon(ui.painter(), box_, egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let mut points = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Circle(circle) => {
+                    let radius = egui::vec2(circle.radius, circle.radius);
+                    points.push(circle.center - radius);
+                    points.push(circle.center + radius);
+                }
+                egui::Shape::LineSegment { points: ends, .. } => points.extend_from_slice(ends),
+                _ => {}
+            }
+        }
+        assert!(!points.is_empty(), "the mesh eye glyph painted nothing");
+        let painted = egui::Rect::from_points(&points);
+        assert!(
+            box_.contains_rect(painted),
+            "the mesh eye glyph paints outside its box: {painted:?} vs {box_:?}"
+        );
+        // The eye fills the box it is given, which is what makes the icon readable at 22 pt.
+        assert!(
+            painted.width() > box_.width() * 0.6 && painted.height() > box_.height() * 0.6,
+            "the mesh eye glyph only paints {painted:?}"
+        );
+    }
+
+    #[test]
+    fn the_density_glyph_stays_inside_its_box() {
+        let ctx = egui::Context::default();
+        let box_ = egui::Rect::from_min_size(egui::pos2(4.0, 6.0), egui::Vec2::splat(20.0));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_density_icon(ui.painter(), box_, egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let mut points = Vec::new();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::LineSegment { points: ends, .. } => points.extend_from_slice(ends),
+                egui::Shape::Rect(rect) => {
+                    points.push(rect.rect.left_top());
+                    points.push(rect.rect.right_bottom());
+                }
+                _ => {}
+            }
+        }
+        assert!(!points.is_empty(), "the density glyph painted nothing");
+        let painted = egui::Rect::from_points(&points);
+        assert!(
+            box_.contains_rect(painted),
+            "the density glyph paints outside its box: {painted:?} vs {box_:?}"
+        );
+        // The square mesh fills the box it is given, which is what makes the icon readable at
+        // 22 pt.
+        assert!(
+            painted.width() > box_.width() * 0.6 && painted.height() > box_.height() * 0.6,
+            "the density glyph only paints {painted:?}"
+        );
+        // The subdivided corner is painted too: two diagonals and the two midlines of one
+        // quadrant - four line segments beside the square outline.
+        let strokes = output
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        assert_eq!(strokes, 4, "the density glyph painted {strokes} lines");
+    }
+
+    /// The `Tessellation` frame, driven headlessly with the summary of a mesh.
+    struct TessellationPane {
+        ctx: egui::Context,
+        screen: egui::Rect,
+        /// What the mesh holds, `None` while the draft has none.
+        summary: Option<TessellationSummary>,
+        /// Whether the mesh is painted on the canvas.
+        shown: bool,
+        /// Whether the local-density gesture is in hand.
+        density: bool,
+        /// The icon-only control boxes the last frame painted.
+        icons: Vec<egui::Rect>,
+        /// The fill of each icon-only control box, in the order they were painted.
+        icon_fills: Vec<(egui::Rect, egui::Color32)>,
+        /// Lines the pane queued.
+        commands: Vec<String>,
+    }
+
+    impl TessellationPane {
+        /// The frame alone: `Geometry` and `Properties` are closed so the icons sit at the top of
+        /// the screen, where the headless pointer can reach them.
+        fn new(summary: Option<TessellationSummary>) -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 500.0)),
+                summary,
+                shown: true,
+                density: false,
+                icons: Vec::new(),
+                icon_fills: Vec::new(),
+                commands: Vec::new(),
+            }
+        }
+
+        /// The centre of the mesh eye: the first icon-only control of the frame.
+        fn eye_icon(&self) -> egui::Pos2 {
+            self.icons
+                .first()
+                .copied()
+                .expect("the frame painted no mesh eye")
+                .center()
+        }
+
+        /// The centre of the local-density tool: the second icon-only control of the frame.
+        fn density_icon(&self) -> egui::Pos2 {
+            self.icons
+                .get(1)
+                .copied()
+                .expect("the frame painted no local-density icon")
+                .center()
+        }
+
+        /// One frame of the `sections` tab, answering every caption it painted with where.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            let input = egui::RawInput {
+                screen_rect: Some(self.screen),
+                events,
+                ..Default::default()
+            };
+            let t = Language::default().translations();
+            let mut node_style = NodeDrafts::default();
+            let mut beam_style = BeamDrafts::default();
+            let mut section_drafts = SectionMeshDrafts::default();
+            let mut section_frames = SectionFrames::default();
+            section_frames.toggle(SectionFrame::Geometry);
+            section_frames.toggle(SectionFrame::Properties);
+            let commands = &mut self.commands;
+            let summary = self.summary;
+            let shown = self.shown;
+            let density = self.density;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                ui.set_min_width(272.0);
+                ui.set_max_width(272.0);
+                let mut pane = PaneData {
+                    frames: GeometryFrames::default(),
+                    section_frames: &mut section_frames,
+                    section_active: true,
+                    section_tool: None,
+                    section_has_objects: false,
+                    section_modifier: None,
+                    section_construction: false,
+                    section_report: None,
+                    section_axes: false,
+                    section_mesh: SectionMeshPanel {
+                        summary,
+                        size_mm: 5.0,
+                        shown,
+                        density,
+                    },
+                    menu: MenuSettings::default(),
+                    tool: NodeTool::default(),
+                    beam_tool: BeamTool::default(),
+                    properties: PropertiesLayout::default(),
+                    nodes: NodeDisplay::default(),
+                    beams: BeamDisplay::default(),
+                    node_style: &mut node_style,
+                    beam_style: &mut beam_style,
+                    section_drafts: &mut section_drafts,
+                    t,
+                    colors: GuiColors::default(),
+                    commands,
+                };
+                let _ = tab_content(ui, SidebarTab::Sections, FontSettings::default(), &mut pane);
+            });
+            // The delta belongs to a renderer this test does not have.
+            output.textures_delta.clear();
+            self.icons = painted_icon_boxes(&output);
+            self.icon_fills = painted_icon_fills(&output);
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The rectangle and the fill of every icon-only control box of a frame an output painted.
+    fn painted_icon_fills(output: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Rect, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - FRAME_ICON_BUTTON).abs() < 0.01
+                        && (rect.rect.height() - FRAME_ICON_BUTTON).abs() < 0.01 =>
+                {
+                    out.push((rect.rect, rect.fill));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn the_section_mesh_eye_button_queues_its_line() {
+        let summary = TessellationSummary {
+            nodes: 120,
+            triangles: 200,
+            min_angle: 24.6,
+        };
+        let mut pane = TessellationPane::new(Some(summary));
+        let painted = pane.frame(Vec::new());
+        let t = Language::default().translations();
+        // The eye heads the frame body: below the frame title, above the target edge length.
+        let at = pane.eye_icon();
+        let title = caption_at(&painted, t.section_frame_tessellation);
+        let size = caption_at(&painted, t.section_mesh_size);
+        assert!(at.y > title.y, "the mesh eye is not under its title");
+        assert!(
+            at.y < size.y,
+            "the mesh eye is not above the size field: {at:?} vs {size:?}"
+        );
+        // The frame holds those two controls and the read-out of the mesh: no button builds or
+        // drops the tessellation - it follows the draft.
+        caption_at(&painted, t.section_mesh_nodes);
+        assert_eq!(pane.icons.len(), 2, "the frame painted {:?}", pane.icons);
+        for gone in ["Generate", "Clear", "Refine", "Add Node"] {
+            assert!(
+                !painted.iter().any(|(text, _)| text == gone),
+                "the frame still paints a `{gone}` button: {painted:?}"
+            );
+        }
+        // The eye is the first of the two, left of the local-density tool.
+        let density = pane.density_icon();
+        assert!(
+            at.x < density.x,
+            "the eye is not left of the density tool: {at:?} vs {density:?}"
+        );
+        pane.frame(vec![moved(at)]);
+        pane.frame(vec![button(at, true)]);
+        pane.frame(vec![button(at, false)]);
+        assert_eq!(pane.commands, ["section mesh show toggle"]);
+
+        // Without a mesh there is nothing to show and nothing to densify: the eye is inert.
+        let mut empty = TessellationPane::new(None);
+        empty.frame(Vec::new());
+        let at = empty.eye_icon();
+        empty.frame(vec![moved(at)]);
+        empty.frame(vec![button(at, true)]);
+        empty.frame(vec![button(at, false)]);
+        assert!(empty.commands.is_empty(), "{:?}", empty.commands);
+    }
+
+    #[test]
+    fn the_section_mesh_density_button_queues_its_line() {
+        let summary = TessellationSummary {
+            nodes: 120,
+            triangles: 200,
+            min_angle: 24.6,
+        };
+        let mut pane = TessellationPane::new(Some(summary));
+        pane.frame(Vec::new());
+        let at = pane.density_icon();
+        pane.frame(vec![moved(at)]);
+        pane.frame(vec![button(at, true)]);
+        pane.frame(vec![button(at, false)]);
+        assert_eq!(pane.commands, ["section mesh density toggle"]);
+
+        // Without a mesh there is nothing to densify: the tool is inert.
+        let mut empty = TessellationPane::new(None);
+        empty.frame(Vec::new());
+        let at = empty.density_icon();
+        empty.frame(vec![moved(at)]);
+        empty.frame(vec![button(at, true)]);
+        empty.frame(vec![button(at, false)]);
+        assert!(empty.commands.is_empty(), "{:?}", empty.commands);
+
+        // The tool reads lit while its gesture is in hand: its box takes the raised surface the
+        // `section_frame_icon` paints a lit control with.
+        let lit_fill = |density: bool| {
+            let mut state = TessellationPane::new(Some(summary));
+            state.density = density;
+            state.frame(Vec::new());
+            state
+                .icon_fills
+                .get(1)
+                .map(|(_, fill)| *fill)
+                .expect("the density icon painted no box")
+        };
+        let colors = GuiColors::default();
+        assert_eq!(lit_fill(true), chrome::tab_fill(true, false, colors));
+        assert_eq!(lit_fill(false), chrome::tab_fill(false, false, colors));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use bevy::math::DVec2;
 use super::contour::{Edge, Loop, Outline};
 use super::mesh::{MESH_CHORD, MeshError, MeshSummary, SectionMesh};
 use super::region::{RegionError, Regions};
-use super::tessellation::TessellationSettings;
+use super::tessellation::{DensityShape, DensityTarget, TessellationSettings};
 
 /// The circle an **arc edge** of the draft runs on: its centre, its radius and the way it turns
 /// from the edge's start to its end.
@@ -735,6 +735,13 @@ impl SectionDraft {
         &self.name
     }
 
+    /// Gives the draft another name (`section name`, the `Rename` item of the editor tab's menu):
+    /// the name the tab shows and `section save` writes the section under. The name the draft
+    /// takes is made unique in the model before it gets here.
+    pub(crate) fn set_name(&mut self, name: String) {
+        self.name = name;
+    }
+
     /// Every point of the draft, in the order it was created.
     pub(crate) fn points(&self) -> &[DVec2] {
         &self.points
@@ -955,20 +962,41 @@ impl SectionDraft {
     pub(crate) fn construction_edges(&self) -> Vec<Edge> {
         let mut edges = Vec::new();
         for line in self.lines.iter().filter(|line| line.construction) {
-            let (start, end) = self.line_points(*line);
-            edges.push(match line.arc {
-                None => Edge::line(start, end),
-                Some(arc) => Edge::arc(start, end, arc.center, arc.radius, arc.ccw),
-            });
+            edges.push(self.line_edge(*line));
         }
         for circle in self.circles.iter().filter(|circle| circle.construction) {
             let center = self.circle_center(*circle);
-            let right = center + DVec2::new(circle.radius, 0.0);
-            let left = center - DVec2::new(circle.radius, 0.0);
-            edges.push(Edge::arc(right, left, center, circle.radius, true));
-            edges.push(Edge::arc(left, right, center, circle.radius, true));
+            edges.push(circle_half_edge(center, circle.radius, 0));
+            edges.push(circle_half_edge(center, circle.radius, 1));
         }
         edges
+    }
+
+    /// The edge `line` runs along, in the section plane: a straight segment, or an arc edge on
+    /// its own circle.
+    pub(crate) fn line_edge(&self, line: DraftLine) -> Edge {
+        let (start, end) = self.line_points(line);
+        line_edge(line, start, end)
+    }
+
+    /// Moves the local density edits back onto the objects they were placed on, as the draft
+    /// stands now (`section mesh density`): a site follows its point, a curve its line (straight
+    /// or an arc edge) or its circle half, re-sampled from the object's current geometry. An edit
+    /// whose object is gone is dropped. The section view calls this before every mesh rebuild, so
+    /// the higher density keeps affecting the same object while the outline is edited.
+    pub(crate) fn reattach_density(&mut self) {
+        let points = &self.points;
+        let lines = &self.lines;
+        let circles = &self.circles;
+        self.tessellation.reattach_density(|target| match target {
+            DensityTarget::Point(id) => points.get(id).copied().map(DensityShape::Point),
+            DensityTarget::Line(id) => lines.get(id).map(|line| {
+                DensityShape::Edge(line_edge(*line, points[line.start], points[line.end]))
+            }),
+            DensityTarget::Circle { id, half } => circles.get(id).map(|circle| {
+                DensityShape::Edge(circle_half_edge(points[circle.center], circle.radius, half))
+            }),
+        });
     }
 
     /// Appends the **rectangle** two opposite corners `first` and `second` span: four straight
@@ -1327,6 +1355,7 @@ impl SectionDraft {
             radius: target.radius,
             ccw: true,
         };
+        let first = self.lines.len();
         self.circles.remove(circle);
         for (index, start) in points.iter().enumerate() {
             let end = points[(index + 1) % points.len()];
@@ -1336,6 +1365,10 @@ impl SectionDraft {
                 let _ = self.push_edge(*start, end, Some(arc));
             }
         }
+        // The local density laid on the circle follows the arcs it was cut into, and the circles
+        // behind it have moved down one index.
+        let count = self.lines.len() - first;
+        self.tessellation.cut_circle(circle, first, count);
         if self.degree(target.center) == 0 && !self.is_circle_center(target.center) {
             self.remove(
                 &BTreeSet::from([target.center]),
@@ -1385,6 +1418,9 @@ impl SectionDraft {
                 construction: edge.construction,
             },
         );
+        // The local density laid on the line follows both halves of the split, and the indices of
+        // the lines behind it have moved up one.
+        self.tessellation.split_line(line);
         true
     }
 
@@ -2739,10 +2775,12 @@ impl SectionDraft {
                 kept_points.push(*point);
             }
         }
+        let mut line_id = vec![usize::MAX; self.lines.len()];
         let mut kept_lines = Vec::with_capacity(self.lines.len());
         for (index, line) in self.lines.iter().enumerate() {
             let end_gone = point_id[line.start] == usize::MAX || point_id[line.end] == usize::MAX;
             if !lines.contains(&index) && !end_gone {
+                line_id[index] = kept_lines.len();
                 kept_lines.push(DraftLine {
                     start: point_id[line.start],
                     end: point_id[line.end],
@@ -2751,11 +2789,13 @@ impl SectionDraft {
                 });
             }
         }
+        let mut circle_id = vec![usize::MAX; self.circles.len()];
         let mut kept_circles = Vec::with_capacity(self.circles.len());
         for (index, circle) in self.circles.iter().enumerate() {
             if circles.contains(&index) || point_id[circle.center] == usize::MAX {
                 continue;
             }
+            circle_id[index] = kept_circles.len();
             kept_circles.push(DraftCircle {
                 center: point_id[circle.center],
                 radius: circle.radius,
@@ -2769,6 +2809,17 @@ impl SectionDraft {
             self.points = kept_points;
             self.lines = kept_lines;
             self.circles = kept_circles;
+            // The local density edits follow the objects they are attached to: an edit on a
+            // removed object goes with it, the others take the new indices.
+            let kept =
+                |ids: &[usize], id: usize| ids.get(id).copied().filter(|id| *id != usize::MAX);
+            self.tessellation.remap_density(|target| match target {
+                DensityTarget::Point(id) => kept(&point_id, id).map(DensityTarget::Point),
+                DensityTarget::Line(id) => kept(&line_id, id).map(DensityTarget::Line),
+                DensityTarget::Circle { id, half } => {
+                    kept(&circle_id, id).map(|id| DensityTarget::Circle { id, half })
+                }
+            });
         }
         changed
     }
@@ -3487,6 +3538,25 @@ fn arc_turn(arc: DraftArc, from: DVec2, to: DVec2) -> f64 {
     delta
 }
 
+/// The edge a line of the draft from `start` to `end` runs along, straight or on `line.arc`.
+fn line_edge(line: DraftLine, start: DVec2, end: DVec2) -> Edge {
+    match line.arc {
+        None => Edge::line(start, end),
+        Some(arc) => Edge::arc(start, end, arc.center, arc.radius, arc.ccw),
+    }
+}
+
+/// One half of the circle at `center` with `radius`: half `0` runs counter-clockwise from its
+/// `+Y` point to its `-Y` point, half `1` from `-Y` back to `+Y`.
+fn circle_half_edge(center: DVec2, radius: f64, half: u8) -> Edge {
+    let right = center + DVec2::new(radius, 0.0);
+    let left = center - DVec2::new(radius, 0.0);
+    match half {
+        0 => Edge::arc(right, left, center, radius, true),
+        _ => Edge::arc(left, right, center, radius, true),
+    }
+}
+
 /// The point `fraction` of the way along the arc from `from` to `to`, in the plane: `0` is `from`,
 /// `1` is `to`, and half way is the arc's middle.
 fn arc_point(arc: DraftArc, from: DVec2, to: DVec2, fraction: f64) -> DVec2 {
@@ -4156,6 +4226,7 @@ fn closest_on_segment(start: DVec2, end: DVec2, point: DVec2) -> (DVec2, f64) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tessellation::DENSITY_DISTANCE;
     use super::*;
 
     /// A draft with the three lines of a triangle, in millimetres.
@@ -5251,6 +5322,133 @@ mod tests {
 
         // An empty draft has nothing to move.
         assert!(!SectionDraft::new("Empty".to_owned()).translate(by));
+    }
+
+    #[test]
+    fn the_local_density_follows_the_object_it_was_placed_on() {
+        // The right-angle triangle of `corner`: line 0 runs from (0, 100) to (0, 0), point 1 is
+        // the origin it ends at.
+        let mut draft = corner();
+        let line = draft.line_edge(draft.lines()[0]);
+        let point = draft.points()[1];
+        draft.tessellation_mut().densify(
+            &[(point, Some(DensityTarget::Point(1)))],
+            &[(line, Some(DensityTarget::Line(0)))],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        let local = draft.tessellation().size / 2.0;
+
+        // Moving the point the line ends at moves the line, and the density follows both: the
+        // site sits on the point and the curve runs along the line as it is now.
+        assert!(draft.move_points(&[1], DVec2::new(0.03, 0.02)));
+        draft.reattach_density();
+        let settings = draft.tessellation();
+        assert!(settings.sites[0].at.distance(draft.points()[1]) < 1e-12);
+        assert!(
+            (settings.size_at(draft.points()[1]) - local).abs() < 1e-12,
+            "the site still densifies its point"
+        );
+        let moved = draft.line_edge(draft.lines()[0]);
+        assert!(settings.curves[0].points[0].distance(moved.from) < 1e-12);
+        assert!(settings.curves[0].points[1].distance(moved.to) < 1e-12);
+        assert!(
+            (settings.size_at(draft.line_middle(draft.lines()[0])) - local).abs() < 1e-12,
+            "the curve still densifies its line"
+        );
+
+        // Deleting the line drops its curve with it; the site stays on its point.
+        assert!(draft.remove(&BTreeSet::new(), &BTreeSet::from([0]), &BTreeSet::new()));
+        draft.reattach_density();
+        let settings = draft.tessellation();
+        assert!(settings.curves.is_empty(), "the curve went with its line");
+        assert_eq!(settings.sites.len(), 1);
+        assert!(
+            settings.sites[0].at.distance(draft.points()[1]) < 1e-12,
+            "the point kept its index and its site"
+        );
+    }
+
+    #[test]
+    fn a_split_line_and_a_cut_circle_keep_their_density_on_the_same_stretch() {
+        // A 100 mm square: line 0 is its bottom edge.
+        let mut draft = SectionDraft::new("S".to_owned());
+        let corners = [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.1, 0.0),
+            DVec2::new(0.1, 0.1),
+            DVec2::new(0.0, 0.1),
+        ];
+        for index in 0..4 {
+            draft.push_line(corners[index], corners[(index + 1) % 4]);
+        }
+        let bottom = draft.line_edge(draft.lines()[0]);
+        draft.tessellation_mut().densify(
+            &[],
+            &[(bottom, Some(DensityTarget::Line(0)))],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        // A point placed on the bottom edge cuts it in two: the density follows both halves,
+        // re-sampled along each.
+        draft.push_point(DVec2::new(0.05, 0.0));
+        assert!(!draft.resolve_intersections().is_empty());
+        assert_eq!(draft.lines().len(), 5);
+        let targets: Vec<_> = draft
+            .tessellation()
+            .curves
+            .iter()
+            .map(|curve| curve.target)
+            .collect();
+        assert_eq!(
+            targets,
+            [Some(DensityTarget::Line(0)), Some(DensityTarget::Line(1))]
+        );
+        draft.reattach_density();
+        for (curve, index) in draft.tessellation().curves.iter().zip([0, 1]) {
+            let edge = draft.line_edge(draft.lines()[index]);
+            assert!(curve.points[0].distance(edge.from) < 1e-12);
+            assert!(curve.points[1].distance(edge.to) < 1e-12);
+        }
+
+        // A circle with its density cut into arcs by two points on its circumference: the
+        // density follows the arcs the circle became.
+        let mut ring = SectionDraft::new("R".to_owned());
+        ring.push_circle(DVec2::new(0.05, 0.05), 0.04);
+        let circle = ring.circles()[0];
+        let center = ring.circle_center(circle);
+        ring.tessellation_mut().densify(
+            &[],
+            &[
+                (
+                    circle_half_edge(center, circle.radius, 0),
+                    Some(DensityTarget::Circle { id: 0, half: 0 }),
+                ),
+                (
+                    circle_half_edge(center, circle.radius, 1),
+                    Some(DensityTarget::Circle { id: 0, half: 1 }),
+                ),
+            ],
+            3.0,
+            DENSITY_DISTANCE,
+        );
+        ring.push_point(DVec2::new(0.09, 0.05));
+        ring.push_point(DVec2::new(0.01, 0.05));
+        assert!(!ring.resolve_intersections().is_empty());
+        assert!(ring.circles().is_empty(), "the circle was cut into arcs");
+        assert_eq!(ring.lines().len(), 2, "two arc edges");
+        ring.reattach_density();
+        let curves = &ring.tessellation().curves;
+        assert_eq!(curves.len(), 2);
+        for curve in curves {
+            assert!(matches!(curve.target, Some(DensityTarget::Line(_))));
+            assert!(curve.points.len() > 2, "the arc is sampled");
+        }
+        let middle = ring.line_middle(ring.lines()[0]);
+        assert!(
+            (ring.tessellation().size_at(middle) - ring.tessellation().size / 3.0).abs() < 1e-9,
+            "the arc carries the circle's density"
+        );
     }
 
     #[test]

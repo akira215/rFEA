@@ -130,12 +130,18 @@ pub(crate) struct SectionSnapshot {
     pub(crate) construction_lines: Vec<bool>,
     /// Whether each circle of the draft is a construction object, in draft order.
     pub(crate) construction_circles: Vec<bool>,
-    /// Whether the draft holds a tessellation (`section mesh generate`).
+    /// Whether the draft holds a tessellation - its contour is closed, so the mesh exists.
     pub(crate) mesh: bool,
     /// Whether the tessellation is painted on the canvas (`section mesh show on`).
     pub(crate) mesh_shown: bool,
     /// The construction method the mesh tool holds (`section tool mesh refine|node`).
     pub(crate) mesh_method: MeshMethod,
+    /// The global target edge length of the tessellation, in metres (`section mesh density`
+    /// checks its factor against it).
+    pub(crate) mesh_size: f64,
+    /// Whether the local-density gesture is in hand - its *select items* step or its `Factor`
+    /// field (`section mesh density`).
+    pub(crate) density_armed: bool,
     /// The centroid of the closed contour of the draft, in the section plane (SI metres), `None`
     /// while no closed loop encloses an area - what `section center cog` moves onto the origin.
     pub(crate) centroid: Option<DVec2>,

@@ -39,9 +39,10 @@ use crate::io::project::has_project_extension;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
-    ArcHandle, Beam, BeamId, ContourClose, DEFAULT_GROUP_COLOR, Dimensions, DraftArc, Group,
-    GroupId, MESH_MIN_SIZE, Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId,
-    Shape, arc_by_center_angle, arc_by_center_end, arc_through, circumcircle, rectangle_corners,
+    ArcHandle, Beam, BeamId, ContourClose, DEFAULT_DENSITY_DISTANCE, DEFAULT_GROUP_COLOR,
+    Dimensions, DraftArc, Group, GroupId, MESH_MIN_SIZE, Model, ModelEdit, Node, NodeId,
+    ON_BEAM_TOLERANCE, Section, SectionId, Shape, arc_by_center_angle, arc_by_center_end,
+    arc_through, circumcircle, rectangle_corners,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -182,7 +183,8 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              fillet <line1> <line2> <radius> | \
                              chamfer <line1> <line2> <distance> | \
                              close | finish | save [<name>] | edit <id> | \
-                             mesh size <mm> | mesh generate | mesh clear | \
+                             mesh size <mm> | mesh generate | \
+                             mesh density [<factor> [<distance>] | on|off|toggle] | \
                              mesh show [on|off|toggle] | \
                              mesh refine node <y> <z> [size <mm>] | \
                              mesh add node <y> <z> [size <mm>] | \
@@ -200,14 +202,22 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              center cog | \
                              zoom all | \
                              add parametric <shape> <name> [<dimension>=<value> (mm) …] [group <id>] | \
-                             rename <id> <name> | delete <id> | \
+                             rename <id> <name> | name [<name>] | delete <id> | \
                              radius circle <id> [<radius>] | radius line <id> [<radius>] | \
                              radius off | arc line <id> middle <y> <z> | \
                              arc line <id> center <y> <z>]";
 
-/// What the section editor's mesh command answers while no mesh exists yet.
-const NO_SECTION_MESH: &str =
-    "the section draft has no mesh - type \"section mesh generate\" first";
+/// What the section editor's local mesh edits answer while the draft holds no mesh - its contour
+/// is not closed, so there is nothing to mesh.
+const NO_SECTION_MESH: &str = "the section draft has no mesh - close its contour first";
+
+/// What the local-density gesture prints while it waits for its pick (`section mesh density` with
+/// nothing picked): the canvas keeps its pick mode, shows the prompt and `Enter` confirms.
+const SELECT_ITEMS_DENSITY: &str = "select the points, lines or circles to densify";
+
+/// What `section mesh density <factor>` answers while nothing is picked to densify at.
+const NO_DENSITY_PICK: &str =
+    "nothing is picked - pick the points, lines or circles to densify first";
 
 /// What the section editor's verbs answer while no draft is open.
 const NO_SECTION_OPEN: &str = "no custom section is open - type \"section custom\" to start one";
@@ -3077,6 +3087,7 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         }
         "add" => add_section(context, rest),
         "rename" => rename_section(context, rest),
+        "name" => name_section(context, rest),
         "delete" => delete_section(context, rest),
         "dialog" => {
             no_more_args(rest, SECTION_USAGE)?;
@@ -3404,14 +3415,15 @@ fn section_mesh_tool(
     Ok(outcome)
 }
 
-/// `section mesh size <mm> | generate | clear | show [on|off|toggle] | refine … | add … | remove …`:
-/// the quality mesh of the custom-section draft.
+/// `section mesh size <mm> | generate | show [on|off|toggle] | refine … | add … | remove …`: the
+/// quality mesh of the custom-section draft.
 ///
 /// The target edge length, the density edits and the mesh itself belong to the **draft**, like
-/// its outline: they are transient until the draft is saved as a section. Every form is a
-/// millimetre line, like the rest of the editor; the editor computes the mesh and the console
-/// prints its summary (`mesh: 412 nodes, 780 triangles, min angle 24.6 deg`), or why the contour
-/// could not be meshed. The `Tessellation` frame of the `Sections` pane queues the same lines.
+/// its outline: they are transient until the draft is saved as a section. The mesh is derived
+/// from the draft - it is built as soon as a contour closes and rebuilt by every edit of it - so
+/// these forms set its density, show or hide it and print what came of an edit
+/// (`mesh: 412 nodes, 780 triangles, min angle 24.6 deg`), or why the contour could not be
+/// meshed. The `Tessellation` frame of the `Sections` pane queues the size and the show line.
 fn section_mesh(
     context: &CommandContext<'_>,
     args: &[String],
@@ -3446,10 +3458,6 @@ fn section_mesh(
             no_more_args(rest, SECTION_USAGE)?;
             Ok(CommandOutcome::text("section mesh generate").effect(Effect::SectionMeshGenerate))
         }
-        "clear" => {
-            no_more_args(rest, SECTION_USAGE)?;
-            Ok(CommandOutcome::text("section mesh clear").effect(Effect::SectionMeshClear))
-        }
         "show" => {
             let shown = context.section.mesh_shown;
             let next = match rest {
@@ -3471,6 +3479,100 @@ fn section_mesh(
             Ok(CommandOutcome::text(line).effect(Effect::SectionMeshShow(next)))
         }
         "refine" | "add" | "remove" => section_mesh_node(context, action, rest),
+        "density" => section_mesh_density(context, rest),
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// `section mesh density [<factor> [<distance>] | on|off|toggle]`: the **local-density** gesture
+/// of the custom-section draft.
+///
+/// The gesture raises the density of the mesh along the objects the user picks - the points,
+/// lines (straight or arc edges) and circles of the draft - by the increase `factor`, which the
+/// `Factor` field beside the crosshair asks for (twice as dense by default), and then for the
+/// `distance` the density reaches, in **multiples of the global target edge length** (`Distance`
+/// field, six by default): the target edge length on the object becomes `size / factor` and
+/// grades back to the global length over that distance. With nothing picked the line parks in
+/// its *select items* step (`SELECT_ITEMS_DENSITY`), the canvas keeps its pick mode and `Enter`
+/// confirms the pick before the fields are asked; with a pick in hand the line arms the factor
+/// field at once. `<factor>` applies to the pick on the spot - over the default distance - and
+/// refuses a factor of one or less, a factor finer than the minimum target length allows, an
+/// empty pick and a draft with no mesh; `<distance>` is a positive number (it rides on the same
+/// line, one draft undo entry). `off` puts the gesture down (the line `Esc` queues) and `toggle`
+/// is the line the frame's icon queues.
+fn section_mesh_density(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let section = &context.section;
+    let picked = !section.selection.is_empty();
+    let parked = || -> Result<CommandOutcome, CommandError> {
+        if section.is_empty() {
+            return Err(CommandError::Unavailable(NO_SECTION_GEOMETRY));
+        }
+        if picked {
+            Ok(CommandOutcome::text("section mesh density")
+                .effect(Effect::SectionMeshDensityFactor))
+        } else {
+            Ok(CommandOutcome::text(SELECT_ITEMS_DENSITY).effect(Effect::SectionMeshDensitySelect))
+        }
+    };
+    let off =
+        || CommandOutcome::text("section mesh density off").effect(Effect::SectionMeshDensityOff);
+    match args {
+        [] => parked(),
+        [word] if word == "on" => parked(),
+        [word] if word == "off" || word == "cancel" => Ok(off()),
+        [word] if word == "toggle" => {
+            if section.density_armed {
+                Ok(off())
+            } else {
+                parked()
+            }
+        }
+        [factor] | [factor, _] => {
+            let value = factor
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 1.0)
+                .ok_or_else(|| CommandError::InvalidValue {
+                    value: factor.clone(),
+                    expected: "a density factor greater than 1",
+                })?;
+            // The distance the density reaches, in multiples of the global target edge length.
+            let distance = match args {
+                [_, reach] => reach
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .ok_or_else(|| CommandError::InvalidValue {
+                        value: reach.clone(),
+                        expected: "a density distance greater than 0",
+                    })?,
+                _ => DEFAULT_DENSITY_DISTANCE,
+            };
+            if !section.mesh {
+                return Err(CommandError::Unavailable(NO_SECTION_MESH));
+            }
+            if section.mesh_size / value < MESH_MIN_SIZE {
+                return Err(CommandError::InvalidValue {
+                    value: factor.clone(),
+                    expected: "a density factor that keeps the target edge length at 0.1 mm or more",
+                });
+            }
+            if !picked {
+                return Err(CommandError::Unavailable(NO_DENSITY_PICK));
+            }
+            let line = super::section_mesh_density_command(value, distance);
+            Ok(
+                CommandOutcome::text(line).effect(Effect::SectionMeshDensity {
+                    factor: value,
+                    distance,
+                }),
+            )
+        }
         _ => Err(usage(SECTION_USAGE)),
     }
 }
@@ -5093,6 +5195,35 @@ fn rename_section(
         edit: ModelEdit::UpdateSection { before, after },
         label: line,
     }))
+}
+
+/// `section name [<name>]`: the name of the open custom-section draft - what the editor tab
+/// shows and what `section save` stores the section under.
+///
+/// Without a word it prints the name the draft carries, as the canonical line the console could
+/// take (`section name "Bar"`). With one it renames the draft: the name is made unique in the
+/// model exactly like every other section name (`Bar` becomes `Bar 2` while the project holds a
+/// `Bar`, `Bar 3` while that is taken too, and so on), so the draft can never be saved under a
+/// name the project already has; the tab shows the name it took. It is the line the `Rename` item
+/// of the editor tab's menu queues. Renaming is no draft edit - it changes no geometry - so it is
+/// not an undo entry. Without a draft open the line answers how to start one.
+fn name_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let Some(current) = context.section.name.clone() else {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    };
+    match args {
+        [] => Ok(CommandOutcome::text(format!("section name \"{current}\""))),
+        [name] => {
+            let wanted = section_name(name)?;
+            let name = context.model.unique_section_name(&wanted, None);
+            let line = format!("section name \"{name}\"");
+            Ok(CommandOutcome::text(line).effect(Effect::SectionDraftName(name)))
+        }
+        _ => Err(usage(SECTION_USAGE)),
+    }
 }
 
 /// `section delete <id>`: deletes a section no group is made of.
@@ -13465,9 +13596,9 @@ mod tests {
 
         let outcome = run_in_custom_section("section", &["mesh", "generate"], &model).unwrap();
         assert_eq!(only_effect(outcome), Effect::SectionMeshGenerate);
-        let outcome = run_in_custom_section("section", &["mesh", "clear"], &model).unwrap();
-        assert_eq!(only_effect(outcome), Effect::SectionMeshClear);
         assert!(run_in_custom_section("section", &["mesh", "generate", "now"], &model).is_err());
+        // The mesh is derived from the draft: there is no verb that drops it.
+        assert!(run_in_custom_section("section", &["mesh", "clear"], &model).is_err());
 
         // `show` toggles from the state the snapshot holds; a toggle that changes nothing queues
         // no effect and still prints the state.
@@ -13547,7 +13678,8 @@ mod tests {
                 at: DVec2::new(0.03, 0.04),
             }
         );
-        // `refine` and `remove` need a mesh; `add` may build the first one.
+        // `refine` and `remove` need a mesh - a closed contour; `add` checks the material in the
+        // editor instead of the snapshot.
         let unmeshed = SectionSnapshot {
             open: true,
             ..SectionSnapshot::default()
@@ -13589,6 +13721,186 @@ mod tests {
         );
         // The draft's mesh commands need an open draft.
         let error = run_with_model("section", &["mesh", "generate"], &model).unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_section_mesh_density_gesture_parks_asks_and_applies() {
+        let model = Model::default();
+        let open = SectionSnapshot {
+            open: true,
+            points: 2,
+            lines: 3,
+            circles: 1,
+            mesh: true,
+            mesh_size: 0.005,
+            ..SectionSnapshot::default()
+        };
+        // Nothing picked: the gesture parks in its *select items* step.
+        let outcome =
+            run_in_section("section", &["mesh", "density"], open.clone(), &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["select the points, lines or circles to densify"]
+        );
+        assert_eq!(only_effect(outcome), Effect::SectionMeshDensitySelect);
+        // An empty draft holds nothing to densify.
+        let error = run_in_section(
+            "section",
+            &["mesh", "density"],
+            SectionSnapshot {
+                open: true,
+                ..SectionSnapshot::default()
+            },
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("empty"), "{error}");
+        // A pick in hand opens the `Factor` field at once.
+        let mut pick = SectionSelection::default();
+        pick.replace(BTreeSet::new(), BTreeSet::from([0]), BTreeSet::new());
+        let picked = SectionSnapshot {
+            selection: pick,
+            ..open.clone()
+        };
+        let outcome =
+            run_in_section("section", &["mesh", "density"], picked.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section mesh density"]);
+        assert_eq!(only_effect(outcome), Effect::SectionMeshDensityFactor);
+        // `off` - the line `Esc` queues - puts the gesture down, and `toggle` flips it from the
+        // state the snapshot holds.
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "density", "off"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section mesh density off"]);
+        assert_eq!(only_effect(outcome), Effect::SectionMeshDensityOff);
+        let armed = SectionSnapshot {
+            density_armed: true,
+            ..picked.clone()
+        };
+        let outcome =
+            run_in_section("section", &["mesh", "density", "toggle"], armed, &model).unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshDensityOff);
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "density", "toggle"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(only_effect(outcome), Effect::SectionMeshDensityFactor);
+        // The apply line: a factor greater than one, fine enough to keep the target length at the
+        // 0.1 mm minimum, and the draft needs a mesh and a pick.
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "density", "2.5"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section mesh density 2.5"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshDensity {
+                factor: 2.5,
+                distance: DEFAULT_DENSITY_DISTANCE,
+            }
+        );
+        // The distance the density reaches rides on the same line, in multiples of the mesh
+        // size: the default six is left out of the echo, any other value is printed.
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "density", "2.5", "10"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["section mesh density 2.5 10"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionMeshDensity {
+                factor: 2.5,
+                distance: 10.0,
+            }
+        );
+        let outcome = run_in_section(
+            "section",
+            &["mesh", "density", "2.5", "6"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["section mesh density 2.5"],
+            "the default distance is not echoed"
+        );
+        // A distance of zero or less reaches nowhere, and a word is no number.
+        for reach in ["0", "-2", "wide"] {
+            let error = run_in_section(
+                "section",
+                &["mesh", "density", "2", reach],
+                picked.clone(),
+                &model,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("density distance greater than 0"),
+                "{reach}: {error}"
+            );
+        }
+        assert!(
+            run_in_section("section", &["mesh", "density", "1"], picked.clone(), &model).is_err()
+        );
+        assert!(
+            run_in_section(
+                "section",
+                &["mesh", "density", "wide"],
+                picked.clone(),
+                &model
+            )
+            .is_err()
+        );
+        // A 5 mm target length allows 50 times as dense: 0.1 mm edges and no finer.
+        assert!(
+            run_in_section(
+                "section",
+                &["mesh", "density", "50"],
+                picked.clone(),
+                &model
+            )
+            .is_ok()
+        );
+        let error = run_in_section(
+            "section",
+            &["mesh", "density", "51"],
+            picked.clone(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("0.1 mm"), "{error}");
+        // No mesh: close the contour first. No pick: nothing to densify at.
+        let unmeshed = SectionSnapshot {
+            mesh: false,
+            ..picked.clone()
+        };
+        let error =
+            run_in_section("section", &["mesh", "density", "2"], unmeshed, &model).unwrap_err();
+        assert!(error.to_string().contains("no mesh"), "{error}");
+        let error =
+            run_in_section("section", &["mesh", "density", "2"], open.clone(), &model).unwrap_err();
+        assert!(error.to_string().contains("nothing is picked"), "{error}");
+        // The gesture belongs to the draft.
+        let error = run_with_model("section", &["mesh", "density"], &model).unwrap_err();
         assert!(
             error.to_string().contains("no custom section is open"),
             "{error}"
@@ -13645,5 +13957,81 @@ mod tests {
         let outcome = run_with_model("section", &["edit", "1"], &model).unwrap();
         assert_eq!(only_effect(outcome), Effect::EditSection(SectionId::new(1)));
         assert!(run_with_model("section", &["edit", "9"], &model).is_err());
+    }
+
+    #[test]
+    fn the_section_name_line_renames_the_draft_and_keeps_it_unique_in_the_project() {
+        // The model holds `Bar`, `Bar 2` and `Bar 3`: a name it already has takes the next free
+        // number, and that candidate is checked too.
+        let mut model = model_with_a_section();
+        for name in ["Bar 2", "Bar 3"] {
+            let section = Section::new(
+                model.next_section_id(),
+                name.to_owned(),
+                Shape::Round,
+                Dimensions::of(Shape::Round, [("d", 0.02)]).expect("the dimensions fit"),
+            )
+            .expect("a round bar is a section");
+            model
+                .apply(&ModelEdit::AddSection(section))
+                .expect("the id is free");
+        }
+        let opened = |name: &str| SectionSnapshot {
+            open: true,
+            name: Some(name.to_owned()),
+            ..SectionSnapshot::default()
+        };
+        // Without a word the line prints the name the draft carries, and changes nothing.
+        let outcome = run_in_section("section", &["name"], opened("Drafted"), &model).unwrap();
+        assert_eq!(outcome.lines, ["section name \"Drafted\""]);
+        assert!(outcome.effects.is_empty());
+        // A name no section holds is taken as typed.
+        let outcome =
+            run_in_section("section", &["name", "Drafted 2"], opened("Bar"), &model).unwrap();
+        assert_eq!(outcome.lines, ["section name \"Drafted 2\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionDraftName("Drafted 2".to_owned())
+        );
+        // A name the project already holds gets a number - and `Bar 4` is not checked into the
+        // model first, so the free one it picks is `Bar 4` whatever the draft was called.
+        let outcome =
+            run_in_section("section", &["name", "Bar"], opened("Drafted"), &model).unwrap();
+        assert_eq!(outcome.lines, ["section name \"Bar 4\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionDraftName("Bar 4".to_owned())
+        );
+        // `Bar 2` is taken as a whole: the number goes after the name as typed.
+        let outcome =
+            run_in_section("section", &["name", "Bar 2"], opened("Drafted"), &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionDraftName("Bar 2 2".to_owned())
+        );
+        // Spaces are trimmed, like every section name.
+        let outcome =
+            run_in_section("section", &["name", " Drafted "], opened("Bar"), &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SectionDraftName("Drafted".to_owned())
+        );
+        // A blank name, a double quote and a word too many are refused, and there has to be a
+        // draft to name.
+        for name in [" ", "a\"b"] {
+            assert!(run_in_section("section", &["name", name], opened("Bar"), &model).is_err());
+        }
+        assert!(run_in_section("section", &["name", "x", "y"], opened("Bar"), &model).is_err());
+        let error = run_in_section(
+            "section",
+            &["name", "Bar"],
+            SectionSnapshot::default(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no custom section is open"),
+            "{error}"
+        );
     }
 }

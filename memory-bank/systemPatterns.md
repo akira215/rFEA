@@ -72,7 +72,7 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            can be described (the `Sections` sheet's menu), each a `section …`
                            line; `MeshMethod { Refine, Node }` (the mesh tool's two methods,
                            `section tool mesh …`) and the section-mesh effects
-                           (`SectionMeshSize|Generate|Clear|Show|RefineNode|AddNode|RemoveNode`,
+                           (`SectionMeshSize|Generate|Show|DensitySelect|Factor|Off|Density|RefineNode|AddNode|RemoveNode`,
                            `SectionMeshMethod`, `SaveSection { name }` -> `Model::AddSection` with
                            the mesh, `EditSection(id)`, `SectionCenter` -> `center_on_centroid()`
                            + the offset line, `SectionArcHandle { line, handle, at }` -> the view's
@@ -124,7 +124,7 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            nothing picked parks the toggle in its select items step, `cancel` puts
                            it down),
                            `section mesh
-                           size|generate|clear|show|refine|add|
+                           size|generate|show|density [<factor>|on|off|toggle]|refine|add|
                            remove node` and `section tool mesh [refine|node]`, and `model group section
                            <group> <section|none>` (the group record carries the section id) -
                            `model node add` / `model beam add` cut the member a created node
@@ -153,7 +153,9 @@ src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_c
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            SectionSnapshot (the section editor as a command sees it: open, name,
                            point/line counts, selection/moved, tool/method/axes/mesh flags,
-                           `construction_lines`/`construction_circles` (`section construction`)
+                           `construction_lines`/`construction_circles` (`section construction`),
+                           `mesh_size` (metres, the density factor bound) and `density_armed`
+                           (`section mesh density`)
                            and `centroid: Option<DVec2>` for `section center cog` - `PartialEq`, no
                            `Eq`: it carries a float), docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model **and** the section draft
@@ -349,7 +351,13 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            (`circle cut into 2 arcs`); a `MAX_SPLIT_PASSES`/`MAX_SPLITS` cap;
                            `push_*`/`open_section`/`restore_draft` never run it;
                            `loops`/`closed_loops` accept a loop of two arcs (or an arc and a
-                           chord) - a loop of two straight lines stays `TooFewEdges`),
+                           chord) - a loop of two straight lines stays `TooFewEdges`);
+                           `line_edge(line)` / `circle_half_edge` (a line's or circle half's
+                           `Edge`), `reattach_density` (the settings' density edits are put back
+                           onto the points/lines/circles they are attached to - the view calls it
+                           before every mesh rebuild; `remove` remaps targets and drops the edits
+                           of removed objects, `split_line_at`/`cut_circle_through` hand the
+                           shifted ids to `TessellationSettings::split_line`/`cut_circle`),
                            `DraftError` naming what is not a closed contour,
                            including a point no line uses) - transient, not a model record, not
                            on the undo history
@@ -366,11 +374,31 @@ src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles, o
                            A … cm2`), `contains` and `boundary_edges` (the stress phase's φ = 0
                            outline); MESH_CHORD is the arc sampling tolerance. This is the **fill
                            highlight's** fan, not the FEA mesh
-src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { at, size, radius },
-                           TessellationSettings { size, sites, fixed } (size_at: min of the global
-                           length and every site's linear ramp; refine_node/add_node/remove_node,
-                           prune to the material, translate: the sites and forced vertices move
-                           with the section), Tessellation { settings, vertices, triangles }
+src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { at, size, radius,
+                           target }, SizeCurve { points, size, radius, target } (a density edit
+                           along an object; `target: Option<DensityTarget>` = the draft object it
+                           is attached to: `Point(id)`, `Line(id)`, `Circle { id, half }`,
+                           transient - not saved),
+                           TessellationSettings { size, sites, curves, fixed } (size_at: min of the
+                           global length and every site's / curve's linear ramp - curve distance
+                           by `polyline_distance`; densify(points, edges, factor, distance): a
+                           picked point -> `place_site`, an edge -> `place_curve` at size/factor,
+                           each tagged with its target, the ramp
+                           radius = density_radius(size, distance) = `distance` x the **global**
+                           size (DENSITY_DISTANCE = 6 when the distance is no positive number - a
+                           disk/slab of 30 mm at the default 5 mm, at any factor), same polyline
+                           replaces, factor <= 1 adds nothing;
+                           density_size, DENSITY_FACTOR = 2; refine_node/add_node/remove_node,
+                           prune to the material (an attached edit is never pruned),
+                           translate: the sites, curves and forced vertices move with the section;
+                           the attachment upkeep: reattach_density(shape) re-derives every
+                           attached edit from its object as the draft answers it now
+                           (`DensityShape::Point|Edge`, dropped when the object is gone),
+                           remap_density (draft renumbered by `remove`), split_line (a split line
+                           keeps its edit on both halves, later line ids +1), cut_circle (a cut
+                           circle's edit goes onto every arc, later circle ids -1),
+                           detach_density (clears targets - `section save`)), Tessellation { settings, vertices,
+                           triangles }
                            with `of(&Regions, settings, &[Edge])` - the edges are the
                            **construction** curves, sampled by `sample_edge` and inserted BEFORE
                            the refinement by `insert_chains` (`VertexGrid` snaps a segment within
@@ -388,7 +416,8 @@ src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { 
                            (ConstrainedDelaunayTriangulation + RefinementParameters: angle limit
                            25°, area bounds, `exclude_outer_faces(chains.is_empty())` - spade's
                            crossing-parity peeling misclassifies the faces along an internal
-                           constraint); boundary sampled at the local length, adaptive seed
+                           constraint); boundary sampled at the local length (marched along each
+                           edge, `sample_edge`), adaptive seed
                            lattice, fixed vertices forced; kept faces are chosen by `rings_contain`
                            on the centroid; MIN_SIZE 0.1 mm, DEFAULT_SIZE 5 mm, MAX_VERTICES 20000
 src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
@@ -428,9 +457,11 @@ src/io/export.rs           `file export`: the model as a drawing - one layer per
                            document version is the requested DrawingVersion (DxfWriter::with_version,
                            dwg reads `document.version`), so `file export … R14` down-saves
 src/io/project.rs          the **project document** `file open|save` (`*.rfea`, TOML): the versioned
-                           ProjectFile schema (version = 3, [units], [grid], [model] current-group,
+                           ProjectFile schema (version = 4, [units], [grid], [model] current-group,
                            the typed [[sections]] array with its contour/edge/arc records, its
-                           optional `[sections.mesh]` (MeshRecord: size, sites, fixed, vertices,
+                           optional `[sections.mesh]` (MeshRecord: size, sites, curves
+                           (CurveRecord: points, size, radius; skipped when empty, so a v3 record
+                           reads unchanged), fixed, vertices,
                            triangles; a version-1 file reads without one) and its optional
                            `construction` (the construction curves, EdgeRecords):
                            [[groups]]/[[nodes]]/[[beams]] and a group's optional section), the
@@ -470,7 +501,20 @@ src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSid
                            the tree out between the two fixed strips, publishes the pane slots and the
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
                            pane is the render camera's viewport); the 3D view and the section editor
-                           are one tab group, the editor hidden until a draft opens
+                           are one tab group, the editor hidden until a draft opens. **The editor
+                           tab's inline rename**: right-clicking that tab (its `on_tab_button`)
+                           offers `Rename` (translated `tab_rename`, the menu drawn with
+                           `context_menu_style(&previous, menu)`), which opens `TabRename` (the
+                           transient `text: Option<String>` + `focused`), and `tab_ui` then draws
+                           a `TextEdit` (`TAB_RENAME_ID`, whole name selected, `rename_tab_ui`)
+                           instead of the title - every other tab goes through `StockTab` (the
+                           stock `egui_tiles::Behavior::tab_ui` with this workspace's look).
+                           `Enter` / focus lost commits, `Esc` or blank cancels; the committed
+                           name is queued as `section name "<name>"` (`section_name_command`,
+                           quotes dropped), the command makes it unique in the model.
+                           `TabStrip` is the `SystemParam` bundling `TabRename` +
+                           `MessageWriter<CommandRequest>` + `Res<MenuSettings>` (the system is
+                           at Bevy's 16-parameter limit)
 src/ui/snap_glyph.rs       the snapping marks drawn in more than one place: `paint_tangent_glyph`
                            (a circle of `radius` with its 45-degree tangent line, touching it at the
                            upper-right diagonal point) - the status bar's `Tangent` icon and the
@@ -719,19 +763,37 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            cleared in selection mode and by `set_tool`), and the move's release
                            queues `section move by` in **mm** (the block's unit, which
                            `section_move_command` takes). Tessellation: `tessellation:
-                           Option<Tessellation>` + `mesh_shown` + `mesh_method`, `refresh_outline`
-                           rebuilds an existing mesh after every outline edit (pruning the sites
-                           that left the material), `generate_mesh`/`clear_mesh`/`set_mesh_size`/
-                           `refine_mesh_node`/`add_mesh_node`/`remove_mesh_node` (the command
-                           bodies; `spade` stays inside `tessellation.rs`), `paint_mesh` under the
-                           outline (edges in `mesh_color`, a square marker only on the user's
-                           `fixed` nodes), the mesh tool
-                           (`SectionTool::Mesh`, `MeshMethod { Refine, Node }`: grid-snapped
-                           crosshair, `Refine` snaps to the nearest mesh node and rings it, a
-                           click queues `section mesh refine|add node`), `save_section` (draft ->
-                           `Section::new_custom` with its mesh) and `open_section` (`section edit`:
-                           loops -> point/lines/arc edges, a full circle -> `push_circle`, mesh +
-                           settings restored, opens in selection mode)
+                           Option<Tessellation>` + `mesh_shown` + `mesh_method`; the mesh is
+                           **derived from the draft** - `refresh_outline` builds it the moment a
+                           closed contour exists (`mesh_from_draft`, sites pruned to the material)
+                           and rebuilds it on every outline edit, `None` while nothing is closed;
+                           `rebuild_mesh` (leaves `mesh_shown` alone: the density edits),
+                           `generate_mesh` (rebuild + show, the `section mesh generate` verb),
+                           `set_mesh_size`/`refine_mesh_node`/`add_mesh_node`/`remove_mesh_node`
+                           (the command bodies; `spade` stays inside `tessellation.rs`),
+                           `DraftState` = the draft alone (the mesh is rebuilt by
+                           `restore_draft`), `paint_mesh` under the outline (edges in
+                           `mesh_color`, a square marker only on the user's `fixed` nodes), the
+                           mesh tool (`SectionTool::Mesh`, `MeshMethod { Refine, Node }`:
+                           grid-snapped crosshair, `Refine` snaps to the nearest mesh node and
+                           rings it, a click queues `section mesh refine|add node`, armed from
+                           the console), `save_section` (draft -> `Section::new_custom` with its
+                           mesh) and `open_section` (`section edit`: loops -> point/lines/arc
+                           edges, a full circle -> `push_circle`, stored mesh + settings restored
+                           or - a parametric profile - meshed at once, fill refreshed, opens in
+                           selection mode). Local density along objects (`section mesh
+                           density`): `SelectingFor::Density` (parks until `Enter` confirms a
+                           pick), `DensityEdit { factor: Axis, distance: Option<Axis> }` - the
+                           `Factor` field (default `DEFAULT_DENSITY_FACTOR`, drawn as
+                           `Fields::Value(t.cursor_factor, ..)`), then the `Distance` field in
+                           multiples of the mesh size (default `DEFAULT_DENSITY_DISTANCE`, drawn
+                           as `Fields::Value(t.cursor_distance, ..)`): `Enter`/`,`/`Tab`/click
+                           take the factor and open the distance, and apply on it -
+                           `arm_density_selection`/`arm_density_factor`/`cancel_density`/
+                           `densifying`, `densify_selection(factor, distance)` (picked points ->
+                           sites, picked lines/arcs and circles -> `Edge`s, `densify`,
+                           `rebuild_mesh`; one draft undo entry), `escape_command` -> `section
+                           mesh density off`
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
                            (`Nodes`, `Beams`, `Groups`, `Sections` - chrome tab colours, a click
@@ -741,10 +803,15 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
                            pane, widget-owned), SectionFrame/SectionFrames (the `sections` pane's
                            `Geometry`/`Tessellation`/`Properties` frames, same), `section_tessellation_group`
-                           (the `Tessellation` frame: `Size:` field -> `section mesh size` from
-                           `SectionStyleDrafts::mesh_size`, `Generate`/`Clear`/`Show` -> their lines,
-                           `Refine`/`Add Node` -> `section tool mesh <method> toggle` lit while
-                           armed, `Nodes`/`Triangles`/`Min angle` read-out from SectionMeshPanel),
+                           (the `Tessellation` frame: two icon controls, both inert with no
+                           mesh - the **mesh eye** (`section_mesh_eye_icon`/
+                           `paint_mesh_eye_icon`, lit while `mesh_shown`) queueing `section mesh
+                           show toggle`, then the **local-density** tool
+                           (`section_mesh_density_icon`/`paint_density_icon`, lit while the
+                           gesture is in hand, `SectionMeshPanel::density`) queueing `section
+                           mesh density toggle`; the `Size:` field -> `section mesh size` from
+                           `SectionMeshDrafts::mesh_size`, `Nodes`/`Triangles`/`Min angle`
+                           read-out from SectionMeshPanel - no button builds or drops the mesh),
                            FrameIcon (the two mode icons of
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
@@ -1025,7 +1092,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   node, member, material, section, support or load created/moved/edited/deleted from a `model …`
   command or a viewport gesture, **and** a step of the transient custom-section draft (a line,
   point, circle, fillet/chamfer, close, move, `delete`, `section center cog`, and the draft's mesh
-  size/generate/clear/density edits). The scene and the canvas are derived from the model and the
+  size and density edits - the tessellation itself is derived, so `section mesh generate` records
+  nothing). The scene and the canvas are derived from the model and the
   draft, so one change is one stack entry and the redraw follows it. **Never recorded**: the camera
   (`view axis|reset|navigation`), the projection, the grid display
   (`grid show|hide|scale|subdivision|fade|color`), the orientation gizmo, the chrome (colours, fonts,
@@ -1036,8 +1104,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   the document) and a dragged slider would need one entry per frame. **Implemented** in
   `src/command/history.rs`: `History` owns the two stacks of `HistoryEntry { label, change }` where
   `RecordedChange` is a `ModelEdit` or a `Draft { before, after }` pair of `DraftState`s
-  (`{ draft: SectionDraft, mesh: bool }` - the mesh is derived and deterministic, so
-  `SectionView::restore_draft` rebuilds it instead of the stacks storing it); `CommandSpec::scope`
+  (`{ draft: SectionDraft }` - the fill and the mesh are derived and deterministic, so
+  `SectionView::restore_draft` rebuilds both instead of the stacks storing them); `CommandSpec::scope`
   (`View`/`Model`) declares which verbs may change the model - `run_line` refuses an
   `Effect::Model` from a `View` verb - and `dispatch_commands` applies `Effect::Model { edit,
   label }` through `Model::apply`, records the same edit (dropping the redo side), runs every
@@ -2100,7 +2168,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   a `LogKind::Error` line and records nothing) and the status bar names the gesture
   (`SectionFront::modifier` → `status_moving|rotating|scaling|symmetry|copying|offsetting|deleting`;
   `SectionFront::construction` → `status_construction` for the toggle's select step, which is no
-  modifier).
+  modifier; `SectionFront::density` → `status_local_density` for the local-density gesture - its
+  select step and its `Factor`/`Distance` fields).
   `Esc`: the *select items* step queues any modifier's own `off` line - or
   `section construction cancel` for the construction toggle - as do rotate/scale/
   symmetry/offset; a move or a copy in flight is dropped without a command like the 3D move; with
@@ -2166,8 +2235,14 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `keep_constraint_edges`, so long boundary segments are split; `with_min_required_area`
   `0.001·smallest²` (tiny, so refinement can fix slivers), `with_max_additional_vertices` the
   remaining budget and **no** `with_max_allowed_area`; `refinement_complete == false` is `TooDense`,
-  never a partial mesh). The mesh is **unstructured (RDM7 look)**: the boundary is sampled at the
-  **local** target length (sagitta ≤ `MESH_CHORD` on arcs), interior seeds are **sparse**
+  never a partial mesh). The mesh is **unstructured (RDM7 look)**: the boundary is **marched**
+  along each edge at the **local** target length of the size field where it stands (`sample_edge`
+  steps by `size_at(point)` along the line / by `size_at(point)/radius` capped by the sagitta
+  `MESH_CHORD` on an arc, `MAX_EDGE_STEPS` 4096), so a densified line is fine along its whole
+  length, while the lines meeting a densified point are fine only near it and grade back to the
+  global length - an earlier version sampled a whole edge at the min of the field at its ends
+  and midpoint, which made a densified corner refine its adjacent lines end to end; interior seeds
+  are **sparse**
   (`SEED_SPACING = 1.5`, a cell of 1.5·h across, `SEED_INSET = 0.3·h` off the boundary) and
   **lightly jittered** (`SEED_JITTER = 0.2`, splitmix64 hash of the cell's bits - no
   `RandomState`, deterministic; gentle enough to read a little more regular), user `fixed` vertices
@@ -2191,14 +2266,30 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   otherwise keep free. Every kept triangle is checked to lie in the material (`rings_contain`) and
   to sum to the region's exact area (`perimeter·MESH_CHORD·2` allowance, factor 4 in `validate`).
   `spade` never leaks out of the module. The size field
-  `h(p) = min(H, site.size + (H - site.size)·clamp(d/radius, 0, 1))`,
-  `radius = 4·size`; `refine_node`/`add_node` halve the local length (or take a typed one, floor
-  `MIN_SIZE` 0.1 mm) and force the vertex; `remove_node` drops the nearest edit; `prune` drops the
-  edits outside the material after an outline edit. The mesh is **derived from the draft's closed
-  loops** while it belongs to the draft (`SectionView`, rebuilt by `refresh_outline` when it
-  exists, painted by `paint_mesh`, never auto-created), and **stored** once `section save` turns
+  `h(p) = min(H, site.size + (H - site.size)·clamp(d/radius, 0, 1))` - the same ramp over the
+  distance to a **density curve** (`SizeCurve`, `polyline_distance`; `densify` adds a site per
+  picked point and a curve per picked line/arc/circle-half at `size/factor`),
+  `radius = distance · the **global** size` - the distance the gesture asks for after the factor
+  (`Distance` field, `DENSITY_DISTANCE` = 6 by default: a 30 mm zone at the default 5 mm whatever
+  the factor; `section mesh density <factor> <distance>` sets it on the line; a local-length
+  radius shrank to 2 mm at x10);
+  `refine_node`/`add_node` halve the local length (or take a typed one, floor
+  `MIN_SIZE` 0.1 mm) and force the vertex; `remove_node` drops the nearest edit (a curve too);
+  `prune` drops the **unattached** edits outside the material after an outline edit (an attached
+  edit is never pruned). **A density edit stays attached to the draft object it was placed on**
+  (`DensityTarget`: `Point(id)` / `Line(id)` / `Circle { id, half }`, transient - never in the
+  project file; `section save` calls `detach_density` on the stored mesh): `SectionView::
+  mesh_from_draft` calls `SectionDraft::reattach_density` before every build, so a moved/dragged/
+  rotated/scaled/mirrored point, line, arc edge, circle or a re-radiused one carries its density
+  along; `SectionDraft::remove` remaps targets, `split_line_at` -> `TessellationSettings::
+  split_line` (both halves keep the edit, later line ids +1), `cut_circle_through` -> `cut_circle`
+  (the edit goes onto every arc, later circle ids -1), an edit whose object is gone is dropped
+  (`DensityShape` answers `None`), copies/offsets start without density. The mesh is **derived from the draft's closed
+  loops** while it belongs to the draft (`SectionView`: built by `refresh_outline` the moment a
+  contour closes and rebuilt by every edit, `None` while nothing is closed, painted by `paint_mesh`
+  unless the mesh eye hid it), and **stored** once `section save` turns
   the draft into a `Section` (`shape = "custom"`, `Section::new_custom`, `[sections.mesh]` and
-  `construction` in `PROJECT_VERSION = 3`); `section edit <id>` rebuilds the draft from the
+  `construction` in `PROJECT_VERSION = 4`); `section edit <id>` rebuilds the draft from the
   section's loops (arc edges via `push_edge`, a circle loop via `push_circle`), its construction
   curves via `push_construction_edge|circle` (a two-half-turn arc pair folds back into a circle)
   and restores mesh + settings. The draft's construction objects are the tessellation constraints

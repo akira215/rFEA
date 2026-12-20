@@ -23,7 +23,7 @@ use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation,
 };
 
-use super::contour::{Edge, Loop};
+use super::contour::{Arc, Edge, Loop};
 use super::mesh::MESH_CHORD;
 use super::region::{Region, Regions, inside};
 use crate::model::triangulate;
@@ -68,14 +68,32 @@ const MAX_REFINE_PASSES: usize = 16;
 /// local target edge length `h` is `TARGET_AREA_FACTOR * h * h`.
 const TARGET_AREA_FACTOR: f64 = 0.433_012_701_892_219_3;
 
-/// How far a size site's influence reaches, in multiples of its own target edge length.
-const SITE_RADIUS_FACTOR: f64 = 4.0;
+/// How far a local density edit reaches when the edit does not say, in multiples of the
+/// **global** target edge length: the affected zone is a disk around a density site - a slab
+/// beside a density curve - about six elements of the normal mesh wide (30 mm for the default
+/// 5 mm target length), and the local target edge length grows linearly back to the global one
+/// over that distance. `section mesh density` asks for the distance after the factor (the
+/// `Distance` field), and `section mesh density <factor> <distance>` sets it on the spot.
+///
+/// Measured on the global length rather than on the local one so the zone stays the same size
+/// whatever density increase was asked for: a band of its own local length would shrink away as
+/// the factor grows (2 mm at a factor of ten) and the grading would read as a sudden step. At a
+/// factor of two the ramp spans about eight graded elements.
+pub(crate) const DENSITY_DISTANCE: f64 = 6.0;
 
 /// The fraction of the local target edge length one local refinement asks for.
 const REFINE_FACTOR: f64 = 0.5;
 
+/// The density increase a `section mesh density` gesture starts with when the user takes the
+/// factor the field shows: twice as dense, i.e. half the global target edge length.
+pub(crate) const DENSITY_FACTOR: f64 = 2.0;
+
 /// Deepest subdivision a seed cell may take before it is emitted, whatever the size field says.
 const MAX_SEED_DEPTH: u32 = 16;
+
+/// Most samples one edge of the outline (or one construction curve) may take, whatever the size
+/// field asks for along it; the vertex budget refuses a runaway density, not a hung loop.
+const MAX_EDGE_STEPS: usize = 4096;
 
 /// How far inside the material an interior seed must sit, in our local target edge lengths.
 const SEED_INSET: f64 = 0.3;
@@ -90,6 +108,38 @@ const CONSTRAINT_INSET: f64 = 0.35;
 /// Distance two points of a sampled ring must be apart to count as two, in metres.
 const RING_TOUCH: f64 = 1e-9;
 
+/// What a local-density edit is attached to in the draft it was placed on (`section mesh
+/// density`): the object the edit follows when the outline is edited.
+///
+/// Transient state of the editor's draft: a section saved with `section save` keeps the density
+/// as geometry alone (`TessellationSettings::detach_density`), so a reopened section's edits no
+/// longer follow anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DensityTarget {
+    /// A point of the draft, by index.
+    Point(usize),
+    /// A line of the draft - straight or an arc edge - by index.
+    Line(usize),
+    /// A circle of the draft, by index, and which half of it: `0` the upper half from its `+Y`
+    /// point counter-clockwise to its `-Y` point, `1` the lower half back.
+    Circle {
+        /// The circle's index in the draft.
+        id: usize,
+        /// Which half of the circle (`0` upper, `1` lower).
+        half: u8,
+    },
+}
+
+/// The current geometry of an object a density edit follows, as the draft answers it: a point's
+/// position, or the edge a line or a circle half runs along.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DensityShape {
+    /// A point, at this position in the section plane.
+    Point(DVec2),
+    /// An edge - a straight line, an arc edge or one half-turn of a circle.
+    Edge(Edge),
+}
+
 /// One local-density point: the target edge length `size` at `at`, growing linearly back to the
 /// global target edge length at `radius` from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +150,30 @@ pub(crate) struct SizeSite {
     pub(crate) size: f64,
     /// The distance from `at` at which the target edge length is the global one again, in metres.
     pub(crate) radius: f64,
+    /// The draft object the site follows, `None` for an edit placed on a mesh node
+    /// (`section mesh refine node` / `add node`) or detached from the draft.
+    pub(crate) target: Option<DensityTarget>,
+}
+
+/// One local-density curve: the target edge length `size` along the polyline `points`, growing
+/// linearly back to the global target edge length at `radius` away from it.
+///
+/// A density edit along a drawn object (`section mesh density`) is one of these: the object
+/// (a line, an arc edge, a circle as two half-turn arcs) sampled into its polyline, so the mesh is
+/// exactly `size` fine against the object and grades back to the global length away from it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SizeCurve {
+    /// The sampled polyline the density follows, in metres in the section plane (two points or
+    /// more; a closed curve repeats its first point at the end).
+    pub(crate) points: Vec<DVec2>,
+    /// The target edge length on the curve, in metres.
+    pub(crate) size: f64,
+    /// The distance from the curve at which the target edge length is the global one again, in
+    /// metres.
+    pub(crate) radius: f64,
+    /// The draft object the curve follows, `None` once it is detached from the draft (a section
+    /// saved with `section save` keeps the geometry only).
+    pub(crate) target: Option<DensityTarget>,
 }
 
 /// How a section is tessellated: the global target edge length and the local density edits.
@@ -110,8 +184,10 @@ pub(crate) struct SizeSite {
 pub(crate) struct TessellationSettings {
     /// The global target edge length, in metres.
     pub(crate) size: f64,
-    /// The local refinements the user placed, in the order they were added.
+    /// The local refinements the user placed at a point, in the order they were added.
     pub(crate) sites: Vec<SizeSite>,
+    /// The local density the user placed along an object, in the order they were added.
+    pub(crate) curves: Vec<SizeCurve>,
     /// The mesh vertices the user added or refined: the generator keeps them in the mesh.
     pub(crate) fixed: Vec<DVec2>,
 }
@@ -129,16 +205,23 @@ impl TessellationSettings {
         Self {
             size: clamp_size(size),
             sites: Vec::new(),
+            curves: Vec::new(),
             fixed: Vec::new(),
         }
     }
 
-    /// Translates every density site and forced vertex by `by`, in metres: the settings travel with
-    /// the section when the whole draft is moved (`section center cog`), so a mesh already built
-    /// stays registered on the outline it belongs to. Sizes and radii stay as they are.
+    /// Translates every density site, density curve and forced vertex by `by`, in metres: the
+    /// settings travel with the section when the whole draft is moved (`section center cog`), so a
+    /// mesh already built stays registered on the outline it belongs to. Sizes and radii stay as
+    /// they are.
     pub(crate) fn translate(&mut self, by: DVec2) {
         for site in &mut self.sites {
             site.at += by;
+        }
+        for curve in &mut self.curves {
+            for point in &mut curve.points {
+                *point += by;
+            }
         }
         for fixed in &mut self.fixed {
             *fixed += by;
@@ -146,7 +229,7 @@ impl TessellationSettings {
     }
 
     /// The target edge length the mesh aims for at `point`, in metres: the smallest of the global
-    /// length and every site's linear ramp back to it.
+    /// length, every site's linear ramp back to it and every density curve's ramp.
     pub(crate) fn size_at(&self, point: DVec2) -> f64 {
         let global = clamp_size(self.size);
         let mut size = global;
@@ -161,14 +244,107 @@ impl TessellationSettings {
                 size = local;
             }
         }
+        for curve in &self.curves {
+            let ramp = if curve.radius > 0.0 {
+                (polyline_distance(&curve.points, point) / curve.radius).min(1.0)
+            } else {
+                1.0
+            };
+            let local = curve.size + (global - curve.size) * ramp;
+            if local < size {
+                size = local;
+            }
+        }
         clamp_size(size)
     }
 
     /// The smallest target edge length anywhere on the size field, in metres.
     pub(crate) fn min_size(&self) -> f64 {
-        self.sites.iter().fold(clamp_size(self.size), |min, site| {
+        let sites = self.sites.iter().fold(clamp_size(self.size), |min, site| {
             min.min(clamp_size(site.size))
-        })
+        });
+        self.curves
+            .iter()
+            .fold(sites, |min, curve| min.min(clamp_size(curve.size)))
+    }
+
+    /// The target edge length `factor` divides the global one by: `size / factor`, clamped to the
+    /// range a mesh can be built for. A factor that is not an increase leaves the global length
+    /// (the density edit then changes nothing).
+    pub(crate) fn density_size(&self, factor: f64) -> f64 {
+        if factor.is_finite() && factor > 1.0 {
+            clamp_size(clamp_size(self.size) / factor)
+        } else {
+            clamp_size(self.size)
+        }
+    }
+
+    /// Densifies the mesh along `edges` and around `points` by `factor`, reaching `distance`
+    /// **global target edge lengths** away (`section mesh density <factor> [<distance>]`): the
+    /// target edge length on the picked objects becomes `size / factor`, ramping linearly back to
+    /// the global one over that distance. A point of `points` anchors a size site; an edge of
+    /// `edges` - a straight line, an arc edge, or one half-turn of a circle - becomes a density
+    /// curve along its sampled polyline. Each object carries the draft object it is attached to,
+    /// so the edit follows it when the outline is edited (`reattach_density`). Answers the local
+    /// target edge length, in metres.
+    ///
+    /// A factor of one or less asks for no increase and adds nothing; a `distance` that is not a
+    /// positive length (or not a number) asks for [`DENSITY_DISTANCE`].
+    pub(crate) fn densify(
+        &mut self,
+        points: &[(DVec2, Option<DensityTarget>)],
+        edges: &[(Edge, Option<DensityTarget>)],
+        factor: f64,
+        distance: f64,
+    ) -> f64 {
+        let local = self.density_size(factor);
+        if !(factor.is_finite() && factor > 1.0) {
+            return local;
+        }
+        let radius = density_radius(self.size, distance);
+        for &(at, target) in points {
+            self.place_site(at, local, radius, target);
+        }
+        for &(edge, target) in edges {
+            self.place_curve(&edge, local, radius, target);
+        }
+        local
+    }
+
+    /// Anchors a density curve along `edge` - a line, an arc edge or one half-turn of a circle -
+    /// at `size` (metres), ramping back to the global length over `radius` metres and attached to
+    /// `target`, replacing a curve laid on the very same polyline instead of stacking a second one
+    /// on it.
+    ///
+    /// A straight edge is stored as its two ends (the distance to that segment is the exact
+    /// distance to the line itself); an arc is sampled at `size` with the sagitta `MESH_CHORD`
+    /// allows.
+    fn place_curve(&mut self, edge: &Edge, size: f64, radius: f64, target: Option<DensityTarget>) {
+        let points = curve_polyline(edge, size);
+        if points.len() < 2 {
+            return;
+        }
+        if let Some(existing) = self.curves.iter_mut().find(|curve| {
+            curve.points.len() == points.len()
+                && curve
+                    .points
+                    .iter()
+                    .zip(&points)
+                    .all(|(held, new)| held.distance(*new) <= RING_TOUCH)
+        }) {
+            existing.size = size;
+            existing.radius = radius;
+            if target.is_some() {
+                existing.target = target;
+            }
+            return;
+        }
+        self.curves.push(SizeCurve {
+            points,
+            size,
+            radius,
+            target,
+        });
     }
 
     /// Changes the global target edge length, in metres, clamped to its range.
@@ -181,7 +357,8 @@ impl TessellationSettings {
     /// length the field already gives at `at`. Answers the length the site was given, in metres.
     pub(crate) fn refine_node(&mut self, at: DVec2, size: Option<f64>) -> f64 {
         let size = self.local_size(at, size);
-        self.place_site(at, size);
+        let radius = density_radius(self.size, DENSITY_DISTANCE);
+        self.place_site(at, size, radius, None);
         self.force_vertex(at);
         size
     }
@@ -190,7 +367,8 @@ impl TessellationSettings {
     /// what densifies the region around it. Answers the target edge length the site was given.
     pub(crate) fn add_node(&mut self, at: DVec2, size: Option<f64>) -> f64 {
         let size = self.local_size(at, size);
-        self.place_site(at, size);
+        let radius = density_radius(self.size, DENSITY_DISTANCE);
+        self.place_site(at, size, radius, None);
         self.force_vertex(at);
         size
     }
@@ -203,10 +381,10 @@ impl TessellationSettings {
         clamp_size(wanted.min(clamp_size(self.size)).max(MIN_SIZE))
     }
 
-    /// Anchors a size site of `size` at `at`, replacing the site already there (within a
-    /// nanometre) instead of stacking a second one on the same point.
-    fn place_site(&mut self, at: DVec2, size: f64) {
-        let radius = SITE_RADIUS_FACTOR * size;
+    /// Anchors a size site of `size` at `at`, ramping back to the global length over `radius`
+    /// metres and attached to `target`, replacing the site already there (within a nanometre)
+    /// instead of stacking a second one on the same point.
+    fn place_site(&mut self, at: DVec2, size: f64, radius: f64, target: Option<DensityTarget>) {
         if let Some(existing) = self
             .sites
             .iter_mut()
@@ -214,9 +392,175 @@ impl TessellationSettings {
         {
             existing.size = size;
             existing.radius = radius;
+            if target.is_some() {
+                existing.target = target;
+            }
             return;
         }
-        self.sites.push(SizeSite { at, size, radius });
+        self.sites.push(SizeSite {
+            at,
+            size,
+            radius,
+            target,
+        });
+    }
+
+    /// Moves every attached density edit back onto the object it was placed on, as `shape`
+    /// answers the object now: a site is anchored at its object's point, a curve re-sampled along
+    /// its object's edge at its own target length. An edit whose object is gone - `shape` answers
+    /// `None` - is dropped. Unattached edits (`target: None`) are left alone.
+    pub(crate) fn reattach_density(
+        &mut self,
+        shape: impl Fn(DensityTarget) -> Option<DensityShape>,
+    ) {
+        let mut sites = Vec::with_capacity(self.sites.len());
+        for mut site in self.sites.drain(..) {
+            let Some(target) = site.target else {
+                sites.push(site);
+                continue;
+            };
+            if let Some(DensityShape::Point(at)) = shape(target) {
+                site.at = at;
+                sites.push(site);
+            }
+        }
+        self.sites = sites;
+        let mut curves = Vec::with_capacity(self.curves.len());
+        for mut curve in self.curves.drain(..) {
+            let Some(target) = curve.target else {
+                curves.push(curve);
+                continue;
+            };
+            if let Some(DensityShape::Edge(edge)) = shape(target) {
+                let points = curve_polyline(&edge, curve.size);
+                if points.len() >= 2 {
+                    curve.points = points;
+                    curves.push(curve);
+                }
+            }
+        }
+        self.curves = curves;
+    }
+
+    /// Rewrites the objects the density edits are attached to after the draft renumbered them
+    /// (a point, line or circle of the draft was removed): `map` answers the new target of each,
+    /// or `None` when the object went - the edit is dropped with it. Unattached edits are left
+    /// alone.
+    pub(crate) fn remap_density(&mut self, map: impl Fn(DensityTarget) -> Option<DensityTarget>) {
+        let mut sites = Vec::with_capacity(self.sites.len());
+        for mut site in self.sites.drain(..) {
+            match site.target {
+                None => sites.push(site),
+                Some(target) => {
+                    if let Some(target) = map(target) {
+                        site.target = Some(target);
+                        sites.push(site);
+                    }
+                }
+            }
+        }
+        self.sites = sites;
+        let mut curves = Vec::with_capacity(self.curves.len());
+        for mut curve in self.curves.drain(..) {
+            match curve.target {
+                None => curves.push(curve),
+                Some(target) => {
+                    if let Some(target) = map(target) {
+                        curve.target = Some(target);
+                        curves.push(curve);
+                    }
+                }
+            }
+        }
+        self.curves = curves;
+    }
+
+    /// The line `line` of the draft was split in two (`SectionDraft::split_line_at`), the second
+    /// half taking the index `line + 1`: the density laid on it follows **both** halves - the
+    /// same stretch of contour stays densified - and every line index above it moves up one.
+    pub(crate) fn split_line(&mut self, line: usize) {
+        let split = |target: DensityTarget| match target {
+            DensityTarget::Line(id) if id > line => DensityTarget::Line(id + 1),
+            other => other,
+        };
+        let mut second_halves = Vec::new();
+        for curve in &mut self.curves {
+            let Some(target) = curve.target else {
+                continue;
+            };
+            curve.target = Some(split(target));
+            if target == DensityTarget::Line(line) {
+                let mut copy = curve.clone();
+                copy.target = Some(DensityTarget::Line(line + 1));
+                second_halves.push(copy);
+            }
+        }
+        self.curves.extend(second_halves);
+        for site in &mut self.sites {
+            site.target = site.target.map(split);
+        }
+    }
+
+    /// The circle `circle` of the draft was cut into `count` arc edges, the first of them taking
+    /// the line index `first` (`SectionDraft::cut_circle_through`): the density curves laid on
+    /// the circle leave it and are laid on every arc in turn, so the same stretch of contour
+    /// stays densified, and the circle indices above it move down one. A circle carrying no
+    /// density changes nothing but the indices.
+    ///
+    /// The curves laid on the arcs take their polyline from the next `reattach_density`.
+    pub(crate) fn cut_circle(&mut self, circle: usize, first: usize, count: usize) {
+        let laid = self
+            .curves
+            .iter()
+            .find(|curve| {
+                matches!(
+                    curve.target,
+                    Some(DensityTarget::Circle { id, .. }) if id == circle
+                )
+            })
+            .map(|curve| (curve.size, curve.radius));
+        let mut curves = Vec::with_capacity(self.curves.len());
+        for mut curve in self.curves.drain(..) {
+            match curve.target {
+                Some(DensityTarget::Circle { id, .. }) if id == circle => {}
+                Some(DensityTarget::Circle { id, half }) => {
+                    curve.target = Some(DensityTarget::Circle { id: id - 1, half });
+                    curves.push(curve);
+                }
+                _ => curves.push(curve),
+            }
+        }
+        if let Some((size, radius)) = laid {
+            for offset in 0..count {
+                curves.push(SizeCurve {
+                    points: Vec::new(),
+                    size,
+                    radius,
+                    target: Some(DensityTarget::Line(first + offset)),
+                });
+            }
+        }
+        self.curves = curves;
+        for site in &mut self.sites {
+            site.target = match site.target {
+                Some(DensityTarget::Circle { id, half }) => {
+                    Some(DensityTarget::Circle { id: id - 1, half })
+                }
+                other => other,
+            };
+        }
+    }
+
+    /// Forgets what each density edit is attached to: the geometry stays, the edit stops
+    /// following the draft. `section save` calls this on the mesh it stores - a section keeps its
+    /// density as geometry alone.
+    pub(crate) fn detach_density(&mut self) {
+        for site in &mut self.sites {
+            site.target = None;
+        }
+        for curve in &mut self.curves {
+            curve.target = None;
+        }
     }
 
     /// Forces `at` to be a vertex of the mesh, dropping a copy already there.
@@ -230,8 +574,8 @@ impl TessellationSettings {
         }
     }
 
-    /// Drops the size site and the forced vertex nearest to `at` within `tolerance` metres,
-    /// answering whether anything was removed.
+    /// Drops the size site, density curve and forced vertex nearest to `at` within `tolerance`
+    /// metres, answering whether anything was removed.
     pub(crate) fn remove_node(&mut self, at: DVec2, tolerance: f64) -> bool {
         let mut removed = false;
         let nearest = |distances: Vec<(usize, f64)>| {
@@ -252,6 +596,18 @@ impl TessellationSettings {
             self.sites.remove(index);
             removed = true;
         }
+        let curves = nearest(
+            self.curves
+                .iter()
+                .enumerate()
+                .map(|(index, curve)| (index, polyline_distance(&curve.points, at)))
+                .filter(|(_, distance)| *distance <= tolerance)
+                .collect(),
+        );
+        if let Some(index) = curves {
+            self.curves.remove(index);
+            removed = true;
+        }
         let fixed = nearest(
             self.fixed
                 .iter()
@@ -267,8 +623,13 @@ impl TessellationSettings {
         removed
     }
 
-    /// Drops the size sites and forced vertices that no longer lie in the material of `regions`
-    /// (an outline edit moved the contour away from them).
+    /// Drops the size sites, density curves and forced vertices that no longer lie in the material
+    /// of `regions` (an outline edit moved the contour away from them). A curve is dropped when
+    /// none of its sampled points is in the material any more.
+    ///
+    /// An edit **attached** to a draft object (`target: Some(_)`) is never pruned: it belongs to
+    /// the object and follows it wherever the outline goes - the draft drops it when the object
+    /// itself is deleted.
     pub(crate) fn prune(&mut self, regions: &Regions) {
         let rings: Vec<Vec<Vec<DVec2>>> = regions
             .regions
@@ -280,7 +641,11 @@ impl TessellationSettings {
                 rings_contain(rings, point) || boundary_distance(rings, point) <= MIN_SIZE
             })
         };
-        self.sites.retain(|site| kept(site.at));
+        self.sites
+            .retain(|site| site.target.is_some() || kept(site.at));
+        self.curves.retain(|curve| {
+            curve.target.is_some() || curve.points.iter().any(|point| kept(*point))
+        });
         self.fixed.retain(|fixed| kept(*fixed));
     }
 }
@@ -292,6 +657,18 @@ fn clamp_size(size: f64) -> f64 {
     } else {
         DEFAULT_SIZE
     }
+}
+
+/// The distance a density edit reaches, in metres: `distance` global target edge lengths of
+/// `size` - the field `section mesh density` asks for after the factor - and
+/// [`DENSITY_DISTANCE`] when that is not a positive number.
+fn density_radius(size: f64, distance: f64) -> f64 {
+    let lengths = if distance.is_finite() && distance > 0.0 {
+        distance
+    } else {
+        DENSITY_DISTANCE
+    };
+    lengths * clamp_size(size)
 }
 
 /// A tessellated section: the settings it was generated from and the mesh they produced.
@@ -423,6 +800,7 @@ impl Tessellation {
         let settings = TessellationSettings {
             size: clamp_size(settings.size),
             sites: settings.sites.clone(),
+            curves: settings.curves.clone(),
             fixed: settings.fixed.clone(),
         };
         let mut mesh = Self {
@@ -653,24 +1031,89 @@ fn sample_loop(contour: &Loop, settings: &TessellationSettings) -> Vec<DVec2> {
     clean_ring(points)
 }
 
-/// One edge sampled at the local target edge length of `settings`: the straight edge split so no
-/// segment is longer than the length the field gives there, the arc split for the same spacing
-/// and never coarser than the sagitta `MESH_CHORD` allows. Both ends of the edge are the chain's
-/// first and last point, kept exactly - so the next edge of a curve starts where this one ended
-/// and no sliver is left between two samples.
+/// One edge sampled at the **local** target edge length of `settings` all along it: the sampler
+/// marches along the edge in steps of the length the size field asks for where it stands, so a
+/// line beside a densified point is fine only in the vicinity of that point and grades back to
+/// the global length away from it, while a densified line - or circle, whose reach is its whole
+/// arc - is fine along its whole length. An arc is never sampled coarser than the sagitta
+/// `MESH_CHORD` allows. Both ends of the edge are the chain's first and last point, kept
+/// exactly: the next edge of a curve starts where this one ended, and no sliver is left between
+/// two samples.
 fn sample_edge(edge: &Edge, settings: &TessellationSettings) -> Vec<DVec2> {
     let mut points: Vec<DVec2> = vec![edge.from];
-    let midpoint = (edge.from + edge.to) * 0.5;
-    let local = [edge.from, midpoint, edge.to]
-        .iter()
-        .map(|point| settings.size_at(*point))
-        .fold(f64::INFINITY, f64::min);
     match edge.arc {
         None => {
             let length = edge.from.distance(edge.to);
-            let steps = (length / local).ceil().clamp(1.0, 4096.0) as usize;
-            for step in 1..steps {
-                let fraction = step as f64 / steps as f64;
+            if length > RING_TOUCH {
+                let direction = (edge.to - edge.from) / length;
+                let mut along = 0.0;
+                for _ in 0..MAX_EDGE_STEPS {
+                    let step = settings
+                        .size_at(edge.from + direction * along)
+                        .max(MIN_SIZE);
+                    along += step;
+                    if along >= length - RING_TOUCH {
+                        break;
+                    }
+                    points.push(edge.from + direction * along);
+                }
+            }
+        }
+        Some(arc) => {
+            let (start, end) = arc.sweep(edge.from, edge.to);
+            let turn = end - start;
+            let sweep = turn.abs();
+            let direction = turn.signum();
+            // The widest angle a chord may span and still keep within the sagitta MESH_CHORD.
+            let sagitta = 2.0 * (1.0 - MESH_CHORD / arc.radius).clamp(-1.0, 1.0).acos();
+            let mut turned = 0.0;
+            for _ in 0..MAX_EDGE_STEPS {
+                if turned >= sweep - RING_TOUCH {
+                    break;
+                }
+                let at = on_circle(arc, start + direction * turned);
+                let step = settings.size_at(at) / arc.radius;
+                turned += step.min(sagitta).max(MIN_SIZE / arc.radius);
+                if turned < sweep - RING_TOUCH {
+                    points.push(on_circle(arc, start + direction * turned));
+                }
+            }
+        }
+    }
+    points.push(edge.to);
+    clean_chain(points)
+}
+
+/// The point of the circle `arc` runs on at `angle` radians, in the section plane.
+fn on_circle(arc: Arc, angle: f64) -> DVec2 {
+    DVec2::new(
+        arc.center.x + arc.radius * angle.cos(),
+        arc.center.y + arc.radius * angle.sin(),
+    )
+}
+
+/// The polyline a density curve follows along `edge` at the target edge length `size`: the two
+/// ends of a straight edge (the distance to that segment is the exact distance to the line
+/// itself), the arc sampled at `size` with the sagitta `MESH_CHORD` allows.
+fn curve_polyline(edge: &Edge, size: f64) -> Vec<DVec2> {
+    match edge.arc {
+        None => vec![edge.from, edge.to],
+        Some(_) => sample_curve(edge, size),
+    }
+}
+
+/// One edge sampled at the target edge length `step`: the straight edge split so no segment is
+/// longer than `step`, the arc split for the same spacing and never coarser than the sagitta
+/// `MESH_CHORD` allows. Both ends are the chain's first and last point, kept exactly - the
+/// polyline a density curve follows (`TessellationSettings::place_curve`) is sampled this way.
+fn sample_curve(edge: &Edge, step: f64) -> Vec<DVec2> {
+    let mut points: Vec<DVec2> = vec![edge.from];
+    match edge.arc {
+        None => {
+            let length = edge.from.distance(edge.to);
+            let steps = (length / step).ceil().clamp(1.0, 4096.0) as usize;
+            for index in 1..steps {
+                let fraction = index as f64 / steps as f64;
                 points.push(edge.from + (edge.to - edge.from) * fraction);
             }
         }
@@ -678,11 +1121,11 @@ fn sample_edge(edge: &Edge, settings: &TessellationSettings) -> Vec<DVec2> {
             let (start, end) = arc.sweep(edge.from, edge.to);
             let sweep = (end - start).abs();
             let arc_length = arc.radius * sweep;
-            let by_size = (arc_length / local).ceil().clamp(1.0, 4096.0) as usize;
+            let by_size = (arc_length / step).ceil().clamp(1.0, 4096.0) as usize;
             let by_chord = super::contour::arc_samples(arc.radius, sweep, MESH_CHORD);
             let steps = by_size.max(by_chord).max(1);
-            for step in 1..steps {
-                let angle = start + (end - start) * step as f64 / steps as f64;
+            for index in 1..steps {
+                let angle = start + (end - start) * index as f64 / steps as f64;
                 points.push(DVec2::new(
                     arc.center.x + arc.radius * angle.cos(),
                     arc.center.y + arc.radius * angle.sin(),
@@ -1305,6 +1748,24 @@ fn segment_distance(a: DVec2, b: DVec2, point: DVec2) -> f64 {
     (a + along * t).distance(point)
 }
 
+/// The distance from `point` to the polyline `points`, in metres: the nearest of its segments. A
+/// single point measures as a point; an empty polyline is infinitely far away.
+fn polyline_distance(points: &[DVec2], point: DVec2) -> f64 {
+    let [first, rest @ ..] = points else {
+        return f64::INFINITY;
+    };
+    if rest.is_empty() {
+        return first.distance(point);
+    }
+    let mut nearest = f64::INFINITY;
+    let mut from = *first;
+    for &to in rest {
+        nearest = nearest.min(segment_distance(from, to, point));
+        from = to;
+    }
+    nearest
+}
+
 /// The exact area of `region` in square metres, arcs included: the outline adds, the holes
 /// subtract.
 fn region_exact_area(region: &Region) -> f64 {
@@ -1359,13 +1820,502 @@ mod tests {
         let mut settings = TessellationSettings::new(0.02);
         assert_eq!(settings.size_at(DVec2::ZERO), 0.02);
         settings.refine_node(DVec2::new(0.01, 0.01), None);
-        // Half the global length right at the site, gone at its radius (4 x that length).
+        // Half the global length right at the site; the ramp reaches back to the global length
+        // at six global target lengths (0.12 m).
         assert!((settings.size_at(DVec2::new(0.01, 0.01)) - 0.01).abs() < 1e-12);
-        assert!((settings.size_at(DVec2::new(0.05, 0.01)) - 0.02).abs() < 1e-12);
-        // Half way along the ramp the field is between the two.
-        let middle = settings.size_at(DVec2::new(0.03, 0.01));
-        assert!(middle > 0.01 && middle < 0.02, "{middle}");
+        assert!((settings.sites[0].radius - 0.12).abs() < 1e-12);
+        assert!((settings.size_at(DVec2::new(0.13, 0.01)) - 0.02).abs() < 1e-12);
+        // Half way along the ramp the field is the mean of the two.
+        let middle = settings.size_at(DVec2::new(0.07, 0.01));
+        assert!((middle - 0.015).abs() < 1e-12, "{middle}");
         assert_eq!(settings.min_size(), 0.01);
+    }
+
+    #[test]
+    fn the_size_field_ramps_from_a_density_curve_to_the_global_length() {
+        // A density curve across the middle of a 100 mm square, three times denser than the 20 mm
+        // global target length.
+        let mut settings = TessellationSettings::new(0.02);
+        let line = Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        let local = settings.densify(&[], &[(line, None)], 3.0, DENSITY_DISTANCE);
+        assert!((local - 0.02 / 3.0).abs() < 1e-12, "{local}");
+        assert_eq!(settings.curves.len(), 1);
+        assert_eq!(
+            settings.curves[0].points.len(),
+            2,
+            "a straight line is two points"
+        );
+        assert!((settings.curves[0].radius - 6.0 * 0.02).abs() < 1e-12);
+        // On the curve the field is the local length, everywhere along it: the field measures
+        // the distance to the curve itself, so no spacing between sample points can leave a
+        // coarser gap.
+        for x in [0.01, 0.05, 0.09] {
+            assert!((settings.size_at(DVec2::new(x, 0.05)) - local).abs() < 1e-12);
+        }
+        // Away from it the field ramps back to the global length over six global target lengths
+        // (0.12 m) - the zone is measured on the global length, not on the local one.
+        let half = settings.size_at(DVec2::new(0.05, 0.05 + 0.06));
+        assert!((half - (local + 0.02) / 2.0).abs() < 1e-12, "{half}");
+        assert!((settings.size_at(DVec2::new(0.05, 0.05 + 0.12)) - 0.02).abs() < 1e-12);
+        assert_eq!(settings.min_size(), local);
+
+        // Densifying the same line again replaces the curve instead of stacking a second one.
+        settings.densify(&[], &[(line, None)], 2.0, DENSITY_DISTANCE);
+        assert_eq!(settings.curves.len(), 1);
+        assert!((settings.curves[0].size - 0.01).abs() < 1e-12);
+        // An arc edge is sampled along its curve and a point anchors a size site.
+        let arc = Edge::arc(
+            DVec2::new(0.05, 0.0),
+            DVec2::new(0.0, 0.05),
+            DVec2::new(0.0, 0.0),
+            0.05,
+            true,
+        );
+        settings.densify(
+            &[(DVec2::new(0.02, 0.02), None)],
+            &[(arc, None)],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        assert_eq!(settings.curves.len(), 2);
+        assert!(settings.curves[1].points.len() > 2, "the arc is sampled");
+        assert_eq!(settings.sites.len(), 1);
+        // A factor of one or less asks for no increase: nothing is added.
+        let before = settings.clone();
+        settings.densify(
+            &[(DVec2::new(0.03, 0.03), None)],
+            &[(line, None)],
+            1.0,
+            DENSITY_DISTANCE,
+        );
+        assert_eq!(settings, before);
+    }
+
+    #[test]
+    fn a_density_curve_makes_the_mesh_finer_along_it() {
+        // A 400 mm plate at a 20 mm global target length: the density curve across its middle
+        // reaches 6 x 20 = 120 mm from it, so a band of the plate beyond that stays at the
+        // global density.
+        let regions = regions(vec![square(0.0, 0.4)]);
+        let plain = TessellationSettings::new(0.02);
+        let base = Tessellation::of(&regions, &plain, &[]).expect("the plate meshes");
+        let mut densified = plain.clone();
+        let line = Edge::line(DVec2::new(0.0, 0.2), DVec2::new(0.4, 0.2));
+        densified.densify(&[], &[(line, None)], 2.0, DENSITY_DISTANCE);
+        let mesh = Tessellation::of(&regions, &densified, &[]).expect("the plate meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        assert!(
+            mesh.vertices.len() > base.vertices.len(),
+            "{} vs {} vertices",
+            mesh.vertices.len(),
+            base.vertices.len()
+        );
+        // Interior vertices in a band along the curve against a band of the same height beyond
+        // the zone: the mesh is denser against the curve and back at the global density outside.
+        let interior = |mesh: &Tessellation, low: f64, high: f64| {
+            mesh.vertices
+                .iter()
+                .filter(|point| {
+                    point.x > 1e-9
+                        && point.x < 0.4 - 1e-9
+                        && point.y > 1e-9
+                        && point.y < 0.4 - 1e-9
+                        && point.y >= low
+                        && point.y <= high
+                })
+                .count()
+        };
+        let along = interior(&mesh, 0.1875, 0.2125);
+        let away = interior(&mesh, 0.35, 0.375);
+        assert!(along > away + 4, "{along} vs {away}");
+        assert_eq!(
+            away,
+            interior(&base, 0.35, 0.375),
+            "the band outside the zone keeps the plain mesh"
+        );
+    }
+
+    #[test]
+    fn a_density_site_reaches_six_global_lengths_whatever_the_factor() {
+        // The zone of a local density edit is measured on the global length, not on the local
+        // one: a factor of two and a factor of ten ramp back over the same 6 x 20 = 120 mm.
+        let at = DVec2::new(0.05, 0.05);
+        let mut twice = TessellationSettings::new(0.02);
+        let local = twice.densify(&[(at, None)], &[], 2.0, DENSITY_DISTANCE);
+        assert!((local - 0.01).abs() < 1e-12, "{local}");
+        let site = twice.sites[0];
+        assert!((site.radius - 0.12).abs() < 1e-12, "{}", site.radius);
+        assert!((twice.size_at(at) - 0.01).abs() < 1e-12);
+        let half = twice.size_at(at + DVec2::new(0.06, 0.0));
+        assert!((half - 0.015).abs() < 1e-12, "{half}");
+        assert!((twice.size_at(at + DVec2::new(0.12, 0.0)) - 0.02).abs() < 1e-12);
+
+        let mut ten = TessellationSettings::new(0.02);
+        ten.densify(&[(at, None)], &[], 10.0, DENSITY_DISTANCE);
+        assert!((ten.sites[0].radius - 0.12).abs() < 1e-12);
+        let half = ten.size_at(at + DVec2::new(0.06, 0.0));
+        assert!((half - (0.002 + 0.02) / 2.0).abs() < 1e-12, "{half}");
+
+        // In a mesh: the plate is finer around the point than far from it, and the far band is
+        // the plain mesh.
+        let regions = regions(vec![square(0.0, 0.4)]);
+        let plain = TessellationSettings::new(0.02);
+        let mut densified = plain.clone();
+        densified.densify(&[(DVec2::new(0.2, 0.2), None)], &[], 2.0, DENSITY_DISTANCE);
+        let base = Tessellation::of(&regions, &plain, &[]).expect("the plate meshes");
+        let mesh = Tessellation::of(&regions, &densified, &[]).expect("the plate meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        let near = |mesh: &Tessellation, at: DVec2, within: f64| {
+            mesh.vertices
+                .iter()
+                .filter(|point| {
+                    point.distance(at) <= within
+                        && point.x > 1e-9
+                        && point.x < 0.4 - 1e-9
+                        && point.y > 1e-9
+                        && point.y < 0.4 - 1e-9
+                })
+                .count()
+        };
+        let centre = near(&mesh, DVec2::new(0.2, 0.2), 0.03);
+        let corner = near(&mesh, DVec2::new(0.03, 0.03), 0.03);
+        assert!(centre > corner + 2, "{centre} vs {corner}");
+        assert_eq!(
+            corner,
+            near(&base, DVec2::new(0.03, 0.03), 0.03),
+            "the corner outside the zone keeps the plain mesh"
+        );
+    }
+
+    #[test]
+    fn the_density_distance_sets_how_far_the_zone_reaches() {
+        // `section mesh density 2 10`: the zone is ten global target lengths - 200 mm for a 20 mm
+        // target length - whatever the factor, with the same linear ramp over it.
+        let at = DVec2::new(0.05, 0.05);
+        let mut settings = TessellationSettings::new(0.02);
+        let local = settings.densify(&[(at, None)], &[], 2.0, 10.0);
+        assert!((local - 0.01).abs() < 1e-12);
+        let site = settings.sites[0];
+        assert!((site.radius - 10.0 * 0.02).abs() < 1e-12, "{}", site.radius);
+        let half = settings.size_at(at + DVec2::new(0.1, 0.0));
+        assert!((half - 0.015).abs() < 1e-12, "{half}");
+        assert!((settings.size_at(at + DVec2::new(0.2, 0.0)) - 0.02).abs() < 1e-12);
+        // A density curve carries the same distance.
+        let line = Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        settings.densify(&[], &[(line, None)], 2.0, 2.0);
+        assert!((settings.curves[0].radius - 2.0 * 0.02).abs() < 1e-12);
+        // A distance that is not a positive length asks for the default six global lengths.
+        let mut broken = TessellationSettings::new(0.02);
+        broken.densify(&[(at, None)], &[], 2.0, 0.0);
+        assert!((broken.sites[0].radius - DENSITY_DISTANCE * 0.02).abs() < 1e-12);
+        // In a mesh: the wider the zone, the more of the plate around the site is refined.
+        let regions = regions(vec![square(0.0, 0.4)]);
+        let plate = |distance: f64| {
+            let mut settings = TessellationSettings::new(0.02);
+            settings.densify(&[(DVec2::new(0.2, 0.2), None)], &[], 2.0, distance);
+            Tessellation::of(&regions, &settings, &[])
+                .expect("the plate meshes")
+                .vertices
+                .len()
+        };
+        let narrow = plate(2.0);
+        let wide = plate(10.0);
+        assert!(wide > narrow, "{wide} vs {narrow}");
+        assert!(
+            plate(DENSITY_DISTANCE) > narrow,
+            "six global lengths refines more than two"
+        );
+    }
+
+    /// Where the mesh vertices lying on the bottom line (`y = 0`) or on the left edge (`x = 0`)
+    /// of the 100 mm square sit, ordered along the line.
+    fn boundary_positions(mesh: &Tessellation, bottom: bool) -> Vec<f64> {
+        let mut along: Vec<f64> = mesh
+            .vertices
+            .iter()
+            .filter_map(|point| {
+                let (cross, along) = if bottom {
+                    (point.y, point.x)
+                } else {
+                    (point.x, point.y)
+                };
+                (cross.abs() < 1e-9 && (-1e-9..=0.1 + 1e-9).contains(&along)).then_some(along)
+            })
+            .collect();
+        along.sort_by(f64::total_cmp);
+        along.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        along
+    }
+
+    /// The gaps between consecutive `positions`: `(start, length)`.
+    fn boundary_gaps(positions: &[f64]) -> Vec<(f64, f64)> {
+        positions
+            .windows(2)
+            .map(|gap| (gap[0], gap[1] - gap[0]))
+            .collect()
+    }
+
+    #[test]
+    fn a_density_site_on_a_corner_grades_along_the_adjacent_lines_to_the_global_length() {
+        // A 100 mm square at the 5 mm global length, the corner (0, 0) densified three times:
+        // the two lines that meet there are fine only in the vicinity of the corner - the
+        // 6 x 5 = 30 mm zone - and grade back to the global length beyond it.
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let size = 0.005;
+        let mut settings = TessellationSettings::new(size);
+        let local = settings.densify(&[(DVec2::ZERO, None)], &[], 3.0, DENSITY_DISTANCE);
+        assert!((local - size / 3.0).abs() < 1e-12);
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        let plain =
+            Tessellation::of(&regions, &TessellationSettings::new(size), &[]).expect("meshes");
+        for bottom in [true, false] {
+            let positions = boundary_positions(&mesh, bottom);
+            let gaps = boundary_gaps(&positions);
+            let along = |start: f64| {
+                if bottom {
+                    DVec2::new(start, 0.0)
+                } else {
+                    DVec2::new(0.0, start)
+                }
+            };
+            // Against the corner the line is sampled at the local length ...
+            let smallest = gaps
+                .iter()
+                .map(|(_, gap)| *gap)
+                .fold(f64::INFINITY, f64::min);
+            assert!(smallest < size * 0.5, "{smallest} (bottom: {bottom})");
+            // ... and every gap stays within what the field asks for at its ends (the sampler
+            // follows the field along the line, and the refinement may halve a segment, never
+            // coarsen it).
+            for (start, gap) in &gaps {
+                let asked = settings
+                    .size_at(along(*start))
+                    .max(settings.size_at(along(start + gap)));
+                assert!(
+                    *gap <= asked + 1e-9,
+                    "{gap} at {start} against {asked} (bottom: {bottom})"
+                );
+            }
+            // The far stretch of the line - beyond the 30 mm zone - carries no more vertices
+            // than the plain mesh of the same square: the fit beside the corner does not reach
+            // along the whole line.
+            let far = positions.iter().filter(|at| **at >= 0.035).count();
+            let plain_far = boundary_positions(&plain, bottom)
+                .iter()
+                .filter(|at| **at >= 0.035)
+                .count();
+            assert!(
+                far <= plain_far + 2,
+                "{far} boundary vertices beyond the zone against {plain_far} plain (bottom: \
+                 {bottom})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_density_curve_refines_the_whole_line_it_is_laid_on() {
+        // The bottom line of the same square densified three times: the whole line is sampled at
+        // the local length - the gradient goes away from the line, into the material.
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let size = 0.005;
+        let mut settings = TessellationSettings::new(size);
+        let line = Edge::line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        let local = settings.densify(&[], &[(line, None)], 3.0, DENSITY_DISTANCE);
+        let mesh = Tessellation::of(&regions, &settings, &[]).expect("the square meshes");
+        assert!(mesh.validate(&regions).is_ok());
+        let gaps = boundary_gaps(&boundary_positions(&mesh, true));
+        assert!(
+            gaps.len() >= (0.1 / local).floor() as usize,
+            "{} gaps for a {local} target length",
+            gaps.len()
+        );
+        for (start, gap) in &gaps {
+            assert!(*gap <= local + 1e-9, "{gap} at {start} against {local}");
+            assert!(*gap >= local * 0.25, "{gap} at {start} against {local}");
+        }
+    }
+
+    #[test]
+    fn a_density_curve_follows_the_section_and_its_removal() {
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let mut settings = TessellationSettings::new(0.02);
+        let line = Edge::line(DVec2::new(0.02, 0.05), DVec2::new(0.08, 0.05));
+        settings.densify(&[], &[(line, None)], 2.0, DENSITY_DISTANCE);
+        // `section center cog`: the curve travels with the section.
+        settings.translate(DVec2::new(-0.05, -0.05));
+        assert!(settings.curves[0].points[0].distance(DVec2::new(-0.03, 0.0)) < 1e-12);
+        settings.translate(DVec2::new(0.05, 0.05));
+        // A curve outside the material is dropped, one along or inside it is kept.
+        let mut outside = TessellationSettings::new(0.02);
+        outside.densify(
+            &[],
+            &[(Edge::line(DVec2::new(0.5, 0.5), DVec2::new(0.6, 0.5)), None)],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        outside.prune(&regions);
+        assert!(outside.curves.is_empty());
+        settings.prune(&regions);
+        assert_eq!(
+            settings.curves.len(),
+            1,
+            "a curve inside the material stays"
+        );
+        // `section mesh remove node` near the curve drops it.
+        assert!(settings.remove_node(DVec2::new(0.05, 0.051), 0.005));
+        assert!(settings.curves.is_empty());
+        assert!(!settings.remove_node(DVec2::new(0.05, 0.051), 0.005));
+    }
+
+    #[test]
+    fn an_attached_density_edit_follows_its_object_and_survives_a_prune() {
+        let regions = regions(vec![square(0.0, 0.1)]);
+        let mut settings = TessellationSettings::new(0.02);
+        let line = Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        settings.densify(
+            &[(DVec2::new(0.02, 0.02), Some(DensityTarget::Point(0)))],
+            &[(line, Some(DensityTarget::Line(1)))],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        assert_eq!(settings.curves[0].target, Some(DensityTarget::Line(1)));
+        // The line moved down and to the right: the curve is re-sampled along it, the site
+        // follows its point.
+        let moved = Edge::line(DVec2::new(0.01, 0.03), DVec2::new(0.09, 0.03));
+        settings.reattach_density(|target| match target {
+            DensityTarget::Point(_) => Some(DensityShape::Point(DVec2::new(0.03, 0.03))),
+            DensityTarget::Line(_) => Some(DensityShape::Edge(moved)),
+            DensityTarget::Circle { .. } => None,
+        });
+        assert!(settings.curves[0].points[0].distance(moved.from) < 1e-12);
+        assert!(settings.curves[0].points[1].distance(moved.to) < 1e-12);
+        assert!(settings.sites[0].at.distance(DVec2::new(0.03, 0.03)) < 1e-12);
+        assert!((settings.size_at(DVec2::new(0.05, 0.03)) - 0.01).abs() < 1e-12);
+        // An attached edit is kept by `prune` even when its object sits outside the material,
+        // and an edit whose object is gone is dropped by `reattach_density`.
+        let mut outside = settings.clone();
+        outside.reattach_density(|_| {
+            Some(DensityShape::Edge(Edge::line(
+                DVec2::new(0.5, 0.5),
+                DVec2::new(0.6, 0.5),
+            )))
+        });
+        outside.prune(&regions);
+        assert_eq!(outside.curves.len(), 1, "an attached curve is never pruned");
+        settings.reattach_density(|target| match target {
+            DensityTarget::Point(_) => None,
+            DensityTarget::Line(_) => None,
+            DensityTarget::Circle { .. } => None,
+        });
+        assert!(settings.curves.is_empty());
+        assert!(settings.sites.is_empty());
+        // `detach_density` keeps the geometry and forgets the objects.
+        let mut detached = outside.clone();
+        detached.detach_density();
+        assert!(detached.curves[0].target.is_none());
+        assert_eq!(detached.curves[0].points, outside.curves[0].points);
+        detached.prune(&regions);
+        assert!(
+            detached.curves.is_empty(),
+            "a detached curve is pruned as before"
+        );
+    }
+
+    #[test]
+    fn a_split_line_and_a_cut_circle_carry_their_density_and_renumber_the_rest() {
+        // A split at line 1: the density on line 1 follows both halves, the curves on line 2 and
+        // the sites keep their objects (line 2 moves to 3).
+        let mut settings = TessellationSettings::new(0.02);
+        let first = Edge::line(DVec2::new(0.0, 0.0), DVec2::new(0.1, 0.0));
+        let second = Edge::line(DVec2::new(0.2, 0.0), DVec2::new(0.3, 0.0));
+        settings.densify(
+            &[],
+            &[
+                (first, Some(DensityTarget::Line(1))),
+                (second, Some(DensityTarget::Line(2))),
+            ],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        settings.split_line(1);
+        // The copy for the second half is appended after the other curves; the curve that was on
+        // line 2 now follows line 3.
+        let targets: Vec<_> = settings.curves.iter().map(|curve| curve.target).collect();
+        assert_eq!(
+            targets,
+            [
+                Some(DensityTarget::Line(1)),
+                Some(DensityTarget::Line(3)),
+                Some(DensityTarget::Line(2)),
+            ]
+        );
+        // `cut_circle`: the density on circle 0 moves onto the two arcs that replace it (lines 4
+        // and 5); circle 1 becomes circle 0.
+        let mut circles = TessellationSettings::new(0.02);
+        let ring = Edge::arc(
+            DVec2::new(0.05, 0.0),
+            DVec2::new(0.0, 0.05),
+            DVec2::ZERO,
+            0.05,
+            true,
+        );
+        let other = Edge::arc(
+            DVec2::new(0.2, 0.0),
+            DVec2::new(0.15, 0.05),
+            DVec2::new(0.15, 0.0),
+            0.05,
+            true,
+        );
+        circles.densify(
+            &[],
+            &[
+                (ring, Some(DensityTarget::Circle { id: 0, half: 0 })),
+                (ring, Some(DensityTarget::Circle { id: 0, half: 1 })),
+                (other, Some(DensityTarget::Circle { id: 1, half: 0 })),
+            ],
+            3.0,
+            DENSITY_DISTANCE,
+        );
+        circles.cut_circle(0, 4, 2);
+        let targets: Vec<_> = circles.curves.iter().map(|curve| curve.target).collect();
+        assert_eq!(
+            targets,
+            [
+                Some(DensityTarget::Circle { id: 0, half: 0 }),
+                Some(DensityTarget::Line(4)),
+                Some(DensityTarget::Line(5)),
+            ]
+        );
+        // The arcs were laid with the circle's own local length.
+        assert!((circles.curves[1].size - 0.02 / 3.0).abs() < 1e-12);
+        assert!(
+            circles.curves[1].points.is_empty(),
+            "filled by reattach_density"
+        );
+        // Cutting a circle that carries no density leaves the curves on the circles behind it
+        // alone but renumbered: circle 1's curve takes the index 0.
+        let mut shifted = TessellationSettings::new(0.02);
+        shifted.densify(
+            &[],
+            &[(other, Some(DensityTarget::Circle { id: 1, half: 1 }))],
+            2.0,
+            DENSITY_DISTANCE,
+        );
+        shifted.cut_circle(0, 4, 2);
+        let targets: Vec<_> = shifted.curves.iter().map(|curve| curve.target).collect();
+        assert_eq!(targets, [Some(DensityTarget::Circle { id: 0, half: 1 })]);
+        // Cutting the circle a curve is on lays the density on every arc that replaces it.
+        circles.cut_circle(0, 6, 1);
+        let targets: Vec<_> = circles.curves.iter().map(|curve| curve.target).collect();
+        assert_eq!(
+            targets,
+            [
+                Some(DensityTarget::Line(4)),
+                Some(DensityTarget::Line(5)),
+                Some(DensityTarget::Line(6)),
+            ]
+        );
     }
 
     #[test]

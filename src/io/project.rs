@@ -33,17 +33,19 @@ use crate::app::persist::write_text;
 use crate::app::settings::{AngleUnit, ForceUnit, GridSettings, LengthUnit, UnitSettings};
 use crate::model::{
     Beam, BeamId, Contours, DEFAULT_GROUP_COLOR, Dimensions, Edge, Group, GroupId, Loop, Model,
-    Node, NodeId, Section, SectionId, Shape, SizeSite, Tessellation, TessellationSettings,
+    Node, NodeId, Section, SectionId, Shape, SizeCurve, SizeSite, Tessellation,
+    TessellationSettings,
 };
 
 /// Schema version this build writes and reads.
 ///
 /// Version 1 held the sections' outlines and recipes; version 2 adds the optional tessellation
 /// record of a section (`[sections.mesh]`); version 3 adds the optional construction curves of a
-/// custom section (`construction` in the section record). A file carrying a higher number is
-/// refused, never guessed at: a converter migrates the older direction, the application never has
-/// to read a layout it does not know.
-pub(crate) const PROJECT_VERSION: u32 = 3;
+/// custom section (`construction` in the section record); version 4 adds the optional local
+/// density curves of the tessellation (`curves` in `[sections.mesh]`, `section mesh density`). A
+/// file carrying a higher number is refused, never guessed at: a converter migrates the older
+/// direction, the application never has to read a layout it does not know.
+pub(crate) const PROJECT_VERSION: u32 = 4;
 
 /// The file extension of a project document, without the dot.
 pub(crate) const PROJECT_EXTENSION: &str = "rfea";
@@ -359,6 +361,19 @@ pub(crate) struct SiteRecord {
     pub(crate) radius: f64,
 }
 
+/// One local-density curve: the target edge length `size` along the polyline `points`, growing
+/// back to the global one at `radius` away from it (`section mesh density`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct CurveRecord {
+    /// The sampled polyline the density follows, as `[y, z]` points in metres.
+    pub(crate) points: Vec<[f64; 2]>,
+    /// The target edge length on the curve, in metres.
+    pub(crate) size: f64,
+    /// The distance from the curve at which the target length is the global one again, in metres.
+    pub(crate) radius: f64,
+}
+
 /// The tessellation of a section: its density settings and the mesh they produced.
 ///
 /// The mesh itself is stored, not only the recipe: the nodes the user added or refined and the
@@ -369,8 +384,11 @@ pub(crate) struct SiteRecord {
 pub(crate) struct MeshRecord {
     /// The global target edge length, in metres.
     pub(crate) size: f64,
-    /// The local density edits.
+    /// The local density edits placed at a point.
     pub(crate) sites: Vec<SiteRecord>,
+    /// The local density edits placed along an object.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) curves: Vec<CurveRecord>,
     /// The mesh nodes the user added or refined, as `[y, z]` in metres.
     pub(crate) fixed: Vec<[f64; 2]>,
     /// The mesh vertices, as `[y, z]` in metres.
@@ -393,6 +411,20 @@ impl From<&Tessellation> for MeshRecord {
                     radius: site.radius,
                 })
                 .collect(),
+            curves: mesh
+                .settings
+                .curves
+                .iter()
+                .map(|curve| CurveRecord {
+                    points: curve
+                        .points
+                        .iter()
+                        .map(|point| [point.x, point.y])
+                        .collect(),
+                    size: curve.size,
+                    radius: curve.radius,
+                })
+                .collect(),
             fixed: mesh
                 .settings
                 .fixed
@@ -410,6 +442,10 @@ impl From<&Tessellation> for MeshRecord {
 }
 
 /// The tessellation a document record describes.
+///
+/// A density curve that no longer describes a curve - fewer than two finite points, or a size or
+/// radius that is not a positive length - is dropped: a hand-edited file cannot ask the size field
+/// for a length a mesh cannot be built at.
 fn tessellation_of(record: &MeshRecord) -> Tessellation {
     let point = |pair: [f64; 2]| DVec2::new(pair[0], pair[1]);
     Tessellation {
@@ -422,6 +458,28 @@ fn tessellation_of(record: &MeshRecord) -> Tessellation {
                     at: point(site.at),
                     size: site.size,
                     radius: site.radius,
+                    target: None,
+                })
+                .collect(),
+            curves: record
+                .curves
+                .iter()
+                .filter(|curve| {
+                    curve.points.len() >= 2
+                        && curve
+                            .points
+                            .iter()
+                            .all(|pair| pair.iter().all(|value| value.is_finite()))
+                        && curve.size.is_finite()
+                        && curve.size > 0.0
+                        && curve.radius.is_finite()
+                        && curve.radius > 0.0
+                })
+                .map(|curve| SizeCurve {
+                    points: curve.points.iter().map(|pair| point(*pair)).collect(),
+                    size: curve.size,
+                    radius: curve.radius,
+                    target: None,
                 })
                 .collect(),
             fixed: record.fixed.iter().map(|pair| point(*pair)).collect(),
@@ -1458,5 +1516,91 @@ mod tests {
             .load()
             .expect_err("an empty mesh is not a tessellation");
         assert!(error.to_string().contains("section 1"), "{error}");
+    }
+
+    #[test]
+    fn density_curves_round_trip_with_the_mesh_and_are_optional() {
+        use crate::model::{DEFAULT_DENSITY_DISTANCE, Tessellation, TessellationSettings};
+
+        let contours = square_contours();
+        let mut settings = TessellationSettings::new(0.02);
+        settings.densify(
+            &[(DVec2::new(0.03, 0.05), None)],
+            &[(
+                Edge::line(DVec2::new(0.0, 0.02), DVec2::new(0.1, 0.02)),
+                None,
+            )],
+            2.0,
+            DEFAULT_DENSITY_DISTANCE,
+        );
+        let mesh = Tessellation::from_contours(&contours, &settings).expect("the square meshes");
+        let section = Section::new_custom(
+            SectionId::new(1),
+            "Custom".to_owned(),
+            contours.clone(),
+            Some(mesh.clone()),
+            Vec::new(),
+        )
+        .expect("a drawn square is a section");
+        let model = Model::from_document(
+            vec![section],
+            vec![Group::new(
+                GroupId::new(1),
+                "Default".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )],
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("the model holds the section");
+        let file = ProjectFile::from_model(
+            &model,
+            UnitSettings::default(),
+            GridSettings::default(),
+            ReservedSections::default(),
+        );
+        let text = text_of(&file);
+        assert!(text.contains("[[sections.mesh.curves]]"), "{text}");
+        let loaded = parsed(&text).load().expect("the document loads");
+        let restored = loaded
+            .model
+            .section(SectionId::new(1))
+            .expect("the section is back");
+        assert_eq!(restored.tessellation.as_ref(), Some(&mesh));
+
+        // A curve that no longer describes a curve - one point, or a size that is no length - is
+        // dropped on load instead of asking the size field for nonsense.
+        let mut broken = file.clone();
+        let record = broken.sections[0]
+            .mesh
+            .as_mut()
+            .expect("the mesh is written");
+        record.curves[0].points.truncate(1);
+        record.curves.push(CurveRecord {
+            points: vec![[0.0, 0.0], [0.1, 0.0]],
+            size: -0.01,
+            radius: 0.08,
+        });
+        let loaded = broken.load().expect("the rest still loads");
+        let curves = &loaded
+            .model
+            .section(SectionId::new(1))
+            .expect("the section is back")
+            .tessellation
+            .as_ref()
+            .expect("the mesh is back")
+            .settings
+            .curves;
+        assert!(curves.is_empty(), "{curves:?}");
+
+        // A mesh with no density curve writes no `curves` key at all - the shape a version-3 file
+        // has - and reads back unchanged: the curves are optional.
+        let plain = Tessellation::from_contours(&contours, &TessellationSettings::new(0.02))
+            .expect("the square meshes");
+        let record = MeshRecord::from(&plain);
+        let written = toml::to_string_pretty(&record).expect("the record writes");
+        assert!(!written.contains("curves"), "{written}");
+        assert_eq!(tessellation_of(&record), plain);
     }
 }

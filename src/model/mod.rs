@@ -36,15 +36,17 @@ pub(crate) use beam::{Beam, BeamId, ON_BEAM_TOLERANCE};
 pub(crate) use edit::ModelEdit;
 pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
 pub(crate) use node::{Node, NodeId};
+#[cfg(test)]
+pub(crate) use section::MESH_CHORD;
 pub(crate) use section::{
     ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
-    Corner, CornerError, CornerKind, CurveSnap, DEFAULT_MESH_SIZE, Dimensions, DraftArc,
-    DraftError, DraftLine, Edge, Loop, MESH_MIN_SIZE, MeshSummary, OffsetError, PlaneTransform,
-    RadiusError, Section, SectionDraft, SectionError, SectionId, SectionMeasurements, SectionMesh,
-    SectionProperties, SectionReport, Shape, SizeSite, Split, SplitKind, Tessellation,
-    TessellationError, TessellationSettings, TessellationSummary, arc_by_center_angle,
-    arc_by_center_end, arc_points, arc_steps, arc_through, circle_steps, circumcircle,
-    rectangle_corners,
+    Corner, CornerError, CornerKind, CurveSnap, DEFAULT_DENSITY_DISTANCE, DEFAULT_DENSITY_FACTOR,
+    DEFAULT_MESH_SIZE, DensityTarget, Dimensions, DraftArc, DraftError, DraftLine, Edge, Loop,
+    MESH_MIN_SIZE, MeshSummary, OffsetError, PlaneTransform, RadiusError, Section, SectionDraft,
+    SectionError, SectionId, SectionMeasurements, SectionMesh, SectionProperties, SectionReport,
+    Shape, SizeCurve, SizeSite, Split, SplitKind, Tessellation, TessellationError,
+    TessellationSettings, TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points,
+    arc_steps, arc_through, circle_steps, circumcircle, rectangle_corners,
 };
 
 /// The structure being edited.

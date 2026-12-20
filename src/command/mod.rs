@@ -605,8 +605,6 @@ pub(crate) enum Effect {
     SectionMeshSize(f64),
     /// Build or rebuild the tessellation of the open section draft (`section mesh generate`).
     SectionMeshGenerate,
-    /// Drop the tessellation of the open section draft (`section mesh clear`).
-    SectionMeshClear,
     /// Show or hide the tessellation on the canvas (`section mesh show`).
     SectionMeshShow(bool),
     /// Increase the density at the nearest mesh node (`section mesh refine node`), in metres.
@@ -630,11 +628,31 @@ pub(crate) enum Effect {
     },
     /// Choose the construction method of the section editor's mesh tool (`section tool mesh …`).
     SectionMeshMethod(MeshMethod),
+    /// Park the local-density gesture in its *select items* step: nothing is picked yet
+    /// (`section mesh density` with no object picked).
+    SectionMeshDensitySelect,
+    /// Ask for the density factor of the local-density gesture on the pick in hand
+    /// (`section mesh density`, the pick already made).
+    SectionMeshDensityFactor,
+    /// Put the local-density gesture down (`section mesh density off`).
+    SectionMeshDensityOff,
+    /// Increase the local density at the picked objects by `factor`, reaching `distance` global
+    /// target edge lengths away (`section mesh density <factor> [<distance>]`).
+    SectionMeshDensity {
+        /// The density increase: the target edge length becomes `size / factor`.
+        factor: f64,
+        /// How far the density reaches from the picked objects, in multiples of the global target
+        /// edge length.
+        distance: f64,
+    },
     /// Save the open section draft as a section of the model (`section save`), with its mesh.
     SaveSection {
         /// The unique name the section takes.
         name: String,
     },
+    /// Give the open custom-section draft another name (`section name <name>`): the editor tab
+    /// shows it, and `section save` stores the section under it.
+    SectionDraftName(String),
     /// Open a section of the model in the editor (`section edit`), with its mesh.
     EditSection(SectionId),
     /// Read the drawn contour: its inside, its holes and the mesh of its material.
@@ -1313,6 +1331,15 @@ pub(crate) fn section_custom_command(name: &str) -> String {
     format!("section custom \"{name}\"")
 }
 
+/// The line the editor tab's inline rename queues: give the draft the name `name`.
+///
+/// The name is quoted, so a name holding spaces reaches the command as one argument; a double
+/// quote cannot be part of a section name (`section_name` refuses one), so it is dropped from the
+/// line rather than breaking its quoting.
+pub(crate) fn section_name_command(name: &str) -> String {
+    format!("section name \"{}\"", name.replace('"', ""))
+}
+
 /// One drawn edge of the custom section - the line the section view's tool queues.
 ///
 /// The coordinates are in the **millimetres** the section view works in, so a click and a
@@ -1977,8 +2004,8 @@ pub(crate) fn section_fillet_tool_command(method: FilletMethod, armed: bool) -> 
 /// The two things the mesh tool does on the section canvas: refine the density at a node of the
 /// tessellation, or add a node (a forced vertex with its own density site) inside the material.
 ///
-/// Every method is a command line (`section tool mesh refine`, `section tool mesh node`), so the
-/// `Tessellation` frame and the console mean the same thing.
+/// Every method is a command line (`section tool mesh refine`, `section tool mesh node`), armed
+/// from the console: the mesh tool is no button of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MeshMethod {
     /// Increase the density at a mesh node (`section mesh refine node <y> <z>`).
@@ -1989,7 +2016,7 @@ pub(crate) enum MeshMethod {
 }
 
 impl MeshMethod {
-    /// Every method, in the order the `Tessellation` frame draws them.
+    /// Every method, in the order `section tool mesh` lists them.
     pub(crate) const ALL: [Self; 2] = [Self::Refine, Self::Node];
 
     /// The `section tool mesh` argument that names this method.
@@ -2003,11 +2030,6 @@ impl MeshMethod {
     /// The method `text` names, or `None` when it names no method.
     pub(crate) fn from_name(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.name() == text)
-    }
-
-    /// The line that toggles the mesh tool with this method - the `Tessellation` frame's buttons.
-    pub(crate) fn toggle_command(self) -> String {
-        format!("section tool mesh {} toggle", self.name())
     }
 }
 
@@ -2050,6 +2072,25 @@ pub(crate) fn section_mesh_size_command(size: f32) -> String {
         "section mesh size {}",
         format_number((f64::from(size) * 1e3).round() / 1e3)
     )
+}
+
+/// The `section mesh density <factor> <distance>` line that densifies the mesh at the picked
+/// objects by `factor`, reaching `distance` global target edge lengths away: numbers with a
+/// thousandth at most and no trailing zeros. A distance that is the default
+/// ([`crate::model::DEFAULT_DENSITY_DISTANCE`], six) is left out, so the line reads
+/// `section mesh density <factor>` when the zone is the default one.
+pub(crate) fn section_mesh_density_command(factor: f64, distance: f64) -> String {
+    /// `value` with a thousandth at most and no trailing zeros.
+    fn trimmed(value: f64) -> f64 {
+        (value * 1e3).round() / 1e3
+    }
+    let factor = format_number(trimmed(factor));
+    let distance = trimmed(distance);
+    if (distance - crate::model::DEFAULT_DENSITY_DISTANCE).abs() < 1e-9 {
+        format!("section mesh density {factor}")
+    } else {
+        format!("section mesh density {factor} {}", format_number(distance))
+    }
 }
 
 /// The `section fillet <line1> <line2> <radius>` or `section chamfer <line1> <line2> <distance>`
@@ -2636,6 +2677,8 @@ pub(crate) fn dispatch_commands(
                 mesh: targets.section_view.tessellation().is_some(),
                 mesh_shown: targets.section_view.mesh_shown(),
                 mesh_method: targets.section_view.mesh_method(),
+                mesh_size: targets.section_view.mesh_size(),
+                density_armed: targets.section_view.densifying(),
                 centroid: targets
                     .section_view
                     .report()
@@ -3251,7 +3294,7 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshSize(size) => {
-                    // The density is the draft's: a mesh already shown follows it, and the
+                    // The density is the draft's: the tessellation is rebuilt with it, and the
                     // console prints what came of it.
                     let meshed = record_draft_change(
                         &mut targets.section_view,
@@ -3273,13 +3316,9 @@ pub(crate) fn dispatch_commands(
                 Effect::SectionMeshGenerate => {
                     // The editor reads its draft and meshes its material; the console says how
                     // many nodes and triangles came out, or why the contour cannot be meshed.
-                    let generated = record_draft_change(
-                        &mut targets.section_view,
-                        &mut targets.history,
-                        &label,
-                        |view| view.generate_mesh(),
-                    );
-                    match generated {
+                    // The mesh is derived from the draft, so the rebuild is no draft change: it
+                    // only shows the mesh again.
+                    match targets.section_view.generate_mesh() {
                         Ok(summary) => {
                             lines.push(LogLine::new(LogKind::Output, summary.text()));
                         }
@@ -3287,15 +3326,6 @@ pub(crate) fn dispatch_commands(
                             lines.push(LogLine::new(LogKind::Error, error.to_string()));
                         }
                     }
-                    redraw.write(RequestRedraw);
-                }
-                Effect::SectionMeshClear => {
-                    record_draft_change(
-                        &mut targets.section_view,
-                        &mut targets.history,
-                        &label,
-                        |view| view.clear_mesh(),
-                    );
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionMeshShow(on) => {
@@ -3357,6 +3387,37 @@ pub(crate) fn dispatch_commands(
                     targets.section_view.set_mesh_method(method);
                     redraw.write(RequestRedraw);
                 }
+                Effect::SectionMeshDensitySelect => {
+                    targets.section_view.arm_density_selection();
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshDensityFactor => {
+                    targets.section_view.arm_density_factor();
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshDensityOff => {
+                    targets.section_view.cancel_density();
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionMeshDensity { factor, distance } => {
+                    // One draft change: the density curves and sites the gesture adds, and the
+                    // mesh rebuilt around them. The console prints what came out of it.
+                    let densified = record_draft_change(
+                        &mut targets.section_view,
+                        &mut targets.history,
+                        &label,
+                        |view| view.densify_selection(factor, distance),
+                    );
+                    match densified {
+                        Ok(summary) => {
+                            lines.push(LogLine::new(LogKind::Output, summary.text()));
+                        }
+                        Err(error) => {
+                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+                        }
+                    }
+                    redraw.write(RequestRedraw);
+                }
                 Effect::SaveSection { name } => {
                     // The record the draft describes - outline and tessellation together - is
                     // one model change: one undo entry, and the project is unsaved work from
@@ -3380,6 +3441,12 @@ pub(crate) fn dispatch_commands(
                             lines.push(LogLine::new(LogKind::Error, error.to_string()));
                         }
                     }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SectionDraftName(name) => {
+                    // The draft's name is its own - the tab shows it and `section save` stores the
+                    // section under it - so the tab is repainted and nothing of the model moves.
+                    targets.section_view.rename_draft(name);
                     redraw.write(RequestRedraw);
                 }
                 Effect::EditSection(id) => {
@@ -5359,6 +5426,8 @@ mod tests {
                 mesh: view.tessellation().is_some(),
                 mesh_shown: view.mesh_shown(),
                 mesh_method: view.mesh_method(),
+                mesh_size: view.mesh_size(),
+                density_armed: view.densifying(),
                 centroid: view
                     .report()
                     .and_then(|report| report.measurements)
@@ -5651,17 +5720,10 @@ mod tests {
                     Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
                 }
             }
-            Effect::SectionMeshGenerate => {
-                let generated =
-                    record_draft_change(view, history, label, |view| view.generate_mesh());
-                match generated {
-                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
-                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
-                }
-            }
-            Effect::SectionMeshClear => {
-                record_draft_change(view, history, label, |view| view.clear_mesh());
-            }
+            Effect::SectionMeshGenerate => match view.generate_mesh() {
+                Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+            },
             Effect::SectionMeshShow(on) => view.set_mesh_shown(on),
             Effect::SectionMeshRefineNode { at, size } => {
                 let refined = record_draft_change(view, history, label, |view| {
@@ -5687,6 +5749,23 @@ mod tests {
                     Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
                     Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
                 }
+            }
+            Effect::SectionMeshDensitySelect => view.arm_density_selection(),
+            Effect::SectionMeshDensityFactor => view.arm_density_factor(),
+            Effect::SectionMeshDensityOff => {
+                view.cancel_density();
+            }
+            Effect::SectionMeshDensity { factor, distance } => {
+                let densified = record_draft_change(view, history, label, |view| {
+                    view.densify_selection(factor, distance)
+                });
+                match densified {
+                    Ok(summary) => lines.push(LogLine::new(LogKind::Output, summary.text())),
+                    Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                }
+            }
+            Effect::SectionDraftName(name) => {
+                view.rename_draft(name);
             }
             other => panic!("`{label}` produced {other:?}"),
         }
@@ -6457,7 +6536,12 @@ mod tests {
             dispatch_section(line, &mut view, &mut history, &model, true);
         }
 
-        // The global size is the draft's setting, so it is one undo entry.
+        // Closing the contour meshed it: the tessellation is derived from the draft, never built
+        // by an edit of its own.
+        assert!(view.tessellation().is_some(), "the closed square is meshed");
+
+        // The global size is the draft's setting, so it is one undo entry, and the tessellation
+        // is rebuilt with it.
         dispatch_section(
             "section mesh size 20",
             &mut view,
@@ -6466,7 +6550,8 @@ mod tests {
             true,
         );
         assert_eq!(view.mesh_size(), 0.02);
-        // Building the mesh is another entry, and the density edit a third.
+        // `generate` only rebuilds and shows a mesh that is already there: the draft does not
+        // change, so it is no undo entry.
         dispatch_section(
             "section mesh generate",
             &mut view,
@@ -6475,6 +6560,7 @@ mod tests {
             true,
         );
         assert!(view.tessellation().is_some());
+        // The density edit is another entry.
         dispatch_section(
             "section mesh add node 50 50",
             &mut view,
@@ -6497,27 +6583,8 @@ mod tests {
         assert!(draft.tessellation().fixed.is_empty());
         assert!(view.tessellation().is_some(), "the mesh is back as it was");
 
-        // Building the mesh taken back leaves no tessellation; `redo` builds it again.
-        let mut lines = Vec::new();
-        assert_eq!(
-            apply_undo(&mut model, &mut view, &mut history, &mut lines),
-            Undone::Draft
-        );
-        assert_eq!(lines[0].text, "undid section mesh generate");
-        assert!(view.tessellation().is_none());
-        let mut lines = Vec::new();
-        assert_eq!(
-            apply_redo(&mut model, &mut view, &mut history, &mut lines),
-            Undone::Draft
-        );
-        assert_eq!(lines[0].text, "redid section mesh generate");
-        assert!(view.tessellation().is_some());
-
-        // Taking it back once more and stepping past it reaches the global size, back at its
-        // default.
-        let mut lines = Vec::new();
-        apply_undo(&mut model, &mut view, &mut history, &mut lines);
-        assert_eq!(lines[0].text, "undid section mesh generate");
+        // Stepping past the size puts the global length back at its default; the tessellation
+        // follows it, and a `redo` builds the finer mesh again.
         let mut lines = Vec::new();
         assert_eq!(
             apply_undo(&mut model, &mut view, &mut history, &mut lines),
@@ -6525,6 +6592,87 @@ mod tests {
         );
         assert_eq!(lines[0].text, "undid section mesh size 20");
         assert_eq!(view.mesh_size(), crate::model::DEFAULT_MESH_SIZE);
+        assert!(
+            view.tessellation().is_some(),
+            "the mesh follows the size back"
+        );
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "redid section mesh size 20");
+        assert_eq!(view.mesh_size(), 0.02);
+    }
+
+    #[test]
+    fn a_density_edit_is_one_undo_entry() {
+        let mut model = Model::default();
+        let mut view = SectionView::default();
+        view.open("Bar".to_owned());
+        let mut history = History::default();
+        for line in [
+            "section line 0 0 100 0",
+            "section line 100 0 100 100",
+            "section line 100 100 0 100",
+            "section line 0 100 0 0",
+        ] {
+            dispatch_section(line, &mut view, &mut history, &model, true);
+        }
+        let before = view.tessellation().cloned().expect("the square is meshed");
+        // Pick the bottom edge and densify three times against it: one entry, and the console
+        // prints the summary of the rebuilt mesh.
+        dispatch_section(
+            "section select line 1",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        let lines = dispatch_section(
+            "section mesh density 3",
+            &mut view,
+            &mut history,
+            &model,
+            true,
+        );
+        assert!(
+            lines.iter().any(|line| line.text.starts_with("mesh: ")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            view.draft().expect("a draft").tessellation().curves.len(),
+            1
+        );
+        assert_ne!(view.tessellation(), Some(&before), "the curve densified it");
+
+        // One undo takes the density edit back - the curve goes and the mesh is as it was.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_undo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "undid section mesh density 3");
+        assert!(
+            view.draft()
+                .expect("a draft")
+                .tessellation()
+                .curves
+                .is_empty()
+        );
+        assert_eq!(view.tessellation(), Some(&before), "the mesh is back");
+
+        // Redo puts the density back.
+        let mut lines = Vec::new();
+        assert_eq!(
+            apply_redo(&mut model, &mut view, &mut history, &mut lines),
+            Undone::Draft
+        );
+        assert_eq!(lines[0].text, "redid section mesh density 3");
+        assert_eq!(
+            view.draft().expect("a draft").tessellation().curves.len(),
+            1
+        );
     }
 
     #[test]

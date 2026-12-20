@@ -70,7 +70,7 @@ use selection_overlay::selection_overlay;
 use shortcuts_dialog::{ShortcutsDialog, shortcuts_dialog};
 use sidebar::{SidebarPanel, sidebar_panel};
 use status_bar::{GroupPicker, SnapPopup, status_bar};
-use tiles::{PaneSlot, TilesState, apply_viewport_to_camera, tiles_panel};
+use tiles::{PaneSlot, TabRename, TilesState, apply_viewport_to_camera, tiles_panel};
 use tool_cursor::{ToolCursor, tool_cursor};
 use ui_settings::{UiSettingsDialog, ui_settings_dialog};
 use units_dialog::{UnitsDialog, units_dialog};
@@ -116,6 +116,7 @@ impl Plugin for UiPlugin {
             // rectangles it published.
             .init_resource::<TilesState>()
             .init_resource::<TilesView>()
+            .init_resource::<TabRename>()
             // `Tab` is a field block's key while one is in hand, so egui must not read it as focus
             // navigation; the filter runs in `Update`, after `bevy_egui` has translated the keys and
             // before its pass reads them back.

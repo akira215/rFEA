@@ -33,13 +33,16 @@ pub(crate) use draft::{
     RadiusError, SectionDraft, Split, SplitKind, arc_by_center_angle, arc_by_center_end,
     arc_points, arc_steps, arc_through, circle_steps, circumcircle, rectangle_corners,
 };
+#[cfg(test)]
+pub(crate) use mesh::MESH_CHORD;
 pub(crate) use mesh::{MeshSummary, SectionMesh};
 pub(crate) use properties::SectionProperties;
 pub(crate) use report::{CENTRED_TOLERANCE, SectionMeasurements, SectionReport};
 pub(crate) use shapes::{Dimensions, Shape};
 pub(crate) use tessellation::{
-    DEFAULT_SIZE as DEFAULT_MESH_SIZE, MIN_SIZE as MESH_MIN_SIZE, SizeSite, Tessellation,
-    TessellationError, TessellationSettings, TessellationSummary,
+    DEFAULT_SIZE as DEFAULT_MESH_SIZE, DENSITY_DISTANCE as DEFAULT_DENSITY_DISTANCE,
+    DENSITY_FACTOR as DEFAULT_DENSITY_FACTOR, DensityTarget, MIN_SIZE as MESH_MIN_SIZE, SizeCurve,
+    SizeSite, Tessellation, TessellationError, TessellationSettings, TessellationSummary,
 };
 
 /// Identifier of a section.

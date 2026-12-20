@@ -38,6 +38,13 @@ opens the same name dialog, so the editor is one click away from where sections 
 and a name the line cannot carry - blank, or holding a double quote - changes nothing and raises a
 warning on the status bar.
 
+The editor tab is the section's name, and **right-clicking the tab** offers `Rename`: the title
+becomes a text field in the tab with the whole name selected, `Enter` (or a click anywhere else)
+commits it and `Esc` puts the rename down. The name committed is the `section name` line: it is
+made unique among the sections of the project (`Bar` becomes `Bar 2` while the project holds a
+`Bar`, `Bar 4` while `Bar 2` and `Bar 3` are taken too), so a draft can never carry, or be saved
+under, a name the project already has.
+
 - **The plane is the beam's local Y-Z**: `Y` to the right (the member's reference axis), `Z` up.
   The `Y` axis is drawn green and the `Z` axis blue; `X`, along the member, is not drawn.
 - **The grid** is 10 mm with a 100 mm line every tenth cell, in the colours of
@@ -372,7 +379,7 @@ warning on the status bar.
     of what is closed, before and after `finish`.
   - That report's fan mesh is the **fill highlight's** triangulation; the mesh the stress
     computation runs on is the **tessellation** of the `Tessellation` frame (see *Tessellation*
-    below), built by `section mesh generate` and saved with the section by `section save`.
+    below), built as soon as a contour closes and saved with the section by `section save`.
 - **Every object is one command**: the line tool queues `section line <y1> <z1> <y2> <z2>`
   (millimetres), the point tool `section point <y> <z>`, the rectangle tool `section rectangle
   <y1> <z1> <y2> <z2>` when its second corner validates, the circle tool `section circle center
@@ -386,7 +393,7 @@ warning on the status bar.
   `section save` stores it as a section of the model (outline and tessellation together,
   `shape = "custom"`, one undo entry), but **every edit of the draft is on the undo history**:
   `undo`/`redo` step back and forth through the lines, points, circles, corners, moves, radii,
-  deletions, `Center on CoG` and the tessellation's size, generation and density edits of the draft
+  deletions, `Center on CoG` and the tessellation's size and density edits of the draft
   itself - the splits an edit resolved go with the edit as one entry.
   What is view state - the selection, the tool in hand, `section axes` and `section mesh show` - is
   not on the history. Opening another draft (`section custom`, `section edit`) forgets the edits
@@ -413,8 +420,8 @@ warning on the status bar.
   construction leaves the contour whole again), leaves no point loose and adds nothing to the fill
   or `Section Properties`; the draft's points, snapping, picking, moves, copies and deletions
   still see it like any other geometry. Turning a contour edge into construction opens the contour
-  at its ends. A construction object is one draft undo entry, and the tessellation already shown
-  is rebuilt with the new constraint set.
+  at its ends. A construction object is one draft undo entry, and the tessellation is rebuilt with
+  the new constraint set.
 - **The pane of the tool sidedock's `Sections` tab** carries the editor's three frames beside its
   `New Custom` button: `Geometry`, whose icon-only buttons (their names on hover) put one tool in
   hand - the **select** cursor first (`section tool select`, lit while no creation tool is in
@@ -485,9 +492,9 @@ warning on the status bar.
 The **tessellation** is the quality mesh of the section the finite element computation runs on:
 the filled area of the closed contour - the outline minus its holes, an island inside a hole
 meshed again - discretised into well-shaped triangles and drawn under the outline on the canvas.
-It is built by `section mesh generate` (the `Generate` button of the `Tessellation` frame), or on
-the first density edit, and dropped by `section mesh clear`; `section mesh show` paints or hides
-it.
+It is built by the editor itself the moment a contour closes - the tessellation is **derived from
+the draft**, so no button or command has to ask for it - and rebuilt by every later edit of the
+contour; the eye icon of the `Tessellation` frame (`section mesh show`) paints or hides it.
 
 - **Only the filled area is meshed.** Each solid part is meshed on its own: its outline and its
   holes become constraint edges of a **constrained Delaunay triangulation** (the open-source
@@ -520,20 +527,60 @@ it.
   five millimetres for a fresh draft). The boundary is sampled at that spacing and the refinement
   fills each face to the target area of that length, so a finer length gives more elements.
   Changing it while a mesh is shown rebuilds the mesh.
-- **Local density is a size field.** `Refine` (`section mesh refine node <y> <z> [size <mm>]`)
-  increases the density at the **mesh node nearest** the click: a density site is anchored there
+- **Local density is a size field.** `section mesh refine node <y> <z> [size <mm>]` - a click of
+  the `refine` mesh tool, `section tool mesh refine`, or a console line - increases the density at
+  the **mesh node nearest** the click: a density site is anchored there
   with the target edge length asked for - or half of the local length when none is given - and the
-  node is kept in the mesh, so the triangles around it get smaller. `Add Node`
-  (`section mesh add node <y> <z> [size <mm>]`) places a **new node** inside the material: a
-  forced vertex with its own density site, so placing several nodes densifies a region. The site's
-  target length grows linearly back to the global one over four of its own lengths.
-  `section mesh remove node <y> <z>` drops the edit nearest a point. A point outside the material
-  is refused, and so is a density that would need more than 20 000 nodes.
-- **The mesh follows the outline.** Every edit that changes the closed contour rebuilds a mesh
-  already shown, dropping the density edits that left the material; a mesh never appears on its own.
-  The draft's mesh edits - `section mesh size`, `generate`, `clear` and the local density edits -
-  are undo entries of the draft, like its outline edits: `undo` rebuilds the mesh of the state it
-  returns to.
+  node is kept in the mesh, so the triangles around it get smaller.
+  `section mesh add node <y> <z> [size <mm>]` (`section tool mesh node`) places a **new node**
+  inside the material: a forced vertex with its own density site, so placing several nodes
+  densifies a region. The site's target length grows linearly back to the global one over **six
+  global target lengths** around it - the affected zone is a disk about six elements of the normal
+  mesh wide (30 mm at the default 5 mm target), whatever the density factor asked for.
+  `section mesh remove node <y> <z>` drops the edit nearest a point. A point
+  outside the material is refused, and so is a density that would need more than 20 000 nodes.
+- **Local density along an object** is the local-density tool of the `Tessellation` frame (the
+  second icon, `section mesh density toggle`): it asks for the **objects** to densify - the points,
+  lines (straight or arc edges) and circles of the draft, picked as usual and confirmed with
+  `Enter` - and then for the **increase factor** in a `Factor` field beside the crosshair (the
+  default `2`, twice as dense, until something is typed), then for the **distance** the density
+  reaches in a `Distance` field - in **multiples of the mesh `Size`**, the default `6` until
+  something is typed (`Enter`, `,`/`Tab` or a click takes the factor and opens the distance, and
+  applies there; `Esc` puts the gesture down; the console line is
+  `section mesh density <factor> <distance>`). The target edge length **on** a picked object
+  becomes `size / factor` - a
+  **density curve** is stored along each picked line, arc edge or circle (a circle as its two
+  half-turn arcs) and a **density site** at each picked point - and it grows linearly back to the
+  global `size` over that distance (six global target lengths by default, 30 mm at the default 5 mm
+  target), so
+  the mesh is that many times finer against the object and grades back to normal density over that
+  zone. The outline is sampled **at the local length, along the line**: a picked **line** (or
+  circle) is fine along its **whole length**, with a band of `size / factor` mesh reaching about
+  the zone into the material beside it; a picked **point** - a corner, say - is fine only in the
+  **vicinity** of that point, and the lines that meet there are sampled finer and finer as they
+  run into the zone and back at the global `size` beyond it, the part of their length outside the
+  zone being the plain mesh (nothing outside the material is meshed: the zone is a disk clipped to
+  the section). The density edit is one
+  undo entry of the draft, `section mesh remove node` near the object drops it, and it travels
+  with the section under `Center on CoG`.
+- **The density stays on the object it was placed on.** Each density edit is attached to the
+  point, line or circle it was made on: moving, dragging, rotating, scaling or mirroring the
+  object, re-radiusing an arc edge or a circle, filleting a corner next to it, or cutting the line
+  at a crossing / the circle into arcs carries the edit along, so the higher density keeps
+  affecting the same stretch of contour. A cut line keeps its edit on **both** halves, a cut circle
+  on **every** arc it became, and an attached edit is never dropped because the material moved
+  away from it - it goes only with its object (`delete`, a fillet that consumes a corner point, a
+  `remove node` near it). A copy made with `section copy` or `section offset` starts without
+  density. `section save` stores the density as geometry alone, so a draft reopened with
+  `section edit` keeps its mesh and its density edits where they are but no longer follows the
+  objects.
+- **The mesh follows the outline.** It appears the moment a contour closes, goes when the contour
+  opens again, and every edit that changes the closed contour rebuilds it, dropping the density
+  edits that are not attached to an object and left the material. The size and the local density
+  edits - `section mesh size` and the `refine|add|remove node` lines - are undo entries of the
+  draft, like its outline edits: `undo` rebuilds the mesh of the state it returns to. The
+  tessellation is derived from the draft, so `section mesh generate` (rebuild, show, print the
+  summary) records nothing.
 - **Saving and loading.** `section save [<name>]` stores the draft as a **section** of the model
   with its outline, its tessellation and its construction curves together (`shape = "custom"`,
   one undo entry); the project document writes the tessellation as `[sections.mesh]` and the

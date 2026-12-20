@@ -21,11 +21,11 @@ its two line greys are a user setting, its visibility, cell size and subdivision
 model's ground plane and therefore the document's. The same split applies to the **recent
 projects** list of `File ▸ Open recents`: it is stored in `current.toml`, not in the document.
 
-## Layout (version 3)
+## Layout (version 4)
 
 ```toml
 # rFEA project document - see docs/project-file.md
-version = 3
+version = 4
 
 [units]
 length = "m"            # m | cm | mm
@@ -61,6 +61,10 @@ sites = [{ at = [0.02, 0.03], size = 0.002, radius = 0.008 }]
 fixed = [[0.02, 0.03]]
 vertices = [[0.0, 0.0], [0.01, 0.0]]    # metres
 triangles = [[0, 1, 2]]                 # counter-clockwise index triples
+[[sections.mesh.curves]]                # optional: local density along an object
+points = [[0.0, 0.05], [0.1, 0.05]]     # the sampled polyline, `[y, z]` metres
+size = 0.0025                           # target edge length on the curve, metres
+radius = 0.01                           # the global length is back this far away, metres
 [[sections.construction]]                # optional: construction objects (custom sections)
 from = [0.0, 0.005]                      # an edge, metres - a construction circle is two arcs
 to = [0.01, 0.005]
@@ -119,12 +123,17 @@ A `[[sections]]` entry is a beam profile the model measured once and carries wit
   an edge from `from` to `to` (arrays of two metres) that runs on the `[sections.contours.edges.arc]`
   circle (`center`, `radius`, `ccw`) when it is curved. The first loop is the counter-clockwise
   outline and the following ones are clockwise holes.
-- `[sections.mesh]` - optional: the **tessellation** of the outline (`section mesh generate`,
-  saved by `section save`). `size` is the global target edge length in metres, `sites` the local
-  density edits (`at`, `size`, `radius`, all metres), `fixed` the nodes the user added or refined,
-  `vertices` the mesh nodes (arrays of `[y, z]` metres) and `triangles` its counter-clockwise
-  index triples. The **mesh itself** is stored, not just its recipe, so a saved section's nodes and
-  elements come back unchanged.
+- `[sections.mesh]` - optional: the **tessellation** of the outline (built with the draft as soon
+  as its contour closes, saved by `section save`). `size` is the global target edge length in metres, `sites` the local
+  density edits placed at a point (`at`, `size`, `radius`, all metres), `curves` the local density
+  edits placed along an object (`section mesh density`): each holds the sampled polyline `points`
+  (arrays of `[y, z]` metres; a straight line is its two ends, an arc is sampled at the local
+  length), the target edge length `size` on it and the `radius` at which the global length is back.
+  `fixed` lists the nodes the user added or refined, `vertices` the mesh nodes (arrays of `[y, z]`
+  metres) and `triangles` its counter-clockwise index triples. `curves` is written only when there
+  is one, so a section without object density looks exactly like a version-3 record. The **mesh
+  itself** is stored, not just its recipe, so a saved section's nodes and elements come back
+  unchanged.
 - `[[sections.construction]]` - optional: the **construction objects** of a custom section that
   guided its tessellation (`section construction`), each an edge like a contour edge (`from`, `to`,
   optional `arc`) in metres. A construction circle is stored as its two half-turn arcs; `section
@@ -155,16 +164,17 @@ solver produced, and a project opened without a solver build keeps it.
 
 ## Version and converters
 
-`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `3`).
+`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `4`).
 
 - A file with a **higher** version is refused: `the project file is from a newer rFEA
-  (version N, this build reads 3)`. It is never guessed at, and an open that fails changes
+  (version N, this build reads 4)`. It is never guessed at, and an open that fails changes
   nothing.
 - A **converter** reads an older version and writes the current one. The version is the first
   thing to inspect; every field of the current schema is optional (bar `version`), so a
   layout that only gained keys reads an older file with the defaults. Version 1 files (no
-  `[sections.mesh]`) and version 2 files (no `[[sections.construction]]`) open unchanged.
-- `file save` always writes `version = 3` and the current key set.
+  `[sections.mesh]`), version 2 files (no `[[sections.construction]]`) and version 3 files (no
+  `[[sections.mesh.curves]]`) open unchanged.
+- `file save` always writes `version = 4` and the current key set.
 
 ## Validation on open
 

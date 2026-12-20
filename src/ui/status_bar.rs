@@ -387,6 +387,7 @@ pub(crate) fn status_bar(
         radius: data.section.editing_radius(),
         modifier: data.section.modifier(),
         construction: data.section.selecting_construction(),
+        density: data.section.densifying(),
         mesh_method: data.section.mesh_method(),
         warning: data.section.warning(),
     };
@@ -478,6 +479,11 @@ fn tool_readout(
         if section.construction {
             return t.status_construction;
         }
+        // So does the local-density gesture: its *select items* step and its `Factor` field are
+        // one mode, and it names itself.
+        if section.density {
+            return t.status_local_density;
+        }
         return match section.tool {
             Some(SectionTool::Point) => t.status_creating_point,
             Some(SectionTool::Rectangle) => t.status_creating_rectangle,
@@ -544,6 +550,9 @@ pub(crate) struct SectionFront {
     /// Whether the construction toggle waits for its *select items* step (`section construction
     /// on|off|toggle` armed with nothing picked).
     pub(crate) construction: bool,
+    /// Whether the local-density gesture is in hand (`section mesh density`): its *select items*
+    /// step or its `Factor` field.
+    pub(crate) density: bool,
     /// What the mesh tool does when it is the tool in hand (`refine` a node or add one).
     pub(crate) mesh_method: MeshMethod,
     /// The warning the editor raised - a fillet corner that cannot be made - shown beside the
@@ -2618,6 +2627,15 @@ mod tests {
         assert_eq!(
             tool_readout(none, empty, waiting, false, en),
             "Construction"
+        );
+        // So does the local-density gesture - its select step and its `Factor` field alike.
+        let densifying = SectionFront {
+            density: true,
+            ..front(None)
+        };
+        assert_eq!(
+            tool_readout(none, empty, densifying, false, en),
+            "Local Density"
         );
         // Behind the 3D view it says nothing about the editor, and the 3D tools read as always.
         assert_eq!(

@@ -224,7 +224,7 @@ impl Translations {
             SectionTool::Circle => self.section_tool_circle,
             SectionTool::Arc => self.section_tool_arc,
             SectionTool::Fillet => self.section_tool_fillet,
-            SectionTool::Mesh => self.section_mesh_refine,
+            SectionTool::Mesh => self.section_tool_mesh,
         }
     }
 
