@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy::math::DVec2;
 
 use super::contour::{Edge, Loop, Outline};
-use super::mesh::{MESH_CHORD, MeshError, MeshSummary, SectionMesh};
+use super::mesh::{MESH_CHORD, SectionMesh};
 use super::region::{RegionError, Regions};
 use super::tessellation::{DensityShape, DensityTarget, TessellationSettings};
 
@@ -3360,40 +3360,31 @@ impl SectionDraft {
         Ok(loops)
     }
 
-    /// The inside of the drawn contour and the mesh of its material.
+    /// The drawn lines as **the section's** closed loops: [`Self::loops`], oriented the way a
+    /// section's contours are read.
+    ///
+    /// A section's outline winds **counter-clockwise** and each hole wound against it, clockwise:
+    /// the integrals of `Contours` subtract a hole only when it turns the other way, and a
+    /// clockwise outline alone reads as a negative area. The direction and the order the user
+    /// drew the chains in mean nothing, so the loops go through [`Regions`], which decides by
+    /// containment which loop is an outline (even depth) and which a hole (odd depth) and winds
+    /// each the right way - the same nesting the fill highlight and the tessellation read.
     ///
     /// # Errors
     ///
-    /// [`DraftError`] when the lines are not closed loops, when the loops cross or touch, or when
-    /// the material cannot be triangulated.
-    pub(crate) fn finish(&self) -> Result<Finish, DraftError> {
+    /// [`DraftError`] when the lines are not closed loops ([`DraftError::OpenChain`],
+    /// [`DraftError::LoosePoint`], [`DraftError::Junction`], [`DraftError::TooFewEdges`],
+    /// [`DraftError::Nothing`]), or when the loops cross or touch
+    /// ([`DraftError::Region`]).
+    pub(crate) fn section_loops(&self) -> Result<Vec<Loop>, DraftError> {
         let regions = Regions::of(self.loops()?)?;
-        let mesh = SectionMesh::of(&regions, MESH_CHORD)?;
-        // The triangles must cover exactly the material the sampled chords describe: the mesh
-        // triangulates the chords of the arcs, so its area matches the area of the rings it was
-        // built from, and a triangulation that lost a part would be far off. The exact area
-        // (`Regions::area`) is only approached by those chords - a sampled hole falls a little
-        // short of its own circle, so the material reads a little too large - so the comparison is
-        // against the sampled rings, not the exact loops.
-        let sampled: f64 = regions
+        Ok(regions
             .regions
             .iter()
-            .map(|region| {
-                let holes: f64 = region
-                    .holes
-                    .iter()
-                    .map(|hole| ring_area(&hole.polyline(MESH_CHORD)))
-                    .sum();
-                ring_area(&region.outer.polyline(MESH_CHORD)) - holes
+            .flat_map(|region| {
+                std::iter::once(region.outer.clone()).chain(region.holes.iter().cloned())
             })
-            .sum();
-        debug_assert!(
-            (mesh.area() - sampled).abs() <= 1e-6 * sampled.max(1e-12),
-            "the mesh ({}) does not cover the sampled regions ({})",
-            mesh.area(),
-            sampled
-        );
-        Ok(Finish { regions, mesh })
+            .collect())
     }
 }
 
@@ -3430,26 +3421,6 @@ fn loop_from(points: &[DVec2], corners: &[usize], edges: &[(DraftLine, bool)]) -
         .expect("the walk came back to where it started")
 }
 
-/// What finishing the drawn contour found: the inside of the section and the mesh of its material.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Finish {
-    /// The solid parts and their holes.
-    pub(crate) regions: Regions,
-    /// The triangles of the material.
-    pub(crate) mesh: SectionMesh,
-}
-
-impl Finish {
-    /// The console's read-out: outlines, holes, triangles and the area.
-    pub(crate) fn summary(&self) -> MeshSummary {
-        let mut summary = self.mesh.summary();
-        // The holes are a property of the inside, not of the triangles: the mesh only knows how
-        // many holes each part had.
-        summary.holes = self.regions.holes();
-        summary
-    }
-}
-
 /// Why the drawn lines do not describe a section yet.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub(crate) enum DraftError {
@@ -3471,9 +3442,6 @@ pub(crate) enum DraftError {
     /// The loops do not enclose a well-defined inside.
     #[error("{0}")]
     Region(#[from] RegionError),
-    /// The material could not be triangulated.
-    #[error("{0}")]
-    Mesh(#[from] MeshError),
 }
 
 /// The circle through three points, in the section plane: its centre and radius, or `None` when
@@ -3498,17 +3466,6 @@ pub(crate) fn circumcircle(a: DVec2, b: DVec2, c: DVec2) -> Option<(DVec2, f64)>
     );
     let radius = center.distance(a);
     (radius.is_finite() && radius > 0.0).then_some((center, radius))
-}
-
-/// The area the ring of points encloses, in square metres: the shoelace formula, whatever its
-/// winding.
-fn ring_area(points: &[DVec2]) -> f64 {
-    let mut twice = 0.0;
-    for (index, point) in points.iter().enumerate() {
-        let next = points[(index + 1) % points.len()];
-        twice += point.x * next.y - next.x * point.y;
-    }
-    twice.abs() * 0.5
 }
 
 /// Arc length along a circle from its `+Y` point (`0`) counter-clockwise to `point`, in metres.
@@ -4499,44 +4456,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finishing_reads_the_inside_of_closed_chains() {
-        // A 100 x 100 mm square: one outline, two triangles, its own area.
-        let mut draft = SectionDraft::new("Bar".to_owned());
-        square(&mut draft, 0.0, 0.1);
-        let finish = draft.finish().expect("the square finishes");
-        assert_eq!(finish.regions.regions.len(), 1);
-        assert_eq!(finish.regions.holes(), 0);
-        assert_eq!(finish.summary().triangles, 2);
-        assert!((finish.summary().area - 0.01).abs() < 1e-9);
-        assert!(finish.mesh.contains(DVec2::new(0.05, 0.05)));
-
-        // A hole as a second chain, drawn the other way round: it is cut out by containment.
-        square(&mut draft, 0.02, 0.04);
-        let finish = draft.finish().expect("the ring finishes");
-        assert_eq!(finish.regions.holes(), 1);
-        assert!((finish.summary().area - (0.01 - 0.0004)).abs() < 1e-9);
-        assert!(!finish.mesh.contains(DVec2::new(0.03, 0.03)));
-        assert!(finish.mesh.contains(DVec2::new(0.01, 0.05)));
+    /// The solid parts the closed loops of `draft` describe - what the mesh, the fill and
+    /// `section save` read.
+    fn regions_of(draft: &SectionDraft) -> Result<Regions, DraftError> {
+        Ok(Regions::of(draft.loops()?)?)
     }
 
     #[test]
-    fn finishing_refuses_what_is_not_a_closed_contour() {
+    fn closed_chains_describe_the_regions_of_the_section() {
+        // A 100 x 100 mm square: one outline, two triangles, its own area.
+        let mut draft = SectionDraft::new("Bar".to_owned());
+        square(&mut draft, 0.0, 0.1);
+        let regions = regions_of(&draft).expect("the square is a region");
+        assert_eq!(regions.regions.len(), 1);
+        assert_eq!(regions.holes(), 0);
+        assert!((regions.area() - 0.01).abs() < 1e-9);
+        let mesh = SectionMesh::of(&regions, MESH_CHORD).expect("the square meshes");
+        assert_eq!(mesh.triangles.len(), 2);
+        assert!(mesh.contains(DVec2::new(0.05, 0.05)));
+
+        // A hole as a second chain, drawn the other way round: it is cut out by containment.
+        square(&mut draft, 0.02, 0.04);
+        let regions = regions_of(&draft).expect("the ring is a region");
+        assert_eq!(regions.holes(), 1);
+        assert!((regions.area() - (0.01 - 0.0004)).abs() < 1e-9);
+        let mesh = SectionMesh::of(&regions, MESH_CHORD).expect("the ring meshes");
+        assert!(!mesh.contains(DVec2::new(0.03, 0.03)));
+        assert!(mesh.contains(DVec2::new(0.01, 0.05)));
+    }
+
+    #[test]
+    fn the_loops_refuse_what_is_not_a_closed_contour() {
         assert_eq!(
-            SectionDraft::new("E".to_owned()).finish(),
+            SectionDraft::new("E".to_owned()).loops(),
             Err(DraftError::Nothing)
         );
 
         // One line has a free end.
         let mut open = SectionDraft::new("Open".to_owned());
         open.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
-        assert_eq!(open.finish(), Err(DraftError::OpenChain));
+        assert_eq!(open.loops(), Err(DraftError::OpenChain));
 
         // A point no line uses is not part of any contour.
         let mut loose = SectionDraft::new("Loose".to_owned());
         square(&mut loose, 0.0, 0.1);
         loose.push_point(DVec2::new(0.5, 0.5));
-        assert_eq!(loose.finish(), Err(DraftError::LoosePoint));
+        assert_eq!(loose.loops(), Err(DraftError::LoosePoint));
 
         // Three lines on one point make a junction.
         let mut junction = SectionDraft::new("J".to_owned());
@@ -4544,22 +4509,26 @@ mod tests {
         junction.push_line(DVec2::ZERO, hub);
         junction.push_line(hub, DVec2::new(0.1, 0.05));
         junction.push_line(hub, DVec2::new(0.05, 0.1));
-        assert_eq!(junction.finish(), Err(DraftError::Junction));
+        assert_eq!(junction.loops(), Err(DraftError::Junction));
 
         // Two lines walking out and back enclose nothing.
         let mut out_and_back = SectionDraft::new("B".to_owned());
         out_and_back.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
         out_and_back.push_line(DVec2::new(0.1, 0.0), DVec2::ZERO);
-        assert_eq!(out_and_back.finish(), Err(DraftError::TooFewEdges));
+        assert_eq!(out_and_back.loops(), Err(DraftError::TooFewEdges));
 
-        // A loop that crosses itself.
+        // A loop that crosses itself: the walk finds the loop, the regions refuse it.
         let mut bow = SectionDraft::new("X".to_owned());
         bow.push_line(DVec2::ZERO, DVec2::new(0.1, 0.1));
         bow.push_line(DVec2::new(0.1, 0.1), DVec2::new(0.1, 0.0));
         bow.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.0, 0.1));
         bow.push_line(DVec2::new(0.0, 0.1), DVec2::ZERO);
         assert_eq!(
-            bow.finish(),
+            regions_of(&bow),
+            Err(DraftError::Region(RegionError::SelfIntersecting))
+        );
+        assert_eq!(
+            bow.section_loops(),
             Err(DraftError::Region(RegionError::SelfIntersecting))
         );
     }
@@ -4599,11 +4568,10 @@ mod tests {
         assert!(!closed.open, "a circle has no open end");
         let perimeter = std::f64::consts::TAU * 0.025;
         assert!((closed.loops[0].perimeter() - perimeter).abs() < 1e-12);
-        let finish = lone.finish().expect("a circle finishes");
-        assert_eq!(finish.regions.regions.len(), 1);
-        assert_eq!(finish.regions.holes(), 0);
-        // The mesh covers the chords of the sampled circle: a little short of its exact area.
-        assert!((finish.summary().area - std::f64::consts::PI * 0.025_f64.powi(2)).abs() < 1e-5);
+        let regions = regions_of(&lone).expect("a circle is a region");
+        assert_eq!(regions.regions.len(), 1);
+        assert_eq!(regions.holes(), 0);
+        assert!((regions.area() - std::f64::consts::PI * 0.025_f64.powi(2)).abs() < 1e-12);
         assert!(lone.closed_material().is_some());
     }
 
@@ -4616,10 +4584,10 @@ mod tests {
         let closed = draft.closed_loops();
         assert_eq!(closed.loops.len(), 2);
         assert!(!closed.open);
-        let finish = draft.finish().expect("the ring finishes");
-        assert_eq!(finish.regions.holes(), 1);
+        let regions = regions_of(&draft).expect("the ring is a region");
+        assert_eq!(regions.holes(), 1);
         let expected = 0.01 - std::f64::consts::PI * 0.025_f64.powi(2);
-        assert!((finish.summary().area - expected).abs() < 1e-5);
+        assert!((regions.area() - expected).abs() < 1e-12);
 
         // A point no line uses is still loose - unless a circle is centred on it.
         let mut loose = SectionDraft::new("Loose".to_owned());
@@ -4627,7 +4595,7 @@ mod tests {
         loose.push_circle(DVec2::new(0.05, 0.05), 0.025);
         loose.push_point(DVec2::new(0.3, 0.3));
         assert!(loose.closed_loops().open);
-        assert_eq!(loose.finish(), Err(DraftError::LoosePoint));
+        assert_eq!(loose.loops(), Err(DraftError::LoosePoint));
 
         // A line dangling from a circle's centre is still an open end.
         let mut dangling = SectionDraft::new("Dangling".to_owned());
@@ -4635,7 +4603,7 @@ mod tests {
         dangling.push_circle(center, 0.025);
         dangling.push_line(center, DVec2::new(0.1, 0.05));
         assert!(dangling.closed_loops().open);
-        assert_eq!(dangling.finish(), Err(DraftError::OpenChain));
+        assert_eq!(dangling.loops(), Err(DraftError::OpenChain));
     }
 
     #[test]
@@ -4934,8 +4902,8 @@ mod tests {
             "area {}",
             closed.loops[0].signed_area()
         );
-        // `finish` takes the rounded contour too.
-        assert!(draft.finish().is_ok());
+        // `loops` takes the rounded contour too.
+        assert!(draft.loops().is_ok());
     }
 
     #[test]
@@ -5685,7 +5653,7 @@ mod tests {
                 DraftLine::new(crossing, 3),
             ]
         );
-        // A crossing is a junction: the draft can no longer finish it as one contour.
+        // A crossing is a junction: the draft is no longer one closed contour.
         assert_eq!(draft.loops(), Err(DraftError::Junction));
         assert!(draft.closed_loops().open);
         // And nothing is left to resolve.
@@ -5768,13 +5736,13 @@ mod tests {
                 construction: false,
             }
         );
-        // The rounded contour is still one closed loop of the same area, and it finishes.
+        // The rounded contour is still one closed loop of the same area, and its loops close.
         let closed = draft.closed_loops();
         assert!(!closed.open, "the split contour is still closed");
         assert_eq!(closed.loops.len(), 1);
         let expected = 0.0046 + 0.0001 * std::f64::consts::PI;
         assert!((closed.loops[0].signed_area().abs() - expected).abs() < 1e-9);
-        assert!(draft.finish().is_ok());
+        assert!(draft.loops().is_ok());
         // Resolving again changes nothing: the point is an end of both arcs.
         assert!(draft.resolve_intersections().is_empty());
     }
@@ -5853,7 +5821,7 @@ mod tests {
                 construction: false,
             }
         );
-        // The crossing is a junction: the draft can no longer finish it as one contour.
+        // The crossing is a junction: the draft is no longer one closed contour.
         assert_eq!(draft.loops(), Err(DraftError::Junction));
         assert!(draft.resolve_intersections().is_empty());
     }
@@ -5894,7 +5862,7 @@ mod tests {
             let crossing = draft.point_id(at).expect("the crossing is a point");
             assert_eq!(draft.degree(crossing), 4);
         }
-        // Four arcs meet at each crossing: a junction the finish refuses.
+        // Four arcs meet at each crossing: a junction the loops refuse.
         assert_eq!(draft.loops(), Err(DraftError::Junction));
         assert!(draft.resolve_intersections().is_empty());
     }
@@ -5931,7 +5899,7 @@ mod tests {
             assert!((arc.radius - 0.02).abs() < 1e-12);
             assert!(arc.ccw);
         }
-        // The arcs and the two line pieces meet at the crossings: a junction the finish refuses,
+        // The arcs and the two line pieces meet at the crossings: a junction the loops refuse,
         // and each arc is an edge of its own a click or a box can pick.
         for at in [DVec2::new(0.03, 0.05), DVec2::new(0.07, 0.05)] {
             let cut = draft.point_id(at).expect("the cut is a point");
@@ -6134,7 +6102,7 @@ mod tests {
         let closed = draft.closed_loops();
         assert!(!closed.open);
         assert_eq!(closed.loops.len(), 1);
-        assert!(draft.finish().is_ok());
+        assert!(draft.loops().is_ok());
 
         // An arc and the chord between its ends: the semicircle above the diameter.
         let mut segment = SectionDraft::new("S".to_owned());
@@ -6147,7 +6115,7 @@ mod tests {
             loops[0].signed_area()
         );
         assert!(!segment.closed_loops().open);
-        assert!(segment.finish().is_ok());
+        assert!(segment.loops().is_ok());
 
         // Two straight lines between the same two points still enclose nothing.
         let mut back_and_forth = SectionDraft::new("B".to_owned());
@@ -6221,7 +6189,7 @@ mod tests {
             closed.loops[0].signed_area()
         );
         assert!(closed.loops[0].signed_area().abs() > before);
-        assert!(draft.finish().is_ok());
+        assert!(draft.loops().is_ok());
         // The same radius again is no change; a radius too large for the two 100 mm lines, a
         // radius that is no length and a straight line are refused, and the fillet is left alone.
         assert_eq!(draft.set_arc_radius(3, 0.01), Ok(false));
@@ -7303,8 +7271,8 @@ mod tests {
         assert_eq!(closed.loops.len(), 1);
         assert!((closed.loops[0].signed_area() - 0.01).abs() < 1e-12);
         assert_eq!(draft.loops().map(|loops| loops.len()), Ok(1));
-        let finish = draft.finish().expect("the square still finishes");
-        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+        let regions = regions_of(&draft).expect("the square is still one region");
+        assert!((regions.area() - 0.01).abs() < 1e-12);
         // The corners still meet two contour lines: the guide is not counted.
         for id in 0..4 {
             assert_eq!(draft.degree(id), 2);
@@ -7329,7 +7297,7 @@ mod tests {
         assert!(!closed.open);
         assert!(draft.circles()[hole].construction);
 
-        // A draft of construction geometry alone has no contour to finish, and holds nothing
+        // A draft of construction geometry alone has no closed contour, and holds nothing
         // open.
         let mut only = SectionDraft::new("D".to_owned());
         only.push_construction_edge(DVec2::ZERO, DVec2::new(0.1, 0.0), None);

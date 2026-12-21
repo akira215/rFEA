@@ -594,7 +594,7 @@ fn edge_of_record(record: &EdgeRecord) -> Edge {
 ///
 /// [`ProjectError::Invalid`] when the record names no profile this build reads, a dimension
 /// the family does not take, or an outline that is not a section.
-fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
+pub(crate) fn section_of(record: SectionRecord) -> Result<Section, ProjectError> {
     if record.id == 0 {
         return Err(invalid("section 0 is not a valid id"));
     }
@@ -1602,5 +1602,59 @@ mod tests {
         let written = toml::to_string_pretty(&record).expect("the record writes");
         assert!(!written.contains("curves"), "{written}");
         assert_eq!(tessellation_of(&record), plain);
+    }
+
+    #[test]
+    fn every_section_source_round_trips_in_one_document() {
+        use crate::io::section_file::SectionFile;
+
+        // A parametric profile, a section drawn in the editor with its mesh and a construction
+        // curve, and a copy of a user library entry, all in one model.
+        let parametric = Section::new(
+            SectionId::new(1),
+            "Pipe 20".to_owned(),
+            Shape::Pipe,
+            Dimensions::of(Shape::Pipe, [("d", 0.02), ("t", 0.002)])
+                .expect("the pipe dimensions fit"),
+        )
+        .expect("a pipe is a section");
+        let contours = square_contours();
+        let mesh = Tessellation::from_contours(&contours, &TessellationSettings::new(0.02))
+            .expect("the square meshes");
+        let drawn = Section::new_custom(
+            SectionId::new(2),
+            "Drawn".to_owned(),
+            contours,
+            Some(mesh),
+            vec![Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05))],
+        )
+        .expect("a drawn square is a section");
+        let library = SectionFile::of(&drawn)
+            .restore_section(SectionId::new(3), "From library".to_owned())
+            .expect("the library copy is a section");
+        let model = Model::from_document(
+            vec![parametric, drawn, library],
+            vec![Group::new(
+                GroupId::new(1),
+                "Default".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )],
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("the model holds the three sections");
+
+        // `file save` writes them all and `file open` brings them all back, each as it was.
+        let file = ProjectFile::from_model(
+            &model,
+            UnitSettings::default(),
+            GridSettings::default(),
+            ReservedSections::default(),
+        );
+        let text = text_of(&file);
+        assert_eq!(text.matches("[[sections]]").count(), 3, "{text}");
+        let loaded = parsed(&text).load().expect("the document loads");
+        assert_eq!(loaded.model, model);
     }
 }

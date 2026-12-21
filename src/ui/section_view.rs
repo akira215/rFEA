@@ -58,11 +58,11 @@ use crate::model::units::{format_number, parse_angle};
 use crate::model::{
     ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
     Corner, CornerError, CornerKind, CurveSnap, DEFAULT_DENSITY_DISTANCE, DEFAULT_DENSITY_FACTOR,
-    DensityTarget, DraftArc, DraftError, DraftLine, Edge, Loop, MeshSummary, OffsetError,
-    PlaneTransform, RadiusError, Section, SectionDraft, SectionError, SectionId,
-    SectionMeasurements, SectionMesh, SectionReport, Split, Tessellation, TessellationError,
-    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
-    arc_through, circle_steps, circumcircle, rectangle_corners,
+    DensityTarget, DraftArc, DraftError, DraftLine, Edge, Loop, OffsetError, PlaneTransform,
+    RadiusError, Section, SectionDraft, SectionError, SectionId, SectionMeasurements, SectionMesh,
+    SectionReport, Split, Tessellation, TessellationError, TessellationSummary,
+    arc_by_center_angle, arc_by_center_end, arc_points, arc_steps, arc_through, circle_steps,
+    circumcircle, rectangle_corners,
 };
 use crate::viewport::{
     AxisDirection, ViewAxis, ViewDrag, normalized, point_in_polygon, point_in_rect,
@@ -121,8 +121,13 @@ const AXES_LABEL_GAP: f32 = 9.0;
 /// The line the canvas' `Close contour` item queues.
 const SECTION_CLOSE_COMMAND: &str = "section close";
 
-/// The line the canvas' `Finish section` item queues.
-const SECTION_FINISH_COMMAND: &str = "section finish";
+/// The line the canvas' `Save section` item - and the editor tab's `Save` item - queues: the
+/// draft becomes a section of the model (or updates the one `section edit` opened).
+pub(crate) const SECTION_SAVE_COMMAND: &str = "section save";
+
+/// The line the canvas' `Save to library` item - and the editor tab's `Save to library` item -
+/// queues: the draft is written into the user section library.
+pub(crate) const SECTION_SAVE_LIBRARY_COMMAND: &str = "section user save";
 
 /// The line the canvas' `Move` item queues: the graphical move's origin pick.
 const SECTION_MOVE_COMMAND: &str = "section move";
@@ -2703,6 +2708,22 @@ fn parse_density_distance(text: &str) -> Option<f64> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
+/// What a draft is worth as a section: its closed loops as the outline, the tessellation it
+/// holds and the construction curves that guided it.
+///
+/// Both doors out of the editor take one of these - `section save` turns it into a section of
+/// the model, `section user save` into a file of the user library - so the two can never store
+/// a different outline or a different mesh.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DraftProfile {
+    /// The closed loops of the draft.
+    pub(crate) geometry: Contours,
+    /// The tessellation of the draft, its density edits detached from the draft objects.
+    pub(crate) tessellation: Option<Tessellation>,
+    /// The construction curves of the draft.
+    pub(crate) construction: Vec<Edge>,
+}
+
 /// The part of the custom-section editor a draft edit changes, for the undo history: the draft
 /// itself.
 ///
@@ -2727,6 +2748,15 @@ pub(crate) struct SectionView {
     pub(crate) pane: PaneSlot,
     /// The draft being drawn, or `None` while no custom section is open.
     draft: Option<SectionDraft>,
+    /// The section of the model the draft was opened from (`section edit`), `None` for a draft
+    /// started with `section custom`. `section save` updates that section in place instead of
+    /// adding another one, so every group bound to it follows the edit.
+    source: Option<SectionId>,
+    /// The draft as the project holds it: the state `section edit` loaded it in, or the state the
+    /// last successful `section save` stored. `None` for a draft the project has never had - a
+    /// fresh `section custom`. [`Self::unsaved`] compares the draft against it, so the close
+    /// controls can warn before a draft still to be saved is thrown away.
+    saved: Option<DraftState>,
     /// The canvas' camera.
     view: View2d,
     /// The creation tool in the user's hand; `None` is the **selection mode** - the editor's own
@@ -2806,6 +2836,8 @@ impl Default for SectionView {
             visible: false,
             pane: PaneSlot::Unmanaged,
             draft: None,
+            source: None,
+            saved: None,
             view: View2d::default(),
             tool_kind: Some(SectionTool::Line),
             tool: LineTool::default(),
@@ -2842,6 +2874,58 @@ impl SectionView {
     /// Whether a custom section is open - the `section line` verb needs one.
     pub(crate) fn has_draft(&self) -> bool {
         self.draft.is_some()
+    }
+
+    /// Whether the draft can be saved as a section: every chain is closed, no loose point and no
+    /// junction is left - the check `section save` and `section user save` share
+    /// ([`SectionDraft::loops`]). The save controls of the menu, the tab and the `Sections` pane
+    /// are enabled by it.
+    pub(crate) fn savable(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| draft.loops().is_ok())
+    }
+
+    /// The section of the model the draft was opened from (`section edit`), `None` for a draft
+    /// started with `section custom`.
+    pub(crate) fn source(&self) -> Option<SectionId> {
+        self.source
+    }
+
+    /// Whether the open draft holds work the project does not have: the draft differs from the
+    /// state it was opened in (`section edit`) or last saved in (`section save`), or - for a
+    /// draft the project never had - it holds anything at all. `section discard` asks before the
+    /// editor closes while it is true; an empty draft, or one edited and undone back, is not
+    /// unsaved work.
+    pub(crate) fn unsaved(&self) -> bool {
+        let Some(draft) = self.draft.as_ref() else {
+            return false;
+        };
+        match &self.saved {
+            Some(saved) => saved.draft != *draft,
+            None => !draft.is_empty(),
+        }
+    }
+
+    /// Records the draft as the project holds it - what a successful `section save` does, so the
+    /// editor closes without a prompt afterwards.
+    pub(crate) fn mark_saved(&mut self) {
+        if self.draft.is_some() {
+            self.saved = self.draft_state();
+        }
+    }
+
+    /// Closes the custom-section editor and drops its draft (`section discard`): the tile
+    /// workspace hides the pane (`visible` goes down) and every canvas transient goes with the
+    /// draft. Answers the name of the draft it dropped when it held anything, so the console can
+    /// name it, `None` for an empty one.
+    pub(crate) fn close(&mut self) -> Option<String> {
+        // `open` resets every transient of the canvas; with no draft after it the editor is
+        // closed.
+        let discarded = self.open(String::new());
+        self.draft = None;
+        self.visible = false;
+        discarded
     }
 
     /// Whether the draft holds anything to act on - a point, a line or a circle. The modifier
@@ -2886,6 +2970,10 @@ impl SectionView {
             .filter(|draft| !draft.is_empty())
             .map(|draft| draft.name().to_owned());
         self.draft = Some(SectionDraft::new(name));
+        // A fresh draft belongs to no section of the model until it is saved: `section save`
+        // adds one instead of updating one. The project holds nothing of it yet.
+        self.source = None;
+        self.saved = None;
         self.view = View2d::default();
         // The line tool is the editor's own gesture, so a fresh draft opens with it in hand.
         self.tool_kind = Some(SectionTool::Line);
@@ -3867,7 +3955,7 @@ impl SectionView {
     ///
     /// A point the draft already holds is reused, so the command is idempotent. The draft is an
     /// outline the user is building, so a point that changed it refreshes the highlight - a loose
-    /// point alone makes `section finish` refuse the contour. A point placed **on a line** splits
+    /// point alone makes `section save` refuse the contour. A point placed **on a line** splits
     /// that line in two with the new point in the middle ([`Self::resolve_intersections`]);
     /// the splits are answered for the console.
     pub(crate) fn push_point(&mut self, at: DVec2) -> Vec<Split> {
@@ -4144,23 +4232,6 @@ impl SectionView {
         splits
     }
 
-    /// Reads the draft: its closed loops, the inside of the section and the mesh of its material.
-    ///
-    /// The console's read-out is returned for the dispatcher to print; the canvas already
-    /// highlights the closed loops through [`Self::fill`]. Nothing about the draft or the model
-    /// changes: `finish` is a read, and its result is derived state like the properties.
-    ///
-    /// # Errors
-    ///
-    /// [`DraftError`] naming what stands between the drawn lines and a section.
-    pub(crate) fn finish(&mut self) -> Result<MeshSummary, DraftError> {
-        let Some(draft) = &self.draft else {
-            return Err(DraftError::Nothing);
-        };
-        let finish = draft.finish()?;
-        Ok(finish.summary())
-    }
-
     /// Whether the canvas paints the tessellation (`section mesh show`).
     pub(crate) fn mesh_shown(&self) -> bool {
         self.mesh_shown
@@ -4334,6 +4405,32 @@ impl SectionView {
         self.rebuild_mesh()
     }
 
+    /// What the open draft is worth as a section: its closed loops, the tessellation it holds and
+    /// the construction curves that guided it. `section save` and `section user save` both store
+    /// this one payload.
+    ///
+    /// # Errors
+    ///
+    /// [`SectionError`] when the draft is not a closed contour - an open chain, a loose point, a
+    /// junction.
+    pub(crate) fn draft_profile(&self) -> Result<DraftProfile, SectionError> {
+        let Some(draft) = self.draft.as_ref() else {
+            return Err(SectionError::Draft(DraftError::Nothing));
+        };
+        let geometry = Contours::of(draft.section_loops()?);
+        // A section keeps its density as geometry alone: the objects an edit follows in this draft
+        // mean nothing to a draft opened from the saved section later on.
+        let mut tessellation = self.tessellation.clone();
+        if let Some(mesh) = tessellation.as_mut() {
+            mesh.settings.detach_density();
+        }
+        Ok(DraftProfile {
+            geometry,
+            tessellation,
+            construction: draft.construction_edges(),
+        })
+    }
+
     /// The section the open draft describes: its closed loops as the outline and the tessellation
     /// it holds (`section save`). The section takes `id` and `name` (already made unique in the
     /// model by the command).
@@ -4347,17 +4444,14 @@ impl SectionView {
         id: SectionId,
         name: String,
     ) -> Result<Section, SectionError> {
-        let Some(draft) = self.draft.as_ref() else {
-            return Err(SectionError::Draft(DraftError::Nothing));
-        };
-        let geometry = Contours::of(draft.loops()?);
-        // A section keeps its density as geometry alone: the objects an edit follows in this draft
-        // mean nothing to a draft opened from the saved section later on.
-        let mut mesh = self.tessellation.clone();
-        if let Some(mesh) = mesh.as_mut() {
-            mesh.settings.detach_density();
-        }
-        Section::new_custom(id, name, geometry, mesh, draft.construction_edges())
+        let profile = self.draft_profile()?;
+        Section::new_custom(
+            id,
+            name,
+            profile.geometry,
+            profile.tessellation,
+            profile.construction,
+        )
     }
 
     /// Opens a section of the model in the editor (`section edit`): its outline becomes the
@@ -4369,6 +4463,8 @@ impl SectionView {
         let Some(draft) = self.draft.as_mut() else {
             return discarded;
         };
+        // The draft is that section: `section save` updates it in place and its groups follow.
+        self.source = Some(section.id);
         for contour in &section.geometry.loops {
             if let Some((center, radius)) = as_circle(contour) {
                 draft.push_circle(center, radius);
@@ -4417,6 +4513,9 @@ impl SectionView {
         if self.tessellation.is_none() {
             self.tessellation = self.mesh_from_draft().ok();
         }
+        // The section the model holds is what the draft started from: until an edit changes it,
+        // closing the editor discards nothing.
+        self.saved = self.draft_state();
         discarded
     }
 
@@ -6702,7 +6801,7 @@ pub(crate) fn section_view(
     }
 
     // The right-click menu: with something picked it offers the graphical move and the deletion of
-    // the pick; with nothing picked it offers `Close contour` and `Finish section`. Over a circle,
+    // the pick; with nothing picked it offers `Close contour`. Over a circle,
     // a circle's centre or an arc edge - a fillet or a circle segment - it offers `Radius`, which
     // arms the radius edit of that curve; every shape - in the selection mode, with a pick or
     // without, and whichever tool is in hand - carries `Center on CoG`, which acts on the whole
@@ -6726,6 +6825,7 @@ pub(crate) fn section_view(
             selected: !picked.is_empty(),
             centrable: SectionReport::of(draft).measurements.is_some(),
             fittable,
+            savable: draft.loops().is_ok(),
             radius: *menu_radius,
         },
     );
@@ -6767,7 +6867,7 @@ fn middle_double_click_zooms(
 
 /// What the canvas' right-click menu offers this frame: whether something is picked, whether the
 /// draft encloses an area to take a centroid of, whether it holds anything to fit the view to,
-/// and which circle or arc edge the click that opened it landed on.
+/// whether it can be saved, and which circle or arc edge the click that opened it landed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SectionMenuState {
     /// Whether a point or line of the draft is picked.
@@ -6776,6 +6876,9 @@ struct SectionMenuState {
     centrable: bool,
     /// Whether the draft holds any object (`Zoom All` is enabled).
     fittable: bool,
+    /// Whether the draft can be saved (`Save section` and `Save to library` are enabled):
+    /// every chain is closed, no loose point and no junction is left.
+    savable: bool,
     /// The circle or arc edge under the click (`Radius` item), if any.
     radius: Option<RadiusTarget>,
 }
@@ -6783,16 +6886,20 @@ struct SectionMenuState {
 /// Shows the canvas' right-click menu and answers whether it is open and the command line an item
 /// asked for, if any.
 ///
-/// `Close contour` asks for `section close` and `Finish section` for `section finish`; `Move` and
+/// `Close contour` asks for `section close`; `Move` and
 /// `Delete` act on the pick; `Radius` asks for the radius edit of the circle or arc the click
-/// landed on (`section radius circle|line <id>`). `Center on CoG` and `Zoom All` are on **every**
-/// shape of the menu - picked or not, in the selection mode or with a tool in hand - since both
-/// act on the whole section rather than the pick: the centring is inert while `state.centrable`
-/// is false and asks for `section center cog`, the fitting is inert while `state.fittable` is
-/// false and asks for `section zoom all`. The menu never does the work itself, exactly like every
-/// other menu of the shell: the caller writes the line as a `CommandRequest`. The popup is drawn
-/// from the **global** style, so the user's menu colour, transparency and font size are swapped
-/// in for its duration only; the orientation gizmo's menu gets the same treatment.
+/// landed on (`section radius circle|line <id>`). `Save section` (`section save`), `Save to
+/// library` (`section user save`), `Center on CoG` and `Zoom All` are on **every** shape of the
+/// menu - picked or not, in the selection mode or with a tool in hand - since all four act on the
+/// whole section rather than the pick: the two save items are inert while `state.savable` is
+/// false, the centring while `state.centrable` is false (asks for `section center cog`) and the
+/// fitting while `state.fittable` is false (asks for `section zoom all`). The save group sits
+/// between two separators, apart from the items of the pick and from the other whole-section
+/// actions. The menu never does the
+/// work itself, exactly like every other menu of the shell: the caller writes the line as a
+/// `CommandRequest`. The popup is drawn from the **global** style, so the user's menu colour,
+/// transparency and font size are swapped in for its duration only; the orientation gizmo's menu
+/// gets the same treatment.
 fn section_menu(
     ctx: &egui::Context,
     response: &egui::Response,
@@ -6821,10 +6928,27 @@ fn section_menu(
                     command = Some(SECTION_CLOSE_COMMAND.to_owned());
                     ui.close();
                 }
-                if ui.button(t.section_menu_finish).clicked() {
-                    command = Some(SECTION_FINISH_COMMAND.to_owned());
-                    ui.close();
-                }
+            }
+            // Saving the draft acts on the whole section: the two items are on every shape of the
+            // menu, apart from the items of the pick, enabled while the draft can be saved
+            // (`section save`, `section user save`).
+            ui.separator();
+            if ui
+                .add_enabled(state.savable, egui::Button::new(t.section_menu_save))
+                .clicked()
+            {
+                command = Some(SECTION_SAVE_COMMAND.to_owned());
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    state.savable,
+                    egui::Button::new(t.section_menu_save_library),
+                )
+                .clicked()
+            {
+                command = Some(SECTION_SAVE_LIBRARY_COMMAND.to_owned());
+                ui.close();
             }
             // The radius edit belongs to the curve the click landed on, and the centring and the
             // fitting to the whole section rather than the pick: they are on every menu.
@@ -9426,7 +9550,6 @@ mod tests {
     fn the_menu_queues_the_documented_lines() {
         // The menu is a binding, never a back door: each item is the line a user can type.
         assert_eq!(SECTION_CLOSE_COMMAND, "section close");
-        assert_eq!(SECTION_FINISH_COMMAND, "section finish");
         assert_eq!(SECTION_MOVE_COMMAND, "section move");
         assert_eq!(SECTION_CENTER_COMMAND, "section center cog");
         assert_eq!(DELETE_COMMAND, "delete");
@@ -9619,47 +9742,51 @@ mod tests {
                 selected: false,
                 centrable: true,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: true,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: false,
                 centrable: false,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: false,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
         ] {
             let labels = menu_labels(state);
             // The pick shapes the menu...
-            let (present, absent) = if state.selected {
+            let (present, absent): (&[&str], &[&str]) = if state.selected {
                 (
-                    [t.menu_node_move, t.menu_node_delete],
-                    [t.section_menu_close_contour, t.section_menu_finish],
+                    &[t.menu_node_move, t.menu_node_delete],
+                    &[t.section_menu_close_contour],
                 )
             } else {
                 (
-                    [t.section_menu_close_contour, t.section_menu_finish],
-                    [t.menu_node_move, t.menu_node_delete],
+                    &[t.section_menu_close_contour],
+                    &[t.menu_node_move, t.menu_node_delete],
                 )
             };
-            for item in present {
+            for &item in present {
                 assert!(
                     labels.iter().any(|label| label == item),
                     "`{item}` is not painted in {state:?}: {labels:?}"
                 );
             }
-            for item in absent {
+            for &item in absent {
                 assert!(
                     !labels.iter().any(|label| label == item),
                     "`{item}` is painted in {state:?}: {labels:?}"
@@ -9684,6 +9811,7 @@ mod tests {
             selected: true,
             centrable: true,
             fittable: true,
+            savable: true,
             radius: None,
         };
         let mut input = egui::RawInput {
@@ -9731,6 +9859,108 @@ mod tests {
     }
 
     #[test]
+    fn the_save_items_are_on_every_menu_and_queue_their_lines() {
+        let t = Language::English.translations();
+        // Both save items are on every shape of the menu - picked or not, enabled or not.
+        for state in [
+            SectionMenuState {
+                selected: false,
+                centrable: true,
+                fittable: true,
+                savable: true,
+                radius: None,
+            },
+            SectionMenuState {
+                selected: true,
+                centrable: false,
+                fittable: true,
+                savable: false,
+                radius: None,
+            },
+        ] {
+            let labels = menu_labels(state);
+            for item in [t.section_menu_save, t.section_menu_save_library] {
+                assert!(
+                    labels.iter().any(|label| label == item),
+                    "`{item}` is not painted in {state:?}: {labels:?}"
+                );
+            }
+        }
+
+        // A left click on an item answers the line the user could have typed, or nothing while
+        // the item is disabled.
+        fn click_item(state: SectionMenuState, item: &str) -> Option<String> {
+            let ctx = egui::Context::default();
+            let at = egui::pos2(100.0, 100.0);
+            let modifiers = egui::Modifiers::default();
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                }
+            };
+            let secondary = egui::PointerButton::Secondary;
+            let primary = egui::PointerButton::Primary;
+            menu_pass(&ctx, &mut input, vec![egui::Event::PointerMoved(at)], state);
+            menu_pass(&ctx, &mut input, vec![button(at, secondary, true)], state);
+            menu_pass(&ctx, &mut input, vec![button(at, secondary, false)], state);
+            let (labels, _) = menu_pass(&ctx, &mut input, Vec::new(), state);
+            let target = labels
+                .iter()
+                .find(|(text, _)| text == item)
+                .map(|(_, rect)| rect.center())
+                .expect("the menu offers the item");
+            menu_pass(
+                &ctx,
+                &mut input,
+                vec![egui::Event::PointerMoved(target)],
+                state,
+            );
+            menu_pass(&ctx, &mut input, vec![button(target, primary, true)], state);
+            let (_, asked) = menu_pass(
+                &ctx,
+                &mut input,
+                vec![button(target, primary, false)],
+                state,
+            );
+            asked
+        }
+
+        let savable = SectionMenuState {
+            selected: false,
+            centrable: true,
+            fittable: true,
+            savable: true,
+            radius: None,
+        };
+        assert_eq!(
+            click_item(savable, t.section_menu_save).as_deref(),
+            Some(SECTION_SAVE_COMMAND)
+        );
+        assert_eq!(
+            click_item(savable, t.section_menu_save_library).as_deref(),
+            Some(SECTION_SAVE_LIBRARY_COMMAND)
+        );
+
+        // An open chain: both items are inert - a click queues nothing.
+        let unsavable = SectionMenuState {
+            savable: false,
+            ..savable
+        };
+        assert_eq!(click_item(unsavable, t.section_menu_save), None);
+        assert_eq!(click_item(unsavable, t.section_menu_save_library), None);
+    }
+
+    #[test]
     fn the_zoom_all_item_is_on_every_menu_and_queues_its_line() {
         let t = Language::English.translations();
         for state in [
@@ -9738,24 +9968,28 @@ mod tests {
                 selected: false,
                 centrable: false,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: false,
                 fittable: true,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: false,
                 centrable: true,
                 fittable: false,
+                savable: true,
                 radius: None,
             },
             SectionMenuState {
                 selected: true,
                 centrable: true,
                 fittable: false,
+                savable: true,
                 radius: None,
             },
         ] {
@@ -9775,6 +10009,7 @@ mod tests {
             selected: false,
             centrable: true,
             fittable: true,
+            savable: true,
             radius: None,
         };
         let mut input = egui::RawInput {
@@ -10878,7 +11113,7 @@ mod tests {
     }
 
     #[test]
-    fn finishing_reads_the_inside_and_highlights_the_closed_contour() {
+    fn closing_the_contour_highlights_it_at_once() {
         let mut view = SectionView::default();
         view.open("Bar".to_owned());
         // A 100 x 100 mm square, drawn as one chain.
@@ -10893,20 +11128,13 @@ mod tests {
             view.push_line(*start, *end);
         }
         assert!(view.fill.is_none(), "an open chain encloses nothing yet");
-        // The closing edge closes the contour: the highlight appears at once, before any finish.
+        // The closing edge closes the contour: the highlight appears at once.
         view.push_line(chain[3].0, chain[3].1);
-        assert!(view.fill.is_some(), "a closed contour is highlighted");
-        let summary = view.finish().expect("the square meshes");
-        assert_eq!(
-            (summary.outlines, summary.holes, summary.triangles),
-            (1, 0, 2)
-        );
-        assert!((summary.area - 0.01).abs() < 1e-9);
-        assert_eq!(
-            summary.text(),
-            "finished: 1 outline, 0 holes, 2 triangles, A 100 cm2"
-        );
-        assert!(view.fill.is_some(), "the canvas still highlights it");
+        let fill = view.fill.as_ref().expect("a closed contour is highlighted");
+        assert_eq!(fill.triangles.len(), 2);
+        assert!((fill.area() - 0.01).abs() < 1e-9);
+        assert!(fill.contains(DVec2::new(0.05, 0.05)));
+        assert!(view.savable(), "the closed square can be saved");
 
         // A zero-length line is not an edit; moving a corner keeps the closed contour
         // highlighted, because the highlight follows the geometry.
@@ -10920,13 +11148,17 @@ mod tests {
     }
 
     #[test]
-    fn finishing_an_open_contour_says_so() {
+    fn an_open_contour_is_not_savable() {
         let mut view = SectionView::default();
-        assert_eq!(view.finish(), Err(DraftError::Nothing));
+        assert!(!view.savable(), "no draft is open");
         view.open("Bar".to_owned());
+        assert!(!view.savable(), "an empty draft saves nothing");
         view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
-        assert_eq!(view.finish(), Err(DraftError::OpenChain));
-        assert!(view.fill.is_none());
+        assert!(!view.savable(), "an open chain is not a section");
+        view.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1));
+        view.push_line(DVec2::new(0.1, 0.1), DVec2::ZERO);
+        assert!(view.savable(), "a closed triangle can be saved");
+        assert!(view.fill.is_some());
     }
 
     #[test]
@@ -12543,6 +12775,113 @@ mod tests {
     }
 
     #[test]
+    fn a_section_read_back_from_a_project_document_opens_editable() {
+        use crate::io::project::{ProjectFile, ReservedSections};
+        use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, Model};
+
+        // `file save` writes the section into the project document and `file open` reads it
+        // back; `section edit` (the `Edit Section` item of the `Sections` sheet, or a double
+        // click on its row) opens that section into the editor's draft.
+        let mut view = square_view();
+        view.generate_mesh().expect("the square meshes");
+        let saved = view
+            .save_section(SectionId::new(1), "Bar".to_owned())
+            .expect("the draft is a section");
+        let model = Model::from_document(
+            vec![saved.clone()],
+            vec![Group::new(
+                GroupId::new(1),
+                "Default".to_owned(),
+                DEFAULT_GROUP_COLOR,
+            )],
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("the model holds the section");
+        let file = ProjectFile::from_model(
+            &model,
+            crate::app::settings::UnitSettings::default(),
+            GridSettings::default(),
+            ReservedSections::default(),
+        );
+        let text = toml::to_string_pretty(&file).expect("the document writes");
+        let loaded = toml::from_str::<ProjectFile>(&text)
+            .expect("the document parses")
+            .load()
+            .expect("the document loads");
+        let section = loaded
+            .model
+            .section(SectionId::new(1))
+            .cloned()
+            .expect("the section is back");
+        assert_eq!(section, saved);
+
+        // The reopened section opens in the editor: its outline is the draft, its mesh is kept,
+        // and saving it again gives the section back with its outline and its mesh.
+        let mut reopened = SectionView::default();
+        assert_eq!(reopened.open_section(&section), None);
+        assert_eq!(reopened.title(), Some("Bar"));
+        assert_eq!(reopened.tessellation(), section.tessellation.as_ref());
+        assert_eq!(reopened.line_count(), 4);
+        assert_eq!(reopened.point_count(), 4);
+        assert!(reopened.savable());
+        let again = reopened
+            .save_section(SectionId::new(1), "Bar".to_owned())
+            .expect("the reopened section saves again");
+        assert!((again.properties.area - saved.properties.area).abs() < 1e-12);
+        assert_eq!(
+            again.geometry.loops.len(),
+            saved.geometry.loops.len(),
+            "the outline comes back"
+        );
+        assert_eq!(
+            again.tessellation, saved.tessellation,
+            "the mesh comes back"
+        );
+    }
+
+    #[test]
+    fn a_section_drawn_clockwise_saves_with_the_area_it_encloses() {
+        // The direction the outline is drawn in means nothing: `section save` stores the loops
+        // the way a section reads them (outline counter-clockwise, holes clockwise) - a
+        // clockwise square used to be refused with "the section encloses no area".
+        let mut view = SectionView::default();
+        view.open("Clockwise".to_owned());
+        for (from, to) in [
+            ((0.0, 0.0), (0.0, 0.1)),
+            ((0.0, 0.1), (0.1, 0.1)),
+            ((0.1, 0.1), (0.1, 0.0)),
+            ((0.1, 0.0), (0.0, 0.0)),
+        ] {
+            view.push_line(DVec2::new(from.0, from.1), DVec2::new(to.0, to.1));
+        }
+        let section = view
+            .save_section(SectionId::new(1), "Clockwise".to_owned())
+            .expect("a clockwise square is a section");
+        assert!((section.properties.area - 0.01).abs() < 1e-12);
+        assert!(
+            section.geometry.loops[0].is_ccw(),
+            "the outline is wound CCW"
+        );
+
+        // A hole drawn the same way round as the outline is still a hole: it is wound against
+        // the outline, so its area is cut out and the section saves.
+        view.push_circle(DVec2::new(0.05, 0.05), 0.02);
+        let ring = view
+            .save_section(SectionId::new(2), "Ring".to_owned())
+            .expect("the ring is a section");
+        let expected = 0.01 - std::f64::consts::PI * 0.02 * 0.02;
+        assert!(
+            (ring.properties.area - expected).abs() < 1e-12,
+            "{}",
+            ring.properties.area
+        );
+        assert_eq!(ring.geometry.loops.len(), 2);
+        assert!(!ring.geometry.loops[1].is_ccw(), "the hole is wound CW");
+    }
+
+    #[test]
     fn toggling_construction_rebuilds_the_mesh_and_keeps_the_contour() {
         // A circle inside the square is a hole of the contour; toggled into a construction
         // object the contour is the whole square again and the mesh follows the circle's
@@ -12556,13 +12895,13 @@ mod tests {
         assert!(!view.pick_is_construction());
         assert!(view.set_construction(&BTreeSet::new(), &BTreeSet::from([0]), true));
         assert_eq!(view.construction_circles(), [true]);
-        let finish = view
+        let regions = view
             .draft()
             .expect("a draft is open")
-            .finish()
-            .expect("the square still finishes");
-        assert_eq!(finish.regions.regions.len(), 1);
-        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+            .closed_regions()
+            .expect("the square is still one region");
+        assert_eq!(regions.regions.len(), 1);
+        assert!((regions.area() - 0.01).abs() < 1e-12);
         let full_mesh = view
             .tessellation()
             .cloned()
@@ -12620,7 +12959,7 @@ mod tests {
         let mut view = square_view();
         view.push_line(DVec2::new(-0.05, 0.05), DVec2::new(0.15, 0.05));
         assert!(
-            view.finish().is_err(),
+            view.draft().expect("a draft is open").loops().is_err(),
             "a chord across the contour is no closed loop"
         );
         let horizontal: BTreeSet<usize> = {
@@ -12645,13 +12984,13 @@ mod tests {
                 .count(),
             3
         );
-        let finish = view
+        let regions = view
             .draft()
             .expect("a draft is open")
-            .finish()
-            .expect("the square finishes again");
-        assert_eq!(finish.regions.regions.len(), 1);
-        assert!((finish.regions.area() - 0.01).abs() < 1e-12);
+            .closed_regions()
+            .expect("the square is one region again");
+        assert_eq!(regions.regions.len(), 1);
+        assert!((regions.area() - 0.01).abs() < 1e-12);
         view.generate_mesh().expect("the guided square meshes");
         let mesh = view.tessellation().expect("a mesh is held");
         for &[a, b, c] in &mesh.triangles {
@@ -12736,9 +13075,13 @@ mod tests {
         );
         assert_eq!(view.line_count(), 4);
         assert_eq!(view.point_count(), 5);
-        // The crossing is a junction: no closed contour, and the finish names it.
+        // The crossing is a junction: no closed contour, and no section to save.
         assert!(view.fill.is_none());
-        assert_eq!(view.finish(), Err(DraftError::Junction));
+        assert_eq!(
+            view.draft().expect("a draft is open").loops(),
+            Err(DraftError::Junction)
+        );
+        assert!(!view.savable());
     }
 
     #[test]
@@ -12760,8 +13103,8 @@ mod tests {
             view.fill.is_some(),
             "the split edge is still the closed square"
         );
-        let summary = view.finish().expect("the split square meshes");
-        assert!((summary.area - 0.01).abs() < 1e-9);
+        let fill = view.fill.as_ref().expect("the split square is filled");
+        assert!((fill.area() - 0.01).abs() < 1e-9);
     }
 
     #[test]
@@ -12802,6 +13145,50 @@ mod tests {
             2,
             "the restore is exact, not re-resolved"
         );
+    }
+
+    #[test]
+    fn a_draft_is_unsaved_until_the_project_holds_it() {
+        let mut view = SectionView::default();
+        // No draft: nothing to warn about.
+        assert!(!view.unsaved());
+        // A fresh `section custom` draft holds nothing until something is drawn.
+        let _ = view.open("Sketch".to_owned());
+        assert!(!view.unsaved(), "an empty draft is not unsaved work");
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        assert!(view.unsaved(), "drawn geometry the project does not have");
+        // A save the project took is the new baseline.
+        view.mark_saved();
+        assert!(!view.unsaved());
+        // A further edit is unsaved work again; an undo back to the saved state is not.
+        let saved = view.draft_state().expect("a draft is open");
+        view.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1));
+        assert!(view.unsaved());
+        assert!(view.restore_draft(&saved));
+        assert!(!view.unsaved(), "undo back to what the project holds");
+
+        // `section edit`: the draft a model section loads in is what the project holds.
+        let section = square_view()
+            .save_section(SectionId::new(1), "Bar".to_owned())
+            .expect("the square is a section");
+        let mut editing = SectionView::default();
+        assert_eq!(editing.open_section(&section), None);
+        assert!(
+            !editing.unsaved(),
+            "the section just loaded is the project's"
+        );
+        editing.push_line(DVec2::new(0.0, 0.1), DVec2::new(0.05, 0.1));
+        assert!(editing.unsaved());
+
+        // Closing (`section discard`) drops the draft, hides the pane and names what it held.
+        assert_eq!(editing.close().as_deref(), Some("Bar"));
+        assert!(!editing.has_draft());
+        assert!(!editing.visible);
+        assert!(!editing.unsaved());
+        // An empty draft closes without a name.
+        let mut empty = SectionView::default();
+        let _ = empty.open("Sketch".to_owned());
+        assert_eq!(empty.close(), None);
     }
 
     #[test]
@@ -12930,7 +13317,7 @@ mod tests {
         let arc = draft.lines()[3].arc.expect("the fillet is still an arc");
         assert!((arc.radius - 0.01).abs() < 1e-12);
         assert!(view.fill.is_some(), "the re-filleted contour is closed");
-        assert!(view.finish().is_ok());
+        assert!(view.savable());
         // A radius too large for the fillet's two lines is refused and leaves the draft alone.
         assert_eq!(
             view.set_radius(RadiusTarget::Line(3), 0.2),
@@ -12992,6 +13379,7 @@ mod tests {
             selected: false,
             centrable: false,
             fittable: true,
+            savable: true,
             radius: Some(RadiusTarget::Line(3)),
         };
         let labels = menu_labels(state);
@@ -13178,6 +13566,7 @@ mod tests {
             selected: true,
             centrable: false,
             fittable: true,
+            savable: true,
             radius: None,
         };
         // With something picked the menu offers `Move` and `Delete`, whatever the pointer is on.

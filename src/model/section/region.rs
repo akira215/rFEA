@@ -173,6 +173,9 @@ impl Regions {
     }
 
     /// How many holes the section has, all parts together.
+    ///
+    /// The tests read it - the fill mesh no longer carries a per-part summary.
+    #[cfg(test)]
     pub(crate) fn holes(&self) -> usize {
         self.regions.iter().map(|region| region.holes.len()).sum()
     }

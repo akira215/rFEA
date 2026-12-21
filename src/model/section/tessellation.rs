@@ -940,7 +940,18 @@ impl Tessellation {
                 });
             }
             let centroid = (pa + pb + pc) / 3.0;
-            if !rings.iter().any(|rings| rings_contain(rings, centroid)) {
+            // A triangle whose centroid is outside the ring polygon can still be in the
+            // section: a fine mesh samples the arcs at its own target length, finer than the
+            // chord sagitta `rings` is sampled at, so its boundary polygon bulges past the
+            // chord polygon by up to one sagitta and a thin triangle hugging an arc has its
+            // centroid in that sliver. One `MESH_CHORD` either side of the rings is the
+            // boundary a mesh is allowed to approximate; a triangle truly outside the section
+            // - over a hole, off a corner - lies well beyond it, and the area check below
+            // holds the mesh to the section's area.
+            let inside = rings.iter().any(|rings| {
+                rings_contain(rings, centroid) || boundary_distance(rings, centroid) <= MESH_CHORD
+            });
+            if !inside {
                 return Err(TessellationError::Invalid {
                     reason: "a triangle lies outside the section".to_owned(),
                 });
@@ -1792,6 +1803,70 @@ fn angle_at(at: DVec2, left: DVec2, right: DVec2) -> f64 {
 mod tests {
     use super::*;
     use crate::model::section::contour::Outline;
+
+    /// A disc of `radius` centred at `center`, counter-clockwise: two half-turn arcs.
+    fn disc(radius: f64, center: DVec2) -> Loop {
+        let mut outline = Outline::new(center + DVec2::new(radius, 0.0));
+        outline.arc(center + DVec2::new(-radius, 0.0), center, radius, true);
+        outline.arc(center + DVec2::new(radius, 0.0), center, radius, true);
+        outline.close().expect("the circle closes")
+    }
+
+    #[test]
+    fn a_fine_mesh_on_an_arc_still_covers_its_section() {
+        // A mesh finer than the chord sagitta samples an arc finer than the ring polygon
+        // `validate` checks against, so a thin triangle hugging the arc has its centroid in the
+        // sliver between the two polylines. It is in the section all the same: `section save`
+        // must not refuse it with `a triangle lies outside the section` (a 10 mm bar at a
+        // 0.3 mm target length, and a density node at factor 10 on its boundary, both did).
+        let center = DVec2::new(0.1, 0.1);
+        // The finer the mesh at the radius, the further the boundary ring leads the chord
+        // polygon; each radius is tried at the target lengths its vertex budget holds.
+        for (radius, sizes) in [
+            (0.01, &[0.0003, 0.0005, 0.00075][..]),
+            (0.02, &[0.0005, 0.00075, 0.001][..]),
+        ] {
+            for &size in sizes {
+                let disc_regions = regions(vec![disc(radius, center)]);
+                let settings = TessellationSettings::new(size);
+                let mesh =
+                    Tessellation::of(&disc_regions, &settings, &[]).expect("the disc meshes");
+                assert!(
+                    mesh.validate(&disc_regions).is_ok(),
+                    "radius {radius} at size {size}: {:?}",
+                    mesh.validate(&disc_regions)
+                );
+            }
+            for factor in [5.0, 10.0] {
+                let disc_regions = regions(vec![disc(radius, center)]);
+                let mut settings = TessellationSettings::new(0.002);
+                let at = DVec2::new(center.x, center.y + radius - 0.0002);
+                settings.densify(&[(at, None)], &[], factor, DENSITY_DISTANCE);
+                let mesh =
+                    Tessellation::of(&disc_regions, &settings, &[]).expect("the disc meshes");
+                assert!(
+                    mesh.validate(&disc_regions).is_ok(),
+                    "radius {radius} at factor {factor}: {:?}",
+                    mesh.validate(&disc_regions)
+                );
+            }
+        }
+        // A mesh that really is outside its section is still refused: the band is one chord
+        // sagitta wide, not a licence.
+        let square_regions = regions(vec![square(0.0, 0.1)]);
+        let settings = TessellationSettings::new(0.02);
+        let mesh = Tessellation::of(&square_regions, &settings, &[]).expect("the square meshes");
+        let mut moved = mesh;
+        for vertex in &mut moved.vertices {
+            *vertex += DVec2::new(0.01, 0.0);
+        }
+        assert_eq!(
+            moved.validate(&square_regions),
+            Err(TessellationError::Invalid {
+                reason: "a triangle lies outside the section".to_owned()
+            })
+        );
+    }
 
     /// A square from `low` to `high` on both axes, counter-clockwise.
     fn square(low: f64, high: f64) -> Loop {

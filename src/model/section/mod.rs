@@ -35,7 +35,7 @@ pub(crate) use draft::{
 };
 #[cfg(test)]
 pub(crate) use mesh::MESH_CHORD;
-pub(crate) use mesh::{MeshSummary, SectionMesh};
+pub(crate) use mesh::SectionMesh;
 pub(crate) use properties::SectionProperties;
 pub(crate) use report::{CENTRED_TOLERANCE, SectionMeasurements, SectionReport};
 pub(crate) use shapes::{Dimensions, Shape};

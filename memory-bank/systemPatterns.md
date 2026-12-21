@@ -62,7 +62,8 @@ src/app/persist.rs         persistent data (pointer) + user settings files: Sett
                            restore_tiles (the workspace opens on startup where it was left) and
                            RecentProjects - the last seven `.rfea` files opened or saved, newest
                            first, stored as `recent` in `current.toml` (user state, never in the
-                           project document)
+                           project document); `sections_folder` = `user_settings/sections/`, the
+                           user section library of `io::section_file`
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours; TilesView: the
                            rectangle the tile workspace gave the 3D pane
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
@@ -73,8 +74,15 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            line; `MeshMethod { Refine, Node }` (the mesh tool's two methods,
                            `section tool mesh …`) and the section-mesh effects
                            (`SectionMeshSize|Generate|Show|DensitySelect|Factor|Off|Density|RefineNode|AddNode|RemoveNode`,
-                           `SectionMeshMethod`, `SaveSection { name }` -> `Model::AddSection` with
-                           the mesh, `EditSection(id)`, `SectionCenter` -> `center_on_centroid()`
+                           `SectionMeshMethod`, `SaveSection { name, group }` -> `Model::AddSection`
+                           or an in-place `Model::UpdateSection` when the draft came from `section
+                           edit` (`SectionView::source`), + `UpdateGroup` for `group <id>`, with the
+                           mesh; the **user section library** effects `SaveUserSection { name }` /
+                           `AddUserSection { name, group }` / `DeleteUserSection { name }` /
+                           `ExportUserSection(SectionId)` / `OpenUserSectionDialog` (files read and
+                           written in the dispatcher, `report_section_saved` prints the line; never
+                           an undo entry except the add, which is a model edit), `EditSection(id)`,
+                           `SectionCenter` -> `center_on_centroid()`
                            + the offset line, `SectionArcHandle { line, handle, at }` -> the view's
                            `set_arc_handle` + the split lines; `section_arc_handle_command` =
                            `section arc line <id> middle|center <y> <z>` the canvas queues and
@@ -111,8 +119,13 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            groups and the `section` verb - `section add parametric <shape> <name>
                            <dim>=<value>… [group <id>]` builds the profile, measures it and binds the
                            group in one batch, `section list|properties|rename|delete` and
-                           `section dialog` (Effect::OpenSectionDialog), `section save [<name>]` /
-                           `section edit <id>`, `section center cog` (`center_section`: the whole
+                           `section dialog` (Effect::OpenSectionDialog), `section save [<name>]
+                           [group <id>]` (in place for a draft `section edit` opened: the name is
+                           unique in the model but for that section) / `section edit <id>`,
+                           `section user [list | save [<name>] | add <name> [group <id>] | delete
+                           <name> | export <id>]` (the user section library: `section_user` +
+                           `user_section_save|add|delete|export|list`, `existing_user_section`),
+                           `section center cog` (`center_section`: the whole
                            draft onto its centroid, `Effect::SectionCenter`), `section zoom all`
                            (`section_zoom`: fits the section view to the whole draft,
                            `Effect::SectionZoomAll`; refuses an empty draft with
@@ -302,10 +315,11 @@ src/model/section/draft.rs SectionDraft (the name + the editor's **points**, the
                            size sites, forced vertices; `tessellation()`/`tessellation_mut()`),
                            `closed_regions` -> `Regions` (the source of the fill and the mesh) and
                            `push_edge` (a line or an arc edge, for `section edit`),
-                           `loops`/`finish` -> `Finish { regions, mesh }` (lines' loops with
-                           `Outline::arc` for arc edges, walked forwards or reversed, + circle
-                           loops; the mesh assert compares the sampled rings' area) for
-                           `section finish`, `closed_loops` -> `ClosedLoops` (the loops that are
+                           `loops` (lines' loops with `Outline::arc` for arc edges, walked forwards
+                           or reversed, + circle loops), `section_loops` (the same, oriented the
+                           way a section reads them: through `Regions`, outlines CCW and holes CW
+                           whichever way they were drawn - `draft_profile`/`section save` stores
+                           these), `closed_loops` -> `ClosedLoops` (the loops that are
                            closed already, peeling free ends and junctions away, + `open`),
                            **the corner API**: `CornerKind { Fillet, Chamfer }`, `Corner { lines,
                            point, first, second, arc }`, `CornerError { NotTwoLines,
@@ -367,13 +381,12 @@ src/model/section/region.rs  the inside of a set of closed loops: Regions/Region
                            way it was drawn and an island inside a hole is a second part),
                            `area`/`holes`/`contains` (and `Region::contains`, `inside` pub(crate)),
                            RegionError (empty, crossing, touching)
-src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles, one RegionInfo per
-                           part), `of(&Regions, chord)` - holes bridged into their outline by a
-                           segment that touches nothing, then the shared ear clipper - `area`,
-                           `summary` -> MeshSummary (`finished: 1 outline, 1 hole, … triangles,
-                           A … cm2`), `contains` and `boundary_edges` (the stress phase's φ = 0
-                           outline); MESH_CHORD is the arc sampling tolerance. This is the **fill
-                           highlight's** fan, not the FEA mesh
+src/model/section/mesh.rs  SectionMesh (vertices, counter-clockwise triangles), `of(&Regions,
+                           chord)` - holes bridged into their outline by a segment that touches
+                           nothing, then the shared ear clipper - `area`, `contains` and
+                           `boundary_edges` (the stress phase's φ = 0 outline), the last three
+                           `#[cfg(test)]`; MESH_CHORD is the arc sampling tolerance. This is the
+                           **fill highlight's** fan, not the FEA mesh
 src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { at, size, radius,
                            target }, SizeCurve { points, size, radius, target } (a density edit
                            along an object; `target: Option<DensityTarget>` = the draft object it
@@ -411,7 +424,10 @@ src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { 
                            `rings_contain` on the centroid (never spade's `excluded_faces`) and
                            keeps the same clearance off the chains - and `from_contours` (test
                            door), `validate(&Regions)` (finite, in range, CCW, centroids in
-                           material, area match), `min_angle`, `summary` -> TessellationSummary,
+                           material or within `MESH_CHORD` of the rings - a fine mesh's boundary
+                           polygon leads the chord polygon by up to one sagitta, so a thin
+                           triangle hugging an arc has its centroid in that sliver - and area
+                           match), `min_angle`, `summary` -> TessellationSummary,
                            `boundary_edges` (cfg(test)); behind it `spade`
                            (ConstrainedDelaunayTriangulation + RefinementParameters: angle limit
                            25°, area bounds, `exclude_outer_faces(chains.is_empty())` - spade's
@@ -443,7 +459,9 @@ src/io/mod.rs              CAD exchange: CadFormat (DXF/DWG, by extension or com
                            CadError, the $INSUNITS metres table and the reverse code a project
                            unit exports with; `write` and `plan_file` are the two doors the
                            dispatcher calls; re-exports `project::ProjectPlugin` (the
-                           `ProjectState` resource of `file open|save`)
+                           `ProjectState` resource of `file open|save`); `project::section_of` is
+                           `pub(crate)` - the one reader of a section record both the project
+                           document and the user section library go through
 src/io/import.rs           `file import`: reads a DXF/DWG through acadrust and plans the model change -
                            LINE is a beam, every polyline segment is a beam (the closing one too), POINT
                            is a node; endpoints are deduplicated on a micrometre key (the model's nodes
@@ -473,10 +491,22 @@ src/io/project.rs          the **project document** `file open|save` (`*.rfea`, 
                            ProjectState resource (`path`, `reserved`, `dirty` and `pending` +
                            PendingProjectAction - what the "Unsaved changes" prompt holds back) +
                            ProjectPlugin
+src/io/section_file.rs     the **user section library** (`section user`, `user_settings/sections/`):
+                           SectionFile (version = 1, name, shape, definition, contours, optional
+                           mesh + construction - the ProjectFile `[[sections]]` record minus its
+                           `id`; `SectionFile::of(&Section)` / `restore_section(id, name)` through
+                           `project::section_of`, so an entry's mesh is checked like a document's;
+                           `profile_text` = `custom` / `round d=20`), `slug` (lowercase, runs of
+                           non-alphanumerics as one `-`, Windows device names prefixed), `parse`
+                           (a newer version or a nameless file refused), `UserSections` resource
+                           (load(folder) = sections_folder, entries by name, refresh -> notes per
+                           unreadable/duplicate file, read, save -> (path, replaced) with the next
+                           free `<slug>-N.toml` for a taken slug, delete) - NO_USER_SECTIONS
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
-                           the context menu, the snap popup and the group picker), escape_tool (Esc
+                           `SectionUserDialog` included, the context menu, the snap popup and the
+                           group picker), escape_tool (Esc
                            drops a live move,
                            puts the armed editing tool down through its own command, else queues
                            `select clear`)
@@ -502,8 +532,8 @@ src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSid
                            3D pane, publishes the pointer capture) and apply_viewport_to_camera (the 3D
                            pane is the render camera's viewport); the 3D view and the section editor
                            are one tab group, the editor hidden until a draft opens. **The editor
-                           tab's inline rename**: right-clicking that tab (its `on_tab_button`)
-                           offers `Rename` (translated `tab_rename`, the menu drawn with
+                           tab's menu**: right-clicking that tab (its `on_tab_button`) offers
+                           `Rename` (translated `tab_rename`, the menu drawn with
                            `context_menu_style(&previous, menu)`), which opens `TabRename` (the
                            transient `text: Option<String>` + `focused`), and `tab_ui` then draws
                            a `TextEdit` (`TAB_RENAME_ID`, whole name selected, `rename_tab_ui`)
@@ -512,6 +542,23 @@ src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSid
                            `Enter` / focus lost commits, `Esc` or blank cancels; the committed
                            name is queued as `section name "<name>"` (`section_name_command`,
                            quotes dropped), the command makes it unique in the model.
+                           Below a separator the same menu carries `Save section`
+                           (`SECTION_SAVE_COMMAND`) and `Save to library`
+                           (`SECTION_SAVE_LIBRARY_COMMAND`), enabled by `TilesBehavior::savable`
+                           (`SectionView::savable()`); a pick sets `TilesBehavior::saved:
+                           Option<&'static str>` (`TabMenu`), which `tiles_panel` queues on
+                           `TabStrip::requests`.
+                           **The editor tab's close cross**: `is_tab_closable` is true only for
+                           `Pane::SectionEditor` while `editor_title` is `Some` (a draft is open;
+                           the docked panels are hidden by their own commands, never deleted),
+                           and `tab_ui` draws the editor's tab itself (`editor_tab_ui`: the same
+                           `TAB_TITLE_SPACING` margins as the stock tab, the fill/title/cross in
+                           `chrome::tab_fill` / `chrome::foregrounds`, `TAB_CLOSE_SIZE` 12 +
+                           `TAB_CLOSE_PADDING` 4 room); a cross click (or a middle click on the
+                           tab, or `on_tab_close`, which returns `false` and never lets
+                           egui_tiles remove the tile) sets `TilesBehavior::closed`, and
+                           `tiles_panel` queues `section discard` on `TabStrip::requests` - the
+                           panes hide through `visible`, the tree never loses a pane.
                            `TabStrip` is the `SystemParam` bundling `TabRename` +
                            `MessageWriter<CommandRequest>` + `Res<MenuSettings>` (the system is
                            at Bevy's 16-parameter limit)
@@ -621,7 +668,19 @@ src/ui/section_table.rs    the `Sections` sheet of the properties panel: id, an 
                            the **section-method menu** (`SectionMethod::ALL`: Parametric / Variable /
                            Library / User library / Custom, each queuing its `section …` line); the
                            same draft/commit idiom as the group sheet, and the menu's open flag
-                           feeds `Modals` so `Esc` closes it
+                           feeds `Modals` so `Esc` closes it. **A section row edits its section**:
+                           a right click on the row opens `section_menu` (`Popup::context_menu`,
+                           the group menu's look and `menu_open` mirror) whose first item
+                           `Edit Section` (`section_menu_edit`) queues `section_edit_command(id)`
+                           = `section edit <id>`, and a **double click** on the row queues the
+                           same line; the read-out labels (id, profile, values) are
+                           `.selectable(false)` so the row's cell response (the table's
+                           `.sense(Sense::click())`) takes the right click and the double click -
+                           the name `TextEdit` and the `×` button keep their own gestures. The row
+                           **lights on hover** (`row.set_hovered`, one pass of lag like the other
+                           sheets): `hovered` is ORed from the name field's, the `×` button's and
+                           the whole `row.response().hovered()` (the union of the cell responses:
+                           a hover-only label leaves the cell as the hovered widget)
 src/ui/section_dialog.rs   the **Section** dialog (`section dialog`): shape combo, name, group
                            combo, the family's dimension fields in millimetres (always - a profile
                            is described in mm), a live
@@ -639,6 +698,24 @@ src/ui/section_name_dialog.rs  the **Custom section** name dialog (`section cust
                            `warning: Option<NameWarning>`) and clears the warning once a valid name
                            is typed, or on `Cancel`/`open`; `warning(t)` is what the status bar
                            prints (`section_warning_no_name`/`section_warning_no_quote`)
+src/ui/section_unsaved_dialog.rs  the **Unsaved section** prompt (`section discard` on a draft
+                           with work the project does not have): SectionUnsavedDialog (open /
+                           close / is_open) drawn with `modal_frame` + `chrome::body`; `Save`
+                           / `Discard` / `Cancel` queue `section unsaved save|discard|cancel`
+                           (`Esc` and a backdrop click are Cancel) - the section twin of
+                           `unsaved_dialog.rs`; the open flag is dispatcher-driven
+                           (`Effect::SectionUnsavedPrompt`), the widget closes it when it queues
+                           the answer; i18n `section_unsaved_title`/`section_unsaved_message`
+                           (en/fr)
+src/ui/section_user_dialog.rs  the **User library** dialog (`section user`): SectionUserDialog
+                           (open/close, offset, grab) drawn with modal_frame like the other modals;
+                           `user_dialog_body` lists the `LibraryEntry` rows of `UserSections` (name,
+                           profile, `Delete` / `Add` buttons queueing `section user delete|add
+                           "<name>"`) above `Close` and `Save draft` (`section user save`, enabled
+                           while `SectionView::has_draft`) - no prose, nothing read from disk in the
+                           pass; the system closes the dialog on `Close`, Esc/backdrop or any row
+                           act; `DialogLook` SystemParam bundles `Language` + `GuiColors` (the
+                           system would otherwise take 8 parameters)
 src/ui/section_view.rs     the custom-section editor: SectionView (visible, the pane rect, the one
                            draft, View2d focus/zoom/roll, the tool in hand - `tool_kind:
                            Option<SectionTool>`, `None` being the selection mode - the LineTool
@@ -687,8 +764,11 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            line in hand (`cancel_line` via `escape_tool`); the right-click menu
                            (`section_menu`, the gizmo's context-menu style) offers `Move` ->
                            `section move` and `Delete` -> `delete` while something is picked, and
-                           `Close contour` -> `section close` / `Finish section` -> `section finish`
-                           while nothing is, and both shapes end with `Center on CoG` ->
+                           `Close contour` -> `section close` while nothing is; below a separator
+                           every shape carries `Save section` -> `section save` and `Save to
+                           library` -> `section user save` (SectionMenuState::savable =
+                           `draft.loops().is_ok()`, both disabled otherwise), then another
+                           separator and `Center on CoG` ->
                            `section center cog` (disabled while no closed contour encloses an
                            area) and `Zoom All` -> `section zoom all` (disabled on an empty draft) -
                            a double click of the middle mouse button on the canvas
@@ -724,7 +804,7 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            absolute`, so the choice outlives the gesture; `fill` is the
                            material the closed loops enclose (`SectionDraft::closed_material`,
                            refreshed by every edit) painted by `paint_fill` under the draft in the
-                           user's fill colour/opacity, and `finish()` only reports the summary;
+                           user's fill colour/opacity;
                            `report()` is the pure read the `Section Properties` frame uses, and
                            `axes` (armed by `section axes`, cleared by `push_line`/`push_point`/
                            `push_circle`/`move_points`/`center_on_centroid`/`open`) paints
@@ -777,8 +857,18 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            mesh tool (`SectionTool::Mesh`, `MeshMethod { Refine, Node }`:
                            grid-snapped crosshair, `Refine` snaps to the nearest mesh node and
                            rings it, a click queues `section mesh refine|add node`, armed from
-                           the console), `save_section` (draft -> `Section::new_custom` with its
-                           mesh) and `open_section` (`section edit`: loops -> point/lines/arc
+                           the console), `draft_profile` -> `DraftProfile` (geometry, tessellation
+                           with detached density, construction: the one payload `save_section` and
+                           `section user save` both store), `save_section` (draft -> `Section::
+                           new_custom` with its mesh), `source: Option<SectionId>` (the section
+                           `open_section` loaded, so `section save` updates it in place; cleared by
+                           `open`), `saved: Option<DraftState>` (the draft as the project holds it:
+                           set by `open_section` and by `mark_saved()` after a successful
+                           `section save`; `None` for a fresh draft), `unsaved()` (the draft
+                           differs from `saved`, or - a fresh draft - is not empty; the open
+                           cross asks first while true), `close()` (calls `open` with an empty
+                           name, then drops the draft and sets `visible = false`, answering the
+                           discarded name) and `open_section` (`section edit`: loops -> point/lines/arc
                            edges, a full circle -> `push_circle`, stored mesh + settings restored
                            or - a parametric profile - meshed at once, fill refreshed, opens in
                            selection mode). Local density along objects (`section mesh
@@ -816,7 +906,18 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            the `Nodes` and `Beams` frames; the table icons queue `properties tab
                            nodes|beams` and are lit while that sheet is the open one) with their
                            marker/member size and colour swatches, `sections_frame` (the `Sections`
-                           tab: `New Custom` queues `section custom` -> the name dialog, the six
+                           tab: `New Custom` queues `section custom` -> the name dialog;
+                           `SECTIONS_HEADER_GAP` (12 pt) between every control on a
+                           `horizontal_wrapped` row (the icons drop under
+                           the button on a narrow pane, so the row never widens it) three
+                           icon-only controls - `section_library_icon` (an up arrow out of a tray
+                           -> `section user`, the library dialog, always enabled),
+                           `section_save_icon` (a floppy disk -> `section save`) and
+                           `section_save_library_icon` (a down arrow into a tray -> `section
+                           user save`), painted by `paint_library_icon` / `paint_save_icon` /
+                           `paint_save_library_icon`, the two saves enabled only while
+                           `PaneData::section_active && PaneData::section_savable`
+                           (`SectionView::savable`); the six
                            `section_tool_icon` buttons of `Geometry` queue `section tool
                            point|line|rectangle|circle|arc|fillet`, the construction toggle icon
                            (`section_construction_icon`/`paint_construction_icon`) closes the row
@@ -1151,7 +1252,19 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     the grid's visible/scale/subdivision, the current group), and cleared by `file open`,
     `file save` and `file new`. `file new` resets the model, units, the grid's project fields,
     the current group, the history, the selection and the session's file, keeping only the
-    user's own settings.
+    user's own settings; it also **closes the custom-section editor** (`close_section_editor`:
+    the draft is not part of any project, the pane hides as `SectionView::visible` goes down,
+    the console names the draft it dropped) so a new drawing starts with no editor open.
+    `open_project_document` closes the editor the same way once the document loaded: the draft's
+    `source` id names a section of the old model, so a `section save` from it could otherwise
+    update a section of the newly opened project. Every `[[sections]]` record of the document is
+    the project's own copy - a library `section user add` builds a fresh `Section` through
+    `SectionFile::restore_section` under a new id, the library folder is never needed to open a
+    project and is never written by saving/editing one. Pinned by
+    `every_section_in_the_list_is_saved_in_the_project_and_comes_back_editable`
+    (`targets_world()` + `SystemState<CommandTargets>` + `ConfigStore::in_memory()`),
+    `every_section_source_round_trips_in_one_document` and
+    `a_section_read_back_from_a_project_document_opens_editable`.
   - a `file new` / `file open` while dirty is **held back** (`ProjectState.pending:
     PendingProjectAction`, effect `NewProject` / `OpenProject`) and the dispatcher opens the
     `ui::unsaved_dialog` prompt: its buttons queue `file unsaved save|discard|cancel`, so the
@@ -1991,8 +2104,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   of a point (`degrees`) is what the canvas reads: a point that **fewer than two lines meet** is
   drawn with a thin ring in `SectionDisplay::ring_color`, `ring_diameter` points **beyond** its
   marker, and the ring is gone as soon as a second line joins the point - it marks what the geometry
-  still lacks, and `section finish` refuses a lone point (`DraftError::LoosePoint`) so no ring is
-  left when the material is meshed. The point marker is a **world** size (`point_size`, millimetres,
+  still lacks, and `section save` refuses a lone point (`DraftError::LoosePoint`) so no ring is
+  left when the section is stored. The point marker is a **world** size (`point_size`, millimetres,
   scaled by the zoom), the line and the ring are **screen** sizes (`line_width`, `ring_diameter`, in
   points), all fourteen values are user settings (`[section-editor]` in `current.toml`, `sections
   point|line|construction|ring|fill|mesh|handle …`), and the `Section view` tab of the `UI Settings`
@@ -2074,8 +2187,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   <dz>`. The canvas context menu offers `Move` (`section move`, arming the `SectionOrigin` pick:
   `Select Origin` with live `Y`/`Z` fields, node/middle/beam/grid captures and typed locks, then
   `SectionMove::grab_origin` starts the move with `SectionPivot::Origin`) and `Delete` (`delete`)
-  while something is picked, and `Close contour` / `Finish section` while nothing is; both shapes
-  end with a separator and `Center on CoG` (`section center cog`), enabled while a closed contour
+  while something is picked, and `Close contour` while nothing is; below a separator both shapes
+  carry `Save section` / `Save to library` (disabled while the draft cannot be saved), then a
+  separator and `Center on CoG` (`section center cog`), enabled while a closed contour
   encloses an area (`SectionReport::of(draft).measurements.is_some()`), then `Zoom All`
   (`section zoom all`), enabled while the draft holds anything (`SectionMenuState::fittable`);
   a **double click of the middle mouse button** on the canvas queues the same line
@@ -2220,9 +2334,8 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   inside a hole is a second solid part; the stored loops are normalised (outlines counter-clockwise,
   holes clockwise) for the closing-form property integrals. Holes are cut by **bridges** - a segment
   that touches neither the outline nor another hole, spliced with copies of its two ends - and the
-  merged ring is ear-clipped. `SectionMesh` is never stored: `SectionDraft::finish` derives it from
-  the draft (`Finish { regions, mesh }`), `closed_material` derives the highlight from the closed
-  loops on every edit (`paint_fill`), and
+  merged ring is ear-clipped. `SectionMesh` is never stored: `closed_material` derives the
+  highlight from the closed loops on every edit (`paint_fill`), and
   `boundary_edges` (single-use edges minus the coincident bridge pairs) is the boundary the stress
   phase will impose `φ = 0` on.
 

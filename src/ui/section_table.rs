@@ -2,9 +2,14 @@
 //!
 //! It lists one row per section - id, name, profile family and the values the model measured
 //! from the outline (area in cm², the two second moments and the torsion constant in cm⁴, the
-//! two shear factors) - and lets the user rename or delete one; the `+` row opens the Section
-//! dialog, which is where a profile is built. Every control only queues the line the user
-//! could have typed, so a click and a command are the same action.
+//! two shear factors) - and lets the user rename, delete or edit one; the `+` row opens the
+//! Section dialog, which is where a profile is built. Every control only queues the line the
+//! user could have typed, so a click and a command are the same action.
+//!
+//! A row opens the section in the custom-section editor - `section edit <id>`, which loads its
+//! outline, mesh and construction objects into the draft and brings the editor tab to the front
+//! (or switches to it when it is already open) - by a **double click** on the row or by
+//! `Edit Section`, the first item of the row's **context menu** (a right click on the row).
 //!
 //! A group is made of a section (`model group section`), so this sheet is the profile list of
 //! the `Groups` sheet beside it.
@@ -29,7 +34,8 @@ use crate::app::settings::{
     PropertiesLayout, PropertiesTab, SidebarLayout, clamp_properties_width,
 };
 use crate::command::{
-    CommandRequest, SectionMethod, section_delete_command, section_rename_command,
+    CommandRequest, SectionMethod, section_delete_command, section_edit_command,
+    section_rename_command,
 };
 use crate::i18n::{Language, Translations};
 use crate::model::{Model, Section, SectionId};
@@ -384,9 +390,10 @@ struct RowContext<'a> {
     commands: &'a mut Vec<String>,
     /// Translated chrome.
     t: &'a Translations,
-    /// The contextual-menu look the `+` row's method menu is drawn with.
+    /// The contextual-menu look the `+` row's method menu and a row's context menu are drawn
+    /// with.
     menu: MenuSettings,
-    /// Where this pass records that the method menu is open.
+    /// Where this pass records that a menu (the method menu or a row's) is open.
     menu_open: &'a mut bool,
 }
 
@@ -488,9 +495,12 @@ fn section_row(row: &mut TableRow<'_, '_>, section: &Section, context: &mut RowC
     row.set_hovered(context.hovered == Some(id));
     let mut hovered = false;
 
+    // The read-out cells are not selectable (`.selectable(false)`): a selectable label senses
+    // clicks for its text, and would take the row's right click and double click for itself
+    // instead of letting them reach the row (the name field and the delete button keep theirs).
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
-            ui.label(id.to_string());
+            ui.add(egui::Label::new(id.to_string()).selectable(false));
         });
     });
 
@@ -535,7 +545,7 @@ fn section_row(row: &mut TableRow<'_, '_>, section: &Section, context: &mut RowC
 
     row.col(|ui| {
         ui.centered_and_justified(|ui| {
-            ui.label(context.t.section_shape(section.shape));
+            ui.add(egui::Label::new(context.t.section_shape(section.shape)).selectable(false));
         });
     });
 
@@ -550,7 +560,7 @@ fn section_row(row: &mut TableRow<'_, '_>, section: &Section, context: &mut RowC
     ] {
         row.col(|ui| {
             ui.centered_and_justified(|ui| {
-                ui.label(text);
+                ui.add(egui::Label::new(text).selectable(false));
             });
         });
     }
@@ -565,8 +575,50 @@ fn section_row(row: &mut TableRow<'_, '_>, section: &Section, context: &mut RowC
     });
     hovered |= delete_response.hovered();
 
+    // A double click on the row - or `Edit Section`, the first item of the row's context menu -
+    // opens the section in the custom-section editor. `row.response()` is only valid once a cell
+    // exists, so it is taken here, at the end of the row.
+    let response = row.response();
+    // The row is hovered over any of its cells: the row response is the union of the cell
+    // responses, so a read-out cell (its label is hover-only) reports the hover here, the
+    // name field and the delete button through their own responses above.
+    hovered |= response.hovered();
+    if response.double_clicked() {
+        context.commands.push(section_edit_command(id));
+    }
+    section_menu(&response, id, context);
+
     if hovered {
         *context.next_hovered = Some(id);
+    }
+}
+
+/// The context menu of a section row: `Edit Section`, which opens the section in the
+/// custom-section editor.
+///
+/// It is drawn with the same contextual-menu look as the 3D view's menu (`MenuSettings`), and its
+/// item queues the line the user could have typed - `section edit <id>`, which loads the section's
+/// outline, mesh and construction objects into the draft and brings the editor tab to the front -
+/// so the menu and the console mean the same thing.
+fn section_menu(response: &egui::Response, id: SectionId, context: &mut RowContext<'_>) {
+    let style = context_menu_style(&response.ctx.global_style(), context.menu);
+    let label = context.t.section_menu_edit;
+    // The same frame the 3D view's menu wears: the user's contextual-menu look, no shadow.
+    let popup = egui::Popup::context_menu(response)
+        .style(style.clone())
+        .frame(egui::Frame::menu(&style));
+    // Mirror the open state for `Modals`, so `Esc` closes this menu instead of acting on the
+    // viewport; the menu itself handles the key and the click outside it.
+    let was_open = popup.is_open();
+    let commands = &mut *context.commands;
+    popup.show(|ui| {
+        if ui.button(label).clicked() {
+            commands.push(section_edit_command(id));
+            ui.close();
+        }
+    });
+    if was_open {
+        *context.menu_open = true;
     }
 }
 
@@ -677,5 +729,256 @@ mod tests {
             number(crate::model::SectionProperties::cm4(section.properties.iy)),
             "0.785"
         );
+    }
+
+    #[test]
+    fn the_row_menu_and_the_double_click_edit_the_section() {
+        // The row menu's item and the row double click are bound to the command that opens the
+        // section in the custom-section editor: the menu and a typed line are one action.
+        assert_eq!(section_edit_command(SectionId::new(2)), "section edit 2");
+        // It is named in every language, like every other menu item.
+        for language in Language::ALL {
+            assert!(
+                !language.translations().section_menu_edit.is_empty(),
+                "the section menu is unnamed in {language:?}"
+            );
+        }
+        // A fresh sheet has no menu open, so `Esc` is the viewport's from the start.
+        assert!(!SectionTablePanel::default().menu_open());
+    }
+
+    /// What one headless pass of the `Sections` sheet's table painted and queued.
+    struct SheetPass {
+        /// The text painted, each with the rectangle it took.
+        labels: Vec<(String, egui::Rect)>,
+        /// Every filled rectangle painted, with its fill colour.
+        fills: Vec<(egui::Rect, egui::Color32)>,
+        /// The lines the controls queued.
+        commands: Vec<String>,
+        /// Whether a menu (the method menu or a row's) was open.
+        menu_open: bool,
+    }
+
+    /// The `Sections` sheet's table driven headlessly, pass after pass.
+    ///
+    /// The state the panel's resources keep survives between passes: the hovered-row mirror (one
+    /// pass of lag, like the panel's - the row has to know it is hovered before its cells exist)
+    /// and the rows' drafts.
+    struct Sheet {
+        ctx: egui::Context,
+        input: egui::RawInput,
+        hovered_row: Option<SectionId>,
+        drafts: HashMap<SectionId, SectionDraft>,
+    }
+
+    impl Sheet {
+        fn new() -> Self {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0));
+            Self {
+                ctx: egui::Context::default(),
+                input: egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                hovered_row: None,
+                drafts: HashMap::new(),
+            }
+        }
+
+        /// One pass of the sheet with `events` feeding the pointer.
+        fn pass(&mut self, events: Vec<egui::Event>, model: &Model) -> SheetPass {
+            self.input.events = events;
+            let t = Language::English.translations();
+            let mut commands = Vec::new();
+            let mut menu_open = false;
+            let Sheet {
+                ctx,
+                input,
+                hovered_row,
+                drafts,
+            } = self;
+            let mut output = ctx.run_ui(input.clone(), |_ui| {
+                let ctx = ctx.clone();
+                let mut data = TableData {
+                    model,
+                    hovered_row,
+                    drafts,
+                    t,
+                    colors: GuiColors::default(),
+                    menu: MenuSettings::default(),
+                    menu_open: &mut menu_open,
+                    commands: &mut commands,
+                };
+                // The tiled path: the sheet fills the strip it is handed, so every column - the
+                // action column included - is inside the painted area of the pass.
+                let strip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 400.0));
+                let _ = draw_section_table(
+                    &ctx,
+                    PropertiesLayout::default(),
+                    None,
+                    strip,
+                    true,
+                    &mut data,
+                );
+            });
+            output.textures_delta.clear();
+            let mut labels = Vec::new();
+            let mut fills = Vec::new();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(text) => labels.push((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    egui::Shape::Rect(rect) if rect.fill != egui::Color32::TRANSPARENT => {
+                        fills.push((rect.rect, rect.fill));
+                    }
+                    _ => {}
+                }
+            }
+            SheetPass {
+                labels,
+                fills,
+                commands,
+                menu_open,
+            }
+        }
+    }
+
+    #[test]
+    fn the_section_row_opens_the_editor_from_its_menu_and_a_double_click() {
+        use crate::model::ModelEdit;
+
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddSection(section("Bar")))
+            .expect("the model takes the section");
+        let modifiers = egui::Modifiers::default();
+        let button = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let primary = egui::PointerButton::Primary;
+        let t = Language::English.translations();
+
+        // Right click on the section's row: the row's menu opens with `Edit Section`, and the
+        // sheet mirrors the open menu so `Esc` closes it.
+        let mut sheet = Sheet::new();
+        let first = sheet.pass(Vec::new(), &model);
+        let at = first
+            .labels
+            .iter()
+            .find(|(text, _)| text == "1")
+            .map(|(_, rect)| rect.center())
+            .expect("the sheet paints the section id");
+        let mut labels = Vec::new();
+        let mut added = Vec::new();
+        let mut menu_open = false;
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(at, secondary, true)],
+            vec![button(at, secondary, false)],
+            Vec::new(),
+        ] {
+            let pass = sheet.pass(events, &model);
+            labels = pass.labels;
+            added = pass.commands;
+            menu_open = pass.menu_open;
+        }
+        assert!(
+            labels.iter().any(|(text, _)| text == t.section_menu_edit),
+            "the row menu is painted: {labels:?}"
+        );
+        assert!(menu_open, "the open menu owns `Esc` while it is up");
+        assert!(
+            added.is_empty(),
+            "opening the menu queues nothing: {added:?}"
+        );
+
+        // A left click on `Edit Section` queues `section edit 1`.
+        let target = labels
+            .iter()
+            .find(|(text, _)| text == t.section_menu_edit)
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Edit Section");
+        let mut asked = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(target)],
+            vec![button(target, primary, true)],
+            vec![button(target, primary, false)],
+        ] {
+            asked = sheet.pass(events, &model).commands;
+        }
+        assert_eq!(asked, ["section edit 1"]);
+
+        // A double click on the row is the same action, with no menu in the way.
+        let mut sheet = Sheet::new();
+        let _ = sheet.pass(Vec::new(), &model);
+        let mut asked = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(at, primary, true)],
+            vec![button(at, primary, false)],
+            vec![button(at, primary, true)],
+            vec![button(at, primary, false)],
+        ] {
+            asked.extend(sheet.pass(events, &model).commands);
+        }
+        assert_eq!(
+            asked,
+            ["section edit 1"],
+            "a double click queues the edit once"
+        );
+    }
+
+    #[test]
+    fn hovering_a_row_lights_its_band() {
+        use crate::model::ModelEdit;
+
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddSection(section("Bar")))
+            .expect("the model takes the section");
+        let band = GuiColors::default()
+            .background_highlighted
+            .gamma_multiply(HOVER_ALPHA);
+        let mut sheet = Sheet::new();
+        let first = sheet.pass(Vec::new(), &model);
+        let label = |text: &str| -> egui::Pos2 {
+            first
+                .labels
+                .iter()
+                .find(|(painted, _)| painted == text)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("the sheet paints `{text}`"))
+        };
+        let id = label("1");
+        let name = label("Bar");
+        let value = label("3.142");
+        let delete = label("×");
+        let header = label("name");
+        let add = label("Section");
+        // Two passes: the hover is read this pass and the band painted on the next - the
+        // one-pass lag the row's `set_hovered` has (it has to know before its cells exist).
+        let lit = |at: egui::Pos2, sheet: &mut Sheet| -> bool {
+            let _ = sheet.pass(vec![egui::Event::PointerMoved(at)], &model);
+            let pass = sheet.pass(Vec::new(), &model);
+            pass.fills.iter().any(|(rect, fill)| {
+                *fill == band
+                    && rect.y_range().contains(id.y)
+                    && rect.x_range().contains(id.x.max(value.x))
+            })
+        };
+        assert!(lit(id, &mut sheet), "the id cell lights the row");
+        assert!(lit(value, &mut sheet), "a measured value lights the row");
+        assert!(lit(name, &mut sheet), "the name field lights the row");
+        assert!(lit(delete, &mut sheet), "the delete button lights the row");
+        assert!(!lit(header, &mut sheet), "the header lights nothing");
+        assert!(!lit(add, &mut sheet), "the `+` row lights nothing");
     }
 }

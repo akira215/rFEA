@@ -20,6 +20,7 @@ use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
 use crate::io::ProjectPlugin;
+use crate::io::section_file::UserSections;
 use crate::model::ModelPlugin;
 use crate::shortcut::{ShortcutPlugin, ShortcutStore};
 use crate::ui::UiPlugin;
@@ -87,6 +88,9 @@ impl Plugin for AppShellPlugin {
         // writes it back.
         let shortcut_store = ShortcutStore::load(store.folder());
         let shortcuts = shortcut_store.bindings();
+        // The user section library: the profiles saved with `section user save`, read from the
+        // `sections/` folder beside `current.toml` before the command bus exists.
+        let user_sections = UserSections::load(store.folder());
         let window = store.settings().window();
         let colors = store.settings().colors();
         let console = store.settings().console();
@@ -186,6 +190,8 @@ impl Plugin for AppShellPlugin {
             // Which key runs which action, and the file that records it.
             .insert_resource(shortcuts)
             .insert_resource(shortcut_store)
+            // The profiles the user saved: the `sections/` folder of the settings layout.
+            .insert_resource(user_sections)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the

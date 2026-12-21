@@ -19,7 +19,7 @@ described with, and each item is the command line that does the same thing:
 | Parametric | `section dialog` | available: a family and its dimensions (see below) |
 | Variable | `section variable` | answers what it will open (one profile interpolated between the two ends of a member) |
 | Library | `section library` | answers what it will open (the commercial catalogue) |
-| User library | `section user` | answers what it will open (the profiles the user saved) |
+| User library | `section user` | available: the profiles the user saved (see *User library* below) |
 | Custom | `section custom` | available: an outline drawn in the 2D editor (saved into a section in a later phase) |
 
 A method whose tool has not landed yet is still a **valid, typeable line**: it answers
@@ -127,8 +127,8 @@ under, a name the project already has.
   and rotate carry the centre with the radius kept, scale takes the factor on the radius,
   symmetry and copy add a copy, offset adds a concentric copy at `radius ± d` and delete removes
   the circle (its centre point stays). The circle is a
-  closed loop of its own - the fill highlight, the `Section Properties` numbers and `section
-  finish` all take it in, and a circle inside a closed loop is a hole. `Esc` queues `section tool
+  closed loop of its own - the fill highlight and the `Section Properties` numbers both take it
+  in, and a circle inside a closed loop is a hole. `Esc` queues `section tool
   circle off` and drops the circle in hand.
 - **The arc tool** (`section tool arc <method>`) draws an arc edge in one of three ways, picked
   from the context menu of the arc icon in the `Geometry` frame (an open quarter circle with its
@@ -264,16 +264,19 @@ under, a name the project already has.
       shows as `Y`/`Z`), so the pointer and the console mean the same thing, and the edit is one
       undo entry.
   - The **context menu** follows the pick: with something picked it offers `Move` (the origin pick
-    above) and `Delete` (`delete`); with nothing picked it offers `Close contour` and
-    `Finish section`. Over a **circle**, a circle's **centre** or an **arc edge** - a fillet or a
-    circle segment - it also offers **`Radius`**, which arms the radius edit of that curve; the
-    item is absent everywhere else. **`Center on CoG`** (`section center cog`) ends every shape of
-    the menu - with a pick or without one, in the selection mode and with whichever tool is in
-    hand - since it acts on the whole section rather than the pick; it is disabled while no closed
-    contour encloses an area. **`Zoom All`** (`section zoom all`) sits under it on every shape too:
-    it centres the view on the bounding box of everything the draft draws - points, straight and
-    arc edges, circles and construction objects - and zooms it to fit the pane with a margin on
-    every side, the plane keeping the roll it has; it is disabled while the draft holds nothing.
+    above) and `Delete` (`delete`); with nothing picked it offers `Close contour`. Below a
+    separator, on every shape of the menu, it offers **`Save section`** (`section save`) and
+    **`Save to library`** (`section user save`), both inert while the draft cannot be saved (an
+    open chain, a loose point, a junction); below another separator comes **`Radius`** over a
+    **circle**, a circle's **centre** or an **arc edge** - a fillet or a circle segment - which
+    arms the radius edit of that curve and is absent everywhere else, then **`Center on CoG`**
+    (`section center cog`) and **`Zoom All`** (`section zoom all`), which end every shape of the
+    menu - with a pick or without one, in the selection mode and with whichever tool is in hand -
+    since they act on the whole section rather than the pick: `Center on CoG` is disabled while no
+    closed contour encloses an area, `Zoom All` centres the view on the bounding box of everything
+    the draft draws - points, straight and arc edges, circles and construction objects - and zooms
+    it to fit the pane with a margin on every side, the plane keeping the roll it has; it is
+    disabled while the draft holds nothing.
   - **Changing a radius** is that **`Radius`** item (`section radius circle <id>` / `section
     radius line <id>`): the crosshair then shows a **`Radius`** field, live as the distance from
     the circle's centre (a fillet's corner, the centre of the circle a circle segment runs on) to
@@ -347,9 +350,8 @@ under, a name the project already has.
   a middle or an edge under the pointer takes the crosshair even with `snap ortho` on, and the block
   shows that object's coordinates instead of the one distance (the axis is back as soon as the
   pointer leaves the object).
-- **The right-click menu with nothing picked** offers `Close contour` and `Finish section`, each
-  queueing its own `section close` / `section finish` line, so a menu click and a typed line are
-  the same action.
+- **The right-click menu with nothing picked** offers `Close contour`, queueing its `section
+  close` line, so a menu click and a typed line are the same action.
   `Close contour` adds the line that joins the two **open ends** of the chain the last line belongs
   to - the points that meet one line. It follows the chain itself rather than the drawing order:
   from each end of the last line it goes on along the one other line meeting each point while every
@@ -358,28 +360,21 @@ under, a name the project already has.
   closes back onto its first corner. A contour that is closed already, a single line or a junction
   changes nothing, and the console says so. Closing also ends the chain, so the next click starts
   a new one. `Esc` closes the menu instead of putting the tool down.
-- **`Finish section`** reads the closed contour and meshes the material inside it:
-
-  - **The inside is decided by containment**, not by the drawing order. A loop that sits inside an
-    **odd** number of other loops is a **hole**, an even number is a solid outline - so a hole is
-    found whichever way it was drawn (clockwise or counter-clockwise), and a piece of material
-    inside a hole (an island) is a second solid part. The loops are stored the way the rest of the
-    model reads them: outlines counter-clockwise, holes clockwise.
-  - **The material is triangulated**: holes are bridged into their outline by a segment that
-    touches nothing, and the resulting polygon is ear-clipped. Arcs are sampled by a chord
-    tolerance (0.05 mm), so a section of straight edges - one drawn here, or a circle - is meshed
-    exactly for the straight edges and to that tolerance for the arcs.
-  - The console reports what was found (`finished: 1 outline, 1 hole, 8 triangles, A 96 cm2`). An
-    open chain, a point no line uses, a junction (a crossing of two edges or of two circles is
-    one - the crossing point meets four edges) or a hole touching its outline is refused with the
-    reason.
-    The material of a closed contour is already **highlighted** on the
-    canvas - filled under the outline with the user's fill colour and transparency the moment a
-    loop closes, holes cut out, and following every edit - so the highlight is the live read-out
-    of what is closed, before and after `finish`.
-  - That report's fan mesh is the **fill highlight's** triangulation; the mesh the stress
-    computation runs on is the **tessellation** of the `Tessellation` frame (see *Tessellation*
-    below), built as soon as a contour closes and saved with the section by `section save`.
+- **Saving stores the loops the way a section reads them** (`section save`, `section user save`):
+  the inside is decided by **containment**, not by the drawing order. A loop that sits inside an
+  **odd** number of other loops is a **hole**, an even number is a solid outline - so a hole is
+  found whichever way it was drawn (clockwise or counter-clockwise), and a piece of material
+  inside a hole (an island) is a second solid part. The section's contours are stored **outlines
+  counter-clockwise and holes clockwise**, whichever direction they were drawn in - the direction
+  of the drawing never makes a section unwritable. An open chain, a point no line uses, a junction
+  (a crossing of two edges or of two circles is one - the crossing point meets four edges) or a
+  loop that crosses or touches another is refused with the reason.
+- The material of a closed contour is **highlighted** on the canvas - filled under the outline
+  with the user's fill colour and transparency the moment a loop closes, holes cut out, and
+  following every edit. That fill mesh (holes bridged into their outline and ear-clipped, arcs
+  sampled at a 0.05 mm chord tolerance) is the highlight's triangulation; the mesh the stress
+  computation runs on is the **tessellation** of the `Tessellation` frame (see *Tessellation*
+  below), built as soon as a contour closes and saved with the section by `section save`.
 - **Every object is one command**: the line tool queues `section line <y1> <z1> <y2> <z2>`
   (millimetres), the point tool `section point <y> <z>`, the rectangle tool `section rectangle
   <y1> <z1> <y2> <z2>` when its second corner validates, the circle tool `section circle center
@@ -398,7 +393,10 @@ under, a name the project already has.
   What is view state - the selection, the tool in hand, `section axes` and `section mesh show` - is
   not on the history. Opening another draft (`section custom`, `section edit`) forgets the edits
   of the one it discarded. `section edit <id>` opens a saved section back in the editor with its
-  mesh.
+  mesh: every section the project holds is listed in the properties panel's `Sections` sheet, and
+  a **right click** on a row offers `Edit Section` while a **double click** on the row does the
+  same - both queue `section edit <id>` and bring the section editor tab to the front (or switch
+  to it when it is already open).
 - **Construction objects** guide the tessellation without being part of the contour. The
   construction toggle that closes the `Geometry` frame's tool row (`section construction
   [on|off|toggle|cancel]`) marks the **picked lines** (straight or arc edges) and **circles** as
@@ -581,10 +579,13 @@ contour; the eye icon of the `Tessellation` frame (`section mesh show`) paints o
   draft, like its outline edits: `undo` rebuilds the mesh of the state it returns to. The
   tessellation is derived from the draft, so `section mesh generate` (rebuild, show, print the
   summary) records nothing.
-- **Saving and loading.** `section save [<name>]` stores the draft as a **section** of the model
-  with its outline, its tessellation and its construction curves together (`shape = "custom"`,
-  one undo entry); the project document writes the tessellation as `[sections.mesh]` and the
-  construction curves as `construction` in the section record (see
+- **Saving and loading.** `section save [<name>] [group <id>]` stores the draft as a **section**
+  of the model with its outline, its tessellation and its construction curves together
+  (`shape = "custom"`, one undo entry); `group <id>` makes that group's members be made of it in
+  the same change, so the profile is used by any beam of the group at once. A draft opened from a
+  section (`section edit <id>`) is **updated in place** by `section save`: it keeps its id, so
+  every group already made of it follows the edit. The project document writes the tessellation
+  as `[sections.mesh]` and the construction curves as `construction` in the section record (see
   [`project-file.md`](project-file.md)), so a `file open` restores them, and `section edit <id>`
   opens a saved section - outline, mesh and construction objects together - back in the editor,
   the two half-turn arcs of a construction circle folding back into the circle they were. A
@@ -593,6 +594,63 @@ contour; the eye icon of the `Tessellation` frame (`section mesh show`) paints o
   `J` and the shear factors `ky`/`kz` of a custom section read `(pending)` until the torsion finite
   element computation on the mesh lands; the area and the second moments are measured from the
   outline exactly, as for every section.
+- **Every section of the list is in the project file.** `file save` writes each section the model
+  holds into `[[sections]]` - a parametric profile, a profile drawn and saved in the editor, or an
+  entry added from the user library (`section user add`, the library dialog's `Add`): a library
+  entry becomes the project's **own copy** under a fresh id, never a reference, so `file open`
+  brings the whole `Sections` list back with each section editable (`Edit Section`), the library
+  folder is not needed to open the project, and saving or editing the project never writes the
+  library.
+- **Closing the editor.** The section editor's tab carries a **cross** at its right edge while a
+  draft is open (a middle click on the tab does the same): it queues `section discard`, which
+  drops the draft and hides the editor pane. A draft holding work the project does not have -
+  drawn geometry on a fresh `section custom`, or an edit since `section edit` or the last
+  `section save` - is never thrown away on the spot: the **Unsaved section** dialog opens with
+  three answers, `section unsaved save` (store the draft in the project and close), `section
+  unsaved discard` (close without saving) and `section unsaved cancel` (leave the editor as it
+  was - also what `Esc` and a click on the backdrop answer). An empty draft, or one undone back
+  to the state the project holds, closes at once, and the console says which draft went
+  (`the custom section "Bar" was discarded`). `file new` (`File ▸ New`) and `file open` (another
+  project) close the editor the same way - a draft is not part of any project, and its `source`
+  id names a section of the old model - so a new drawing starts with no editor open, and the
+  console names the draft it dropped.
+
+## User library
+
+The profiles the user saved live in a folder beside the settings - `user_settings/sections/` on
+every platform (see [`commands.md`](commands.md#persistence)) - **one `<slug>.toml` per section**,
+so a profile is one file that can be copied, mailed or put under version control. It is user
+data, never part of a project: saving into it changes no model, is not an undo entry, and is not
+written in the project document.
+
+- `section user` opens the **User library** dialog (the `User library` item of the `Sections`
+  sheet's method menu queues it): one row per entry - the name, its profile (`custom`,
+  `round d=20`, …) and `Add` / `Delete` - with `Save draft` (`section user save`) while a
+  custom-section draft is open. Every button queues the command line the user could have typed.
+- Saving is on the editor's own controls, the saves inert while the draft cannot be saved (an open
+  chain, a loose point): the canvas' right-click menu offers **`Save section`** (`section save`)
+  and **`Save to library`** (`section user save`), the section editor tab's right-click menu
+  offers `Rename`, then below a separator `Save section` and `Save to library`, and the tool
+  sidedock's `Sections` tab carries three icons beside `New Custom`, a gap between every control
+  of the row - an **up arrow out of a tray** that loads from the library (`section user`, the
+  dialog), a **floppy disk** (`section save`) and a **down arrow into a tray** (`section user
+  save`), the two saves inert while the 3D view is the one in front.
+- `section user save [<name>]` writes the open draft - outline, tessellation and construction
+  curves, the very record `section save` stores - into the library. An entry of the same name is
+  replaced (`user section "Bar" replaced: <file>`; a new one prints `saved`).
+- `section user add <name> [group <id>]` restores an entry into the project: a section with a
+  fresh id and a name unique in the model (`Bar` becomes `Bar 2` while the project holds one), its
+  mesh checked against its outline exactly as a project document's is, and - with `group <id>` -
+  the group made of it in the same undo entry.
+- `section user export <id>` stores a section of the model (parametric or drawn) in the library
+  under the name it carries; `section user delete <name>` removes an entry; `section user list`
+  prints them (`user section: IPE 200 (custom)`).
+
+A library file is the project document's `[[sections]]` record without its `id`, with
+`version = 1` on top; a file from a newer rFEA is refused, a file that cannot be read is reported
+and skipped. The file name is a lowercase slug of the name (`IPE 200` -> `ipe-200.toml`), the
+name inside the file is authoritative, and two names with the same slug get the next free file
+(`bar-2.toml`).
 
 ## Geometry
 

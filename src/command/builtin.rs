@@ -36,6 +36,7 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::io::project::has_project_extension;
+use crate::io::section_file::NO_USER_SECTIONS;
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
 use crate::model::{
@@ -171,7 +172,9 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            model clean";
 
 /// Usage line of the `section` command.
-const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable | library | user | \
+const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable | library | \
+                             user [list | save [<name>] | add <name> [group <id>] | delete <name> | \
+                             export <id>] | \
                              custom [<name>] | line <y1> <z1> <y2> <z2> | point <y> <z> | \
                              rectangle <y1> <z1> <y2> <z2> | \
                              circle center <y> <z> <radius> | \
@@ -182,7 +185,8 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              arc start center angle <y1> <z1> <y2> <z2> <angle> | \
                              fillet <line1> <line2> <radius> | \
                              chamfer <line1> <line2> <distance> | \
-                             close | finish | save [<name>] | edit <id> | \
+                             close | save [<name>] [group <id>] | edit <id> | \
+                             discard | unsaved save|discard|cancel | \
                              mesh size <mm> | mesh generate | \
                              mesh density [<factor> [<distance>] | on|off|toggle] | \
                              mesh show [on|off|toggle] | \
@@ -233,10 +237,6 @@ const SECTION_VARIABLE_NOT_YET: &str = "a variable section is not available yet 
 /// What `section library` answers while there is no catalogue yet.
 const SECTION_LIBRARY_NOT_YET: &str = "the section library is not available yet - it will list the commercial profiles (see \
      docs/sections.md)";
-
-/// What `section user` answers while there is no user library yet.
-const SECTION_USER_NOT_YET: &str = "the user section library is not available yet - it will hold the profiles the user saved \
-     (see docs/sections.md)";
 
 /// Usage line of the `file` command.
 const FILE_USAGE: &str = "file [new | open [<file>] | save [<file>] | save as [<file>] | \
@@ -3093,11 +3093,11 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
             no_more_args(rest, SECTION_USAGE)?;
             Ok(CommandOutcome::text("opened the Section dialog").effect(Effect::OpenSectionDialog))
         }
-        // The four methods whose tool has not landed yet: the line exists, the menu queues it,
-        // and the console says what it will open.
+        // The methods whose tool has not landed yet: the line exists, the menu queues it, and
+        // the console says what it will open.
         "variable" => section_method(rest, SECTION_VARIABLE_NOT_YET),
         "library" => section_method(rest, SECTION_LIBRARY_NOT_YET),
-        "user" => section_method(rest, SECTION_USER_NOT_YET),
+        "user" => section_user(context, rest),
         "custom" => custom_section(context, rest),
         "line" => add_section_line(context, rest),
         "point" => add_section_point(context, rest),
@@ -3108,9 +3108,10 @@ fn section(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
         "fillet" => round_section_corner(context, rest, FilletMethod::Fillet),
         "chamfer" => round_section_corner(context, rest, FilletMethod::Chamfer),
         "close" => close_section(context, rest),
-        "finish" => finish_section(context, rest),
         "save" => save_section(context, rest),
         "edit" => edit_section(context, rest),
+        "discard" => discard_section(context, rest),
+        "unsaved" => unsaved_section(context, rest),
         "mesh" => section_mesh(context, rest),
         "tool" => section_tool(context, rest),
         "axes" => section_axes(context, rest),
@@ -3331,11 +3332,14 @@ fn section_fillet_tool(
     Ok(outcome)
 }
 
-/// `section save [<name>]`: saves the custom-section draft as a section of the model, outline and
-/// tessellation together.
+/// `section save [<name>] [group <id>]`: saves the custom-section draft as a section of the
+/// model - outline, tessellation and construction curves together.
 ///
-/// The section takes the draft's name - made unique in the model like every section name -
-/// unless the line names another. The record and its mesh go in as one change: one undo entry.
+/// A draft opened from a section (`section edit`) updates that section **in place**: it keeps its
+/// id, so every group made of it follows the edit, and its name is made unique in the model
+/// against every section but itself. A fresh draft adds a section under a new id. When the line
+/// names a group (`group <id>`), that group's members are made of the section in the same
+/// change: one undo entry.
 fn save_section(
     context: &CommandContext<'_>,
     args: &[String],
@@ -3343,7 +3347,179 @@ fn save_section(
     if !context.section.open {
         return Err(CommandError::Unavailable(NO_SECTION_OPEN));
     }
-    let wanted = match args {
+    let mut name = None;
+    let mut group = None;
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        if token.eq_ignore_ascii_case("group") {
+            let Some(id) = args.get(index + 1) else {
+                return Err(usage(SECTION_USAGE));
+            };
+            group = Some(existing_group(context, id)?.clone());
+            index += 2;
+            continue;
+        }
+        if name.is_some() {
+            return Err(usage(SECTION_USAGE));
+        }
+        name = Some(section_name(token)?);
+        index += 1;
+    }
+    let wanted = match name {
+        Some(name) => name,
+        None => context
+            .section
+            .name
+            .clone()
+            .ok_or(CommandError::Unavailable(NO_SECTION_OPEN))?,
+    };
+    let name = context
+        .model
+        .unique_section_name(&wanted, context.section.source);
+    let line = format!("section save \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::SaveSection {
+        name,
+        group,
+        close: false,
+    }))
+}
+
+/// `section discard`: closes the custom-section editor and drops its draft - the line the cross
+/// on the editor tab queues.
+///
+/// A draft the project does not have (`SectionSnapshot::unsaved`) is never thrown away on the
+/// spot: the **Unsaved section** prompt opens instead, and its answers are `section unsaved
+/// save|discard|cancel` - the twin of the project's own `file unsaved …`. A draft that holds
+/// nothing (an empty one, or one matching the section `section edit` opened) closes at once.
+fn discard_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    no_more_args(args, SECTION_USAGE)?;
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    if context.section.unsaved {
+        return Ok(CommandOutcome::default().effect(Effect::SectionUnsavedPrompt));
+    }
+    Ok(CommandOutcome::default().effect(Effect::DiscardSection))
+}
+
+/// `section unsaved save|discard|cancel` - the three answers of the **Unsaved section** prompt:
+/// `save` stores the draft into the project and closes the editor (a draft that cannot be saved
+/// answers why and leaves it open), `discard` closes it without saving, and `cancel` leaves the
+/// editor exactly as it was.
+fn unsaved_section(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [answer] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    match answer.as_str() {
+        "cancel" => Ok(CommandOutcome::text(
+            "cancelled - the section was left as it was",
+        )),
+        "discard" => {
+            if !context.section.open {
+                return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+            }
+            Ok(CommandOutcome::default().effect(Effect::DiscardSection))
+        }
+        "save" => {
+            if !context.section.open {
+                return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+            }
+            let wanted = context
+                .section
+                .name
+                .clone()
+                .ok_or(CommandError::Unavailable(NO_SECTION_OPEN))?;
+            let name = context
+                .model
+                .unique_section_name(&wanted, context.section.source);
+            let line = format!("section save \"{name}\"");
+            Ok(CommandOutcome::text(line).effect(Effect::SaveSection {
+                name,
+                group: None,
+                close: true,
+            }))
+        }
+        _ => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// `section user [list | save [<name>] | add <name> [group <id>] | delete <name> | export <id>]`:
+/// the **user section library** - the profiles the user saved, in the `sections/` folder of the
+/// settings layout, for use in any project.
+///
+/// The bare form opens the library dialog (the `User library` item of the `Sections` sheet's
+/// method menu queues it) and `list` prints the entries; the files themselves are read and
+/// written by the dispatcher, next to the console lines that report it.
+fn section_user(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    match args.first().map(String::as_str) {
+        None => Ok(CommandOutcome::text("opened the User library dialog")
+            .effect(Effect::OpenUserSectionDialog)),
+        Some("list") => {
+            no_more_args(&args[1..], SECTION_USAGE)?;
+            Ok(user_section_list(context))
+        }
+        Some("save") => user_section_save(context, &args[1..]),
+        Some("add") => user_section_add(context, &args[1..]),
+        Some("delete") => user_section_delete(context, &args[1..]),
+        Some("export") => user_section_export(context, &args[1..]),
+        Some(_) => Err(usage(SECTION_USAGE)),
+    }
+}
+
+/// The entries of the user library, one `user section: <name> (<profile>)` line each.
+fn user_section_list(context: &CommandContext<'_>) -> CommandOutcome {
+    if context.user_sections.is_empty() {
+        return CommandOutcome::text(NO_USER_SECTIONS);
+    }
+    let mut outcome = CommandOutcome::default();
+    for entry in &context.user_sections {
+        outcome = outcome.line(format!("user section: {} ({})", entry.name, entry.profile));
+    }
+    outcome
+}
+
+/// The name of the user library entry `text` names, or the `invalid value` error listing what
+/// the library holds.
+fn existing_user_section<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a str, CommandError> {
+    let name = section_name(text)?;
+    context
+        .user_sections
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.name.as_str())
+        .ok_or(CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "the name of a section in the user library (type \"section user list\" to \
+                       read it)",
+        })
+}
+
+/// `section user save [<name>]`: saves the open custom-section draft into the user library -
+/// outline, tessellation and construction curves together - replacing an entry of that name.
+///
+/// Not a model change: the library is user data beside the settings, so this is never an undo
+/// entry and never marks the project dirty. Without a name the draft's own name is used.
+fn user_section_save(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    if !context.section.open {
+        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
+    }
+    let name = match args {
         [] => context
             .section
             .name
@@ -3352,9 +3528,59 @@ fn save_section(
         [name] => section_name(name)?,
         _ => return Err(usage(SECTION_USAGE)),
     };
-    let name = context.model.unique_section_name(&wanted, None);
-    let line = format!("section save \"{name}\"");
-    Ok(CommandOutcome::text(line).effect(Effect::SaveSection { name }))
+    let line = format!("section user save \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::SaveUserSection { name }))
+}
+
+/// `section user add <name> [group <id>]`: adds a section of the user library to the project.
+///
+/// The entry becomes a section of the model under a fresh id and the name made unique in the
+/// model, and - when the line names a group - that group's members are made of it: one change
+/// and one undo entry, exactly like `section save … group <id>`.
+fn user_section_add(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let Some(text) = args.first() else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let name = existing_user_section(context, text)?.to_owned();
+    let group = match &args[1..] {
+        [] => None,
+        [word, id] if word.eq_ignore_ascii_case("group") => {
+            Some(existing_group(context, id)?.clone())
+        }
+        _ => return Err(usage(SECTION_USAGE)),
+    };
+    let line = format!("section user add \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::AddUserSection { name, group }))
+}
+
+/// `section user delete <name>`: removes an entry from the user library. Not a model change.
+fn user_section_delete(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [text] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let name = existing_user_section(context, text)?.to_owned();
+    let line = format!("section user delete \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::DeleteUserSection { name }))
+}
+
+/// `section user export <id>`: stores a section of the model in the user library, under the
+/// name it carries - a parametric profile as well as a drawn one.
+fn user_section_export(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(SECTION_USAGE));
+    };
+    let section = existing_section(context, id)?;
+    let line = format!("section user export {}", section.id);
+    Ok(CommandOutcome::text(line).effect(Effect::ExportUserSection(section.id)))
 }
 
 /// `section edit <id>`: opens a section of the model in the editor, outline and mesh together.
@@ -5059,24 +5285,6 @@ fn close_section(
     }
 }
 
-/// `section finish`: reads the drawn contour and meshes the material inside it.
-///
-/// Every chain has to be closed first (`section close`). The editor then decides which loops are
-/// outlines and which are holes - by containment, whichever way they were drawn - and turns the
-/// material into triangles; the dispatcher prints what it found (`finished: 1 outline, 1 hole, 8
-/// triangles, A 1 cm2`) or why the contour cannot be read yet. The mesh is what the stress
-/// computation will run on; turning it into a section record is the next phase.
-fn finish_section(
-    context: &CommandContext<'_>,
-    args: &[String],
-) -> Result<CommandOutcome, CommandError> {
-    no_more_args(args, SECTION_USAGE)?;
-    if !context.section.open {
-        return Err(CommandError::Unavailable(NO_SECTION_OPEN));
-    }
-    Ok(CommandOutcome::default().effect(Effect::FinishSection))
-}
-
 /// `section add parametric <shape> <name> [<dimension>=<value>…] [group <id>]`: builds a
 /// profile and, when the line names a group, makes that group's members of it.
 ///
@@ -6714,6 +6922,7 @@ mod tests {
     };
     use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
     use crate::command::registry::{CommandRegistry, SectionSnapshot};
+    use crate::io::section_file::LibraryEntry;
     use crate::model::Model;
     use crate::ui::section_view::SectionSelection;
     use crate::viewport::Selection;
@@ -6779,6 +6988,7 @@ mod tests {
             section_close: None,
             settings: SettingsPaths::default(),
             recent: Vec::new(),
+            user_sections: Vec::new(),
             registry,
         }
     }
@@ -11413,11 +11623,10 @@ mod tests {
         // Parametric is the dialog.
         let outcome = run_with_model("section", &["dialog"], &model).unwrap();
         assert_eq!(only_effect(outcome), Effect::OpenSectionDialog);
-        // Three methods are valid lines that answer what they will open, with the reference.
+        // Two methods are still lines that answer what they will open, with the reference ...
         for (method, needle) in [
             ("variable", "variable section"),
             ("library", "section library"),
-            ("user", "user section library"),
         ] {
             let error = run_with_model("section", &[method], &model).unwrap_err();
             assert!(error.to_string().contains(needle), "{method}: {error}");
@@ -11426,6 +11635,10 @@ mod tests {
                 "{method}: {error}"
             );
         }
+        // ... and the user library has its tool: the bare form opens the library dialog.
+        let outcome = run_with_model("section", &["user"], &model).unwrap();
+        assert_eq!(outcome.lines, ["opened the User library dialog"]);
+        assert_eq!(only_effect(outcome), Effect::OpenUserSectionDialog);
         // `Custom` has its tool: the bare form asks for the name.
         let outcome = run_with_model("section", &["custom"], &model).unwrap();
         assert_eq!(outcome.lines, ["opened the Custom section dialog"]);
@@ -11436,6 +11649,195 @@ mod tests {
             run_with_model("section", &["custom", "A", "B"], &model).is_err(),
             "a custom section has one name"
         );
+    }
+
+    #[test]
+    fn the_user_library_lines_list_save_add_delete_and_export() {
+        let registry = CommandRegistry::default();
+        let model = model_with_a_section();
+        let entries = vec![
+            LibraryEntry {
+                name: "IPE 200".to_owned(),
+                profile: "custom".to_owned(),
+            },
+            LibraryEntry {
+                name: "Bar".to_owned(),
+                profile: "round d=20".to_owned(),
+            },
+        ];
+        let context = CommandContext {
+            user_sections: entries.clone(),
+            ..context_of(&registry, &model)
+        };
+        let spec = registry.find("section").expect("the verb is registered");
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            (spec.run)(&context, &args)
+        };
+
+        // `section user list` prints one line per entry, in the order the library holds them.
+        let listed = run(&["user", "list"]).unwrap();
+        assert_eq!(
+            listed.lines,
+            [
+                "user section: IPE 200 (custom)",
+                "user section: Bar (round d=20)",
+            ]
+        );
+        assert!(listed.effects.is_empty());
+
+        // An empty library says so.
+        let empty = CommandContext {
+            user_sections: Vec::new(),
+            ..context_of(&registry, &model)
+        };
+        let args = vec!["user".to_owned(), "list".to_owned()];
+        assert_eq!((spec.run)(&empty, &args).unwrap().lines, [NO_USER_SECTIONS]);
+
+        // `section user add <name>` asks the dispatcher for the entry, with or without a group.
+        let outcome = run(&["user", "add", "IPE 200"]).unwrap();
+        assert_eq!(outcome.lines, ["section user add \"IPE 200\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::AddUserSection {
+                name: "IPE 200".to_owned(),
+                group: None,
+            }
+        );
+        let outcome = run(&["user", "add", "IPE 200", "group", "1"]).unwrap();
+        let Effect::AddUserSection { name, group } = only_effect(outcome) else {
+            panic!("an add is one effect");
+        };
+        assert_eq!(name, "IPE 200");
+        assert_eq!(group.map(|group| group.id), Some(GroupId::new(1)));
+        // A name the library does not hold, a missing group id and a stray word are refused.
+        assert!(run(&["user", "add", "Nope"]).is_err());
+        assert!(run(&["user", "add", "Bar", "group", "9"]).is_err());
+        assert!(run(&["user", "add", "Bar", "extra"]).is_err());
+        assert!(run(&["user", "add"]).is_err());
+
+        // `section user save [<name>]` needs an open draft and takes its name, or the one named.
+        assert!(run(&["user", "save"]).is_err());
+        let context = CommandContext {
+            user_sections: entries.clone(),
+            section: SectionSnapshot {
+                open: true,
+                name: Some("Bar".to_owned()),
+                ..SectionSnapshot::default()
+            },
+            ..context_of(&registry, &model)
+        };
+        let outcome = (spec.run)(&context, &["user".to_owned(), "save".to_owned()]).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveUserSection {
+                name: "Bar".to_owned(),
+            }
+        );
+        let outcome = (spec.run)(
+            &context,
+            &["user".to_owned(), "save".to_owned(), "Bridge".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveUserSection {
+                name: "Bridge".to_owned(),
+            }
+        );
+        assert!(
+            (spec.run)(
+                &context,
+                &[
+                    "user".to_owned(),
+                    "save".to_owned(),
+                    "A".to_owned(),
+                    "B".to_owned()
+                ]
+            )
+            .is_err()
+        );
+
+        // `section user delete <name>` names an entry of the library.
+        let outcome = run(&["user", "delete", "Bar"]).unwrap();
+        assert_eq!(outcome.lines, ["section user delete \"Bar\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::DeleteUserSection {
+                name: "Bar".to_owned(),
+            }
+        );
+        assert!(run(&["user", "delete", "Nope"]).is_err());
+        assert!(run(&["user", "delete"]).is_err());
+
+        // `section user export <id>` stores a section of the model, parametric or drawn.
+        let outcome = run(&["user", "export", "1"]).unwrap();
+        assert_eq!(outcome.lines, ["section user export 1"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::ExportUserSection(SectionId::new(1))
+        );
+        assert!(run(&["user", "export", "9"]).is_err());
+        assert!(run(&["user", "bogus"]).is_err());
+        assert!(run(&["user", "list", "extra"]).is_err());
+    }
+
+    #[test]
+    fn the_discard_and_unsaved_lines_close_the_editor_or_ask_first() {
+        let model = Model::default();
+
+        // No draft: there is nothing to close.
+        assert!(run_with_model("section", &["discard"], &model).is_err());
+        assert!(run_with_model("section", &["unsaved", "discard"], &model).is_err());
+        assert!(run_with_model("section", &["unsaved", "save"], &model).is_err());
+
+        // A draft the project holds (`unsaved: false`) closes at once.
+        let clean = SectionSnapshot {
+            open: true,
+            name: Some("Bar".to_owned()),
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["discard"], clean.clone(), &model).unwrap();
+        assert!(outcome.lines.is_empty());
+        assert_eq!(only_effect(outcome), Effect::DiscardSection);
+        assert!(run_in_section("section", &["discard", "now"], clean.clone(), &model).is_err());
+
+        // A draft with work the project does not have opens the prompt instead.
+        let unsaved = SectionSnapshot {
+            unsaved: true,
+            ..clean.clone()
+        };
+        let outcome = run_in_section("section", &["discard"], unsaved.clone(), &model).unwrap();
+        assert!(outcome.lines.is_empty());
+        assert_eq!(only_effect(outcome), Effect::SectionUnsavedPrompt);
+
+        // The three answers: Save stores into the project and closes, Discard closes, Cancel
+        // leaves the draft as it was.
+        let outcome =
+            run_in_section("section", &["unsaved", "save"], unsaved.clone(), &model).unwrap();
+        assert_eq!(outcome.lines, ["section save \"Bar\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveSection {
+                name: "Bar".to_owned(),
+                group: None,
+                close: true,
+            }
+        );
+        let outcome =
+            run_in_section("section", &["unsaved", "discard"], unsaved.clone(), &model).unwrap();
+        assert!(outcome.lines.is_empty());
+        assert_eq!(only_effect(outcome), Effect::DiscardSection);
+        let outcome =
+            run_in_section("section", &["unsaved", "cancel"], unsaved.clone(), &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            ["cancelled - the section was left as it was"]
+        );
+        assert!(outcome.effects.is_empty());
+        // A word that is no answer is refused by the usage line.
+        assert!(run_in_section("section", &["unsaved", "later"], unsaved, &model).is_err());
+        assert!(run_in_section("section", &["unsaved"], clean, &model).is_err());
     }
 
     #[test]
@@ -13516,16 +13918,9 @@ mod tests {
         assert_eq!(outcome.lines, ["nothing to close"]);
         assert!(outcome.effects.is_empty());
 
-        // `finish` needs an open draft, then asks the editor to read and mesh it.
-        let error = run_with_model("section", &["finish"], &Model::default()).unwrap_err();
-        assert!(
-            error.to_string().contains("no custom section is open"),
-            "{error}"
-        );
-        let outcome = run_in_custom_section("section", &["finish"], &Model::default()).unwrap();
-        assert!(outcome.lines.is_empty());
-        assert_eq!(only_effect(outcome), Effect::FinishSection);
-        assert!(run_in_custom_section("section", &["finish", "now"], &Model::default()).is_err());
+        // `finish` is gone: the line is no command any more.
+        assert!(run_with_model("section", &["finish"], &Model::default()).is_err());
+        assert!(run_in_custom_section("section", &["finish"], &Model::default()).is_err());
         assert!(run_with_model("section", &["close", "now"], &Model::default()).is_err());
     }
 
@@ -13942,6 +14337,8 @@ mod tests {
             only_effect(outcome),
             Effect::SaveSection {
                 name: "Bar 2".to_owned(),
+                group: None,
+                close: false,
             }
         );
         let outcome = run_in_section("section", &["save", "Drawn"], opened("Bar"), &model).unwrap();
@@ -13949,8 +14346,37 @@ mod tests {
             only_effect(outcome),
             Effect::SaveSection {
                 name: "Drawn".to_owned(),
+                group: None,
+                close: false,
             }
         );
+        // A draft opened from section 1 of the model (`section edit`) updates it in place: the
+        // name it already carries is kept, and the group named on the line is made of it.
+        let editing = model_with_a_section();
+        let source = SectionSnapshot {
+            open: true,
+            name: Some("Bar".to_owned()),
+            source: Some(SectionId::new(1)),
+            ..SectionSnapshot::default()
+        };
+        let outcome = run_in_section("section", &["save"], source.clone(), &editing).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveSection {
+                name: "Bar".to_owned(),
+                group: None,
+                close: false,
+            }
+        );
+        let outcome = run_in_section("section", &["save", "group", "1"], source, &editing).unwrap();
+        let Effect::SaveSection { name, group, .. } = only_effect(outcome) else {
+            panic!("a save is one effect");
+        };
+        assert_eq!(name, "Bar");
+        assert_eq!(group.map(|group| group.id), Some(GroupId::new(1)));
+        // A missing group id and a second name are refused by the usage line.
+        assert!(run_in_section("section", &["save", "group", "9"], opened("Bar"), &model).is_err());
+        assert!(run_in_section("section", &["save", "A", "B"], opened("Bar"), &model).is_err());
         assert!(run_in_section("section", &["save"], SectionSnapshot::default(), &model).is_err());
 
         // `section edit` opens an existing section by its id.

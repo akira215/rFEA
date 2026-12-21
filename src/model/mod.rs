@@ -42,11 +42,11 @@ pub(crate) use section::{
     ArcHandle, ArcHandleError, ArcHandleSpot, CENTRED_TOLERANCE, ContourClose, Contours, CopyPlan,
     Corner, CornerError, CornerKind, CurveSnap, DEFAULT_DENSITY_DISTANCE, DEFAULT_DENSITY_FACTOR,
     DEFAULT_MESH_SIZE, DensityTarget, Dimensions, DraftArc, DraftError, DraftLine, Edge, Loop,
-    MESH_MIN_SIZE, MeshSummary, OffsetError, PlaneTransform, RadiusError, Section, SectionDraft,
-    SectionError, SectionId, SectionMeasurements, SectionMesh, SectionProperties, SectionReport,
-    Shape, SizeCurve, SizeSite, Split, SplitKind, Tessellation, TessellationError,
-    TessellationSettings, TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points,
-    arc_steps, arc_through, circle_steps, circumcircle, rectangle_corners,
+    MESH_MIN_SIZE, OffsetError, PlaneTransform, RadiusError, Section, SectionDraft, SectionError,
+    SectionId, SectionMeasurements, SectionMesh, SectionProperties, SectionReport, Shape,
+    SizeCurve, SizeSite, Split, SplitKind, Tessellation, TessellationError, TessellationSettings,
+    TessellationSummary, arc_by_center_angle, arc_by_center_end, arc_points, arc_steps,
+    arc_through, circle_steps, circumcircle, rectangle_corners,
 };
 
 /// The structure being edited.

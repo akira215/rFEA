@@ -267,7 +267,9 @@ cargo add <crate>                                  # add deps; never hand-edit v
   `Button` is the widget *under* the pointer, so the cell response is not `hovered` - and `TableRow` has no
   public response accessor either. The node table therefore tracks it itself: `NodeTablePanel::hovered_row`
   (through `TableData::hovered_row` / `RowContext::{hovered, next_hovered}`), read from the **cells' own
-  widgets** (`ui.add(..).hovered()` plus the cell response for the padding), and fed back with
+  widgets** (`ui.add(..).hovered()` plus the cell response for the padding) - the section sheet also
+  ORs the whole `row.response().hovered()` (the union of the cell responses), so a hover-only
+  `.selectable(false)` label leaves the cell as the hovered widget - and fed back with
   `row.set_hovered(..)` on the next pass - a row has to know it is hovered *before* its cells exist, because
   the flag only dresses the cells added after it. One pass of lag, which is what egui's own hit test has.
   The band itself is `visuals.widgets.hovered.bg_fill` (the highlighted surface at `HOVER_ALPHA` 0.55, not

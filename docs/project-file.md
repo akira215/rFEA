@@ -150,6 +150,14 @@ element computation on its mesh lands.
 `section = N` in a `[[groups]]` entry makes that group's members be made of section `N`; it is
 optional, and a group without one has no profile (`- None -` in the group table).
 
+**Every section the model holds is written here**, wherever it came from: a parametric profile
+(`section add parametric`, the Section dialog), a profile drawn in the custom-section editor
+(`section save`), or an entry added from the user section library (`section user add`). A
+library entry becomes the project's **own copy** under a fresh id, so the document is
+self-contained - `file open` brings the whole list back, each section editable with `Edit
+Section`, without the library folder - and saving or editing the project never writes the
+library (`user_settings/sections/` changes only on `section user save|export|delete`).
+
 ## Reserved sections
 
 `[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and

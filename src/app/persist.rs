@@ -103,6 +103,13 @@ const CURRENT_FILE: &str = "current.toml";
 /// Name of the read-only file holding the defaults of this build.
 const DEFAULTS_FILE: &str = "defaults.toml";
 
+/// Folder of the user's saved sections, inside the settings folder.
+///
+/// The **user section library** (`section user`) keeps one `*.toml` per saved profile there,
+/// next to `current.toml` and `shortcuts.toml`, so it follows the settings folder - and
+/// `RFEA_CONFIG` with it.
+const SECTIONS_DIR: &str = "sections";
+
 /// Extension every file of the layout keeps, so a picker can filter on it.
 const SETTINGS_EXT: &str = "toml";
 
@@ -206,6 +213,11 @@ pub(crate) fn settings_folder(current: &Path) -> PathBuf {
 /// The read-only file holding the defaults of this build, inside `folder`.
 pub(crate) fn defaults_file(folder: &Path) -> PathBuf {
     folder.join(DEFAULTS_FILE)
+}
+
+/// The folder the user's saved sections live in (`user_settings/sections`), inside `folder`.
+pub(crate) fn sections_folder(folder: &Path) -> PathBuf {
+    folder.join(SECTIONS_DIR)
 }
 
 /// The settings file a name typed in the console refers to.
@@ -798,6 +810,12 @@ impl ConfigStore {
     /// Reads the settings of this user, falling back to the defaults.
     pub(crate) fn load() -> Self {
         Self::open(default_config_path(), Instant::now())
+    }
+
+    /// A store with no file behind it, for the tests: nothing is read and nothing is written.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Self {
+        Self::open(None, Instant::now())
     }
 
     /// Opens the layout of `current`, reporting what it found.

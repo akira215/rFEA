@@ -33,10 +33,12 @@ use crate::app::settings::{
 };
 use crate::i18n::Language;
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
+use crate::io::section_file::{SectionFile, UserSections};
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_length, format_number};
 use crate::model::{
-    ArcHandle, BeamId, DraftArc, GroupId, Model, ModelEdit, SectionId, Split, SplitKind,
+    ArcHandle, BeamId, DraftArc, Group, GroupId, Model, ModelEdit, Section, SectionId, Split,
+    SplitKind,
 };
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
@@ -44,6 +46,8 @@ use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
 use crate::ui::properties::PropertiesPanel;
 use crate::ui::section_name_dialog::SectionNameDialog;
+use crate::ui::section_unsaved_dialog::SectionUnsavedDialog;
+use crate::ui::section_user_dialog::SectionUserDialog;
 use crate::ui::section_view::{DraftState, SectionView, ZoomAll};
 use crate::ui::shortcuts_dialog::ShortcutsDialog;
 use crate::ui::sidebar::SidebarPanel;
@@ -646,17 +650,56 @@ pub(crate) enum Effect {
         distance: f64,
     },
     /// Save the open section draft as a section of the model (`section save`), with its mesh.
+    ///
+    /// A draft opened from a section (`section edit`) updates that section in place - its id and
+    /// its groups are kept; a fresh draft adds a section under a new id. When the line names a
+    /// group, that group's members are made of the section in the same change. `close` closes the
+    /// editor once the save went in - the Save answer of the unsaved-section prompt
+    /// (`section unsaved save`); a failed save leaves the editor open.
     SaveSection {
         /// The unique name the section takes.
         name: String,
+        /// The group whose members are made of the section, as it is before the change.
+        group: Option<Group>,
+        /// Whether the editor closes once the save succeeded (`section unsaved save`).
+        close: bool,
     },
+    /// Close the custom-section editor and drop its draft (`section discard`, and the `discard`
+    /// answer of the unsaved-section prompt).
+    DiscardSection,
+    /// Open the **Unsaved section** prompt: `section discard` arrived while the draft holds work
+    /// the project does not have (`section unsaved save|discard|cancel`).
+    SectionUnsavedPrompt,
+    /// Save the open section draft into the user section library (`section user save`).
+    ///
+    /// Not a model change: the library is user data beside the settings, so this is never an
+    /// undo entry and never marks the project dirty. An entry of the same name is replaced.
+    SaveUserSection {
+        /// The name the library entry takes.
+        name: String,
+    },
+    /// Add a section of the user library to the model (`section user add`), under a new id and
+    /// the name made unique in the model.
+    AddUserSection {
+        /// The library entry to add.
+        name: String,
+        /// The group whose members are made of it, as it is before the change.
+        group: Option<Group>,
+    },
+    /// Remove a section from the user library (`section user delete`).
+    DeleteUserSection {
+        /// The library entry to remove.
+        name: String,
+    },
+    /// Store a section of the model in the user library (`section user export <id>`).
+    ExportUserSection(SectionId),
+    /// Open the user section library dialog (`section user`).
+    OpenUserSectionDialog,
     /// Give the open custom-section draft another name (`section name <name>`): the editor tab
     /// shows it, and `section save` stores the section under it.
     SectionDraftName(String),
     /// Open a section of the model in the editor (`section edit`), with its mesh.
     EditSection(SectionId),
-    /// Read the drawn contour: its inside, its holes and the mesh of its material.
-    FinishSection,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -1324,6 +1367,25 @@ pub(crate) fn section_rename_command(id: SectionId, name: &str) -> String {
 /// The command that deletes section `id`.
 pub(crate) fn section_delete_command(id: SectionId) -> String {
     format!("section delete {}", id)
+}
+
+/// The command that opens section `id` in the custom-section editor.
+///
+/// It is the `Edit Section` item of the section sheet's row menu and the row's double click:
+/// the verb loads the section's outline, mesh and construction objects into the draft and brings
+/// the editor tab to the front, exactly as a typed line does.
+pub(crate) fn section_edit_command(id: SectionId) -> String {
+    format!("section edit {}", id)
+}
+
+/// The line the user library dialog queues: add the library entry `name` to the project.
+pub(crate) fn section_user_add_command(name: &str) -> String {
+    format!("section user add \"{name}\"")
+}
+
+/// The line the user library dialog queues: remove the entry `name` from the library.
+pub(crate) fn section_user_delete_command(name: &str) -> String {
+    format!("section user delete \"{name}\"")
 }
 
 /// The line the Custom section's name dialog queues: open the editor on `name`.
@@ -2561,6 +2623,8 @@ pub(crate) struct CommandTargets<'w> {
     section_display: ResMut<'w, SectionDisplay>,
     /// The per-user settings file.
     store: ResMut<'w, ConfigStore>,
+    /// The sections the user saved in the library (`section user`), re-read after every write.
+    user_sections: ResMut<'w, UserSections>,
     /// The project document the session is editing: where `file save` writes and the
     /// reserved sections an open carried.
     project: ResMut<'w, ProjectState>,
@@ -2597,6 +2661,10 @@ pub(crate) struct CommandPanels<'w> {
     section_dialog: ResMut<'w, crate::ui::section_dialog::SectionDialog>,
     /// The dialog that asks for a custom section's name.
     section_name: ResMut<'w, SectionNameDialog>,
+    /// The user section library dialog (`section user`).
+    section_user: ResMut<'w, SectionUserDialog>,
+    /// The "Unsaved section" prompt (`section discard` with an unsaved draft).
+    section_unsaved: ResMut<'w, SectionUnsavedDialog>,
     /// The "Unsaved changes" dialog.
     unsaved: ResMut<'w, UnsavedDialog>,
 }
@@ -2660,6 +2728,8 @@ pub(crate) fn dispatch_commands(
             section: SectionSnapshot {
                 open: targets.section_view.has_draft(),
                 name: targets.section_view.title().map(str::to_owned),
+                source: targets.section_view.source(),
+                unsaved: targets.section_view.unsaved(),
                 points: targets.section_view.point_count(),
                 lines: targets.section_view.line_count(),
                 circles: targets.section_view.circle_count(),
@@ -2692,6 +2762,7 @@ pub(crate) fn dispatch_commands(
                 defaults: defaults.as_deref(),
             },
             recent: targets.store.recent().paths().to_vec(),
+            user_sections: targets.user_sections.entries(),
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
@@ -3418,23 +3489,73 @@ pub(crate) fn dispatch_commands(
                     }
                     redraw.write(RequestRedraw);
                 }
-                Effect::SaveSection { name } => {
-                    // The record the draft describes - outline and tessellation together - is
-                    // one model change: one undo entry, and the project is unsaved work from
-                    // here.
-                    let id = targets.model.next_section_id();
+                Effect::SaveSection { name, group, close } => {
+                    // The record the draft describes - outline and tessellation together - is one
+                    // model change: one undo entry, and the project is unsaved work from here. A
+                    // draft opened from a section (`section edit`) updates that section in place,
+                    // so the groups bound to its id follow the edit; a fresh draft adds one.
+                    let source = targets
+                        .section_view
+                        .source()
+                        .and_then(|id| targets.model.section(id).cloned());
+                    let id = match &source {
+                        Some(before) => before.id,
+                        None => targets.model.next_section_id(),
+                    };
                     match targets.section_view.save_section(id, name) {
                         Ok(section) => {
-                            let label = format!("section {} added: {}", id, section.name);
-                            if apply_model_edit(
-                                &mut targets.model,
-                                &mut targets.history,
-                                ModelEdit::AddSection(section),
-                                label,
-                                &mut lines,
-                                targets.units.length,
-                            ) {
-                                targets.project.mark_dirty();
+                            let mut edits = Vec::new();
+                            match &source {
+                                Some(before) if *before != section => {
+                                    edits.push(ModelEdit::UpdateSection {
+                                        before: before.clone(),
+                                        after: section.clone(),
+                                    });
+                                }
+                                Some(_) => {}
+                                None => edits.push(ModelEdit::AddSection(section.clone())),
+                            }
+                            if let Some(before) = group
+                                && before.section != Some(id)
+                            {
+                                edits.push(ModelEdit::UpdateGroup {
+                                    before: before.clone(),
+                                    after: before.with_section(Some(id)),
+                                });
+                            }
+                            let saved = if edits.is_empty() {
+                                lines.push(LogLine::new(
+                                    LogKind::Output,
+                                    format!("section {} is unchanged: {}", id, section.name),
+                                ));
+                                true
+                            } else {
+                                let label = match &source {
+                                    Some(_) => format!("section {} updated: {}", id, section.name),
+                                    None => format!("section {} added: {}", id, section.name),
+                                };
+                                let edit = combine_edits(edits);
+                                let applied = apply_model_edit(
+                                    &mut targets.model,
+                                    &mut targets.history,
+                                    edit,
+                                    label,
+                                    &mut lines,
+                                    targets.units.length,
+                                );
+                                if applied {
+                                    targets.project.mark_dirty();
+                                }
+                                applied
+                            };
+                            if saved {
+                                // The project holds the draft now, so closing the editor is no
+                                // longer throwing unsaved work away - and a save the unsaved
+                                // prompt asked for closes it here.
+                                targets.section_view.mark_saved();
+                                if close {
+                                    close_section_editor(&mut targets, &mut lines);
+                                }
                             }
                         }
                         Err(error) => {
@@ -3442,6 +3563,100 @@ pub(crate) fn dispatch_commands(
                         }
                     }
                     redraw.write(RequestRedraw);
+                }
+                Effect::SaveUserSection { name } => {
+                    // The same payload `section save` stores, written into the user's library
+                    // instead of the model: no undo entry, and the project stays as it was.
+                    let saved = targets
+                        .section_view
+                        .draft_profile()
+                        .and_then(|profile| {
+                            Section::new_custom(
+                                SectionId::new(1),
+                                name.clone(),
+                                profile.geometry,
+                                profile.tessellation,
+                                profile.construction,
+                            )
+                        })
+                        .map(|section| SectionFile::of(&section));
+                    match saved {
+                        Ok(file) => report_section_saved(&mut targets, &name, &file, &mut lines),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::AddUserSection { name, group } => {
+                    // A library entry becomes a section of the model: a fresh id, the name made
+                    // unique in the model, and - when the line named one - the group made of it,
+                    // all in one undo entry.
+                    match targets.user_sections.read(&name) {
+                        Ok(file) => {
+                            let id = targets.model.next_section_id();
+                            let unique = targets.model.unique_section_name(&name, None);
+                            match file.restore_section(id, unique) {
+                                Ok(section) => {
+                                    let label = format!("section {} added: {}", id, section.name);
+                                    let mut edits = vec![ModelEdit::AddSection(section)];
+                                    if let Some(before) = group
+                                        && before.section != Some(id)
+                                    {
+                                        edits.push(ModelEdit::UpdateGroup {
+                                            before: before.clone(),
+                                            after: before.with_section(Some(id)),
+                                        });
+                                    }
+                                    if apply_model_edit(
+                                        &mut targets.model,
+                                        &mut targets.history,
+                                        combine_edits(edits),
+                                        label,
+                                        &mut lines,
+                                        targets.units.length,
+                                    ) {
+                                        targets.project.mark_dirty();
+                                    }
+                                }
+                                Err(error) => lines.push(LogLine::new(
+                                    LogKind::Error,
+                                    format!("section \"{name}\" not added: {error}"),
+                                )),
+                            }
+                        }
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::DeleteUserSection { name } => {
+                    match targets.user_sections.delete(&name) {
+                        Ok(()) => lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!("user section \"{name}\" deleted"),
+                        )),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::ExportUserSection(id) => {
+                    match targets.model.section(id).cloned() {
+                        Some(section) => {
+                            let name = section.name.clone();
+                            let file = SectionFile::of(&section);
+                            report_section_saved(&mut targets, &name, &file, &mut lines);
+                        }
+                        None => lines.push(LogLine::new(
+                            LogKind::Error,
+                            format!("section {id} does not exist"),
+                        )),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::OpenUserSectionDialog => {
+                    // The folder is read again: a section saved or deleted elsewhere shows up
+                    // now, and a file that no longer reads is reported.
+                    let notes = targets.user_sections.refresh();
+                    lines.extend(notes);
+                    panels.section_user.open();
                 }
                 Effect::SectionDraftName(name) => {
                     // The draft's name is its own - the tab shows it and `section save` stores the
@@ -3469,19 +3684,13 @@ pub(crate) fn dispatch_commands(
                     }
                     redraw.write(RequestRedraw);
                 }
-                Effect::FinishSection => {
-                    // The editor reads its draft; the console says what the inside of the
-                    // contour turned out to be, or why it could not be read yet.
-                    match targets.section_view.finish() {
-                        Ok(summary) => {
-                            lines.push(LogLine::new(LogKind::Output, summary.text()));
-                        }
-                        Err(error) => {
-                            lines.push(LogLine::new(LogKind::Error, error.to_string()));
-                        }
-                    }
+                Effect::DiscardSection => {
+                    // The draft is not the model's: closing the editor drops whatever it held,
+                    // and the console names it so the log says what went.
+                    close_section_editor(&mut targets, &mut lines);
                     redraw.write(RequestRedraw);
                 }
+                Effect::SectionUnsavedPrompt => panels.section_unsaved.open(),
                 Effect::FocusConsole => panels.console.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
@@ -3730,7 +3939,10 @@ fn remember_project(store: &mut ConfigStore, path: &Path) {
 ///
 /// The document replaces the model, the project units and the grid's project-level fields;
 /// the selection and the undo history start empty, because no change of the previous
-/// document could be undone against the new one. The recent projects remember the file.
+/// document could be undone against the new one. A custom-section draft open over the previous
+/// project closes with it: its `source` id names a section of the old model, so a `section save`
+/// from it could otherwise overwrite a section of the newly opened project. The recent projects
+/// remember the file.
 fn open_project_document(targets: &mut CommandTargets<'_>, path: &Path, lines: &mut Vec<LogLine>) {
     match crate::io::project::read(path) {
         Ok(loaded) => {
@@ -3756,6 +3968,10 @@ fn open_project_document(targets: &mut CommandTargets<'_>, path: &Path, lines: &
             // A document replaces the model as a whole, so no change of the previous one
             // could be undone against it: the stacks start empty.
             targets.history.clear();
+            // A draft open over the previous project is not the opened one's: the editor closes
+            // with it, so `section save` cannot reach a section of the new project by a stale
+            // `source` id.
+            close_section_editor(targets, lines);
             targets
                 .project
                 .set_loaded(path.to_path_buf(), loaded.reserved);
@@ -3816,6 +4032,10 @@ fn save_project_document(
 /// Starts an empty project: the model, the project units, the grid's project-level fields and
 /// the current group go back to their defaults, and the session is detached from its file.
 ///
+/// The **custom-section editor closes with its draft**: a draft is not part of any project, so
+/// the new drawing starts with no editor tab and no draft in hand (the console names the draft
+/// it dropped, like `section discard`).
+///
 /// The user's own settings (the grid's fade and greys, colours, panels) stay as they are: the
 /// `file new` command resets the *project*, not the application.
 fn start_new_project(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>) {
@@ -3831,6 +4051,9 @@ fn start_new_project(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>)
         ..*targets.grid
     }
     .clamped();
+    // The editor goes with the old drawing: the draft is not the new project's, and the pane
+    // hides as the editor's `visible` goes down.
+    close_section_editor(targets, lines);
     // No file, no reserved sections, nothing unsaved: `file save` asks for a name again.
     targets.project.reset();
     lines.push(LogLine::new(LogKind::Output, "started a new project"));
@@ -3858,6 +4081,56 @@ fn perform_pending(
 /// the history never holds a geometry the cleaner has not finished with. `undo` and `redo` replay the
 /// recorded batch as it is, so the cleaner never runs on a replay - the state a replay lands on was
 /// canonical when it was recorded.
+/// One edit for one action: the single edit itself, or a `Batch` of them in the order given.
+///
+/// The history records the whole batch as one entry, so a section saved together with the group
+/// made of it is one step to take back - the shape `section add parametric … group <id>` builds.
+fn combine_edits(mut edits: Vec<ModelEdit>) -> ModelEdit {
+    if edits.len() == 1 {
+        edits.remove(0)
+    } else {
+        ModelEdit::Batch(edits)
+    }
+}
+
+/// Closes the custom-section editor and drops its draft: the draft is gone, its undo entries go
+/// with it (they describe geometry the editor no longer holds), and the console names the draft
+/// it dropped.
+fn close_section_editor(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>) {
+    if let Some(name) = targets.section_view.close() {
+        lines.push(LogLine::new(
+            LogKind::Output,
+            format!("the custom section \"{name}\" was discarded"),
+        ));
+    }
+    targets.history.forget_draft();
+}
+
+/// Writes `file` into the user section library under `name` and reports it on the console.
+///
+/// Shared by `section user save` (from the open draft) and `section user export <id>` (from the
+/// model): one line saying whether the entry was written or replaced, or why it was not.
+fn report_section_saved(
+    targets: &mut CommandTargets<'_>,
+    name: &str,
+    file: &SectionFile,
+    lines: &mut Vec<LogLine>,
+) {
+    match targets.user_sections.save(name, file) {
+        Ok((path, replaced)) => {
+            let verb = if replaced { "replaced" } else { "saved" };
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!("user section \"{name}\" {verb}: {}", path.display()),
+            ));
+        }
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("user section \"{name}\" not saved: {error}"),
+        )),
+    }
+}
+
 fn apply_model_edit(
     model: &mut Model,
     history: &mut History,
@@ -4333,6 +4606,7 @@ mod tests {
             section_close: None,
             settings: SettingsPaths::default(),
             recent: Vec::new(),
+            user_sections: Vec::new(),
             registry,
         }
     }
@@ -5409,6 +5683,8 @@ mod tests {
             section: SectionSnapshot {
                 open: view.has_draft(),
                 name: view.title().map(str::to_owned),
+                source: view.source(),
+                unsaved: view.unsaved(),
                 points: view.point_count(),
                 lines: view.line_count(),
                 circles: view.circle_count(),
@@ -7534,5 +7810,179 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The world of the resources [`CommandTargets`] reads, so the project document can be
+    /// driven the way `dispatch_commands` drives it: saved from the model and opened back.
+    fn targets_world() -> World {
+        let mut world = World::new();
+        world.init_resource::<GuiColors>();
+        world.init_resource::<FontSettings>();
+        world.init_resource::<Language>();
+        world.init_resource::<NavigationStyle>();
+        world.init_resource::<GizmoSettings>();
+        world.init_resource::<MenuSettings>();
+        world.init_resource::<GridSettings>();
+        world.init_resource::<SnapSettings>();
+        world.init_resource::<InputMode>();
+        world.init_resource::<NodeTool>();
+        world.init_resource::<BeamTool>();
+        world.init_resource::<BeamDisplay>();
+        world.init_resource::<CursorDisplay>();
+        world.init_resource::<SelectionWindowDisplay>();
+        world.init_resource::<ShortcutBindings>();
+        world.init_resource::<PropertiesLayout>();
+        world.init_resource::<UnitSettings>();
+        world.init_resource::<Model>();
+        world.init_resource::<Selection>();
+        world.init_resource::<MoveTool>();
+        world.init_resource::<SectionView>();
+        world.init_resource::<History>();
+        world.init_resource::<ViewProjection>();
+        world.init_resource::<ConsoleLayout>();
+        world.init_resource::<SidebarLayout>();
+        world.init_resource::<NodeDisplay>();
+        world.init_resource::<SectionDisplay>();
+        world.init_resource::<UserSections>();
+        world.init_resource::<ProjectState>();
+        world.init_resource::<TilesState>();
+        world.init_resource::<CommandLog>();
+        world.insert_resource(ConfigStore::in_memory());
+        world.insert_resource(ShortcutStore::load(None));
+        world
+    }
+
+    #[test]
+    fn every_section_in_the_list_is_saved_in_the_project_and_comes_back_editable() {
+        use bevy::ecs::system::SystemState;
+
+        use crate::model::{
+            Contours, Dimensions, Edge, Loop, Shape, Tessellation, TessellationSettings,
+        };
+
+        // The 100 x 100 mm square as the closed loop a custom section stores.
+        let square = || {
+            let corners = [
+                DVec2::new(0.0, 0.0),
+                DVec2::new(0.1, 0.0),
+                DVec2::new(0.1, 0.1),
+                DVec2::new(0.0, 0.1),
+            ];
+            let edges = (0..4)
+                .map(|index| Edge::line(corners[index], corners[(index + 1) % 4]))
+                .collect();
+            Contours::of(vec![Loop { edges }])
+        };
+
+        // One section of each source the `Sections` sheet lists: a parametric profile, a
+        // section drawn in the editor (with its mesh and a construction curve) and a copy of a
+        // user library entry.
+        let parametric = Section::new(
+            SectionId::new(1),
+            "Round 20".to_owned(),
+            Shape::Round,
+            Dimensions::of(Shape::Round, [("d", 0.02)]).expect("the round dimensions fit"),
+        )
+        .expect("a round bar is a section");
+        let contours = square();
+        let mesh = Tessellation::from_contours(&contours, &TessellationSettings::new(0.02))
+            .expect("the square meshes");
+        let drawn = Section::new_custom(
+            SectionId::new(2),
+            "Drawn".to_owned(),
+            contours,
+            Some(mesh),
+            vec![Edge::line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05))],
+        )
+        .expect("a drawn square is a section");
+        let library = SectionFile::of(&drawn)
+            .restore_section(SectionId::new(3), "From library".to_owned())
+            .expect("the library copy is a section");
+        let sections = [parametric, drawn, library];
+
+        let mut world = targets_world();
+        let path = std::env::temp_dir().join("rfea-project-sections-test.rfea");
+        let _ = std::fs::remove_file(&path);
+        let mut state = SystemState::<CommandTargets>::new(&mut world);
+        let registry = CommandRegistry::default();
+        let mut lines = Vec::new();
+
+        // `file save` writes the document of the model: every section is in `[[sections]]`.
+        {
+            let mut targets = state.get_mut(&mut world).expect("the targets exist");
+            for section in &sections {
+                targets
+                    .model
+                    .apply(&ModelEdit::AddSection(section.clone()))
+                    .expect("the model takes the section");
+            }
+            targets.project.mark_dirty();
+            assert!(save_project_document(&mut targets, &path, &mut lines));
+        }
+        let text = std::fs::read_to_string(&path).expect("the project was written");
+        assert_eq!(
+            text.matches("[[sections]]").count(),
+            sections.len(),
+            "every section is in the file"
+        );
+
+        // `file new` then `file open`: every section is back, unchanged.
+        lines.clear();
+        {
+            let mut targets = state.get_mut(&mut world).expect("the targets exist");
+            start_new_project(&mut targets, &mut lines);
+            assert_eq!(targets.model.sections().count(), 0);
+        }
+        lines.clear();
+        {
+            let mut targets = state.get_mut(&mut world).expect("the targets exist");
+            open_project_document(&mut targets, &path, &mut lines);
+            for section in &sections {
+                assert_eq!(
+                    targets.model.section(section.id),
+                    Some(section),
+                    "section {} {} is back as it was saved",
+                    section.id,
+                    section.name
+                );
+            }
+            // Each one is editable: `section edit <id>` (the `Edit Section` item of the sheet's
+            // row menu and the row's double click) names that section, and the editor loads it
+            // into its draft and saves it again with what the section carries.
+            for section in &sections {
+                let loaded = targets
+                    .model
+                    .section(section.id)
+                    .cloned()
+                    .expect("the section is back");
+                let line = format!("section edit {}", section.id);
+                let view = SectionView::default();
+                let context = draft_context(&registry, &targets.model, &view, true);
+                let (_, effects) = run_line(&registry, &line, &context);
+                assert_eq!(effects, [Effect::EditSection(section.id)], "{line}");
+                assert_eq!(targets.section_view.open_section(&loaded), None);
+                assert!(targets.section_view.has_draft());
+                assert_eq!(targets.section_view.title(), Some(section.name.as_str()));
+                let resaved = targets
+                    .section_view
+                    .save_section(section.id, section.name.clone())
+                    .expect("the reopened section saves again");
+                assert!(
+                    (resaved.properties.area - section.properties.area).abs() < 1e-12,
+                    "{} keeps its area: {} against {}",
+                    section.name,
+                    resaved.properties.area,
+                    section.properties.area
+                );
+                assert_eq!(
+                    resaved.geometry.loops.len(),
+                    section.geometry.loops.len(),
+                    "{} keeps its outline",
+                    section.name
+                );
+                targets.section_view.close();
+            }
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

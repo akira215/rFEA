@@ -28,7 +28,7 @@ use super::chrome;
 use super::console::ConsolePanel;
 use super::gizmo::context_menu_style;
 use super::properties::PropertiesPanel;
-use super::section_view::SectionView;
+use super::section_view::{SECTION_SAVE_COMMAND, SECTION_SAVE_LIBRARY_COMMAND, SectionView};
 use super::sidebar::SidebarPanel;
 use super::status_bar::status_height;
 use crate::app::input::{TilesView, UiPointerCapture};
@@ -55,6 +55,18 @@ const TAB_RENAME_MIN_WIDTH: f32 = 80.0;
 /// Space to the left and right of a tab's title, in egui points (`egui_tiles`' own default
 /// `tab_title_spacing`, which the stock tab keeps): the rename field sits in the same margins.
 const TAB_TITLE_SPACING: f32 = 8.0;
+
+/// Size of the cross on the section editor's tab, in egui points (`egui_tiles`' own
+/// `close_button_outer_size`, so the editor's tab keeps the stock tab's proportions).
+const TAB_CLOSE_SIZE: f32 = 12.0;
+
+/// Room the cross takes before it, in egui points (the stock close button's inner left margin).
+const TAB_CLOSE_PADDING: f32 = 4.0;
+
+/// The line the cross of the section editor's tab queues: `section discard` closes the editor -
+/// and asks first (the "Unsaved section" prompt) while the draft holds work the project does not
+/// have.
+const SECTION_DISCARD_COMMAND: &str = "section discard";
 
 /// One pane of the workspace.
 ///
@@ -937,13 +949,36 @@ struct TilesBehavior<'a> {
     /// The custom-section draft the editor tab is titled with; `None` while none is open, where
     /// the pane's own translated title stands.
     editor_title: Option<&'a str>,
+    /// Whether that draft can be saved - the `Save` and `Save to library` items of the tab's menu
+    /// are enabled by it, like the canvas' own save items.
+    savable: bool,
     /// The in-place rename of the editor tab, while the tab strip hands one [`TabRename`] in.
     rename: Option<&'a mut TabRename>,
     /// The name the rename field committed this frame (`Enter`, or the keyboard taken away):
     /// read after the tree is drawn, and queued as `section name "<name>"`.
     renamed: Option<String>,
+    /// The command line an item of the tab's menu queued this frame (`Save`, `Save to library`):
+    /// read after the tree is drawn and sent to the command bus like any other line.
+    saved: Option<&'static str>,
     /// The user's menu look, for the tab's context menu.
     menu: MenuSettings,
+    /// The cross of the section editor's tab pressed this frame: read after the tree is drawn and
+    /// queued as `section discard`, which closes the editor - and asks first while the draft
+    /// holds work the project does not have.
+    closed: bool,
+}
+
+/// What an item of the editor tab's context menu asked for on one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenu {
+    /// No item pressed.
+    None,
+    /// `Rename`: open the title field on the draft's name.
+    Rename,
+    /// `Save`: queue `section save`.
+    Save,
+    /// `Save to library`: queue `section user save`.
+    SaveLibrary,
 }
 
 /// The in-place rename of the section editor's tab: the title field the `Rename` item of the
@@ -1113,7 +1148,37 @@ impl Behavior<Pane> for TilesBehavior<'_> {
             self.rename = Some(rename);
             return response;
         }
+        if editor && let Some(title) = self.editor_title {
+            // The editor's tab: the draft's name and, while a draft is open (`state.closable`),
+            // the cross that closes the editor (`section discard`), drawn with the workspace's
+            // own colours.
+            let (response, closed) = editor_tab_ui(self.colors, ui, id, title, state);
+            if closed {
+                self.closed = true;
+            }
+            return response;
+        }
         StockTab { behavior: self }.tab_ui(tiles, ui, id, tile_id, state)
+    }
+
+    fn is_tab_closable(&self, tiles: &Tiles<Pane>, tile_id: TileId) -> bool {
+        // Only the section editor's tab carries a cross, and only while a draft is open: pressing
+        // it closes the editor (`section discard`). The docked panels are hidden by their own
+        // commands (`console hide`, `properties hide`, ...), never deleted from the tree, so
+        // their tabs stay unclosable.
+        matches!(tiles.get(tile_id), Some(Tile::Pane(Pane::SectionEditor)))
+            && self.editor_title.is_some()
+    }
+
+    fn on_tab_close(&mut self, tiles: &mut Tiles<Pane>, tile_id: TileId) -> bool {
+        // Returning `true` makes `egui_tiles` delete the pane from the tree; the editor is closed
+        // by its command instead, which hides the pane like every other pane is hidden. The
+        // editor's cross is drawn by `TAB_UI` itself and sets `closed` directly - this is the
+        // behaviour's own close request (a middle click on the tab), answered the same way.
+        if matches!(tiles.get(tile_id), Some(Tile::Pane(Pane::SectionEditor))) {
+            self.closed = true;
+        }
+        false
     }
 
     fn on_tab_button(
@@ -1122,10 +1187,11 @@ impl Behavior<Pane> for TilesBehavior<'_> {
         tile_id: TileId,
         button_response: egui::Response,
     ) -> egui::Response {
-        // Only the section editor's tab has a menu, and only while a draft is open: `Rename` -
-        // its first item - turns the title into a text field in the tab. The menu is drawn from
-        // the global style, so the user's menu look is swapped in for its duration only, like
-        // the canvas' own context menu.
+        // Only the section editor's tab has a menu, and only while a draft is open: `Rename`
+        // turns the title into a text field in the tab, and `Save` / `Save to library` queue the
+        // very lines the canvas' menu does (`section save`, `section user save`), enabled while
+        // the draft can be saved. The menu is drawn from the global style, so the user's menu
+        // look is swapped in for its duration only, like the canvas' own context menu.
         let editor = matches!(tiles.get(tile_id), Some(Tile::Pane(Pane::SectionEditor)));
         let (Some(rename), Some(title)) = (self.rename.as_deref(), self.editor_title) else {
             return button_response;
@@ -1137,17 +1203,40 @@ impl Behavior<Pane> for TilesBehavior<'_> {
         let previous = ctx.global_style();
         let theme = ctx.theme();
         ctx.set_style_of(theme, context_menu_style(&previous, self.menu));
-        let label = self.t.tab_rename;
-        let mut chosen = false;
+        let mut chosen = TabMenu::None;
+        let savable = self.savable;
         let _ = button_response.context_menu(|ui| {
-            if ui.button(label).clicked() {
-                chosen = true;
+            if ui.button(self.t.tab_rename).clicked() {
+                chosen = TabMenu::Rename;
+                ui.close();
+            }
+            // A gap between `Rename` and the two save items, like the canvas' own menu.
+            ui.separator();
+            if ui
+                .add_enabled(savable, egui::Button::new(self.t.section_menu_save))
+                .clicked()
+            {
+                chosen = TabMenu::Save;
+                ui.close();
+            }
+            if ui
+                .add_enabled(savable, egui::Button::new(self.t.section_menu_save_library))
+                .clicked()
+            {
+                chosen = TabMenu::SaveLibrary;
                 ui.close();
             }
         });
         ctx.set_style_of(theme, previous);
-        if chosen && let Some(rename) = self.rename.as_deref_mut() {
-            rename.begin(title);
+        match chosen {
+            TabMenu::Rename => {
+                if let Some(rename) = self.rename.as_deref_mut() {
+                    rename.begin(title);
+                }
+            }
+            TabMenu::Save => self.saved = Some(SECTION_SAVE_COMMAND),
+            TabMenu::SaveLibrary => self.saved = Some(SECTION_SAVE_LIBRARY_COMMAND),
+            TabMenu::None => {}
         }
         button_response
     }
@@ -1158,12 +1247,6 @@ impl Behavior<Pane> for TilesBehavior<'_> {
         // drags the whole pane group; egui_tiles advertises that itself, on the tab bar's
         // own background.
         egui::CursorIcon::Default
-    }
-
-    fn is_tab_closable(&self, _tiles: &Tiles<Pane>, _tile_id: TileId) -> bool {
-        // Closing a tab would delete the pane from the tree; hiding it is the
-        // command-owned `console hide` / `nodetable hide` / ... instead.
-        false
     }
 
     fn tab_bg_color(
@@ -1316,6 +1399,76 @@ fn rename_tab_ui(
     (response, outcome)
 }
 
+/// The section editor's tab: the draft's name and - while `state.closable`, which the behaviour
+/// answers true while a draft is open - the **cross** at its right edge that closes the editor.
+///
+/// The geometry is the stock `egui_tiles` tab's (`TAB_TITLE_SPACING` margins, the close button's
+/// size), but the fill, the title and the cross take the workspace's own colours
+/// (`chrome::tab_fill` / `chrome::foregrounds`): the stock tab paints its cross with the egui
+/// theme's stroke, which belongs to no surface of the chrome. Answers the tab's response and
+/// whether the cross (or a middle click on the tab) asked to close the editor.
+fn editor_tab_ui(
+    colors: GuiColors,
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    title: &str,
+    state: &TabState,
+) -> (egui::Response, bool) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let fill = chrome::tab_fill(state.active, false, colors);
+    let text_color = chrome::foregrounds(fill).strong;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font, text_color);
+    let close_room = if state.closable {
+        TAB_CLOSE_PADDING + TAB_CLOSE_SIZE
+    } else {
+        0.0
+    };
+    let width = galley.size().x + 2.0 * TAB_TITLE_SPACING + close_room;
+    let (_, tab_rect) = ui.allocate_space(egui::vec2(width, ui.available_height()));
+    let response = ui.interact(tab_rect, id, egui::Sense::click_and_drag());
+    let mut closed = false;
+    if ui.is_rect_visible(tab_rect) && !state.is_being_dragged {
+        ui.painter().rect_filled(tab_rect.shrink(0.5), 0.0, fill);
+        let position = egui::Align2::LEFT_CENTER
+            .align_size_within_rect(galley.size(), tab_rect.shrink(TAB_TITLE_SPACING))
+            .min;
+        ui.painter().galley(position, galley, text_color);
+        if state.closable {
+            let button = egui::Align2::RIGHT_CENTER.align_size_within_rect(
+                egui::Vec2::splat(TAB_CLOSE_SIZE),
+                tab_rect.shrink(TAB_TITLE_SPACING),
+            );
+            let close = ui
+                .interact(
+                    button,
+                    ui.auto_id_with("tab_close_btn"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::Default);
+            let cross_color = if close.hovered() {
+                chrome::foregrounds(fill).hovered
+            } else {
+                text_color
+            };
+            let rect = button.shrink(2.0);
+            let stroke = egui::Stroke::new(1.0, cross_color);
+            ui.painter()
+                .line_segment([rect.left_top(), rect.right_bottom()], stroke);
+            ui.painter()
+                .line_segment([rect.right_top(), rect.left_bottom()], stroke);
+            if close.clicked() {
+                closed = true;
+            }
+        }
+        if response.clicked_by(egui::PointerButton::Middle) {
+            closed = true;
+        }
+    }
+    (response, closed)
+}
+
 /// Draws the workspace and publishes where each pane ended up.
 ///
 /// Runs first among the panels: the tile tree decides the rectangles, then the
@@ -1390,6 +1543,9 @@ pub(crate) fn tiles_panel(
     // The tab title has to outlive the behaviour: it keeps a slice while the tree draws, and the
     // pane slots below borrow the same resource mutably.
     let editor_title = editor.title().map(str::to_owned);
+    // Whether the draft can be saved: the `Save` and `Save to library` items of the tab's menu
+    // read the same check the canvas' menu does (`SectionView::savable`).
+    let savable = editor.savable();
     // A rename belongs to the draft the tab was titled with: a draft closed (or replaced) while
     // its title is a text field takes the field with it.
     if editor_title.is_none() {
@@ -1401,13 +1557,18 @@ pub(crate) fn tiles_panel(
         edited: false,
         resizing: std::cell::Cell::new(false),
         editor_title: editor_title.as_deref(),
+        savable,
         rename: Some(&mut tabs.rename),
         renamed: None,
+        saved: None,
+        closed: false,
         menu: *tabs.menu,
     };
     state.tree.ui(&mut behavior, &mut root);
     edited |= behavior.edited;
     let committed = behavior.renamed.take();
+    let saved = behavior.saved.take();
+    let closed = behavior.closed;
     state.record_rects();
     // A redraw is asked for only when the arrangement really moved: a request kept
     // for a hidden pane is not a change, and must not keep the shell awake.
@@ -1441,6 +1602,20 @@ pub(crate) fn tiles_panel(
         tabs.rename.cancel();
         tabs.requests
             .write(CommandRequest::new(section_name_command(&name)));
+        redraw.write(RequestRedraw);
+    }
+    // The command an item of the tab's menu queued - `Save` or `Save to library` - is the very
+    // line the canvas' menu and the console take.
+    if let Some(line) = saved {
+        tabs.requests.write(CommandRequest::new(line));
+        redraw.write(RequestRedraw);
+    }
+    // The cross of the editor tab closes the editor: `section discard` hides the pane (through
+    // `editor.visible`, the way every pane is hidden) and asks first while the draft holds work
+    // the project does not have. The tile itself stays in the tree.
+    if closed {
+        tabs.requests
+            .write(CommandRequest::new(SECTION_DISCARD_COMMAND));
         redraw.write(RequestRedraw);
     }
 }
@@ -1696,6 +1871,9 @@ mod tests {
                 editor_title: None,
                 rename: None,
                 renamed: None,
+                savable: false,
+                saved: None,
+                closed: false,
                 menu: MenuSettings::default(),
             };
             state.tree.ui(&mut behavior, &mut root);
@@ -1926,6 +2104,9 @@ mod tests {
             editor_title: None,
             rename: None,
             renamed: None,
+            savable: false,
+            saved: None,
+            closed: false,
             menu: MenuSettings::default(),
         };
         assert_eq!(behavior.tab_hover_cursor_icon(), egui::CursorIcon::Default);
@@ -1945,6 +2126,9 @@ mod tests {
             editor_title: None,
             rename: None,
             renamed: None,
+            savable: false,
+            saved: None,
+            closed: false,
             menu: MenuSettings::default(),
         };
         let style = egui::Style::default();
@@ -2040,6 +2224,9 @@ mod tests {
             editor_title: Some("Bar 2"),
             rename: None,
             renamed: None,
+            savable: false,
+            saved: None,
+            closed: false,
             menu: MenuSettings::default(),
         };
         assert_eq!(
@@ -2070,8 +2257,9 @@ mod tests {
             ctx: &egui::Context,
             state: &mut TilesState,
             rename: &mut TabRename,
+            savable: bool,
             events: Vec<egui::Event>,
-        ) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+        ) -> (Vec<(String, egui::Rect)>, egui::Rect, Option<&'static str>) {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
             let input = egui::RawInput {
                 screen_rect: Some(screen),
@@ -2091,6 +2279,9 @@ mod tests {
                 editor_title: Some("Bar 2"),
                 rename: Some(rename),
                 renamed: None,
+                savable,
+                saved: None,
+                closed: false,
                 menu: MenuSettings::default(),
             };
             let button = std::cell::Cell::new(egui::Rect::NOTHING);
@@ -2111,34 +2302,75 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            (labels, button.get())
+            (labels, button.get(), behavior.saved)
         }
+
+        /// Opens the tab's menu with a hover and a right press/release; answers the labels
+        /// painted with their rectangles.
+        fn open_menu(
+            ctx: &egui::Context,
+            state: &mut TilesState,
+            rename: &mut TabRename,
+            savable: bool,
+        ) -> Vec<(String, egui::Rect)> {
+            let modifiers = egui::Modifiers::default();
+            let click = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                }
+            };
+            let secondary = egui::PointerButton::Secondary;
+            let at = pass(ctx, state, rename, savable, Vec::new()).1.center();
+            let mut labels = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![click(at, secondary, true)],
+                vec![click(at, secondary, false)],
+                Vec::new(),
+            ] {
+                labels = pass(ctx, state, rename, savable, events).0;
+            }
+            labels
+        }
+
+        /// Left-clicks the menu item at `at`; answers the command line it queued, if any.
+        fn click_item(
+            ctx: &egui::Context,
+            state: &mut TilesState,
+            rename: &mut TabRename,
+            savable: bool,
+            at: egui::Pos2,
+        ) -> Option<&'static str> {
+            let modifiers = egui::Modifiers::default();
+            let click = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                }
+            };
+            let primary = egui::PointerButton::Primary;
+            let mut saved = None;
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![click(at, primary, true)],
+                vec![click(at, primary, false)],
+            ] {
+                saved = pass(ctx, state, rename, savable, events).2;
+            }
+            saved
+        }
+
         let ctx = egui::Context::default();
         let mut state = TilesState::default();
         let mut rename = TabRename::default();
-        let modifiers = egui::Modifiers::default();
-        let click = |pos: egui::Pos2, button: egui::PointerButton, pressed: bool| {
-            egui::Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                modifiers,
-            }
-        };
-        let secondary = egui::PointerButton::Secondary;
-        let primary = egui::PointerButton::Primary;
 
         // Hover, the right press and its release, then a pass with the menu open.
-        let at = pass(&ctx, &mut state, &mut rename, Vec::new()).1.center();
-        let mut labels = Vec::new();
-        for events in [
-            vec![egui::Event::PointerMoved(at)],
-            vec![click(at, secondary, true)],
-            vec![click(at, secondary, false)],
-            Vec::new(),
-        ] {
-            labels = pass(&ctx, &mut state, &mut rename, events).0;
-        }
+        let labels = open_menu(&ctx, &mut state, &mut rename, true);
         let target = labels
             .iter()
             .find(|(text, _)| text == "Rename")
@@ -2150,26 +2382,199 @@ mod tests {
         );
 
         // A left click on `Rename` opens the title field on the draft's name.
-        pass(
-            &ctx,
-            &mut state,
-            &mut rename,
-            vec![egui::Event::PointerMoved(target)],
-        );
-        pass(
-            &ctx,
-            &mut state,
-            &mut rename,
-            vec![click(target, primary, true)],
-        );
-        pass(
-            &ctx,
-            &mut state,
-            &mut rename,
-            vec![click(target, primary, false)],
-        );
+        click_item(&ctx, &mut state, &mut rename, true, target);
         assert!(rename.active(), "Rename opens the title field");
         assert_eq!(rename.text.as_deref(), Some("Bar 2"));
+        rename.cancel();
+
+        // The menu carries the two save lines while the draft can be saved, and each queues its
+        // own line - the very lines the canvas' menu and the console take.
+        let labels = open_menu(&ctx, &mut state, &mut rename, true);
+        for item in ["Rename", "Save section", "Save to library"] {
+            assert!(
+                labels.iter().any(|(text, _)| text == item),
+                "`{item}` is not painted: {labels:?}"
+            );
+        }
+        let save = labels
+            .iter()
+            .find(|(text, _)| text == "Save section")
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Save section");
+        assert_eq!(
+            click_item(&ctx, &mut state, &mut rename, true, save),
+            Some(SECTION_SAVE_COMMAND)
+        );
+
+        let labels = open_menu(&ctx, &mut state, &mut rename, true);
+        let library = labels
+            .iter()
+            .find(|(text, _)| text == "Save to library")
+            .map(|(_, rect)| rect.center())
+            .expect("the menu offers Save to library");
+        assert_eq!(
+            click_item(&ctx, &mut state, &mut rename, true, library),
+            Some(SECTION_SAVE_LIBRARY_COMMAND)
+        );
+
+        // With an open chain (`savable == false`) both items paint and are inert: a click on one
+        // queues nothing.
+        let labels = open_menu(&ctx, &mut state, &mut rename, false);
+        for item in ["Save section", "Save to library"] {
+            let at = labels
+                .iter()
+                .find(|(text, _)| text == item)
+                .map(|(_, rect)| rect.center())
+                .expect("the item paints while disabled");
+            assert_eq!(
+                click_item(&ctx, &mut state, &mut rename, false, at),
+                None,
+                "`{item}` queued a line while disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn the_editor_tab_is_the_only_closable_tab_and_its_cross_asks_to_close_the_editor() {
+        let mut state = TilesState::default();
+        let editor = state
+            .pane_id(Pane::SectionEditor)
+            .expect("the editor pane is in the tree");
+        let console = state
+            .pane_id(Pane::Console)
+            .expect("the console pane is in the tree");
+
+        // Only the editor's tab carries a cross, and only while a draft is open.
+        let mut behavior = TilesBehavior {
+            t: Language::English.translations(),
+            colors: GuiColors::default(),
+            edited: false,
+            resizing: std::cell::Cell::new(false),
+            editor_title: Some("Bar 2"),
+            rename: None,
+            renamed: None,
+            savable: false,
+            saved: None,
+            closed: false,
+            menu: MenuSettings::default(),
+        };
+        assert!(behavior.is_tab_closable(&state.tree.tiles, editor));
+        assert!(!behavior.is_tab_closable(&state.tree.tiles, console));
+        behavior.editor_title = None;
+        assert!(!behavior.is_tab_closable(&state.tree.tiles, editor));
+        behavior.editor_title = Some("Bar 2");
+
+        // The behaviour's own close request (a middle click on the tab) must never delete the
+        // pane from the tree - the editor is closed by `section discard` instead.
+        assert!(!behavior.on_tab_close(&mut state.tree.tiles, console));
+        assert!(!behavior.closed);
+        assert!(!behavior.on_tab_close(&mut state.tree.tiles, editor));
+        assert!(behavior.closed);
+        assert!(
+            state.tree.tiles.get(editor).is_some(),
+            "the editor pane stays in the tree"
+        );
+
+        // One headless pass of the editor's tab: the closed flag, the tab's rectangle and the
+        // text painted.
+        fn pass(
+            ctx: &egui::Context,
+            state: &mut TilesState,
+            editor: TileId,
+            closable: bool,
+            events: Vec<egui::Event>,
+        ) -> (bool, egui::Rect, Vec<(String, egui::Rect)>) {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut behavior = TilesBehavior {
+                t: Language::English.translations(),
+                colors: GuiColors::default(),
+                edited: false,
+                resizing: std::cell::Cell::new(false),
+                editor_title: Some("Bar 2"),
+                rename: None,
+                renamed: None,
+                savable: false,
+                saved: None,
+                closed: false,
+                menu: MenuSettings::default(),
+            };
+            let tab_state = TabState {
+                active: true,
+                is_being_dragged: false,
+                closable,
+            };
+            let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+            let mut output = ctx.run_ui(input, |ui| {
+                let id = egui::Id::new("rfea_test_editor_tab");
+                let response = behavior.tab_ui(&mut state.tree.tiles, ui, id, editor, &tab_state);
+                rect.set(response.rect);
+            });
+            output.textures_delta.clear();
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (behavior.closed, rect.get(), labels)
+        }
+
+        let ctx = egui::Context::default();
+        let modifiers = egui::Modifiers::default();
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        // The tab is titled with the draft and holds the cross at its right edge.
+        let (closed, tab, labels) = pass(&ctx, &mut state, editor, true, Vec::new());
+        assert!(!closed);
+        assert!(
+            labels.iter().any(|(text, _)| text == "Bar 2"),
+            "the tab is titled with the draft: {labels:?}"
+        );
+        let cross = egui::pos2(
+            tab.right() - TAB_TITLE_SPACING - TAB_CLOSE_SIZE / 2.0,
+            tab.center().y,
+        );
+        // Pressing the cross asks to close the editor - and the tile stays in the tree.
+        let _ = pass(
+            &ctx,
+            &mut state,
+            editor,
+            true,
+            vec![egui::Event::PointerMoved(cross)],
+        );
+        let _ = pass(&ctx, &mut state, editor, true, vec![click(cross, true)]);
+        let (closed, tab_after, _) =
+            pass(&ctx, &mut state, editor, true, vec![click(cross, false)]);
+        assert!(closed, "the cross asks to close the editor");
+        assert!(state.tree.tiles.get(editor).is_some());
+        assert_eq!(tab_after, tab, "a pass keeps the tab where it was");
+
+        // With no draft open there is no cross, and the right edge of the tab closes nothing.
+        let (closed, _, _) = pass(
+            &ctx,
+            &mut state,
+            editor,
+            false,
+            vec![egui::Event::PointerMoved(cross)],
+        );
+        assert!(!closed);
+        let _ = pass(&ctx, &mut state, editor, false, vec![click(cross, true)]);
+        let (closed, _, _) = pass(&ctx, &mut state, editor, false, vec![click(cross, false)]);
+        assert!(!closed, "no draft, no cross");
     }
 
     #[test]

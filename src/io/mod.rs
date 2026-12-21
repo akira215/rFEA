@@ -18,10 +18,15 @@
 //! The **project document** ([`project`]) is the other side of this module: `file open` /
 //! `file save` read and write the model itself, with the project units, the grid's
 //! project-level fields and the reserved sections of the features that will consume it.
+//!
+//! The **user section library** ([`section_file`]) is the third: one `*.toml` per saved beam
+//! profile in the user's `sections/` folder, so a section can be reused in another project
+//! (`section user`).
 
 mod export;
 mod import;
 pub(crate) mod project;
+pub(crate) mod section_file;
 
 use std::path::Path;
 

@@ -97,6 +97,8 @@ mod tests {
     use crate::ui::section_dialog::SectionDialog;
     use crate::ui::section_name_dialog::SectionNameDialog;
     use crate::ui::section_table::SectionTablePanel;
+    use crate::ui::section_unsaved_dialog::SectionUnsavedDialog;
+    use crate::ui::section_user_dialog::SectionUserDialog;
     use crate::ui::section_view::SectionView;
     use crate::ui::selection_menu::SelectionMenu;
     use crate::ui::shortcuts_dialog::ShortcutsDialog;
@@ -123,6 +125,8 @@ mod tests {
             .init_resource::<SectionTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()

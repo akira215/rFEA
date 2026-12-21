@@ -36,6 +36,8 @@ pub(crate) mod properties;
 pub(crate) mod section_dialog;
 pub(crate) mod section_name_dialog;
 pub(crate) mod section_table;
+pub(crate) mod section_unsaved_dialog;
+pub(crate) mod section_user_dialog;
 pub(crate) mod section_view;
 pub(crate) mod selection_menu;
 pub(crate) mod selection_overlay;
@@ -64,6 +66,8 @@ use properties::{PropertiesPanel, properties_panel};
 use section_dialog::{SectionDialog, section_dialog};
 use section_name_dialog::{SectionNameDialog, section_name_dialog};
 use section_table::{SectionTablePanel, section_table_panel};
+use section_unsaved_dialog::{SectionUnsavedDialog, section_unsaved_dialog};
+use section_user_dialog::{SectionUserDialog, section_user_dialog};
 use section_view::{SectionView, section_view};
 use selection_menu::{SelectionMenu, selection_menu};
 use selection_overlay::selection_overlay;
@@ -108,6 +112,8 @@ impl Plugin for UiPlugin {
             .init_resource::<SectionTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
             .init_resource::<PropertiesPanel>()
             .init_resource::<ViewportGizmo>()
@@ -197,6 +203,8 @@ impl Plugin for UiPlugin {
                         beam_orientation_dialog,
                         section_dialog,
                         section_name_dialog,
+                        section_user_dialog,
+                        section_unsaved_dialog,
                         // The "Unsaved changes" prompt sits above the dialogs a command
                         // opened and below the help viewer: it is a question about a file,
                         // not a working surface.
@@ -345,6 +353,10 @@ pub(crate) struct Modals<'w> {
     section: Res<'w, SectionDialog>,
     /// The dialog that asks for a custom section's name.
     section_name: Res<'w, SectionNameDialog>,
+    /// The user section library dialog.
+    section_user: Res<'w, SectionUserDialog>,
+    /// The "Unsaved section" prompt.
+    section_unsaved: Res<'w, SectionUnsavedDialog>,
 }
 
 impl Modals<'_> {
@@ -358,6 +370,8 @@ impl Modals<'_> {
             || self.unsaved.is_open()
             || self.section.is_open()
             || self.section_name.is_open()
+            || self.section_user.is_open()
+            || self.section_unsaved.is_open()
     }
 
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
@@ -486,6 +500,8 @@ mod tests {
             .init_resource::<SectionTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
@@ -518,6 +534,8 @@ mod tests {
             .init_resource::<SectionTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
             .init_resource::<Selection>()
             .init_resource::<SelectionWindow>()
@@ -817,6 +835,8 @@ mod tests {
             .init_resource::<SectionTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app

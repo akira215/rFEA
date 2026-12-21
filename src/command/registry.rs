@@ -13,7 +13,8 @@ use crate::app::settings::{
     SectionDisplay, SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
-use crate::model::{ContourClose, Model};
+use crate::io::section_file::LibraryEntry;
+use crate::model::{ContourClose, Model, SectionId};
 use crate::shortcut::ShortcutBindings;
 use crate::ui::section_view::SectionSelection;
 use crate::viewport::{Selection, ViewProjection};
@@ -98,6 +99,13 @@ pub(crate) struct SectionSnapshot {
     pub(crate) open: bool,
     /// The name the open draft was started with, `None` while no draft is open.
     pub(crate) name: Option<String>,
+    /// The section of the model the draft was opened from (`section edit`), `None` for a draft
+    /// started with `section custom`: `section save` updates it in place, so the name is made
+    /// unique against every section but that one.
+    pub(crate) source: Option<SectionId>,
+    /// Whether the draft holds work the project does not have: `section discard` asks before
+    /// closing the editor while it does (`section unsaved save|discard|cancel`).
+    pub(crate) unsaved: bool,
     /// How many points the draft holds.
     pub(crate) points: usize,
     /// How many lines the draft holds.
@@ -228,6 +236,9 @@ pub(crate) struct CommandContext<'a> {
     /// Taken by value like the selection: a handful of paths, and the `recent` form lists
     /// them on the console.
     pub(crate) recent: Vec<PathBuf>,
+    /// The sections of the user library, by name: what `section user list` prints and
+    /// `section user add|delete` look a name up in. The dispatcher reads the files.
+    pub(crate) user_sections: Vec<LibraryEntry>,
     /// Every registered command, so `help` can list them.
     pub(crate) registry: &'a CommandRegistry,
 }

@@ -21,15 +21,6 @@ use crate::model::triangulate::{self, TriangulateError};
 /// How far a chord of an arc may stand off the circle it samples, in metres.
 pub(crate) const MESH_CHORD: f64 = 5e-5;
 
-/// What one solid part contributed to the mesh.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct RegionInfo {
-    /// The area the part's triangles cover, in square metres.
-    pub(crate) area: f64,
-    /// How many holes were cut out of it.
-    pub(crate) holes: usize,
-}
-
 /// One triangulated section: the material of its parts, in the section plane.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SectionMesh {
@@ -37,8 +28,6 @@ pub(crate) struct SectionMesh {
     pub(crate) vertices: Vec<DVec2>,
     /// The triangles, as counter-clockwise index triples.
     pub(crate) triangles: Vec<[u32; 3]>,
-    /// One entry per solid part, in the order the parts were drawn.
-    pub(crate) regions: Vec<RegionInfo>,
 }
 
 /// Why the inside of a section could not be meshed.
@@ -52,41 +41,6 @@ pub(crate) enum MeshError {
     NoArea,
 }
 
-/// The console's read-out of one mesh: what was found and how much material it is.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct MeshSummary {
-    /// The solid parts found.
-    pub(crate) outlines: usize,
-    /// The holes cut out of them.
-    pub(crate) holes: usize,
-    /// The triangles of the whole mesh.
-    pub(crate) triangles: usize,
-    /// The material's area, in square metres.
-    pub(crate) area: f64,
-}
-
-impl MeshSummary {
-    /// The line the console prints, e.g. `finished: 1 outline, 1 hole, 8 triangles, A 1 cm2`.
-    pub(crate) fn text(&self) -> String {
-        format!(
-            "finished: {}, {}, {}, A {} cm2",
-            plural(self.outlines, "outline"),
-            plural(self.holes, "hole"),
-            plural(self.triangles, "triangle"),
-            crate::model::units::format_number((self.area * 1e4 * 1e3).round() / 1e3)
-        )
-    }
-}
-
-/// `count` of `word`, with the plural spelled out: `1 hole`, `2 holes`.
-fn plural(count: usize, word: &str) -> String {
-    if count == 1 {
-        format!("{count} {word}")
-    } else {
-        format!("{count} {word}s")
-    }
-}
-
 impl SectionMesh {
     /// Triangulates the material of `regions`, sampling arcs with `chord`.
     ///
@@ -98,16 +52,7 @@ impl SectionMesh {
     pub(crate) fn of(regions: &Regions, chord: f64) -> Result<Self, MeshError> {
         let mut mesh = Self::default();
         for region in &regions.regions {
-            let first = mesh.triangles.len();
             mesh.add_region(region, chord)?;
-            let area: f64 = mesh.triangles[first..]
-                .iter()
-                .map(|&[a, b, c]| triangle_area(&mesh.vertices, a, b, c))
-                .sum();
-            mesh.regions.push(RegionInfo {
-                area,
-                holes: region.holes.len(),
-            });
         }
         if mesh.triangles.is_empty() {
             return Err(MeshError::NoArea);
@@ -148,6 +93,7 @@ impl SectionMesh {
     }
 
     /// The area the triangles cover, in square metres.
+    #[cfg(test)]
     pub(crate) fn area(&self) -> f64 {
         self.triangles
             .iter()
@@ -219,19 +165,10 @@ impl SectionMesh {
             .map(|(_, edge)| *edge)
             .collect()
     }
-
-    /// The console's read-out of the mesh.
-    pub(crate) fn summary(&self) -> MeshSummary {
-        MeshSummary {
-            outlines: self.regions.len(),
-            holes: self.regions.iter().map(|region| region.holes).sum(),
-            triangles: self.triangles.len(),
-            area: self.area(),
-        }
-    }
 }
 
 /// The area of one triangle of `points`, in square metres.
+#[cfg(test)]
 fn triangle_area(points: &[DVec2], a: u32, b: u32, c: u32) -> f64 {
     triangulate::cross(points[a as usize], points[b as usize], points[c as usize]).abs() / 2.0
 }
@@ -389,13 +326,7 @@ mod tests {
         assert!(!mesh.contains(DVec2::new(3.0, 3.0)), "the hole is empty");
         // Both the outline and the hole are boundary of the material: eight edges in all.
         assert_eq!(mesh.boundary_edges().len(), 8);
-        let summary = mesh.summary();
-        assert_eq!((summary.outlines, summary.holes), (1, 1));
-        assert_eq!(summary.triangles, mesh.triangles.len());
-        assert_eq!(
-            summary.text(),
-            "finished: 1 outline, 1 hole, 8 triangles, A 960000 cm2"
-        );
+        assert_eq!(mesh.triangles.len(), 8);
     }
 
     #[test]
@@ -410,7 +341,11 @@ mod tests {
         )
         .expect("the ring and the island mesh");
         assert!((mesh.area() - 52.0).abs() < 1e-9);
-        assert_eq!(mesh.regions.len(), 2);
+        assert_eq!(
+            mesh.boundary_edges().len(),
+            12,
+            "the outline, the hole and the island"
+        );
         assert!(mesh.contains(DVec2::new(5.0, 5.0)), "the island");
         assert!(!mesh.contains(DVec2::new(2.0, 5.0)), "the hole");
     }

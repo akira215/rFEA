@@ -151,6 +151,23 @@ const SECTION_AXES_COMMAND: &str = "section axes toggle";
 /// The line the `Geometry` frame's `Center on CoG` icon queues.
 const SECTION_CENTER_COMMAND: &str = "section center cog";
 
+/// The line the `sections` pane's **save** icon - beside `New Custom` - queues: the draft
+/// becomes a section of the model (or updates the one `section edit` opened).
+const SECTION_SAVE_COMMAND: &str = "section save";
+
+/// The line the `sections` pane's **save to library** icon - beside `New Custom` - queues: the
+/// draft is written into the user section library.
+const SECTION_SAVE_LIBRARY_COMMAND: &str = "section user save";
+
+/// The line the `sections` pane's **load from library** icon - beside `New Custom` - queues: the
+/// user section library dialog, which lists the saved profiles and adds one to the project.
+const SECTION_LIBRARY_COMMAND: &str = "section user";
+
+/// Space between every control of the `sections` pane's header row, in points: the button opens a
+/// draft, the library icon opens the user library dialog and the two save icons act on the open
+/// draft, so each reads apart from the next.
+const SECTIONS_HEADER_GAP: f32 = 12.0;
+
 /// The lines the other modifier icons of the `Geometry` frame's second row queue: one per
 /// gesture, the very lines the console understands.
 const SECTION_MOVE_COMMAND: &str = "section move";
@@ -754,6 +771,7 @@ pub(crate) fn sidebar_panel(
                                 section_active,
                                 section_tool: modes.section.armed(),
                                 section_has_objects: modes.section.has_geometry(),
+                                section_savable: modes.section.savable(),
                                 section_modifier: modes.section.modifier(),
                                 section_construction: modes.section.pick_is_construction()
                                     || modes.section.selecting_construction(),
@@ -909,6 +927,9 @@ struct PaneData<'a> {
     /// Whether the section draft holds anything to act on - a point, a line or a circle: the
     /// modifiers are enabled as soon as one object is drawn and inert on an empty draft.
     section_has_objects: bool,
+    /// Whether the section draft can be saved - every chain closed, no loose point: the two save
+    /// icons beside `New Custom` are enabled by it, and by the editor being the view in front.
+    section_savable: bool,
     /// The modifier gesture in the section editor's hand, `None` while none is.
     section_modifier: Option<SectionModifier>,
     /// Whether every picked line and circle is a construction object (the pick holds at least
@@ -995,22 +1016,50 @@ fn tab_content(
         .inner
 }
 
-/// Draws the `sections` pane: the `New Custom` button and the frames of the editor.
+/// Draws the `sections` pane: the `New Custom` button with the two save icons beside it, and the
+/// frames of the editor.
 ///
 /// The button opens the custom-section name dialog by queueing the `section custom` line - the
 /// very line the `Custom` item of the `Sections` sheet's method menu queues, so a click here and
-/// a typed line are the same action. The editor the dialog opens lives in its own tab beside the
-/// 3D view, not in this pane, so the frames below the button act on it and are disabled while
+/// a typed line are the same action. The two saves beside it - a floppy disk (`section save`) and
+/// a down arrow into a tray (`section user save`) - queue saving the open draft into the project
+/// or into the user library. The editor the dialog opens lives in its own tab beside the
+/// 3D view, not in this pane, so the icons and the frames below act on it and are disabled while
 /// the 3D view is the one in front.
 fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionFrame> {
     ui.add_space(FRAME_FIELD_GAP);
-    // The label takes the pane surface's own foreground, like the title above it, so a light
-    // dialog colour keeps it readable.
-    let label = egui::RichText::new(pane.t.section_new_custom)
-        .color(chrome::foregrounds(pane.colors.background_dialog).strong);
-    if ui.button(label).clicked() {
-        pane.commands.push(SectionMethod::Custom.command());
-    }
+    // The button and the two save controls beside it share one row. The label takes the pane
+    // surface's own foreground, like the title above it, so a light dialog colour keeps it
+    // readable; the save controls are icon-only buttons - their names are the hover text - and
+    // are inert while the editor is not the view in front or the draft cannot be saved.
+    let save_enabled = pane.section_active && pane.section_savable;
+    let t = pane.t;
+    let colors = pane.colors;
+    // A *wrapped* row: the icons drop under the button on a pane too narrow for all four, so the
+    // row never widens the pane (the property table below reads the pane's width).
+    ui.horizontal_wrapped(|ui| {
+        let label = egui::RichText::new(t.section_new_custom)
+            .color(chrome::foregrounds(colors.background_dialog).strong);
+        if ui.button(label).clicked() {
+            pane.commands.push(SectionMethod::Custom.command());
+        }
+        // A gap between every control: the library icon opens the user section library dialog at
+        // any time, the two save icons act on the open draft.
+        ui.add_space(SECTIONS_HEADER_GAP);
+        if section_library_icon(ui, t, colors) {
+            pane.commands.push(SECTION_LIBRARY_COMMAND.to_owned());
+        }
+        ui.add_space(SECTIONS_HEADER_GAP);
+        ui.add_enabled_ui(save_enabled, |ui| {
+            if section_save_icon(ui, t, colors) {
+                pane.commands.push(SECTION_SAVE_COMMAND.to_owned());
+            }
+            ui.add_space(SECTIONS_HEADER_GAP);
+            if section_save_library_icon(ui, t, colors) {
+                pane.commands.push(SECTION_SAVE_LIBRARY_COMMAND.to_owned());
+            }
+        });
+    });
 
     let mut toggled = None;
     let frames = *pane.section_frames;
@@ -2461,6 +2510,44 @@ fn section_mesh_density_icon(
     response.on_hover_text(t.section_mesh_density).clicked()
 }
 
+/// Draws the **load from library** control beside `New Custom` and returns whether it was
+/// clicked.
+///
+/// An icon-only button - its translated name is the hover text - that queues `section user`: the
+/// user section library dialog, which lists the profiles saved in `user_settings/sections/` and
+/// adds one to the project. It opens the same dialog at any time, so it is never disabled.
+fn section_library_icon(ui: &mut egui::Ui, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, false, colors, paint_library_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_load_library).clicked()
+}
+
+/// Draws the **save** control beside `New Custom` and returns whether it was clicked.
+///
+/// An icon-only button - its translated name is the hover text - that queues `section save`: the
+/// open draft becomes a section of the model (or updates the one `section edit` opened).
+fn section_save_icon(ui: &mut egui::Ui, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, false, colors, paint_save_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_save).clicked()
+}
+
+/// Draws the **save to library** control beside `New Custom` and returns whether it was clicked.
+///
+/// An icon-only button - its translated name is the hover text - that queues `section user
+/// save`: the open draft is written into the user section library.
+fn section_save_library_icon(ui: &mut egui::Ui, t: &Translations, colors: GuiColors) -> bool {
+    let (response, enabled) = section_frame_icon(ui, false, colors, paint_save_library_icon);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(t.section_save_library).clicked()
+}
+
 /// Draws the **`Center on CoG`** control of the `Geometry` frame and returns whether it was
 /// clicked.
 ///
@@ -2714,6 +2801,77 @@ fn paint_section_axes_icon(painter: &egui::Painter, glyph: egui::Rect, color: eg
         }
     }
     painter.circle_filled(origin, glyph.width() * 0.09, color);
+}
+
+/// Paints the glyph of the `sections` pane's **load from library** control: an up arrow lifted
+/// out of a tray - the mirror of the save-to-library glyph, fetching a saved profile back.
+fn paint_library_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    // The arrow: a line up the middle with its head at the top, above the tray's rim.
+    painter.line_segment([point(0.50, 0.40), point(0.50, 0.94)], stroke);
+    let head = glyph.width() * 0.30;
+    for side in [-0.62_f32, 0.62] {
+        let (sin, cos) = side.sin_cos();
+        let back = egui::vec2(0.0, head);
+        let rotated = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+        painter.line_segment([point(0.50, 0.40), point(0.50, 0.40) + rotated], stroke);
+    }
+    // The tray: a U that the arrow lifts out of - two sides and a floor.
+    painter.line_segment([point(0.10, 0.58), point(0.10, 0.94)], stroke);
+    painter.line_segment([point(0.90, 0.58), point(0.90, 0.94)], stroke);
+    painter.line_segment([point(0.10, 0.94), point(0.90, 0.94)], stroke);
+}
+
+/// Paints the glyph of the `sections` pane's **save** control: a floppy disk - the box with its
+/// top-right corner cut, the shutter filled on its top edge and the label outlined below.
+fn paint_save_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    painter.add(egui::Shape::closed_line(
+        vec![
+            point(0.08, 0.08),
+            point(0.68, 0.08),
+            point(0.92, 0.32),
+            point(0.92, 0.92),
+            point(0.08, 0.92),
+        ],
+        stroke,
+    ));
+    // The shutter - the metal slider the head reads from - filled on the top edge.
+    painter.rect_filled(
+        egui::Rect::from_min_max(point(0.26, 0.08), point(0.62, 0.34)),
+        egui::CornerRadius::ZERO,
+        color,
+    );
+    // The label: the outlined block at the bottom.
+    painter.rect_stroke(
+        egui::Rect::from_min_max(point(0.24, 0.54), point(0.76, 0.92)),
+        egui::CornerRadius::ZERO,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Paints the glyph of the `sections` pane's **save to library** control: a down arrow dropping
+/// into a tray - the disk's twin, storing the draft in the user's `sections/` folder rather than
+/// in the project.
+fn paint_save_library_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    // The arrow: a line down the middle with its head above the tray.
+    painter.line_segment([point(0.50, 0.06), point(0.50, 0.60)], stroke);
+    let head = glyph.width() * 0.30;
+    for side in [-0.62_f32, 0.62] {
+        let (sin, cos) = side.sin_cos();
+        let back = egui::vec2(0.0, -head);
+        let rotated = egui::vec2(back.x * cos - back.y * sin, back.x * sin + back.y * cos);
+        painter.line_segment([point(0.50, 0.60), point(0.50, 0.60) + rotated], stroke);
+    }
+    // The tray: a U that takes the arrow - two sides and a floor.
+    painter.line_segment([point(0.10, 0.42), point(0.10, 0.92)], stroke);
+    painter.line_segment([point(0.90, 0.42), point(0.90, 0.92)], stroke);
+    painter.line_segment([point(0.10, 0.92), point(0.90, 0.92)], stroke);
 }
 
 /// Paints the glyph of the `Center on CoG` control: the origin mark - a crosshair through the
@@ -3419,6 +3577,7 @@ mod tests {
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
+                section_savable: false,
                 section_modifier: None,
                 section_construction: false,
                 section_report: None,
@@ -3476,6 +3635,7 @@ mod tests {
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
+                section_savable: false,
                 section_modifier: None,
                 section_construction: false,
                 section_report: None,
@@ -3542,6 +3702,7 @@ mod tests {
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
+                section_savable: false,
                 section_modifier: None,
                 section_construction: false,
                 section_report: None,
@@ -3883,6 +4044,7 @@ mod tests {
                     section_active: false,
                     section_tool: None,
                     section_has_objects: false,
+                    section_savable: false,
                     section_modifier: None,
                     section_construction: false,
                     section_report: None,
@@ -4064,7 +4226,8 @@ mod tests {
                 // not prose, and the frame has nothing to read out without a draft.
                 t.section_frame_properties.to_owned()
             ],
-            "the `Sections` pane is its title, the `New Custom` button and its three frames"
+            "the `Sections` pane is its title, the `New Custom` button, the two save icons (glyphs, \
+             no text) and its three frames"
         );
     }
 
@@ -4270,12 +4433,14 @@ mod tests {
             }
         }
     }
-    /// The `New Custom` button of the `sections` pane, driven headlessly.
+    /// The `New Custom` button and the two save icons beside it, driven headlessly.
     struct NewCustomButton {
         ctx: egui::Context,
         screen: egui::Rect,
         /// Whether the section editor is the view in front.
         section_active: bool,
+        /// Whether the open draft can be saved (the two save icons are enabled by it).
+        section_savable: bool,
         /// Which frames of the `sections` pane are open, as the panel keeps them.
         section_frames: SectionFrames,
         /// Lines the pane queued.
@@ -4288,6 +4453,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 600.0)),
                 section_active: true,
+                section_savable: false,
                 section_frames: SectionFrames::default(),
                 commands: Vec::new(),
             }
@@ -4301,8 +4467,29 @@ mod tests {
             }
         }
 
-        /// One frame of the `sections` tab, answering every caption it painted with where.
-        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        /// The same pane with a draft that can be saved, the editor in front.
+        fn with_a_savable_draft() -> Self {
+            Self {
+                section_savable: true,
+                ..Self::new()
+            }
+        }
+
+        /// The same pane with a draft that can be saved, while the 3D view is the one in front.
+        fn on_the_3d_view_with_a_savable_draft() -> Self {
+            Self {
+                section_active: false,
+                section_savable: true,
+                ..Self::new()
+            }
+        }
+
+        /// One frame of the `sections` tab, answering every caption it painted with where and
+        /// every icon-only control's box.
+        fn run(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (Vec<(String, egui::Pos2)>, Vec<egui::Rect>) {
             let input = egui::RawInput {
                 screen_rect: Some(self.screen),
                 events,
@@ -4315,6 +4502,7 @@ mod tests {
             let commands = &mut self.commands;
             let section_frames = &mut self.section_frames;
             let section_active = self.section_active;
+            let section_savable = self.section_savable;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
@@ -4323,6 +4511,7 @@ mod tests {
                     section_active,
                     section_tool: None,
                     section_has_objects: false,
+                    section_savable,
                     section_modifier: None,
                     section_construction: false,
                     section_report: None,
@@ -4346,14 +4535,20 @@ mod tests {
             });
             // The delta belongs to a renderer this test does not have.
             output.textures_delta.clear();
-            output
+            let texts = output
                 .shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
                     _ => None,
                 })
-                .collect()
+                .collect();
+            (texts, painted_icon_boxes(&output))
+        }
+
+        /// One frame of the `sections` tab, answering every caption it painted with where.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.run(events).0
         }
     }
 
@@ -4372,6 +4567,106 @@ mod tests {
         // One click is one line, and it is the line a user could have typed - the same one the
         // `Custom` item of the method menu sends.
         assert_eq!(pane.commands, ["section custom"]);
+    }
+
+    #[test]
+    fn the_library_and_save_icons_beside_new_custom_queue_their_lines() {
+        // The load-from-library icon and the two save icons sit right after `New Custom` in the
+        // same row: the first three icon-only boxes the pane paints (the frames' icons come
+        // below them).
+        let mut pane = NewCustomButton::with_a_savable_draft();
+        let (_, icons) = pane.run(Vec::new());
+        assert!(
+            icons.len() >= HEADER_ICONS,
+            "the pane painted {} icons",
+            icons.len()
+        );
+        let load = icons[0].center();
+        let save = icons[1].center();
+        let library = icons[2].center();
+
+        // A gap between every control of the row: `New Custom`, then the load-from-library icon,
+        // the save icon and the save-to-library icon, each `SECTIONS_HEADER_GAP` apart. A click
+        // in the middle of each gap hits no control and queues nothing.
+        for pair in [(icons[0], icons[1]), (icons[1], icons[2])] {
+            assert!(
+                pair.1.left() - pair.0.right() >= SECTIONS_HEADER_GAP,
+                "two controls touch: {:?} then {:?}",
+                pair.0,
+                pair.1
+            );
+        }
+        let t = Language::default().translations();
+        let painted = pane.frame(Vec::new());
+        let caption = caption_at(&painted, t.section_new_custom);
+        assert!(
+            icons[0].left() - caption.x >= SECTIONS_HEADER_GAP,
+            "the load icon sits on the `New Custom` caption: {caption:?}, icon {:?}",
+            icons[0]
+        );
+        for icon in &icons[..HEADER_ICONS] {
+            let at = egui::pos2(icon.left() - SECTIONS_HEADER_GAP / 2.0, icon.center().y);
+            pane.commands.clear();
+            pane.frame(vec![moved(at)]);
+            pane.frame(vec![button(at, true)]);
+            pane.frame(vec![button(at, false)]);
+            assert!(
+                pane.commands.is_empty(),
+                "a click at {at:?}, inside the gap before {icon:?}, hit a control: {:?}",
+                pane.commands
+            );
+        }
+        pane.commands.clear();
+
+        // `Load from library`: the user section library dialog opens.
+        pane.frame(vec![moved(load)]);
+        pane.frame(vec![button(load, true)]);
+        pane.frame(vec![button(load, false)]);
+        assert_eq!(pane.commands, ["section user"]);
+
+        // `Save`: the draft becomes a section of the model.
+        pane.commands.clear();
+        pane.frame(vec![moved(save)]);
+        pane.frame(vec![button(save, true)]);
+        pane.frame(vec![button(save, false)]);
+        assert_eq!(pane.commands, ["section save"]);
+
+        // `Save to library`: the draft is written into the user section library.
+        pane.commands.clear();
+        pane.frame(vec![moved(library)]);
+        pane.frame(vec![button(library, true)]);
+        pane.frame(vec![button(library, false)]);
+        assert_eq!(pane.commands, ["section user save"]);
+    }
+
+    #[test]
+    fn the_save_icons_are_inert_while_no_draft_can_be_saved_or_the_editor_is_behind() {
+        // No savable draft, and the 3D view in front with one: the two save icons are disabled
+        // and a click queues nothing. The load-from-library icon opens the dialog at any time.
+        for mut pane in [
+            NewCustomButton::new(),
+            NewCustomButton::on_the_3d_view(),
+            NewCustomButton::on_the_3d_view_with_a_savable_draft(),
+        ] {
+            let (_, icons) = pane.run(Vec::new());
+            assert!(
+                icons.len() >= HEADER_ICONS,
+                "the pane painted {} icons",
+                icons.len()
+            );
+            for icon in [icons[1].center(), icons[2].center()] {
+                pane.frame(vec![moved(icon)]);
+                pane.frame(vec![button(icon, true)]);
+                pane.frame(vec![button(icon, false)]);
+            }
+            assert!(pane.commands.is_empty(), "{:?}", pane.commands);
+            // The library icon still opens the dialog.
+            let load = icons[0].center();
+            pane.frame(vec![moved(load)]);
+            pane.frame(vec![button(load, true)]);
+            pane.frame(vec![button(load, false)]);
+            assert_eq!(pane.commands, ["section user"]);
+        }
     }
 
     #[test]
@@ -4434,7 +4729,7 @@ mod tests {
         /// the square button every icon-only control of the pane takes.
         fn axes_icon(&self) -> egui::Pos2 {
             self.icons
-                .first()
+                .get(HEADER_ICONS)
                 .copied()
                 .expect("the frame painted no axes icon")
                 .center()
@@ -4479,6 +4774,7 @@ mod tests {
                     section_active: true,
                     section_tool: None,
                     section_has_objects: false,
+                    section_savable: false,
                     section_modifier: None,
                     section_construction: false,
                     section_report: report,
@@ -4780,10 +5076,11 @@ mod tests {
             }
         }
 
-        /// The centre of the mesh eye: the first icon-only control of the frame.
+        /// The centre of the mesh eye: the first icon-only control of the frame, after the two
+        /// save icons of the pane's header row.
         fn eye_icon(&self) -> egui::Pos2 {
             self.icons
-                .first()
+                .get(HEADER_ICONS)
                 .copied()
                 .expect("the frame painted no mesh eye")
                 .center()
@@ -4792,7 +5089,7 @@ mod tests {
         /// The centre of the local-density tool: the second icon-only control of the frame.
         fn density_icon(&self) -> egui::Pos2 {
             self.icons
-                .get(1)
+                .get(HEADER_ICONS + 1)
                 .copied()
                 .expect("the frame painted no local-density icon")
                 .center()
@@ -4825,6 +5122,7 @@ mod tests {
                     section_active: true,
                     section_tool: None,
                     section_has_objects: false,
+                    section_savable: false,
                     section_modifier: None,
                     section_construction: false,
                     section_report: None,
@@ -4912,7 +5210,12 @@ mod tests {
         // The frame holds those two controls and the read-out of the mesh: no button builds or
         // drops the tessellation - it follows the draft.
         caption_at(&painted, t.section_mesh_nodes);
-        assert_eq!(pane.icons.len(), 2, "the frame painted {:?}", pane.icons);
+        assert_eq!(
+            pane.icons.len(),
+            HEADER_ICONS + 2,
+            "the frame painted {:?}",
+            pane.icons
+        );
         for gone in ["Generate", "Clear", "Refine", "Add Node"] {
             assert!(
                 !painted.iter().any(|(text, _)| text == gone),
@@ -4972,7 +5275,7 @@ mod tests {
             state.frame(Vec::new());
             state
                 .icon_fills
-                .get(1)
+                .get(HEADER_ICONS + 1)
                 .map(|(_, fill)| *fill)
                 .expect("the density icon painted no box")
         };
@@ -5292,6 +5595,7 @@ mod tests {
                     section_active: enabled,
                     section_tool: None,
                     section_has_objects: has_objects,
+                    section_savable: false,
                     section_modifier: modifier,
                     section_construction: false,
                     section_report: report,
@@ -5326,6 +5630,11 @@ mod tests {
             output.textures_delta.clear();
         }
     }
+
+    /// The icon-only controls the header row of the `sections` pane paints before any frame icon:
+    /// the load-from-library, save and save-to-library buttons beside `New Custom`. A harness
+    /// that measures a frame's icons skips them.
+    const HEADER_ICONS: usize = 3;
 
     /// The boxes of the icon-only controls a frame painted: the square buttons every
     /// `section_frame_icon` allocates, nested shape lists included.
