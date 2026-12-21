@@ -59,6 +59,12 @@ impl TilesView {
 #[derive(Resource, Debug, Clone, Copy, Default)]
 pub(crate) struct UiPointerCapture {
     over_ui: bool,
+    /// Whether a menu of the chrome is open this pass - the tool sidedock's method menus today.
+    ///
+    /// Kept apart from [`Self::over_ui`]: that one is published for the whole tiled area, so a
+    /// view cannot tell "a panel is under the pointer" from "a menu owns it". A view that has to
+    /// leave a click to an open menu asks this one.
+    menu_open: bool,
 }
 
 impl UiPointerCapture {
@@ -75,9 +81,22 @@ impl UiPointerCapture {
         self.over_ui |= hovered;
     }
 
+    /// Whether a menu of the chrome is open this pass, so the views leave the pointer alone: a
+    /// click while it is up belongs to the menu (the click back on the canvas takes the menu's
+    /// first method), never to the view.
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    /// Records that a menu of the chrome is open this pass.
+    pub(crate) fn capture_menu(&mut self, open: bool) {
+        self.menu_open |= open;
+    }
+
     /// Drops the capture; runs once at the start of every egui pass.
     pub(crate) fn reset(&mut self) {
         self.over_ui = false;
+        self.menu_open = false;
     }
 }
 
@@ -96,6 +115,23 @@ mod tests {
         assert!(capture.over_ui());
 
         capture.reset();
+        assert!(!capture.over_ui());
+    }
+
+    #[test]
+    fn an_open_menu_is_its_own_capture_and_resets_with_the_pass() {
+        let mut capture = UiPointerCapture::default();
+        assert!(!capture.menu_open());
+
+        capture.capture_menu(true);
+        // One panel opening a menu is enough: a later `false` must not clear it.
+        capture.capture_menu(false);
+        assert!(capture.menu_open());
+        // The menu capture is not the pointer-over-a-panel answer.
+        assert!(!capture.over_ui());
+
+        capture.reset();
+        assert!(!capture.menu_open());
         assert!(!capture.over_ui());
     }
 }

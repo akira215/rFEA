@@ -536,6 +536,10 @@ pub(crate) struct SidebarPanel {
     /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
     /// keeps the bar computing its own docked strip.
     pub(crate) pane: PaneSlot,
+    /// Whether one of the `Geometry` frame's **method menus** (the circle's, the arc's or the
+    /// fillet's) is open. Mirrored from the pass, so `Modals` (and through it `Esc` and the
+    /// keyboard shortcuts) and the pointer capture know a menu is up while it is.
+    menu_open: bool,
 }
 
 impl SidebarPanel {
@@ -550,6 +554,21 @@ impl SidebarPanel {
     /// it knows the whole view is free.
     pub(crate) fn rect(&self) -> Option<egui::Rect> {
         self.rect
+    }
+
+    /// Whether a method menu of the `Geometry` frame is open.
+    ///
+    /// It answers `Esc` itself, so it owns the key for the same reason a dialog does: the
+    /// shortcut and the tool in hand stay put while it is up.
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu_open
+    }
+
+    /// Marks a method menu open, as the pass that draws the tool row leaves the bar: a headless
+    /// test stands where that pass does.
+    #[cfg(test)]
+    pub(crate) fn open_method_menu(&mut self) {
+        self.menu_open = true;
     }
 }
 
@@ -617,9 +636,11 @@ pub(crate) fn sidebar_panel(
     if !layout.visible || panel.pane == PaneSlot::Hidden {
         panel.rect = None;
         // A gesture cannot outlive the bar: the fields start from the applied values
-        // when the bar comes back.
+        // when the bar comes back - and so does a method menu, which the pass of a hidden
+        // bar no longer draws.
         panel.node_style = NodeDrafts::default();
         panel.beam_style = BeamDrafts::default();
+        panel.menu_open = false;
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -730,6 +751,13 @@ pub(crate) fn sidebar_panel(
     // The section frames act on the section editor, so they are usable only while it is
     // the view in front: `publish_slots` hid its pane when the 3D view took the workspace.
     let section_active = matches!(modes.section.pane, PaneSlot::At(_));
+    let section_pane = match modes.section.pane {
+        PaneSlot::At(rect) => Some(rect),
+        _ => None,
+    };
+    // Whether a method menu of the `Geometry` frame is open this pass - filled in by the tool
+    // row while it draws, and mirrored below so the pointer capture and `Modals` know.
+    let mut menu_open = false;
     let response = builder.show(&mut root, |ui| {
         // `Frame::show` returns the rect of what it *contains*, so a bar whose
         // content is narrower than the panel reports a smaller rect than it
@@ -772,6 +800,7 @@ pub(crate) fn sidebar_panel(
                                 section_tool: modes.section.armed(),
                                 section_has_objects: modes.section.has_geometry(),
                                 section_savable: modes.section.savable(),
+                                section_pane,
                                 section_modifier: modes.section.modifier(),
                                 section_construction: modes.section.pick_is_construction()
                                     || modes.section.selecting_construction(),
@@ -795,8 +824,10 @@ pub(crate) fn sidebar_panel(
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
+                                menu_open: false,
                             };
                             toggled = tab_content(ui, active, *fonts, &mut pane);
+                            menu_open = pane.menu_open;
                         });
                 },
             );
@@ -841,11 +872,20 @@ pub(crate) fn sidebar_panel(
     }
 
     // The bar sits on top of the 3D viewport, so the camera must not react to
-    // pointers that land on it.
+    // pointers that land on it - and a **method menu** the bar opened owns the pointer too:
+    // the click that dismisses it in the view must close the menu and nothing else (the
+    // canvas' own right-click menu keeps the same rule).
     let hovered = ctx
         .input(|input| input.pointer.hover_pos())
         .is_some_and(|pos| outer.contains(pos));
-    capture.capture(hovered);
+    capture.capture(hovered || menu_open);
+    // ... and a menu the bar opened says so on its own, so a view can tell it from a panel
+    // that merely sits under the pointer (the section canvas ignores the click that dismisses
+    // the menu without stopping to work on its own surface).
+    capture.capture_menu(menu_open);
+    // Mirror the open menu for `Modals`, so `Esc` closes it instead of putting the tool in
+    // hand down behind it and the keyboard shortcuts stay inert while it is up.
+    panel.menu_open = menu_open;
 
     panel.rect = Some(outer);
 }
@@ -930,6 +970,10 @@ struct PaneData<'a> {
     /// Whether the section draft can be saved - every chain closed, no loose point: the two save
     /// icons beside `New Custom` are enabled by it, and by the editor being the view in front.
     section_savable: bool,
+    /// The rectangle of the section editor's canvas while it is the view in front, `None` while
+    /// it is hidden or the 3D view took the workspace. A method menu open over a click in that
+    /// rectangle takes the menu's **first** method.
+    section_pane: Option<egui::Rect>,
     /// The modifier gesture in the section editor's hand, `None` while none is.
     section_modifier: Option<SectionModifier>,
     /// Whether every picked line and circle is a construction object (the pick holds at least
@@ -966,6 +1010,10 @@ struct PaneData<'a> {
     colors: GuiColors,
     /// Lines a control queued during this pass.
     commands: &'a mut Vec<String>,
+    /// Whether a method menu of the `Geometry` frame is open this pass - the circle's, the
+    /// arc's or the fillet's. The tool row fills it in; the panel mirrors it for `Modals` and
+    /// the pointer capture.
+    menu_open: bool,
 }
 
 /// The frame of a tool pane whose header was clicked this pass.
@@ -1401,8 +1449,15 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
     let t = pane.t;
     let armed = pane.section_tool;
     let construction = pane.section_construction;
-    let menu = pane.menu;
-    let commands = &mut *pane.commands;
+    // What the three method menus read and write: their look, the lines they queue, whether one is
+    // open this pass (mirrored back onto the pane below) and the canvas a click back on takes the
+    // first method from.
+    let mut menu = MethodMenu {
+        look: pane.menu,
+        commands: &mut *pane.commands,
+        open: pane.menu_open,
+        canvas: pane.section_pane,
+    };
     let mut clicked = None;
     let row = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
@@ -1410,7 +1465,7 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
         // click queues `section tool select`.
         let select_on = ui.is_enabled() && armed.is_none();
         if section_select_icon(ui, select_on, t, colors) {
-            commands.push(SECTION_SELECT_COMMAND.to_owned());
+            menu.commands.push(SECTION_SELECT_COMMAND.to_owned());
         }
         for tool in SectionTool::ALL {
             // Each icon is a read-out of the tool in the editor's hand, and a click flips it:
@@ -1418,11 +1473,11 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
             // instead, and so does the fillet, whose menu picks the corner it makes.
             let on = ui.is_enabled() && armed == Some(tool);
             if tool == SectionTool::Circle {
-                section_circle_icon(ui, on, t, colors, menu, commands);
+                section_circle_icon(ui, on, t, colors, &mut menu);
             } else if tool == SectionTool::Arc {
-                section_arc_icon(ui, on, t, colors, menu, commands);
+                section_arc_icon(ui, on, t, colors, &mut menu);
             } else if tool == SectionTool::Fillet {
-                section_fillet_icon(ui, on, t, colors, menu, commands);
+                section_fillet_icon(ui, on, t, colors, &mut menu);
             } else if section_tool_icon(ui, tool, on, t, colors) {
                 clicked = Some(tool);
             }
@@ -1431,12 +1486,14 @@ fn section_tools_row(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> egui::Rect {
         // toggle`), lit while every picked line and circle is a construction object.
         let construction_on = ui.is_enabled() && construction;
         if section_construction_icon(ui, construction_on, t, colors) {
-            commands.push(SECTION_CONSTRUCTION_COMMAND.to_owned());
+            menu.commands.push(SECTION_CONSTRUCTION_COMMAND.to_owned());
         }
     });
+    let open = menu.open;
     if let Some(tool) = clicked {
-        commands.push(tool.toggle_command());
+        menu.commands.push(tool.toggle_command());
     }
+    pane.menu_open = open;
     row.response.rect
 }
 
@@ -2583,18 +2640,64 @@ fn section_modifier_icon(
         .clicked()
 }
 
+/// What the `Geometry` frame's method menus (the circle's, the arc's, the fillet's) read and
+/// write: the contextual-menu look, the lines a picked method queues, whether a menu is open this
+/// pass and the canvas a **click back on** takes the first method from.
+struct MethodMenu<'a> {
+    /// The contextual-menu look: the user's colours, opacity and font size.
+    look: MenuSettings,
+    /// Lines a picked method queues.
+    commands: &'a mut Vec<String>,
+    /// Whether a method menu is open this pass. The icon functions read `popup.is_open()` *before*
+    /// `show`, so the pass of the click that closes the menu still counts.
+    open: bool,
+    /// The section editor's canvas while it is the view in front, `None` otherwise.
+    canvas: Option<egui::Rect>,
+}
+
+/// Whether a click of this pass is a click on the **first method** of an open method menu: the
+/// menu was up and the user clicked back on the section canvas - outside the menu itself.
+///
+/// That is the quick way to take the default method: the click back in the view is read as the
+/// click on the menu's first item (the canvas is told the pointer belongs to a menu, so it does
+/// not also place a point on it). A click on an item is the item's own, a click on another
+/// control is that control's (it only closes the menu) and a click on the icon toggles it shut -
+/// none of them lands in the canvas rectangle.
+fn click_takes_first_method(
+    ctx: &egui::Context,
+    menu_was_open: bool,
+    canvas: Option<egui::Rect>,
+    menu: Option<egui::Rect>,
+) -> bool {
+    if !menu_was_open {
+        return false;
+    }
+    let Some(canvas) = canvas else {
+        return false;
+    };
+    ctx.input(|input| {
+        input.pointer.primary_clicked()
+            && input.pointer.interact_pos().is_some_and(|at| {
+                canvas.contains(at) && !menu.is_some_and(|rect| rect.contains(at))
+            })
+    })
+}
+
 /// Draws the **circle** control of the `Geometry` frame: a click opens the menu of its three
 /// construction methods, each queueing its `section tool circle <method>` line.
 ///
 /// The menu is the same contextual-menu look as the canvas' own menu (the user's colours, opacity
-/// and font size), opened by the click like the `Sections` sheet's method menu.
+/// and font size), opened by the click like the `Sections` sheet's method menu. A **click back on
+/// the canvas** while it is up takes its **first** method (`Center + Radius`): the click is read
+/// as the click on the first item, so the circle tool starts straight from the view. Whether the
+/// menu is open is reported on `menu`, so the panel can capture the pointer and hand `Esc` to
+/// the menu.
 fn section_circle_icon(
     ui: &mut egui::Ui,
     on: bool,
     t: &Translations,
     colors: GuiColors,
-    menu: MenuSettings,
-    commands: &mut Vec<String>,
+    menu: &mut MethodMenu<'_>,
 ) {
     let tool = SectionTool::Circle;
     let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
@@ -2604,12 +2707,16 @@ fn section_circle_icon(
         return;
     }
     let response = response.on_hover_text(t.section_tool(tool));
-    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let style = context_menu_style(&ui.ctx().global_style(), menu.look);
     let popup = egui::Popup::menu(&response)
         .style(style.clone())
         .frame(egui::Frame::menu(&style));
+    // Read before `show`: on the frame the click that closes the menu lands the popup is still
+    // open here, so that click belongs to the menu for this pass too.
+    let was_open = popup.is_open();
+    menu.open |= was_open;
     let mut chosen = None;
-    popup.show(|ui| {
+    let shown = popup.show(|ui| {
         for method in CircleMethod::ALL {
             if ui.button(t.circle_method(method)).clicked() {
                 chosen = Some(method);
@@ -2617,22 +2724,26 @@ fn section_circle_icon(
             }
         }
     });
+    let menu_rect = shown.map(|inner| inner.response.rect);
+    if chosen.is_none() && click_takes_first_method(ui.ctx(), was_open, menu.canvas, menu_rect) {
+        chosen = CircleMethod::ALL.first().copied();
+    }
     if let Some(method) = chosen {
-        commands.push(method.command());
+        menu.commands.push(method.command());
     }
 }
 
 /// Draws the **arc** control of the `Geometry` frame: a click opens the menu of its three
 /// construction methods, each queueing its `section tool arc <method>` line.
 ///
-/// The menu is the same contextual-menu look as the circle's method menu, opened by the click.
+/// The same menu look and the same click-back-on-the-canvas rule as the circle's: that click
+/// takes the **first** method (`3 points`).
 fn section_arc_icon(
     ui: &mut egui::Ui,
     on: bool,
     t: &Translations,
     colors: GuiColors,
-    menu: MenuSettings,
-    commands: &mut Vec<String>,
+    menu: &mut MethodMenu<'_>,
 ) {
     let tool = SectionTool::Arc;
     let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
@@ -2642,12 +2753,14 @@ fn section_arc_icon(
         return;
     }
     let response = response.on_hover_text(t.section_tool(tool));
-    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let style = context_menu_style(&ui.ctx().global_style(), menu.look);
     let popup = egui::Popup::menu(&response)
         .style(style.clone())
         .frame(egui::Frame::menu(&style));
+    let was_open = popup.is_open();
+    menu.open |= was_open;
     let mut chosen = None;
-    popup.show(|ui| {
+    let shown = popup.show(|ui| {
         for method in ArcMethod::ALL {
             if ui.button(t.arc_method(method)).clicked() {
                 chosen = Some(method);
@@ -2655,22 +2768,26 @@ fn section_arc_icon(
             }
         }
     });
+    let menu_rect = shown.map(|inner| inner.response.rect);
+    if chosen.is_none() && click_takes_first_method(ui.ctx(), was_open, menu.canvas, menu_rect) {
+        chosen = ArcMethod::ALL.first().copied();
+    }
     if let Some(method) = chosen {
-        commands.push(method.command());
+        menu.commands.push(method.command());
     }
 }
 
 /// Draws the **fillet** control of the `Geometry` frame: a click opens the menu of the two corners
 /// it can make, each queueing its `section tool fillet <corner>` line.
 ///
-/// The menu is the same contextual-menu look as the circle's method menu, opened by the click.
+/// The same menu look and the same click-back-on-the-canvas rule as the circle's: that click
+/// takes the **first** corner (`Fillet`).
 fn section_fillet_icon(
     ui: &mut egui::Ui,
     on: bool,
     t: &Translations,
     colors: GuiColors,
-    menu: MenuSettings,
-    commands: &mut Vec<String>,
+    menu: &mut MethodMenu<'_>,
 ) {
     let tool = SectionTool::Fillet;
     let (response, enabled) = section_frame_icon(ui, on, colors, |painter, glyph, color| {
@@ -2680,12 +2797,14 @@ fn section_fillet_icon(
         return;
     }
     let response = response.on_hover_text(t.section_tool(tool));
-    let style = context_menu_style(&ui.ctx().global_style(), menu);
+    let style = context_menu_style(&ui.ctx().global_style(), menu.look);
     let popup = egui::Popup::menu(&response)
         .style(style.clone())
         .frame(egui::Frame::menu(&style));
+    let was_open = popup.is_open();
+    menu.open |= was_open;
     let mut chosen = None;
-    popup.show(|ui| {
+    let shown = popup.show(|ui| {
         for method in FilletMethod::ALL {
             if ui.button(t.fillet_method(method)).clicked() {
                 chosen = Some(method);
@@ -2693,8 +2812,12 @@ fn section_fillet_icon(
             }
         }
     });
+    let menu_rect = shown.map(|inner| inner.response.rect);
+    if chosen.is_none() && click_takes_first_method(ui.ctx(), was_open, menu.canvas, menu_rect) {
+        chosen = FilletMethod::ALL.first().copied();
+    }
     if let Some(method) = chosen {
-        commands.push(method.command());
+        menu.commands.push(method.command());
     }
 }
 
@@ -3597,6 +3720,8 @@ mod tests {
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
+                menu_open: false,
+                section_pane: None,
             };
             let _ = tab_content(ui, tab, FontSettings::default(), &mut pane);
         });
@@ -3655,6 +3780,8 @@ mod tests {
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
+                menu_open: false,
+                section_pane: None,
             };
             nodes_frame(ui, &mut pane);
         });
@@ -3722,6 +3849,8 @@ mod tests {
                 t,
                 colors: GuiColors::default(),
                 commands: &mut commands,
+                menu_open: false,
+                section_pane: None,
             };
             beams_frame(ui, &mut pane);
         });
@@ -4064,6 +4193,8 @@ mod tests {
                     t,
                     colors: GuiColors::default(),
                     commands,
+                    menu_open: false,
+                    section_pane: None,
                 };
                 nodes_frame(ui, &mut pane);
             });
@@ -4530,6 +4661,8 @@ mod tests {
                     t,
                     colors: GuiColors::default(),
                     commands,
+                    menu_open: false,
+                    section_pane: None,
                 };
                 let _ = tab_content(ui, SidebarTab::Sections, FontSettings::default(), &mut pane);
             });
@@ -4793,6 +4926,8 @@ mod tests {
                     t,
                     colors: GuiColors::default(),
                     commands,
+                    menu_open: false,
+                    section_pane: None,
                 };
                 let _ = tab_content(ui, SidebarTab::Sections, FontSettings::default(), &mut pane);
             });
@@ -5145,6 +5280,8 @@ mod tests {
                     t,
                     colors: GuiColors::default(),
                     commands,
+                    menu_open: false,
+                    section_pane: None,
                 };
                 let _ = tab_content(ui, SidebarTab::Sections, FontSettings::default(), &mut pane);
             });
@@ -5499,6 +5636,21 @@ mod tests {
         commands: Vec<String>,
         /// Every string the last frame painted, with the rectangle it took.
         texts: Vec<(String, egui::Rect)>,
+        /// Whether a method menu of the row was open in the last frame - the mirror the panel
+        /// publishes for `Modals` and the pointer capture.
+        menu_open: bool,
+        /// Clicks the stand-in view took in the last frame while a method menu owned the
+        /// pointer (`owned_view_clicks`), and where - a click the view took while no menu did
+        /// would be a click that reached the canvas behind a menu.
+        owned_view_clicks: Vec<egui::Pos2>,
+        /// View clicks the last frame gave to the view while no method menu was open.
+        unowned_view_clicks: Vec<egui::Pos2>,
+    }
+
+    /// The rectangle the harness' stand-in **view** takes: below the rows, where the method
+    /// menus never reach - the section canvas the rows open their menus over.
+    fn view_rect() -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(4.0, 320.0), egui::pos2(276.0, 596.0))
     }
 
     impl SectionToolRow {
@@ -5514,6 +5666,9 @@ mod tests {
                 modifiers: egui::Rect::NOTHING,
                 commands: Vec::new(),
                 texts: Vec::new(),
+                menu_open: false,
+                owned_view_clicks: Vec::new(),
+                unowned_view_clicks: Vec::new(),
             }
         }
 
@@ -5547,6 +5702,12 @@ mod tests {
         /// Hovers, presses and releases the `index`-th icon.
         fn click(&mut self, index: usize) {
             self.click_at(self.icon_centre(index));
+        }
+
+        /// Hovers, presses and releases a point of the stand-in view below the rows - the
+        /// click the user makes back in the section canvas while a method menu is open.
+        fn click_in_view(&mut self) {
+            self.click_at(view_rect().center());
         }
 
         /// The centre of the rectangle the text `label` took in the last frame.
@@ -5587,6 +5748,9 @@ mod tests {
             let modifier = self.modifier;
             let row = &mut self.row;
             let modifiers = &mut self.modifiers;
+            let menu_open = &mut self.menu_open;
+            let owned = &mut self.owned_view_clicks;
+            let unowned = &mut self.unowned_view_clicks;
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
@@ -5614,6 +5778,8 @@ mod tests {
                     t,
                     colors: GuiColors::default(),
                     commands,
+                    menu_open: false,
+                    section_pane: Some(view_rect()),
                 };
                 let (tools, second) = ui
                     .add_enabled_ui(enabled, |ui| {
@@ -5624,6 +5790,24 @@ mod tests {
                     .inner;
                 *row = tools;
                 *modifiers = second;
+                // The rows run before the view, exactly as `sidebar_panel` runs before
+                // `section_view`: a click the view takes here is one the chrome did not own.
+                let view = ui.interact(
+                    view_rect(),
+                    egui::Id::new("test_sidebar_view"),
+                    egui::Sense::click_and_drag(),
+                );
+                *menu_open = pane.menu_open;
+                owned.clear();
+                unowned.clear();
+                if view.clicked() {
+                    let at = view.interact_pointer_pos().unwrap_or(view_rect().center());
+                    if pane.menu_open {
+                        owned.push(at);
+                    } else {
+                        unowned.push(at);
+                    }
+                }
             });
             self.texts = painted_texts(&output);
             // The delta belongs to a renderer this test does not have.
@@ -5773,6 +5957,105 @@ mod tests {
             assert_eq!(row.commands, [method.command()], "{method:?}");
             // The menu closed with the pick; open it again for the next method.
             row.click(arc);
+        }
+    }
+
+    #[test]
+    fn a_click_in_the_view_takes_the_first_method_of_a_tool_menu() {
+        // With a method menu up, a click back in the canvas is the click on its **first** item:
+        // the first method is queued, the menu closes, and the canvas never takes that click for
+        // itself (so it places no point on it). A click on the icon toggles the menu shut and a
+        // click outside the canvas only closes it - neither takes a method.
+        let t = Language::default().translations();
+        let cases = [
+            (
+                SectionTool::Circle,
+                t.circle_method(CircleMethod::ALL[0]),
+                CircleMethod::ALL[0].command(),
+            ),
+            (
+                SectionTool::Arc,
+                t.arc_method(ArcMethod::ALL[0]),
+                ArcMethod::ALL[0].command(),
+            ),
+            (
+                SectionTool::Fillet,
+                t.fillet_method(FilletMethod::ALL[0]),
+                FilletMethod::ALL[0].command(),
+            ),
+        ];
+        for (tool, first, first_command) in cases {
+            let mut row = SectionToolRow::new(true);
+            row.frame(Vec::new());
+            let icon = 1 + SectionTool::ALL
+                .iter()
+                .position(|candidate| *candidate == tool)
+                .expect("the tool is on the row");
+            row.click(icon);
+            // The menu is up - the first method is on it - and it owns the pointer.
+            assert!(
+                row.settle_text(first).is_some(),
+                "{tool:?}: the menu is not up: {:?}",
+                row.texts
+            );
+            assert!(row.menu_open, "{tool:?}: the open menu is not mirrored");
+            assert!(row.commands.is_empty(), "{tool:?}: opening took a method");
+
+            // A click down in the view: it is the click on the first method. The menu closes and
+            // the click the view took was owned by the menu, so the canvas placed nothing on it.
+            row.click_in_view();
+            assert_eq!(
+                row.commands,
+                [first_command],
+                "{tool:?}: the click in the view did not take the first method"
+            );
+            assert!(
+                row.unowned_view_clicks.is_empty(),
+                "{tool:?}: the view saw a click no menu owned: {:?}",
+                row.unowned_view_clicks
+            );
+            assert_eq!(
+                row.owned_view_clicks.len(),
+                1,
+                "{tool:?}: the click that took the method was not the menu's"
+            );
+            row.frame(Vec::new());
+            assert!(!row.menu_open, "{tool:?}: the menu did not close");
+            assert!(
+                row.text_centre(first).is_none(),
+                "{tool:?}: the menu is still painted: {:?}",
+                row.texts
+            );
+
+            // A second click on the icon toggles the menu shut: it takes no method.
+            row.commands.clear();
+            row.click(icon);
+            row.settle_text(first);
+            row.commands.clear();
+            row.click(icon);
+            row.frame(Vec::new());
+            assert!(
+                row.commands.is_empty(),
+                "{tool:?}: closing the menu on its icon took a method: {:?}",
+                row.commands
+            );
+            assert!(
+                !row.menu_open,
+                "{tool:?}: the menu did not close on its icon"
+            );
+
+            // A click outside the canvas only closes the menu: no method is taken.
+            row.click(icon);
+            row.settle_text(first);
+            row.commands.clear();
+            row.click_at(egui::pos2(278.0, 250.0));
+            assert!(
+                row.commands.is_empty(),
+                "{tool:?}: a click outside the canvas took a method: {:?}",
+                row.commands
+            );
+            row.frame(Vec::new());
+            assert!(!row.menu_open, "{tool:?}: the menu did not close outside");
         }
     }
 

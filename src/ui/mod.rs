@@ -349,6 +349,8 @@ pub(crate) struct Modals<'w> {
     group_table: Res<'w, GroupTablePanel>,
     /// The section sheet, only for the open state of its method menu.
     section_table: Res<'w, SectionTablePanel>,
+    /// The tool sidedock, only for the open state of the `Geometry` frame's method menus.
+    sidebar: Res<'w, SidebarPanel>,
     /// The dialog that builds a parametric section.
     section: Res<'w, SectionDialog>,
     /// The dialog that asks for a custom section's name.
@@ -377,8 +379,9 @@ impl Modals<'_> {
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
     /// keyboard shortcut means nothing.
     ///
-    /// The context menu, the snap popup, the group picker and the group sheet's row menu answer
-    /// `Esc` themselves, so they own the key for the same reason a dialog does.
+    /// The context menu, the snap popup, the group picker, the group sheet's row menu, the
+    /// section sheet's method menu and the tool sidedock's method menus answer `Esc`
+    /// themselves, so they own the key for the same reason a dialog does.
     pub(crate) fn ui_owns_keyboard(&self, egui_wants: &EguiWantsInput) -> bool {
         ui_owns_keyboard(
             egui_wants,
@@ -387,7 +390,8 @@ impl Modals<'_> {
                 || self.popup.is_open()
                 || self.groups.is_open()
                 || self.group_table.menu_open()
-                || self.section_table.menu_open(),
+                || self.section_table.menu_open()
+                || self.sidebar.menu_open(),
         )
     }
 }
@@ -503,6 +507,7 @@ mod tests {
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<SidebarPanel>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
 
@@ -537,6 +542,7 @@ mod tests {
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<SidebarPanel>()
             .init_resource::<Selection>()
             .init_resource::<SelectionWindow>()
             .init_resource::<MoveTool>()
@@ -643,6 +649,24 @@ mod tests {
         app.world_mut().resource_mut::<HelpDialog>().open();
 
         // `Esc` closes the dialog; it must not put the tool down on the way out.
+        press_escape(&mut app);
+        assert!(queued(&mut app).is_empty());
+    }
+
+    #[test]
+    fn escape_is_inert_while_a_method_menu_of_the_tool_bar_is_open() {
+        let mut app = escape_app(
+            NodeTool {
+                armed: true,
+                ..NodeTool::default()
+            },
+            BeamTool::default(),
+        );
+        app.world_mut()
+            .resource_mut::<SidebarPanel>()
+            .open_method_menu();
+
+        // `Esc` closes the menu the bar owns; it must not put the tool down on the way out.
         press_escape(&mut app);
         assert!(queued(&mut app).is_empty());
     }
@@ -838,6 +862,7 @@ mod tests {
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<SidebarPanel>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app
             .world_mut()

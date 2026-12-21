@@ -102,6 +102,7 @@ mod tests {
     use crate::ui::section_view::SectionView;
     use crate::ui::selection_menu::SelectionMenu;
     use crate::ui::shortcuts_dialog::ShortcutsDialog;
+    use crate::ui::sidebar::SidebarPanel;
     use crate::ui::status_bar::{GroupPicker, SnapPopup};
     use crate::ui::ui_settings::UiSettingsDialog;
     use crate::ui::units_dialog::UnitsDialog;
@@ -128,6 +129,7 @@ mod tests {
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<SidebarPanel>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()
             .add_systems(Update, apply_shortcuts);
@@ -235,6 +237,17 @@ mod tests {
     fn a_shortcut_is_inert_while_a_dialog_owns_the_keyboard() {
         let mut app = shortcut_app(ShortcutBindings::defaults());
         app.world_mut().resource_mut::<HelpDialog>().open();
+
+        press(&mut app, KeyCode::F8);
+        assert!(queued(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_shortcut_is_inert_while_a_method_menu_of_the_tool_bar_is_open() {
+        let mut app = shortcut_app(ShortcutBindings::defaults());
+        app.world_mut()
+            .resource_mut::<SidebarPanel>()
+            .open_method_menu();
 
         press(&mut app, KeyCode::F8);
         assert!(queued(&mut app).is_empty());

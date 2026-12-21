@@ -64,8 +64,11 @@ src/app/persist.rs         persistent data (pointer) + user settings files: Sett
                            first, stored as `recent` in `current.toml` (user state, never in the
                            project document); `sections_folder` = `user_settings/sections/`, the
                            user section library of `io::section_file`
-src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours; TilesView: the
-                           rectangle the tile workspace gave the 3D pane
+src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours - `over_ui`
+                           (the pointer sits on a panel; the tile workspace publishes it for the
+                           whole tiled area outside the 3D pane) and `menu_open` (a menu of the
+                           chrome is up, kept apart so a view can ignore the click that dismisses
+                           it); TilesView: the rectangle the tile workspace gave the 3D pane
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
@@ -505,8 +508,10 @@ src/io/section_file.rs     the **user section library** (`section user`, `user_s
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
-                           `SectionUserDialog` included, the context menu, the snap popup and the
-                           group picker), escape_tool (Esc
+                           `SectionUserDialog` included, the context menu, the snap popup, the
+                           group picker, the group sheet's row menu, the section sheet's method
+                           menu and the tool sidedock's method menus: `sidebar.menu_open()`),
+                           escape_tool (Esc
                            drops a live move,
                            puts the armed editing tool down through its own command, else queues
                            `select clear`)
@@ -784,7 +789,9 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            arc edge - a fillet or a circle segment, `radius_target_at`) queues
                            `section radius circle|line <id>`; its open flag gates the pointer and
                            `Esc` (`menu_open`, with `menu_radius` keeping the target the opening
-                           click landed on); the
+                           click landed on) - and the pointer gate also honours a chrome menu:
+                           `menu_was_open = pointer_owned_by_menu(*menu_open, capture.menu_open())`
+                           (the `Geometry` frame's method menus); the
                            **radius edit** (`radius: Option<RadiusEdit>`, armed by `arm_radius`,
                            `radius_anchor` = the circle's centre or the fillet's corner): the
                            crosshair shows one `Radius` field (`Fields::Radius`, live from the
@@ -926,7 +933,17 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            and the **arc** icons opening the menus of their three methods and
                            the **fillet** icon the menu of the two corners
                            (`section_circle_icon`/`section_arc_icon`/`section_fillet_icon`,
-                           `egui::Popup::menu`),
+                           `egui::Popup::menu`); **a method menu owns the pointer while it is up**:
+                           the icon functions read `popup.is_open()` *before* `show` into
+                           `PaneData::menu_open` -> `SidebarPanel::menu_open` (so the frame of the
+                           click that closes the menu counts too), `sidebar_panel` publishes it as
+                           `UiPointerCapture::capture_menu` and `Modals::ui_owns_keyboard`, and
+                           **a click back on the canvas takes the menu's first method**
+                           (`click_takes_first_method`: primary click inside `PaneData::section_pane`
+                           - the editor pane while it is in front - and outside the menu rect; the
+                           click is not chosen on another control, on the icon or on the menu), so
+                           the tool starts straight from the view and the canvas places nothing on
+                           that click (a hidden bar clears the mirror),
                            a second row holding the eight **modifiers** (`section_modifiers_row`/
                            `section_modifier_button`/`section_modifier_icon` + `paint_section_modifier_icon`,
                            `section_center_icon`/`paint_center_cog_icon`): Move `section move`,

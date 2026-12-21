@@ -189,6 +189,12 @@ under, a name the project already has.
   menu's **`Radius`** re-cuts a fillet between two straight lines at its corner with a new radius
   (`section radius line <id> <radius>`); any other arc edge - a **circle segment**, e.g. the half
   of a cut circle - takes its new radius about its own centre (see *Changing a radius* below).
+- **A method menu owns the pointer while it is up**: the menus of the circle, the arc and the
+  fillet icons close on a pick, on `Esc`, or on a click outside them, and a **click back on the
+  canvas** while one is up is read as the click on its **first** method (`Center + Radius`,
+  `3 points`, `Fillet`): it queues that method - the tool starts straight from the view - closes
+  the menu and places nothing on the canvas (the next click places the first point); a click on
+  another control only closes the menu.
 - **With every tool down the canvas is in its selection mode** - the editor's select tool, the 2D
   twin of the 3D view's:
   - The pointer highlights the **point** under it, or the **line** when no point wins, in the

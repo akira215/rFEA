@@ -35,6 +35,7 @@ use super::tool_cursor::{
     Axis, BLOCK_GAP, BLOCK_WIDTH, CROSSHAIR_GAP, ROW_GAP, Stroke, anchor, block_size, field_row,
     mode_key_of, paint_crosshair, prompt_row, stroke_of, types,
 };
+use crate::app::input::UiPointerCapture;
 use crate::app::settings::AngleUnit;
 use crate::app::settings::{
     BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay, GizmoSettings,
@@ -5267,6 +5268,10 @@ pub(crate) struct SectionScene<'w> {
     menu: Res<'w, MenuSettings>,
     /// Whether a dialog, a popup or a text field owns the keyboard and the pointer.
     egui_wants: Res<'w, EguiWantsInput>,
+    /// The pointer capture, for its `menu_open` bit: a menu the chrome opened (the `Geometry`
+    /// frame's method menus) is up this frame, so the canvas must not act on the click that
+    /// dismisses it.
+    capture: Res<'w, UiPointerCapture>,
 }
 
 /// Draws the custom-section editor: the canvas, its orientation gizmo and its line tool.
@@ -5380,8 +5385,11 @@ pub(crate) fn section_view(
     let radius_mode = radius_edit.is_some();
     let density_mode = density_edit.is_some();
     // The menu opened last frame owns the pointer this frame: the click that dismisses it must
-    // not also place a point, pan the view or start a drag.
-    let menu_was_open = *menu_open;
+    // not also place a point, pan the view or start a drag. A menu the chrome opened - the
+    // `Geometry` frame's method menus - owns it the same way: the bar publishes the open menu on
+    // the pointer capture, and the click back on the canvas takes that menu's first method - so
+    // the canvas places nothing on it.
+    let menu_was_open = pointer_owned_by_menu(*menu_open, scene.capture.menu_open());
 
     // A gizmo click started a turn: the plane glides onto the axis until the flight ends, the
     // way the 3D camera glides onto the axis a click on its gizmo names.
@@ -6847,6 +6855,18 @@ pub(crate) fn section_view(
         requests.write(CommandRequest::new(SECTION_ZOOM_ALL_COMMAND));
         redraw.write(RequestRedraw);
     }
+}
+
+/// Whether the canvas' pointer belongs to a menu this frame: its own right-click menu was open
+/// last frame (`menu_was_open`), or a menu the chrome opened is up - the `Geometry` frame's
+/// method menus, which the tool sidedock publishes through [`UiPointerCapture::menu_open`].
+///
+/// While it is, the canvas leaves the pointer alone: the click that dismisses its own menu only
+/// closes it, and the click back on the canvas with a method menu up is the click on that menu's
+/// first method - neither places a point, picks an object, pans or turns the view, or starts a
+/// drag.
+fn pointer_owned_by_menu(menu_was_open: bool, chrome_menu_open: bool) -> bool {
+    menu_was_open || chrome_menu_open
 }
 
 /// Whether this frame's input is the canvas' **Zoom All** gesture: a double click of the middle
@@ -10130,6 +10150,19 @@ mod tests {
                 "fittable {fittable}, on_gizmo {on_gizmo}, menu_was_open {menu_was_open}"
             );
         }
+    }
+
+    #[test]
+    fn the_canvas_leaves_the_pointer_to_a_menu_of_its_own_or_of_the_chrome() {
+        // A menu owns the pointer while it is up: the click that dismisses it is the menu's, not
+        // the canvas'.
+        assert!(pointer_owned_by_menu(true, false));
+        // The `Geometry` frame's method menus are the chrome's: the canvas learns about them from
+        // the pointer capture, never from a panel that sits under the pointer.
+        assert!(pointer_owned_by_menu(false, true));
+        assert!(pointer_owned_by_menu(true, true));
+        // No menu: the pointer is the canvas'.
+        assert!(!pointer_owned_by_menu(false, false));
     }
 
     #[test]
