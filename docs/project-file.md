@@ -22,11 +22,11 @@ its two line greys are a user setting, its visibility, cell size and subdivision
 model's ground plane and therefore the document's. The same split applies to the **recent
 projects** list of `File ▸ Open recents`: it is stored in `current.toml`, not in the document.
 
-## Layout (version 5)
+## Layout (version 6)
 
 ```toml
 # rFEA project document - see docs/project-file.md
-version = 5
+version = 6
 
 [units]
 length = "m"            # m | cm | mm
@@ -87,7 +87,7 @@ specific-heat = 450.0   # J/(kg*K)
 [[groups]]
 id = 1
 name = "Default"
-color = [250, 250, 250]
+color = [250, 250, 250, 255]   # [r, g, b, a] - the fourth number is the alpha factor
 section = 1             # optional: the section its members are made of
 material = 1            # optional: the material its members are made of
 
@@ -210,19 +210,20 @@ solver produced, and a project opened without a solver build keeps it.
 
 ## Version and converters
 
-`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `5`).
+`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `6`).
 
 - A file with a **higher** version is refused: `the project file is from a newer rFEA
-  (version N, this build reads 5)`. It is never guessed at, and an open that fails changes
+  (version N, this build reads 6)`. It is never guessed at, and an open that fails changes
   nothing.
 - A **converter** reads an older version and writes the current one. The version is the first
   thing to inspect; every field of the current schema is optional (bar `version`), so a
   layout that only gained keys reads an older file with the defaults. Version 1 files (no
   `[sections.mesh]`), version 2 files (no `[[sections.construction]]`), version 3 files (no
-  `[[sections.mesh.curves]]`) and version 4 files (no `[[materials]]` - the reserved
+  `[[sections.mesh.curves]]`), version 4 files (no `[[materials]]` - the reserved
   `[materials]` table's empty form reads as "no material", and a group carries no `material`
-  key) open unchanged.
-- `file save` always writes `version = 5` and the current key set.
+  key) and version 5 files (a group colour of three numbers, `[r, g, b]`, which reads as an
+  opaque `[r, g, b, 255]`) open unchanged.
+- `file save` always writes `version = 6` and the current key set.
 
 ## Validation on open
 

@@ -24,6 +24,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::color_dialog;
 use super::properties::PropertiesPanel;
 use super::sidebar::{self, SidebarPanel};
 use super::status_bar::status_height;
@@ -168,8 +169,8 @@ impl Default for AddDraft {
 }
 
 /// The colour of a group as egui paints it - shared with the group cell of the beam table.
-pub(super) fn colour_of(color: [u8; 3]) -> egui::Color32 {
-    egui::Color32::from_rgb(color[0], color[1], color[2])
+pub(super) fn colour_of(color: [u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3])
 }
 
 /// The name of `section` as the group cell shows it, or the `- None -` word when it has none.
@@ -496,8 +497,6 @@ struct RowContext<'a> {
     hovered: Option<GroupId>,
     /// Where this pass records the row the pointer is over now.
     next_hovered: &'a mut Option<GroupId>,
-    /// Whether a pointer button is down: a colour reaches the model once the pick ends.
-    pointer_down: bool,
     /// The contextual-menu look the row menu is drawn with.
     menu: MenuSettings,
     /// Where this pass records that the row context menu is open.
@@ -520,7 +519,6 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     // before it exists, the same one-pass lag egui's own hover has.
     let hovered = *data.hovered_row;
     *data.hovered_row = None;
-    let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
 
     let visuals = ui.visuals_mut();
     visuals.faint_bg_color = chrome::foregrounds(colors.background_intermediate)
@@ -557,7 +555,6 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
         drafts,
         hovered,
         next_hovered: &mut *data.hovered_row,
-        pointer_down,
         menu: data.menu,
         menu_open: &mut *data.menu_open,
         commands,
@@ -675,7 +672,8 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
         }
     }
 
-    // The colour: one command when the picker's gesture ends, like the swatch of the `Beams` frame.
+    // The colour: one command when the dialog closes, like the swatch of the `Beams` frame.
+    let mut color_open = None;
     {
         let draft = context
             .drafts
@@ -683,19 +681,16 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
             .or_insert_with(|| GroupDraft::of(group));
         let (_, cell) = row.col(|ui| {
             let mut colour = draft.color.unwrap_or_else(|| colour_of(draft.source.color));
-            let response = egui::widgets::color_picker::color_edit_button_srgba(
-                ui,
-                &mut colour,
-                egui::widgets::color_picker::Alpha::Opaque,
-            );
-            hovered |= response.hovered();
-            if response.changed() {
+            let edit = color_dialog::color_edit_button(ui, &mut colour, true, t);
+            hovered |= edit.hovered();
+            color_open = Some(edit.open);
+            if edit.changed() {
                 draft.color = Some(colour);
             }
         });
         hovered |= cell.hovered();
     }
-    if !context.pointer_down
+    if color_open == Some(false)
         && let Some(draft) = context.drafts.get_mut(&id)
         && let Some(colour) = draft.color.take()
         && colour != colour_of(draft.source.color)
@@ -862,11 +857,7 @@ fn add_row(
         );
     });
     row.col(|ui| {
-        egui::widgets::color_picker::color_edit_button_srgba(
-            ui,
-            &mut add.color,
-            egui::widgets::color_picker::Alpha::Opaque,
-        );
+        color_dialog::color_edit_button(ui, &mut add.color, true, t);
     });
     // A group that does not exist yet has no section: the column stays empty until one is
     // picked for it.
@@ -891,13 +882,13 @@ mod tests {
     use crate::app::settings::PROPERTIES_WIDTH_DEFAULT;
 
     /// A group with id `id`, named `name`, painted `color`.
-    fn group(id: u64, name: &str, color: [u8; 3]) -> Group {
+    fn group(id: u64, name: &str, color: [u8; 4]) -> Group {
         Group::new(GroupId::new(id), name.to_owned(), color)
     }
 
     #[test]
     fn a_draft_starts_from_the_group_and_is_clean() {
-        let walls = group(2, "Walls", [0x10, 0x20, 0x30]);
+        let walls = group(2, "Walls", [0x10, 0x20, 0x30, 255]);
         let draft = GroupDraft::of(&walls);
         assert_eq!(draft.source, walls);
         assert_eq!(draft.name, "Walls");
@@ -911,7 +902,7 @@ mod tests {
 
     #[test]
     fn a_typed_name_survives_the_next_frame_and_a_foreign_change_does_not() {
-        let walls = group(2, "Walls", [0x10, 0x20, 0x30]);
+        let walls = group(2, "Walls", [0x10, 0x20, 0x30, 255]);
         let mut draft = GroupDraft::of(&walls);
         draft.name = "Walls level 2".to_owned();
         assert!(draft.is_dirty(), "a typed name is an edit");
@@ -929,14 +920,14 @@ mod tests {
         assert!(!draft.is_dirty());
 
         // A clean row always shows the model.
-        let recoloured = renamed.with_color([1, 2, 3]);
+        let recoloured = renamed.with_color([1, 2, 3, 255]);
         refreshed(&mut draft, &recoloured);
         assert_eq!(draft.source, recoloured);
     }
 
     #[test]
     fn a_picked_colour_is_an_edit_until_the_model_takes_it() {
-        let walls = group(2, "Walls", [0x10, 0x20, 0x30]);
+        let walls = group(2, "Walls", [0x10, 0x20, 0x30, 255]);
         let mut draft = GroupDraft::of(&walls);
         draft.color = Some(egui::Color32::from_rgb(0xAB, 0xCD, 0xEF));
         assert!(draft.is_dirty(), "a pick in flight is an edit");

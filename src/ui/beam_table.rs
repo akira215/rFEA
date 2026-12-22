@@ -1063,7 +1063,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         model

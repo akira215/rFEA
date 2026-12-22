@@ -80,7 +80,11 @@ use crate::i18n::Language;
 use crate::ui::tiles::TilesState;
 
 /// Version of the settings schema; raised when an old file needs migrating.
-const SETTINGS_VERSION: u32 = 1;
+///
+/// Version 2 moved every transparency into the alpha factor of the colour it faded: an older
+/// file's `opacity`, `ghost_opacity` and `fill-opacity` keys are folded into the six-digit
+/// colours they stood beside when the file is read.
+const SETTINGS_VERSION: u32 = 2;
 
 /// Version of the schema of a pointer file written by rFEA 0.1.x.
 ///
@@ -1808,7 +1812,7 @@ mod tests {
             },
             // Not the default: the round-trip test compares the whole struct, so this is
             // what proves the marker size, its colour, both highlight rings and the ghost
-            // transparency persist.
+            // colour - alpha included - persist.
             nodes: NodeDisplay {
                 size: 2.5,
                 color: Color32::from_rgb(0x00, 0xFF, 0x80),
@@ -1816,11 +1820,11 @@ mod tests {
                 hover_color: Color32::from_rgb(0x10, 0x20, 0x30),
                 selection_diameter: 18.0,
                 selection_color: Color32::from_rgb(0x40, 0x50, 0x60),
-                ghost_opacity: 0.35,
+                ghost_color: Color32::from_rgba_unmultiplied(0x12, 0x34, 0x56, 0x80),
             },
             // ... and the same for the beams: thickness, both highlight lines, the length of the
             // axes of a selected beam's local gizmo, the size of the middle-snap triangle and the
-            // ghost transparency. The member's colour is its group's, so the display has none.
+            // ghost colour. The member's colour is its group's, so the display has none.
             beams: BeamDisplay {
                 size: 32.0,
                 hover_width: 3.0,
@@ -1830,11 +1834,11 @@ mod tests {
                 gizmo_size: 48.0,
                 middle_size: 12.0,
                 snap_size: 18.0,
-                ghost_opacity: 0.2,
+                ghost_color: Color32::from_rgba_unmultiplied(0x20, 0x44, 0x64, 0x40),
             },
             // ... and the section editor: the point marker, the drawn line, the construction
             // object, the ring of an open point, the highlight of a closed contour, the mesh
-            // colour and the arc handles, all fourteen values not the default.
+            // colour and the arc handles, all thirteen values not the default.
             section_editor: SectionDisplay {
                 point_size: 3.5,
                 point_color: Color32::from_rgb(0x12, 0x34, 0x56),
@@ -1845,29 +1849,28 @@ mod tests {
                 construction_style: ConstructionStyle::Dotted,
                 ring_diameter: 12.0,
                 ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
-                fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
-                fill_opacity: 0.55,
+                fill_color: Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80),
                 mesh_color: Color32::from_rgb(0x44, 0x55, 0x66),
                 handle_size: 3.5,
                 handle_color: Color32::from_rgb(0x88, 0x99, 0xAA),
             },
             // ... and the creation crosshair: its span and colour, the size and colour of the tool
-            // name and of the three coordinate fields, and the two plates with their transparency.
+            // name and of the three coordinate fields, and the two plates - alpha included.
             cursor: CursorDisplay {
                 size: 48.0,
                 color: Color32::from_rgb(0xAA, 0xBB, 0xCC),
                 text_size: 18.0,
                 text_color: Color32::from_rgb(0xDD, 0xEE, 0xF0),
-                field_color: Color32::from_rgb(0x11, 0x22, 0x33),
-                locked_color: Color32::from_rgb(0x44, 0x55, 0x66),
-                opacity: 0.4,
+                field_color: Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80),
+                locked_color: Color32::from_rgba_unmultiplied(0x44, 0x54, 0x68, 0x40),
             },
-            // ... and the selection window: both mode colours and the fill transparency, so
-            // the round trip proves all three persist.
+            // ... and the selection window: the crossing and enclosing outlines and their fills,
+            // so the round trip proves all four persist.
             selection_window: SelectionWindowDisplay {
                 crossing_color: Color32::from_rgb(0x11, 0xFF, 0x11),
+                crossing_fill: Color32::from_rgba_unmultiplied(0x20, 0x30, 0x20, 0x20),
                 window_color: Color32::from_rgb(0x22, 0x33, 0xFF),
-                fill_opacity: 0.45,
+                window_fill: Color32::from_rgba_unmultiplied(0x30, 0x30, 0x68, 0x20),
             },
             fonts: FontSettings {
                 menu: 22.0,
@@ -1882,8 +1885,7 @@ mod tests {
                 size: 180.0,
             },
             menu: MenuSettings {
-                background: Color32::from_rgb(0x20, 0x22, 0x28),
-                opacity: 0.6,
+                background: Color32::from_rgba_unmultiplied(0x20, 0x22, 0x28, 0x80),
                 text: Color32::from_rgb(0xF0, 0xE0, 0xD0),
                 font_size: 15.0,
             },
@@ -1893,8 +1895,8 @@ mod tests {
             grid: GridLook {
                 fade: 120.0,
                 colors: GridColors {
-                    minor: Color32::from_rgb(0x70, 0x70, 0x70),
-                    major: Color32::from_rgb(0xA0, 0xA0, 0xA0),
+                    minor: Color32::from_rgba_unmultiplied(0x70, 0x70, 0x70, 0x40),
+                    major: Color32::from_rgba_unmultiplied(0x68, 0x68, 0x68, 0x80),
                 },
             },
             // The workspace arrangement is view state too: a visibility and a share
@@ -2035,7 +2037,7 @@ mod tests {
     fn the_file_is_readable_toml_with_the_documented_sections() {
         let text = toml::to_string_pretty(&non_default_settings()).unwrap();
         for expected in [
-            "version = 1",
+            "version = 2",
             "[window]",
             "width = 1600",
             "maximized = true",
@@ -2057,12 +2059,12 @@ mod tests {
             "[nodes]",
             "size = 2.5",
             "color = \"#00FF80\"",
-            "ghost_opacity = 0.35",
+            "ghost_color = \"#12345680\"",
             "[beams]",
             "hover_width = 3.0",
             "selection_color = \"#778899\"",
             "snap_size = 18.0",
-            "ghost_opacity = 0.2",
+            "ghost_color = \"#20446440\"",
             "[section-editor]",
             "point_size = 3.5",
             "point_color = \"#123456\"",
@@ -2070,12 +2072,12 @@ mod tests {
             "line_color = \"#654321\"",
             "ring_diameter = 12.0",
             "ring_color = \"#770077\"",
-            "fill_color = \"#112233\"",
-            "fill_opacity = 0.55",
+            "fill_color = \"#10203080\"",
             "[selection-window]",
             "crossing-color = \"#11FF11\"",
+            "crossing-fill = \"#20302020\"",
             "window-color = \"#2233FF\"",
-            "fill-opacity = 0.45",
+            "window-fill = \"#30306820\"",
             "[properties]",
             "width = 380.0",
             "tab = \"beams\"",
@@ -2083,8 +2085,7 @@ mod tests {
             "corner = \"bottom-left\"",
             "size = 180.0",
             "[menu]",
-            "background = \"#202228\"",
-            "opacity = 0.6",
+            "background = \"#20222880\"",
             "text = \"#F0E0D0\"",
             "font-size = 15.0",
             "[tiles]",
@@ -2495,8 +2496,7 @@ mod tests {
             construction_style: ConstructionStyle::Dotted,
             ring_diameter: 12.0,
             ring_color: Color32::from_rgb(0x77, 0x00, 0x77),
-            fill_color: Color32::from_rgb(0x11, 0x22, 0x33),
-            fill_opacity: 0.55,
+            fill_color: Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80),
             mesh_color: Color32::from_rgb(0x22, 0x33, 0x44),
             handle_size: 3.2,
             handle_color: Color32::from_rgb(0x88, 0x99, 0xAA),
@@ -2520,8 +2520,11 @@ mod tests {
         assert_eq!(display.construction_style(), ConstructionStyle::Dotted);
         assert_eq!(display.ring_diameter(), 12.0);
         assert_eq!(display.ring_color(), Color32::from_rgb(0x77, 0x00, 0x77));
-        assert_eq!(display.fill_color(), Color32::from_rgb(0x11, 0x22, 0x33));
-        assert_eq!(display.fill_opacity(), 0.55);
+        assert_eq!(
+            display.fill_color(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+        );
+        assert_eq!(display.fill_color().a(), 0x80);
         assert_eq!(display.mesh_color(), Color32::from_rgb(0x22, 0x33, 0x44));
         assert_eq!(display.handle_size(), 3.2);
         assert_eq!(display.handle_color(), Color32::from_rgb(0x88, 0x99, 0xAA));
@@ -2536,26 +2539,34 @@ mod tests {
     }
 
     #[test]
-    fn the_ghost_transparencies_are_persistent_data() {
-        let dir = TempDir::new("ghost-opacity");
+    fn the_ghost_colours_are_persistent_data() {
+        let dir = TempDir::new("ghost-colour");
         let now = Instant::now();
         let mut store = ConfigStore::open(Some(dir.current()), now);
         store.set_nodes(NodeDisplay {
-            ghost_opacity: 0.2,
+            ghost_color: Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80),
             ..NodeDisplay::default()
         });
         store.set_beams(BeamDisplay {
-            ghost_opacity: 0.3,
+            ghost_color: Color32::from_rgba_unmultiplied(0x44, 0x54, 0x68, 0x40),
             ..BeamDisplay::default()
         });
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
 
-        // A later start reads both back: the two ghost transparencies belong to the user's
-        // settings file, not to the tools' session state.
+        // A later start reads both back: the two ghost colours - alpha included - belong to the
+        // user's settings file, not to the tools' session state.
         let (parsed, status) = read_settings(&dir.current());
         assert_eq!(status, LoadStatus::Loaded);
-        assert_eq!(parsed.nodes().ghost_opacity(), 0.2);
-        assert_eq!(parsed.beams().ghost_opacity(), 0.3);
+        assert_eq!(
+            parsed.nodes().ghost_color(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+        );
+        assert_eq!(parsed.nodes().ghost_color().a(), 0x80);
+        assert_eq!(
+            parsed.beams().ghost_color(),
+            Color32::from_rgba_unmultiplied(0x44, 0x54, 0x68, 0x40)
+        );
+        assert_eq!(parsed.beams().ghost_color().a(), 0x40);
     }
 
     #[test]
@@ -2565,24 +2576,84 @@ mod tests {
         let mut store = ConfigStore::open(Some(dir.current()), now);
         store.set_selection_window(SelectionWindowDisplay {
             crossing_color: Color32::from_rgb(0x00, 0x80, 0x00),
-            fill_opacity: 0.6,
+            crossing_fill: Color32::from_rgba_unmultiplied(0x20, 0x30, 0x20, 0x20),
             ..SelectionWindowDisplay::default()
         });
         assert_eq!(store.save_if_dirty(now).unwrap().unwrap(), dir.current());
 
-        // A later start reads them back: the two colours and the fill are user settings,
-        // not view state that lives only in memory.
+        // A later start reads them back: the outlines, the fills and their alpha factors are
+        // user settings, not view state that lives only in memory.
         let (parsed, status) = read_settings(&dir.current());
         assert_eq!(status, LoadStatus::Loaded);
         assert_eq!(
             parsed.selection_window().crossing_color(),
             Color32::from_rgb(0x00, 0x80, 0x00)
         );
-        assert_eq!(parsed.selection_window().fill_opacity(), 0.6);
+        assert_eq!(
+            parsed.selection_window().crossing_fill(),
+            Color32::from_rgba_unmultiplied(0x20, 0x30, 0x20, 0x20)
+        );
+        assert_eq!(parsed.selection_window().crossing_fill().a(), 0x20);
         // ... and the window colour nobody touched kept its default.
         assert_eq!(
             parsed.selection_window().window_color(),
             SelectionWindowDisplay::default().window_color()
+        );
+    }
+
+    #[test]
+    fn a_legacy_transparency_key_is_folded_into_the_colour_it_used_to_fade() {
+        // A file written before the alpha factor moved into the colour: six-digit colours and
+        // the opacity keys beside them. Each transparency becomes the alpha of its colour, so
+        // the menu, the plates, the highlight and the grid look exactly as they were left.
+        let text = "\
+version = 1
+[nodes]
+color = \"#E15555\"
+ghost_opacity = 0.5
+[beams]
+ghost_opacity = 0.25
+[section-editor]
+fill_color = \"#4CF050\"
+fill_opacity = 0.5
+[cursor]
+field-color = \"#00FF00\"
+locked-color = \"#FF0000\"
+opacity = 0.5
+[selection-window]
+crossing-color = \"#90EE90\"
+window-color = \"#ADD8E6\"
+fill-opacity = 0.5
+[menu]
+background = \"#1B1B1F\"
+opacity = 0.5
+[grid]
+minor = \"#646464\"
+major = \"#5A5A5A\"
+";
+        let file: SettingsFile = toml::from_str(text).expect("the legacy file is readable");
+
+        let nodes = file.nodes();
+        assert_eq!(
+            nodes.ghost_color(),
+            Color32::from_rgba_unmultiplied(0xE1, 0x55, 0x55, 128)
+        );
+        assert_eq!(file.beams().ghost_color().a(), 64);
+        assert_eq!(
+            file.section_editor().fill_color(),
+            Color32::from_rgba_unmultiplied(0x4C, 0xF0, 0x50, 128)
+        );
+        assert_eq!(file.cursor().field_color().a(), 128);
+        assert_eq!(file.cursor().locked_color().a(), 128);
+        assert_eq!(file.selection_window().crossing_fill().a(), 128);
+        assert_eq!(file.selection_window().window_fill().a(), 128);
+        assert_eq!(file.menu().background.a(), 128);
+        assert_eq!(file.grid().colors.minor.a(), 89);
+        assert_eq!(file.grid().colors.major.a(), 153);
+        // The fold keeps the colour itself: the menu is the one the file named, at the opacity.
+        assert_eq!(
+            file.menu().background,
+            Color32::from_rgba_unmultiplied(0x1B, 0x1B, 0x1F, 128)
         );
     }
 

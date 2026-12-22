@@ -78,18 +78,37 @@ pub(crate) fn parse_line(line: &str) -> Result<Option<Invocation>, CommandError>
     }))
 }
 
-/// Parses a `#rrggbb` color; the leading `#` is optional.
+/// Parses an opaque `#rrggbb` color; the leading `#` is optional.
 ///
 /// The syntax itself belongs to [`crate::app::settings`], which is also what the
 /// `settings.toml` file is read and written with, so both accept one color format.
+/// Settings that cannot store a transparency use this one, which refuses an eight-digit
+/// color instead of silently dropping its alpha.
 pub(crate) fn parse_color(text: &str) -> Result<Color32, CommandError> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() == 8 {
+        return Err(CommandError::InvalidValue {
+            value: text.to_owned(),
+            expected: "an opaque #rrggbb color",
+        });
+    }
     parse_hex(text).ok_or_else(|| CommandError::InvalidValue {
         value: text.to_owned(),
         expected: "a #rrggbb color",
     })
 }
 
-/// Formats a color as `#rrggbb`, the syntax [`parse_color`] accepts.
+/// Parses a `#rrggbb` or `#rrggbbaa` color; the leading `#` is optional.
+///
+/// Used by every setting that carries the transparency inside the color itself.
+pub(crate) fn parse_color_alpha(text: &str) -> Result<Color32, CommandError> {
+    parse_hex(text).ok_or_else(|| CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a #rrggbb or #rrggbbaa color",
+    })
+}
+
+/// Formats a color as `#rrggbb`, or `#rrggbbaa` while it is translucent.
 pub(crate) fn format_color(color: Color32) -> String {
     format_hex(color)
 }
@@ -167,5 +186,33 @@ mod tests {
         let color = Color32::from_rgb(0x00, 0x0A, 0xFF);
         assert_eq!(format_color(color), "#000AFF");
         assert_eq!(parse_color(&format_color(color)).unwrap(), color);
+    }
+
+    #[test]
+    fn an_alpha_capable_color_takes_eight_digits_and_prints_them_back() {
+        let translucent = Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80);
+        assert_eq!(parse_color_alpha("#10203080").unwrap(), translucent);
+        assert_eq!(parse_color_alpha("10203080").unwrap(), translucent);
+        assert_eq!(format_color(translucent), "#10203080");
+        // Six digits stay opaque, and an opaque color still prints six digits.
+        let opaque = parse_color_alpha("#102030").unwrap();
+        assert!(opaque.is_opaque());
+        assert_eq!(format_color(opaque), "#102030");
+        for text in ["#1234567", "#123456789", "#GGGGGGGG", "blue"] {
+            let error = parse_color_alpha(text).unwrap_err();
+            assert!(
+                error.to_string().contains("#rrggbbaa"),
+                "{text} produced {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_opaque_target_refuses_an_alpha_rather_than_dropping_it() {
+        // `colors`, `model group` and every other setting that stores RGB only refuses an
+        // eight-digit color, so no alpha is silently lost.
+        let error = parse_color("#10203080").unwrap_err();
+        assert!(error.to_string().contains("opaque"), "{error}");
+        assert!(parse_color("#102030").is_ok());
     }
 }

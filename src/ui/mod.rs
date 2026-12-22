@@ -23,7 +23,9 @@ mod app_bar;
 pub(crate) mod beam_orientation_dialog;
 pub(crate) mod beam_table;
 pub(crate) mod chrome;
+pub(crate) mod color_dialog;
 pub(crate) mod console;
+
 mod fonts;
 pub(crate) mod gizmo;
 pub(crate) mod group_table;

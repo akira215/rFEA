@@ -854,16 +854,16 @@ impl GhostAssets {
     }
 }
 
-/// The colour a ghost marker is painted with: the node colour at `nodes ghost opacity`.
+/// The colour a ghost marker is painted with: the `nodes ghost color` itself.
 fn node_ghost_rgba(display: NodeDisplay) -> [u8; 4] {
-    let colour = display.color();
-    [colour.r(), colour.g(), colour.b(), display.ghost_alpha()]
+    display.ghost_color().to_srgba_unmultiplied()
 }
 
-/// The colour a ghost member is painted with: the colour of **its group** at `beams ghost opacity`.
+/// The colour a ghost member is painted with: the colour of **its group**, so the user sees which
+/// members are moving, at the alpha factor of the `beams ghost color`.
 fn member_ghost_rgba(model: &Model, beam: &Beam, display: BeamDisplay) -> [u8; 4] {
-    let colour = super::beams::member_colour(model, beam);
-    [colour.r(), colour.g(), colour.b(), display.ghost_alpha()]
+    let [red, green, blue, _] = super::beams::member_colour(model, beam).to_srgba_unmultiplied();
+    [red, green, blue, display.ghost_color().a()]
 }
 
 /// Keeps the ghost on the selection the gesture is moving, while one is in flight.

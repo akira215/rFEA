@@ -168,12 +168,6 @@ const GRID_MIN_PIXELS: f32 = 6.0;
 /// Largest number of grid lines one level may draw, so a wild zoom cannot stall a frame.
 const MAX_GRID_LINES: usize = 400;
 
-/// Opacity of the minor grid lines, matching the 3D grid's levels.
-const MINOR_ALPHA: f32 = 0.35;
-
-/// Opacity of the major grid lines.
-const MAJOR_ALPHA: f32 = 0.6;
-
 /// Opacity of the two axis lines.
 const AXIS_ALPHA: f32 = 0.95;
 
@@ -6428,7 +6422,7 @@ pub(crate) fn section_view(
                 edit.target,
                 radius / MM_PER_M,
                 *scene.display,
-                scene.beams.ghost_opacity(),
+                scene.beams.ghost_color(),
             );
         }
     }
@@ -6627,18 +6621,14 @@ pub(crate) fn section_view(
                         center,
                         radius,
                         *scene.display,
-                        scene.beams.ghost_opacity(),
+                        scene.beams.ghost_color(),
                     );
                 }
                 let marker = scene.display.point_size() * 0.5 * view.zoom();
                 if marker > 0.0 {
-                    let alpha = scene.nodes.ghost_opacity();
+                    let ghost = scene.nodes.ghost_color();
                     for point in &circle.points {
-                        painter.circle_filled(
-                            view.screen(*point, centre),
-                            marker,
-                            scene.display.point_color().gamma_multiply(alpha),
-                        );
+                        painter.circle_filled(view.screen(*point, centre), marker, ghost);
                     }
                 }
             }
@@ -6659,13 +6649,9 @@ pub(crate) fn section_view(
                 }
                 let marker = scene.display.point_size() * 0.5 * view.zoom();
                 if marker > 0.0 {
-                    let alpha = scene.nodes.ghost_opacity();
+                    let ghost = scene.nodes.ghost_color();
                     for point in &arc.points {
-                        painter.circle_filled(
-                            view.screen(*point, centre),
-                            marker,
-                            scene.display.point_color().gamma_multiply(alpha),
-                        );
+                        painter.circle_filled(view.screen(*point, centre), marker, ghost);
                     }
                 }
             }
@@ -6685,12 +6671,8 @@ pub(crate) fn section_view(
                 if marker > 0.0
                     && let Some(first) = rectangle.first
                 {
-                    let alpha = scene.nodes.ghost_opacity();
-                    painter.circle_filled(
-                        view.screen(first, centre),
-                        marker,
-                        scene.display.point_color().gamma_multiply(alpha),
-                    );
+                    let ghost = scene.nodes.ghost_color();
+                    painter.circle_filled(view.screen(first, centre), marker, ghost);
                 }
             }
             // The points the snapping locks captured wear a ring, so the user sees why the
@@ -7094,7 +7076,7 @@ fn paint_fill(
     display: SectionDisplay,
 ) {
     let mut triangles = egui::Mesh::default();
-    let color = display.fill_color().gamma_multiply(display.fill_opacity());
+    let color = display.fill_color();
     for vertex in &fill.vertices {
         triangles.colored_vertex(view.screen(*vertex * MM_PER_M, centre), color);
     }
@@ -7500,22 +7482,28 @@ fn paint_corner_ghost(
     );
 }
 
-/// The stroke the line being drawn is previewed with: the draft line's own width and colour at
-/// the `beams ghost opacity` the 3D beam tool previews its ghost member with.
+/// The stroke the line being drawn is previewed with: the draft line's own width in the
+/// `beams ghost color` the 3D beam tool previews its ghost member with.
 ///
 /// The line in hand is a **ghost** - the edge as it will look, told apart from the drawn ones by
-/// its transparency until the placement turns it into a real line.
+/// its colour and transparency until the placement turns it into a real line.
 fn line_ghost_stroke(display: SectionDisplay, beams: BeamDisplay) -> egui::Stroke {
-    egui::Stroke::new(
-        display.line_width(),
-        display.line_color().gamma_multiply(beams.ghost_opacity()),
-    )
+    egui::Stroke::new(display.line_width(), beams.ghost_color())
 }
 
-/// Paints the ghost circle the circle tool is drawing, at `alpha` of the outline's colour.
+/// The transparency a ghost colour carries, as the factor `gamma_multiply` scales with.
+///
+/// The ghosts of moved and transformed geometry keep the colours of the geometry itself; the
+/// alpha factor of the ghost colour sets how see-through they are.
+fn ghost_alpha(color: egui::Color32) -> f32 {
+    f32::from(color.a()) / 255.0
+}
+
+/// Paints the ghost circle the circle tool is drawing, in the `ghost` colour.
 ///
 /// `center` and `radius` are in millimetres, like every point of the editable draft; the outline
-/// is the draft line's own width, so the ghost reads as the circle it will become, only fainter.
+/// is the draft line's own width, so the ghost reads as the circle it will become, only in the
+/// translucent ghost colour.
 fn paint_circle_ghost(
     painter: &egui::Painter,
     view: &View2d,
@@ -7523,17 +7511,14 @@ fn paint_circle_ghost(
     center: DVec2,
     radius: f64,
     display: SectionDisplay,
-    alpha: f32,
+    ghost: egui::Color32,
 ) {
     let at = view.screen(center, centre);
     let screen_radius = radius as f32 * view.zoom();
     if screen_radius <= 0.0 {
         return;
     }
-    let stroke = egui::Stroke::new(
-        display.line_width(),
-        display.line_color().gamma_multiply(alpha),
-    );
+    let stroke = egui::Stroke::new(display.line_width(), ghost);
     painter.circle_stroke(at, screen_radius, stroke);
 }
 
@@ -7614,12 +7599,9 @@ fn paint_radius_ghost(
     target: RadiusTarget,
     radius: f64,
     display: SectionDisplay,
-    alpha: f32,
+    ghost: egui::Color32,
 ) {
-    let stroke = egui::Stroke::new(
-        display.line_width(),
-        display.line_color().gamma_multiply(alpha),
-    );
+    let stroke = egui::Stroke::new(display.line_width(), ghost);
     match target {
         RadiusTarget::Circle(id) => {
             let Some(circle) = draft.circles().get(id) else {
@@ -7837,21 +7819,17 @@ fn paint_picks(
 }
 
 /// Draws the box or the lasso, in the colours `select window crossing|window color` and
-/// `select window fill opacity` set: a dashed perimeter with the fill inside it.
+/// `select window crossing|window fill` set: a dashed perimeter with the fill inside it.
 fn paint_band(painter: &egui::Painter, band: &SectionBand, style: SelectionWindowDisplay) {
     match band {
         SectionBand::Pressed { .. } => {}
         SectionBand::Rectangle { anchor, current } => {
-            let color = match SectionSelectMode::of(*anchor, *current) {
-                SectionSelectMode::Crossing => style.crossing_color(),
-                SectionSelectMode::Window => style.window_color(),
+            let (color, fill) = match SectionSelectMode::of(*anchor, *current) {
+                SectionSelectMode::Crossing => (style.crossing_color(), style.crossing_fill()),
+                SectionSelectMode::Window => (style.window_color(), style.window_fill()),
             };
             let rect = egui::Rect::from_two_pos(*anchor, *current);
-            painter.rect_filled(
-                rect,
-                egui::CornerRadius::ZERO,
-                color.gamma_multiply(style.fill_opacity()),
-            );
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, fill);
             let stroke = egui::Stroke::new(RING_STROKE, color);
             let corners = [
                 rect.min,
@@ -7900,7 +7878,9 @@ fn paint_move_ghost(
     let Some(delta) = movement.delta(&MoveLive::of(movement)) else {
         return;
     };
-    let alpha = nodes.ghost_opacity();
+    // The moved geometry keeps its own colours; the ghost colour of the node tool sets how
+    // transparent the ghost is, like the 3D move tool's ghost.
+    let alpha = ghost_alpha(nodes.ghost_color());
     let shift = delta / MM_PER_M;
     let target = (movement.origin + delta) / MM_PER_M;
     if movement.kind == SectionMoveKind::Copy {
@@ -8153,7 +8133,7 @@ fn paint_modifier_ghost(
     display: SectionDisplay,
     beams: BeamDisplay,
 ) {
-    let alpha = beams.ghost_opacity();
+    let alpha = ghost_alpha(beams.ghost_color());
     let ghost = line_ghost_stroke(display, beams);
     match edit {
         ModifierEdit::Rotate(rotate) => {
@@ -8645,23 +8625,11 @@ fn paint_grid(painter: &egui::Painter, rect: egui::Rect, view: &View2d, grid: &G
         max = max.max(point);
     }
     let major = MINOR_MM * MAJOR_CELLS;
-    for (step, colour, alpha) in [
-        (MINOR_MM, grid.colors.minor, MINOR_ALPHA),
-        (major, grid.colors.major, MAJOR_ALPHA),
-    ] {
+    for (step, colour) in [(MINOR_MM, grid.colors.minor), (major, grid.colors.major)] {
         if step as f32 * view.zoom() < GRID_MIN_PIXELS {
             continue;
         }
-        paint_level(
-            painter,
-            view,
-            centre,
-            min,
-            max,
-            step,
-            major,
-            colour.gamma_multiply(alpha),
-        );
+        paint_level(painter, view, centre, min, max, step, major, colour);
     }
     paint_axes(painter, view, centre, min, max);
 }
@@ -10759,16 +10727,13 @@ mod tests {
 
     #[test]
     fn the_line_in_hand_is_drawn_as_a_ghost() {
-        // The line being drawn is the draft line's colour at the beams' ghost opacity, told
+        // The line being drawn is the beams' ghost colour at the draft line's own width, told
         // apart from the lines already drawn.
         let display = SectionDisplay::default();
         let beams = BeamDisplay::default();
         let ghost = line_ghost_stroke(display, beams);
         assert_eq!(ghost.width, display.line_width());
-        assert_eq!(
-            ghost.color,
-            display.line_color().gamma_multiply(beams.ghost_opacity())
-        );
+        assert_eq!(ghost.color, beams.ghost_color());
         assert_ne!(ghost.color, display.line_color());
     }
 
@@ -11210,12 +11175,13 @@ mod tests {
         let fill = draft
             .closed_material()
             .expect("the closed square has material");
+        // The fill colour carries its own alpha factor, which is the transparency of the
+        // highlight.
         let display = SectionDisplay {
-            fill_color: egui::Color32::from_rgb(0x10, 0x80, 0x40),
-            fill_opacity: 0.35,
+            fill_color: egui::Color32::from_rgba_unmultiplied(0x10, 0x80, 0x40, 0x80),
             ..SectionDisplay::default()
         };
-        let expected = display.fill_color().gamma_multiply(display.fill_opacity());
+        let expected = display.fill_color();
         let view = View2d::default();
         let centre = egui::pos2(200.0, 200.0);
         let mut painted_vertices = 0;

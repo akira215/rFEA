@@ -816,8 +816,8 @@ pub(crate) fn context_menu_style(base: &egui::Style, menu: MenuSettings) -> egui
     let mut style = base.clone();
     let background = menu.background;
 
-    // The frame: the user's colour at the user's transparency, without a rim.
-    style.visuals.window_fill = menu.fill();
+    // The frame: the user's colour, its own alpha factor included, without a rim.
+    style.visuals.window_fill = background;
     style.visuals.window_stroke = egui::Stroke::NONE;
 
     // Flat items - the frame is the menu, not the buttons - with a faint hover
@@ -1271,16 +1271,15 @@ mod tests {
     fn the_context_menu_style_follows_the_menu_settings() {
         let base = egui::Style::default();
         let menu = MenuSettings {
-            background: egui::Color32::from_rgb(0x10, 0x20, 0x30),
-            opacity: 0.5,
+            background: egui::Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 128),
             text: egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
             font_size: 22.0,
         };
 
         let style = context_menu_style(&base, menu);
 
-        // The frame: the chosen colour at the chosen transparency, without a rim.
-        assert_eq!(style.visuals.window_fill, menu.fill());
+        // The frame: the chosen colour, its alpha factor included, without a rim.
+        assert_eq!(style.visuals.window_fill, menu.background);
         assert_eq!(style.visuals.window_fill.a(), 128);
         assert_eq!(style.visuals.window_stroke, egui::Stroke::NONE);
         // The items: the chosen text colour and size.
@@ -1321,8 +1320,7 @@ mod tests {
         // so that is what the gizmo swaps for the duration of the menu.
         let ctx = egui::Context::default();
         let menu = MenuSettings {
-            background: egui::Color32::from_rgb(0x40, 0x10, 0x10),
-            opacity: 0.4,
+            background: egui::Color32::from_rgba_unmultiplied(0x40, 0x10, 0x10, 102),
             text: egui::Color32::from_rgb(0xC0, 0xD0, 0xE0),
             font_size: 20.0,
         };
@@ -1333,8 +1331,11 @@ mod tests {
         let current = ctx.global_style();
         // What `Popup::show` does with the style it finds.
         let frame = egui::Frame::popup(&current);
-        assert_eq!(frame.fill, menu.fill(), "the menu frame ignores the colour");
-        assert_eq!(frame.fill.a(), 102, "opacity 0.4 is not applied");
+        assert_eq!(
+            frame.fill, menu.background,
+            "the menu frame ignores the colour"
+        );
+        assert_eq!(frame.fill.a(), 102, "the alpha factor is not applied");
         assert_eq!(
             current.visuals.override_text_color,
             Some(menu.text),

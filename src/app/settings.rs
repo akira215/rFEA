@@ -921,22 +921,14 @@ pub(crate) fn clamp_font_size(size: f32) -> f32 {
     }
 }
 
-/// Smallest opacity a contextual menu may be set to, as a fraction of the
-/// background colour.
-///
-/// A menu the user cannot see is a menu the user cannot use, so the range stops
-/// well short of fully transparent.
-pub(crate) const MENU_OPACITY_MIN: f32 = 0.2;
-
-/// Largest opacity a contextual menu may be set to, i.e. fully opaque.
-pub(crate) const MENU_OPACITY_MAX: f32 = 1.0;
-
-/// Opacity contextual menus start with.
-pub(crate) const MENU_OPACITY_DEFAULT: f32 = 0.85;
-
 /// Background contextual menus start with: a dark neutral, one shade above the
-/// console.
-const DEFAULT_MENU_BACKGROUND: Color32 = Color32::from_rgb(27, 27, 31);
+/// console, at the `0.85` alpha a contextual menu has always been drawn with.
+const DEFAULT_MENU_BACKGROUND: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x1B, 0x1B, 0x1F, 217);
+
+/// Alpha a contextual menu background was drawn with while the transparency was a
+/// setting of its own: the value a legacy `[menu] opacity` key is read against.
+const MENU_OPACITY_DEFAULT: f32 = 0.85;
 
 /// Text colour contextual menus start with: a near-white that reads on the default
 /// background.
@@ -944,18 +936,15 @@ const DEFAULT_MENU_TEXT: Color32 = Color32::from_gray(235);
 
 /// How a contextual menu is painted.
 ///
-/// The colour is stored opaque and the transparency separately, so a user can fade
-/// a menu without losing the colour they picked, and the `Context menu` tab can
-/// offer one picker and one slider. The text colour and size belong to the menu -
-/// not to [`FontSettings`] - because a menu is the only surface they affect.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+/// The background colour carries its own alpha factor, so the transparency of the
+/// menu is part of the colour the picker edits. The text colour and size belong to
+/// the menu - not to [`FontSettings`] - because a menu is the only surface they affect.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct MenuSettings {
-    /// Background colour of a contextual menu, at full opacity.
+    /// Background colour of a contextual menu, alpha included.
     #[serde(with = "hex_color")]
     pub(crate) background: Color32,
-    /// Opacity of the background, in [`MENU_OPACITY_MIN`]..=[`MENU_OPACITY_MAX`].
-    pub(crate) opacity: f32,
     /// Colour of the menu items.
     #[serde(with = "hex_color")]
     pub(crate) text: Color32,
@@ -964,41 +953,74 @@ pub(crate) struct MenuSettings {
     pub(crate) font_size: f32,
 }
 
+/// The keys of a `[menu]` table, with the legacy `opacity` key the transparency used to be
+/// stored in.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct MenuSettingsFile {
+    /// Background colour as written; `None` while the key is missing.
+    background: Option<String>,
+    /// Transparency a file written before the alpha factor moved into the colour carries.
+    opacity: Option<f32>,
+    /// Text colour as written; `None` while the key is missing.
+    text: Option<String>,
+    /// Text size; the struct default already holds [`FONT_SIZE_DEFAULT`].
+    font_size: f32,
+}
+
+impl Default for MenuSettingsFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        Self {
+            background: None,
+            opacity: None,
+            text: None,
+            font_size: FONT_SIZE_DEFAULT,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MenuSettings {
+    /// Reads a `[menu]` table, folding a legacy `opacity` key into the background colour.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = MenuSettingsFile::deserialize(deserializer)?;
+        let defaults = MenuSettings::default();
+        let mut background = match file.background {
+            Some(text) => parse_hex_field(&text)?,
+            None => defaults.background,
+        };
+        if let Some(opacity) = file.opacity {
+            background = legacy_alpha(background, opacity, MENU_OPACITY_DEFAULT);
+        }
+        let text = match file.text {
+            Some(text) => parse_hex_field(&text)?,
+            None => defaults.text,
+        };
+        Ok(Self {
+            background,
+            text,
+            font_size: file.font_size,
+        }
+        .clamped())
+    }
+}
+
 impl MenuSettings {
     /// Every value pulled back into its allowed range.
     ///
-    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the
-    /// opacity and the text size are clamped whenever they are read, set or applied.
+    /// A hand-edited `settings.toml` can hold any number (even a TOML `nan`), so the text
+    /// size is clamped whenever it is read, set or applied.
     pub(crate) fn clamped(self) -> Self {
         Self {
             background: self.background,
-            opacity: clamp_menu_opacity(self.opacity),
             text: self.text,
             font_size: clamp_font_size(self.font_size),
         }
     }
 
-    /// Opacity in use, inside the allowed range.
-    pub(crate) fn opacity(self) -> f32 {
-        self.clamped().opacity
-    }
-
     /// Size of the menu text, in egui points, inside the allowed range.
     pub(crate) fn font_size(self) -> f32 {
         self.clamped().font_size
-    }
-
-    /// The colour a contextual menu is filled with: the background at the chosen
-    /// opacity.
-    pub(crate) fn fill(self) -> Color32 {
-        let settings = self.clamped();
-        let alpha = (settings.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgba_unmultiplied(
-            settings.background.r(),
-            settings.background.g(),
-            settings.background.b(),
-            alpha,
-        )
     }
 }
 
@@ -1007,23 +1029,9 @@ impl Default for MenuSettings {
     fn default() -> Self {
         Self {
             background: DEFAULT_MENU_BACKGROUND,
-            opacity: MENU_OPACITY_DEFAULT,
             text: DEFAULT_MENU_TEXT,
             font_size: FONT_SIZE_DEFAULT,
         }
-    }
-}
-
-/// `opacity` floored and capped into
-/// [`MENU_OPACITY_MIN`]..=[`MENU_OPACITY_MAX`].
-///
-/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
-/// [`MENU_OPACITY_DEFAULT`] instead of poisoning the whole setting.
-pub(crate) fn clamp_menu_opacity(opacity: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(MENU_OPACITY_MIN, MENU_OPACITY_MAX)
-    } else {
-        MENU_OPACITY_DEFAULT
     }
 }
 
@@ -1255,32 +1263,28 @@ pub(crate) const SELECTION_DIAMETER_DEFAULT: f32 = 6.0;
 /// colour as well as by its wider band and its id.
 pub(crate) const SELECTION_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFA, 0xFA, 0xFA);
 
-/// Smallest opacity a ghost marker or ghost member may be drawn with.
-pub(crate) const GHOST_OPACITY_MIN: f32 = 0.1;
+/// Colour the ghost marker the node tool previews starts with: the marker red at the quarter
+/// alpha a ghost has always been drawn with.
+pub(crate) const NODE_GHOST_COLOR_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xE1, 0x55, 0x55, 64);
 
-/// Largest opacity a ghost marker or ghost member may be drawn with.
-pub(crate) const GHOST_OPACITY_MAX: f32 = 1.0;
+/// Colour the ghost of a member being drawn starts with: the near-white of the default group
+/// at the quarter alpha a ghost has always been drawn with.
+pub(crate) const BEAM_GHOST_COLOR_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xFA, 0xFA, 0xFA, 64);
 
-/// Opacity the ghost marker the node tool previews starts with.
-///
-/// A quarter, like the ghost member: the ghost is the node about to be created, so it is told
-/// apart from the real markers by its transparency while still showing the colour it will have.
-pub(crate) const NODE_GHOST_OPACITY_DEFAULT: f32 = 0.25;
-
-/// Opacity the ghost of a member being drawn starts with.
-///
-/// A quarter: a member is a long glyph, so it reads as a hint of the member to come at the same
-/// transparency as the node ghost.
-pub(crate) const BEAM_GHOST_OPACITY_DEFAULT: f32 = 0.25;
+/// Alpha the two ghosts were drawn with while the transparency was a setting of its own: the
+/// value a legacy `ghost_opacity` key is read against.
+const GHOST_OPACITY_DEFAULT: f32 = 0.25;
 
 /// How the node markers and their highlight rings are drawn.
 ///
 /// `size` is the **diameter** of the sphere a node is drawn as, in centimetres - the
 /// unit the node table shows its coordinates in, so the two read together - and `color`
-/// is the one colour **every** marker is painted with. Both are display preferences,
-/// not project state: the model carries neither, so `nodes size 4` / `nodes color
-/// #00FF00` and the fields of the `Nodes` frame mean the same thing, and they are
-/// stored per user in the `[nodes]` table of the settings file.
+/// is the one colour **every** marker is painted with, alpha included. Both are display
+/// preferences, not project state: the model carries neither, so `nodes size 4` /
+/// `nodes color #00FF00` and the fields of the `Nodes` frame mean the same thing, and they
+/// are stored per user in the `[nodes]` table of the settings file.
 ///
 /// The two highlight rings are preferences for the same reason: `hover_diameter` and
 /// `selection_diameter` are how much **larger than the marker** the ring is drawn, in
@@ -1289,52 +1293,106 @@ pub(crate) const BEAM_GHOST_OPACITY_DEFAULT: f32 = 0.25;
 /// its inner edge is the marker's own on-screen edge, its outer edge half the extra
 /// diameter beyond it; `0` leaves no band at all.
 ///
-/// `ghost_opacity` is the transparency of the **ghost marker** the node tool previews on the
-/// point the next click would use: the ghost takes the marker's size and colour, and only its
-/// opacity tells it apart from a node that exists.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+/// `ghost_color` is the colour - alpha included - of the **ghost marker** the node tool
+/// previews on the point the next click would use: the ghost takes the marker's size, and is
+/// drawn in its own translucent colour so it reads apart from a node that exists.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct NodeDisplay {
     /// Diameter of a node marker, in centimetres, kept inside
     /// [`NODE_SIZE_MIN`]..=[`NODE_SIZE_MAX`].
     pub(crate) size: f32,
-    /// Colour every node marker is painted with.
-    ///
-    /// The default is spelled out per field on purpose: `#[serde(default)]` on the
-    /// struct seeds a missing key with `Color32::default()` - transparent - which would
-    /// draw every marker of an older settings file invisibly instead of red.
-    #[serde(with = "hex_color", default = "node_color_default")]
+    /// Colour every node marker is painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) color: Color32,
     /// Extra diameter of the hover ring, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) hover_diameter: f32,
-    /// Colour of the hover ring.
-    #[serde(with = "hex_color", default = "hover_color_default")]
+    /// Colour of the hover ring, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) hover_color: Color32,
     /// Extra diameter of the selection ring, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) selection_diameter: f32,
-    /// Colour of the selection ring and of the id beside a selected node.
-    #[serde(with = "hex_color", default = "selection_color_default")]
+    /// Colour of the selection ring and of the id beside a selected node, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) selection_color: Color32,
-    /// Opacity of the ghost marker the node tool previews, kept inside
-    /// [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
-    pub(crate) ghost_opacity: f32,
+    /// Colour of the ghost marker the node tool previews, alpha included.
+    #[serde(with = "hex_color")]
+    pub(crate) ghost_color: Color32,
 }
 
-/// The marker colour a settings file without a `color` key is drawn with.
-fn node_color_default() -> Color32 {
-    NODE_COLOR_DEFAULT
+/// The keys of a `[nodes]` table, with the legacy `ghost_opacity` key the ghost's transparency
+/// used to be stored in.
+#[derive(Deserialize)]
+#[serde(default)]
+struct NodeDisplayFile {
+    /// Marker diameter; the struct default already holds [`NODE_SIZE_DEFAULT`].
+    size: f32,
+    /// Marker colour as written; `None` while the key is missing.
+    color: Option<String>,
+    /// Hover-ring extra diameter; the struct default already holds its default.
+    hover_diameter: f32,
+    /// Hover-ring colour as written; `None` while the key is missing.
+    hover_color: Option<String>,
+    /// Selection-ring extra diameter; the struct default already holds its default.
+    selection_diameter: f32,
+    /// Selection-ring colour as written; `None` while the key is missing.
+    selection_color: Option<String>,
+    /// Ghost colour as written; `None` while the key is missing.
+    ghost_color: Option<String>,
+    /// Transparency a file written before the ghost had a colour of its own carries.
+    ghost_opacity: Option<f32>,
 }
 
-/// The hover colour a settings file without a `hover_color` key is drawn with.
-fn hover_color_default() -> Color32 {
-    HOVER_COLOR_DEFAULT
+impl Default for NodeDisplayFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        let defaults = NodeDisplay::default();
+        Self {
+            size: defaults.size,
+            color: None,
+            hover_diameter: defaults.hover_diameter,
+            hover_color: None,
+            selection_diameter: defaults.selection_diameter,
+            selection_color: None,
+            ghost_color: None,
+            ghost_opacity: None,
+        }
+    }
 }
 
-/// The selection colour a settings file without a `selection_color` key is drawn with.
-fn selection_color_default() -> Color32 {
-    SELECTION_COLOR_DEFAULT
+impl<'de> Deserialize<'de> for NodeDisplay {
+    /// Reads a `[nodes]` table, turning a legacy `ghost_opacity` into the alpha of a ghost
+    /// marker that takes the marker's colour, the way the ghost used to be drawn.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = NodeDisplayFile::deserialize(deserializer)?;
+        let defaults = NodeDisplay::default();
+        let color = match file.color {
+            Some(text) => parse_hex_field(&text)?,
+            None => defaults.color,
+        };
+        let ghost_color = match (file.ghost_color, file.ghost_opacity) {
+            (Some(text), _) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => legacy_alpha(color, opacity, GHOST_OPACITY_DEFAULT),
+            (None, None) => defaults.ghost_color,
+        };
+        Ok(Self {
+            size: file.size,
+            color,
+            hover_diameter: file.hover_diameter,
+            hover_color: match file.hover_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.hover_color,
+            },
+            selection_diameter: file.selection_diameter,
+            selection_color: match file.selection_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.selection_color,
+            },
+            ghost_color,
+        }
+        .clamped())
+    }
 }
 
 impl NodeDisplay {
@@ -1350,7 +1408,7 @@ impl NodeDisplay {
             hover_color: self.hover_color,
             selection_diameter: clamp_highlight_diameter(self.selection_diameter),
             selection_color: self.selection_color,
-            ghost_opacity: clamp_ghost_opacity(self.ghost_opacity, NODE_GHOST_OPACITY_DEFAULT),
+            ghost_color: self.ghost_color,
         }
     }
 
@@ -1384,18 +1442,9 @@ impl NodeDisplay {
         self.selection_color
     }
 
-    /// Opacity of the ghost marker the node tool previews, inside the allowed range.
-    pub(crate) fn ghost_opacity(self) -> f32 {
-        self.clamped().ghost_opacity
-    }
-
-    /// Alpha (`0 … 255`) the ghost marker is painted with.
-    ///
-    /// The ghost is the node about to be created, so it takes the marker's colour - at the
-    /// transparency `nodes ghost opacity` sets, which is what tells it apart from a node that
-    /// exists.
-    pub(crate) fn ghost_alpha(self) -> u8 {
-        alpha_of(self.ghost_opacity())
+    /// Colour of the ghost marker the node tool previews, alpha included.
+    pub(crate) fn ghost_color(self) -> Color32 {
+        self.ghost_color
     }
 
     /// Radius of the sphere a node is drawn as, in world units (metres).
@@ -1420,25 +1469,8 @@ impl Default for NodeDisplay {
             hover_color: HOVER_COLOR_DEFAULT,
             selection_diameter: SELECTION_DIAMETER_DEFAULT,
             selection_color: SELECTION_COLOR_DEFAULT,
-            ghost_opacity: NODE_GHOST_OPACITY_DEFAULT,
+            ghost_color: NODE_GHOST_COLOR_DEFAULT,
         }
-    }
-}
-
-/// `opacity` (`0 … 1`) as the alpha (`0 … 255`) a translucent ghost material is painted with.
-pub(crate) fn alpha_of(opacity: f32) -> u8 {
-    (opacity * 255.0).round().clamp(0.0, 255.0) as u8
-}
-
-/// `opacity` floored and capped into [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
-///
-/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to `fallback` -
-/// the display's own default - instead of poisoning the whole setting.
-pub(crate) fn clamp_ghost_opacity(opacity: f32, fallback: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(GHOST_OPACITY_MIN, GHOST_OPACITY_MAX)
-    } else {
-        fallback
     }
 }
 
@@ -1469,100 +1501,159 @@ pub(crate) fn clamp_node_size(size: f32) -> f32 {
     }
 }
 
-/// Smallest opacity the fill of a selection window may be drawn with.
-pub(crate) const SELECTION_WINDOW_OPACITY_MIN: f32 = 0.0;
-
-/// Largest opacity the fill of a selection window may be drawn with.
-pub(crate) const SELECTION_WINDOW_OPACITY_MAX: f32 = 1.0;
-
-/// Opacity the fill of a selection window starts with.
+/// Alpha the fill of a selection window was drawn with while the transparency was a setting of
+/// its own: the value a legacy `[selection-window] fill-opacity` key is read against.
 ///
 /// A fifth: the fill tells the user which surface the rectangle covers without hiding the
 /// geometry and the live highlights inside it, which is what the box is about.
-pub(crate) const SELECTION_WINDOW_FILL_OPACITY_DEFAULT: f32 = 0.2;
+const SELECTION_WINDOW_FILL_OPACITY_DEFAULT: f32 = 0.2;
 
-/// Colour the selection window is outlined - and filled - with while the pointer moves
-/// **left** of the point the click landed on.
+/// Colour the selection window is outlined with while the pointer moves **left** of the point
+/// the click landed on.
 ///
 /// A light green: that direction is the **crossing** selection, which takes every object
 /// with any part inside the box.
 pub(crate) const SELECTION_WINDOW_CROSSING_COLOR_DEFAULT: Color32 =
     Color32::from_rgb(0x90, 0xEE, 0x90);
 
-/// Colour the selection window is outlined - and filled - with while the pointer moves
-/// **right** of the point the click landed on.
+/// Colour the surface of a crossing selection window is filled with: its outline colour at a
+/// fifth alpha.
+pub(crate) const SELECTION_WINDOW_CROSSING_FILL_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x90, 0xEE, 0x90, 51);
+
+/// Colour the selection window is outlined with while the pointer moves **right** of the point
+/// the click landed on.
 ///
 /// A light blue: that direction is the **enclosing** selection, which takes only the
 /// objects wholly inside the box.
 pub(crate) const SELECTION_WINDOW_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xAD, 0xD8, 0xE6);
 
+/// Colour the surface of an enclosing selection window is filled with: its outline colour at a
+/// fifth alpha.
+pub(crate) const SELECTION_WINDOW_FILL_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xAD, 0xD8, 0xE6, 51);
+
 /// How the selection window - the rubber band a click on the empty view starts - is drawn.
 ///
-/// The two colours name the direction the pointer takes from the point the click landed on:
-/// `crossing_color` while it moves **left** (light green, every object with any part inside),
-/// `window_color` while it moves **right** (light blue, only the objects wholly inside). The
-/// free-form lasso a press-and-drag draws is a crossing selection too, so it takes
-/// `crossing_color`. `fill_opacity` is the transparency of the surface inside the dashed
-/// outline, which is otherwise the same colour.
+/// Four colours, each with its own alpha factor: the **outline** and the **fill** the pointer
+/// takes from the point the click landed on - `crossing_color` / `crossing_fill` while it moves
+/// **left** (light green, every object with any part inside), `window_color` / `window_fill`
+/// while it moves **right** (light blue, only the objects wholly inside). The free-form lasso a
+/// press-and-drag draws is a crossing selection too, so it takes the crossing pair.
 ///
-/// All three values are display preferences, not project state: they are stored per user in
-/// the `[selection-window]` table of the settings file, and `select window crossing color
-/// #00FF00` means exactly what the same line on the console means.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+/// All four are display preferences, not project state: they are stored per user in the
+/// `[selection-window]` table of the settings file, and `select window crossing color #00FF00`
+/// means exactly what the same line on the console means.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct SelectionWindowDisplay {
-    /// Colour of the crossing window - the pointer moving left - and of the lasso.
-    #[serde(with = "hex_color", default = "selection_crossing_color_default")]
+    /// Colour of the crossing window's outline - the pointer moving left - and of the lasso's.
+    #[serde(with = "hex_color")]
     pub(crate) crossing_color: Color32,
-    /// Colour of the enclosing window - the pointer moving right.
-    #[serde(with = "hex_color", default = "selection_window_color_default")]
+    /// Colour the crossing window is filled with, alpha included.
+    #[serde(with = "hex_color")]
+    pub(crate) crossing_fill: Color32,
+    /// Colour of the enclosing window's outline - the pointer moving right.
+    #[serde(with = "hex_color")]
     pub(crate) window_color: Color32,
-    /// Transparency of the fill inside the outline, kept inside
-    /// [`SELECTION_WINDOW_OPACITY_MIN`]..=[`SELECTION_WINDOW_OPACITY_MAX`].
-    pub(crate) fill_opacity: f32,
+    /// Colour the enclosing window is filled with, alpha included.
+    #[serde(with = "hex_color")]
+    pub(crate) window_fill: Color32,
 }
 
-/// The crossing colour a settings file without a `crossing-color` key is drawn with.
-fn selection_crossing_color_default() -> Color32 {
-    SELECTION_WINDOW_CROSSING_COLOR_DEFAULT
+/// The keys of a `[selection-window]` table, with the legacy `fill-opacity` key the fill's
+/// transparency used to be stored in.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct SelectionWindowDisplayFile {
+    /// Crossing outline colour as written; `None` while the key is missing.
+    crossing_color: Option<String>,
+    /// Crossing fill colour as written; `None` while the key is missing.
+    crossing_fill: Option<String>,
+    /// Enclosing outline colour as written; `None` while the key is missing.
+    window_color: Option<String>,
+    /// Enclosing fill colour as written; `None` while the key is missing.
+    window_fill: Option<String>,
+    /// Transparency a file written before the fill had a colour of its own carries.
+    fill_opacity: Option<f32>,
 }
 
-/// The enclosing-window colour a settings file without a `window-color` key is drawn with.
-fn selection_window_color_default() -> Color32 {
-    SELECTION_WINDOW_COLOR_DEFAULT
+impl Default for SelectionWindowDisplayFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        Self {
+            crossing_color: None,
+            crossing_fill: None,
+            window_color: None,
+            window_fill: None,
+            fill_opacity: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SelectionWindowDisplay {
+    /// Reads a `[selection-window]` table, turning a legacy `fill-opacity` into the alpha of
+    /// two fills that take their outline's colour, the way the fill used to be drawn.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = SelectionWindowDisplayFile::deserialize(deserializer)?;
+        let defaults = SelectionWindowDisplay::default();
+        let crossing_color = match file.crossing_color {
+            Some(text) => parse_hex_field(&text)?,
+            None => defaults.crossing_color,
+        };
+        let window_color = match file.window_color {
+            Some(text) => parse_hex_field(&text)?,
+            None => defaults.window_color,
+        };
+        let crossing_fill = match (file.crossing_fill, file.fill_opacity) {
+            (Some(text), _) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => legacy_alpha(
+                crossing_color,
+                opacity,
+                SELECTION_WINDOW_FILL_OPACITY_DEFAULT,
+            ),
+            (None, None) => defaults.crossing_fill,
+        };
+        let window_fill = match (file.window_fill, file.fill_opacity) {
+            (Some(text), _) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => {
+                legacy_alpha(window_color, opacity, SELECTION_WINDOW_FILL_OPACITY_DEFAULT)
+            }
+            (None, None) => defaults.window_fill,
+        };
+        Ok(Self {
+            crossing_color,
+            crossing_fill,
+            window_color,
+            window_fill,
+        })
+    }
 }
 
 impl SelectionWindowDisplay {
-    /// Every value floored and capped into its allowed range, the colours unchanged.
-    ///
-    /// A hand-edited settings file can hold any number (even a TOML `nan`), so the opacity
-    /// is clamped whenever it is read, set or applied.
+    /// The display as it is: a colour is never clamped, so this is the value itself.
     pub(crate) fn clamped(self) -> Self {
-        Self {
-            crossing_color: self.crossing_color,
-            window_color: self.window_color,
-            fill_opacity: clamp_selection_window_opacity(self.fill_opacity),
-        }
+        self
     }
 
-    /// Colour of the crossing window - the pointer moving left - and of the lasso.
+    /// Colour of the crossing window's outline - the pointer moving left - and of the lasso's.
     pub(crate) fn crossing_color(self) -> Color32 {
         self.crossing_color
     }
 
-    /// Colour of the enclosing window - the pointer moving right.
+    /// Colour the crossing window is filled with, alpha included.
+    pub(crate) fn crossing_fill(self) -> Color32 {
+        self.crossing_fill
+    }
+
+    /// Colour of the enclosing window's outline - the pointer moving right.
     pub(crate) fn window_color(self) -> Color32 {
         self.window_color
     }
 
-    /// Transparency of the fill inside the outline, inside the allowed range.
-    pub(crate) fn fill_opacity(self) -> f32 {
-        self.clamped().fill_opacity
-    }
-
-    /// The alpha the fill is painted with, from [`Self::fill_opacity`].
-    pub(crate) fn fill_alpha(self) -> u8 {
-        alpha_of(self.fill_opacity())
+    /// Colour the enclosing window is filled with, alpha included.
+    pub(crate) fn window_fill(self) -> Color32 {
+        self.window_fill
     }
 }
 
@@ -1572,23 +1663,10 @@ impl Default for SelectionWindowDisplay {
     fn default() -> Self {
         Self {
             crossing_color: SELECTION_WINDOW_CROSSING_COLOR_DEFAULT,
+            crossing_fill: SELECTION_WINDOW_CROSSING_FILL_DEFAULT,
             window_color: SELECTION_WINDOW_COLOR_DEFAULT,
-            fill_opacity: SELECTION_WINDOW_FILL_OPACITY_DEFAULT,
+            window_fill: SELECTION_WINDOW_FILL_DEFAULT,
         }
-    }
-}
-
-/// `opacity` floored and capped into
-/// [`SELECTION_WINDOW_OPACITY_MIN`]..=[`SELECTION_WINDOW_OPACITY_MAX`].
-///
-/// A non-finite value (a TOML `nan`, a mis-parsed command argument) falls back to
-/// [`SELECTION_WINDOW_FILL_OPACITY_DEFAULT`] instead of poisoning the whole setting. `0`
-/// draws no fill at all, which leaves the dashed outline on its own.
-pub(crate) fn clamp_selection_window_opacity(opacity: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(SELECTION_WINDOW_OPACITY_MIN, SELECTION_WINDOW_OPACITY_MAX)
-    } else {
-        SELECTION_WINDOW_FILL_OPACITY_DEFAULT
     }
 }
 
@@ -1683,9 +1761,10 @@ pub(crate) const BEAM_SNAP_SIZE_DEFAULT: f32 = 16.0;
 /// beside it). `gizmo_size` is how long one axis of the **local gizmo** of a selected beam
 /// is drawn, in points of screen, so the gizmo keeps its size at any zoom.
 ///
-/// `ghost_opacity` is the transparency of the **ghost member** the creation crosshair previews
-/// while a beam is being drawn: the ghost takes the colour and thickness of the member it
-/// previews, and only its opacity tells it apart from a member that exists.
+/// `ghost_color` is the colour - alpha included - of the **ghost member** the creation crosshair
+/// previews while a beam is being drawn: the ghost takes the thickness of the member it
+/// previews, and is drawn in its own translucent colour so it reads apart from a member that
+/// exists.
 ///
 /// `middle_size` is how large the **mid handle** the middle snapping draws on the middle of the
 /// member it captured is, in points of screen - the mark that shows where a node would be
@@ -1694,8 +1773,7 @@ pub(crate) const BEAM_SNAP_SIZE_DEFAULT: f32 = 16.0;
 /// `snap_size` is how large the **snap handle** the beam snapping draws on the point of the member
 /// it captured is, in points of screen: the hourglass that slides along the member, and therefore
 /// where a validated distance will cut it.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct BeamDisplay {
     /// Diameter of a beam, in centimetres, kept inside
     /// [`BEAM_SIZE_MIN`]..=[`BEAM_SIZE_MAX`].
@@ -1703,14 +1781,14 @@ pub(crate) struct BeamDisplay {
     /// Extra width of the hover line, in points, kept inside
     /// [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
     pub(crate) hover_width: f32,
-    /// Colour of the hover line.
-    #[serde(with = "hex_color", default = "beam_hover_color_default")]
+    /// Colour of the hover line, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) hover_color: Color32,
     /// Extra width of the selection line, in points, kept inside
     /// [`BEAM_WIDTH_MIN`]..=[`BEAM_WIDTH_MAX`].
     pub(crate) selection_width: f32,
-    /// Colour of the selection line and of the id beside a selected beam.
-    #[serde(with = "hex_color", default = "beam_selection_color_default")]
+    /// Colour of the selection line and of the id beside a selected beam, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) selection_color: Color32,
     /// Length of one axis of the local gizmo of a selected beam, in points, kept inside
     /// [`BEAM_GIZMO_SIZE_MIN`]..=[`BEAM_GIZMO_SIZE_MAX`].
@@ -1721,19 +1799,89 @@ pub(crate) struct BeamDisplay {
     /// Size of the snap handle the beam snapping marks a captured point of a member with, in
     /// points, kept inside [`BEAM_SNAP_SIZE_MIN`]..=[`BEAM_SNAP_SIZE_MAX`].
     pub(crate) snap_size: f32,
-    /// Opacity of the ghost member the creation crosshair previews, kept inside
-    /// [`GHOST_OPACITY_MIN`]..=[`GHOST_OPACITY_MAX`].
-    pub(crate) ghost_opacity: f32,
+    /// Colour of the ghost member the creation crosshair previews, alpha included.
+    #[serde(with = "hex_color")]
+    pub(crate) ghost_color: Color32,
 }
 
-/// The hover colour a settings file without a `hover_color` key is drawn with.
-fn beam_hover_color_default() -> Color32 {
-    BEAM_HOVER_COLOR_DEFAULT
+/// The keys of a `[beams]` table, with the legacy `ghost_opacity` key the ghost's transparency
+/// used to be stored in.
+#[derive(Deserialize)]
+#[serde(default)]
+struct BeamDisplayFile {
+    /// Member diameter; the struct default already holds [`BEAM_SIZE_DEFAULT`].
+    size: f32,
+    /// Hover-line extra width; the struct default already holds its default.
+    hover_width: f32,
+    /// Hover-line colour as written; `None` while the key is missing.
+    hover_color: Option<String>,
+    /// Selection-line extra width; the struct default already holds its default.
+    selection_width: f32,
+    /// Selection-line colour as written; `None` while the key is missing.
+    selection_color: Option<String>,
+    /// Local-gizmo axis length; the struct default already holds its default.
+    gizmo_size: f32,
+    /// Mid-handle size; the struct default already holds its default.
+    middle_size: f32,
+    /// Snap-handle size; the struct default already holds its default.
+    snap_size: f32,
+    /// Ghost colour as written; `None` while the key is missing.
+    ghost_color: Option<String>,
+    /// Transparency a file written before the ghost had a colour of its own carries.
+    ghost_opacity: Option<f32>,
 }
 
-/// The selection colour a settings file without a `selection_color` key is drawn with.
-fn beam_selection_color_default() -> Color32 {
-    BEAM_SELECTION_COLOR_DEFAULT
+impl Default for BeamDisplayFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        let defaults = BeamDisplay::default();
+        Self {
+            size: defaults.size,
+            hover_width: defaults.hover_width,
+            hover_color: None,
+            selection_width: defaults.selection_width,
+            selection_color: None,
+            gizmo_size: defaults.gizmo_size,
+            middle_size: defaults.middle_size,
+            snap_size: defaults.snap_size,
+            ghost_color: None,
+            ghost_opacity: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BeamDisplay {
+    /// Reads a `[beams]` table, turning a legacy `ghost_opacity` into the alpha of a ghost
+    /// member in the near-white of the default group, the way the ghost used to be drawn.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = BeamDisplayFile::deserialize(deserializer)?;
+        let defaults = BeamDisplay::default();
+        let ghost_color = match (file.ghost_color, file.ghost_opacity) {
+            (Some(text), _) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => {
+                legacy_alpha(default_group_colour(), opacity, GHOST_OPACITY_DEFAULT)
+            }
+            (None, None) => defaults.ghost_color,
+        };
+        Ok(Self {
+            size: file.size,
+            hover_width: file.hover_width,
+            hover_color: match file.hover_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.hover_color,
+            },
+            selection_width: file.selection_width,
+            selection_color: match file.selection_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.selection_color,
+            },
+            gizmo_size: file.gizmo_size,
+            middle_size: file.middle_size,
+            snap_size: file.snap_size,
+            ghost_color,
+        }
+        .clamped())
+    }
 }
 
 impl BeamDisplay {
@@ -1748,7 +1896,7 @@ impl BeamDisplay {
             gizmo_size: clamp_beam_gizmo_size(self.gizmo_size),
             middle_size: clamp_beam_middle_size(self.middle_size),
             snap_size: clamp_beam_snap_size(self.snap_size),
-            ghost_opacity: clamp_ghost_opacity(self.ghost_opacity, BEAM_GHOST_OPACITY_DEFAULT),
+            ghost_color: self.ghost_color,
         }
     }
 
@@ -1795,18 +1943,9 @@ impl BeamDisplay {
         self.clamped().snap_size
     }
 
-    /// Opacity of the ghost member the creation crosshair previews, inside the allowed range.
-    pub(crate) fn ghost_opacity(self) -> f32 {
-        self.clamped().ghost_opacity
-    }
-
-    /// Alpha (`0 … 255`) the ghost member is painted with.
-    ///
-    /// The ghost is the member about to be created, so it takes that member's colour - its
-    /// group's - at the transparency `beams ghost opacity` sets, which is what tells it apart
-    /// from a member that exists.
-    pub(crate) fn ghost_alpha(self) -> u8 {
-        alpha_of(self.ghost_opacity())
+    /// Colour of the ghost member the creation crosshair previews, alpha included.
+    pub(crate) fn ghost_color(self) -> Color32 {
+        self.ghost_color
     }
 
     /// Radius of the cylinder a beam is drawn as, in world units (metres).
@@ -1830,7 +1969,7 @@ impl Default for BeamDisplay {
             gizmo_size: BEAM_GIZMO_SIZE_DEFAULT,
             middle_size: BEAM_MIDDLE_SIZE_DEFAULT,
             snap_size: BEAM_SNAP_SIZE_DEFAULT,
-            ghost_opacity: BEAM_GHOST_OPACITY_DEFAULT,
+            ghost_color: BEAM_GHOST_COLOR_DEFAULT,
         }
     }
 }
@@ -1938,20 +2077,17 @@ pub(crate) const SECTION_RING_DIAMETER_DEFAULT: f32 = 8.0;
 /// is the colour of the point marker it surrounds.
 pub(crate) const SECTION_RING_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xE1, 0x55, 0x55);
 
-/// Smallest transparency the highlight of a closed contour may be filled with.
-pub(crate) const SECTION_FILL_OPACITY_MIN: f32 = 0.0;
-
-/// Largest transparency the highlight of a closed contour may be filled with.
-pub(crate) const SECTION_FILL_OPACITY_MAX: f32 = 1.0;
-
-/// Transparency the highlight of a closed contour starts with.
-pub(crate) const SECTION_FILL_OPACITY_DEFAULT: f32 = 0.40;
+/// Alpha the highlight of a closed contour was filled with while the transparency was a setting
+/// of its own: the value a legacy `[section-editor] fill_opacity` key is read against.
+const SECTION_FILL_OPACITY_DEFAULT: f32 = 0.40;
 
 /// Colour the highlight of a closed contour starts with.
 ///
-/// A bright green (`RGB 76 240 80`), distinct from the near-white lines and the red points, so
-/// the filled material reads as the section's surface under the outline.
-pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x4C, 0xF0, 0x50);
+/// A bright green (`RGB 76 240 80`) at the `0.40` alpha the highlight has always been filled
+/// with: distinct from the near-white lines and the red points, so the filled material reads as
+/// the section's surface under the outline.
+pub(crate) const SECTION_FILL_COLOR_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x4C, 0xF0, 0x50, 102);
 
 /// Colour the tessellation of a section starts with: the same bright green as the fill highlight
 /// (the RDM7 mesh green), so the mesh reads as the discretisation of the filled material.
@@ -2040,7 +2176,8 @@ impl ConstructionStyle {
 /// it, because the geometry has progressed.
 ///
 /// A contour that is **closed** is highlighted: the material its loops enclose is filled with
-/// `fill_color` at `fill_opacity`, a background the outline is drawn on.
+/// `fill_color` - its alpha factor sets the transparency - a background the outline is drawn
+/// on.
 ///
 /// The section's **tessellation** is painted in `mesh_color`: its triangle edges and the nodes the
 /// user placed or refined, which are the only mesh nodes that carry a marker.
@@ -2053,90 +2190,164 @@ impl ConstructionStyle {
 /// painted apart, lighter than the outline: `construction_width` points wide in
 /// `construction_color`, drawn `construction_style` (solid, dashed or dotted).
 ///
-/// All fourteen values are display preferences, not project state: they belong to the user, are
+/// All thirteen values are display preferences, not project state: they belong to the user, are
 /// stored in the `[section-editor]` table of the settings file, and `sections point size 2` /
 /// `sections line color #FFFFFF` mean exactly what the controls of the `Section view` tab of the
 /// `UI Settings` dialog send on `OK`.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct SectionDisplay {
     /// Diameter of a draft point's marker, in millimetres, kept inside
     /// [`SECTION_POINT_SIZE_MIN`]..=[`SECTION_POINT_SIZE_MAX`].
     pub(crate) point_size: f32,
-    /// Colour every draft point's marker is painted with.
-    #[serde(with = "hex_color", default = "section_point_color_default")]
+    /// Colour every draft point's marker is painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) point_color: Color32,
     /// Thickness of a drawn line, in points, kept inside
     /// [`SECTION_LINE_WIDTH_MIN`]..=[`SECTION_LINE_WIDTH_MAX`].
     pub(crate) line_width: f32,
-    /// Colour every drawn line is painted with.
-    #[serde(with = "hex_color", default = "section_line_color_default")]
+    /// Colour every drawn line is painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) line_color: Color32,
     /// Thickness a construction object is painted with, in points, kept inside
     /// [`SECTION_CONSTRUCTION_WIDTH_MIN`]..=[`SECTION_CONSTRUCTION_WIDTH_MAX`].
     pub(crate) construction_width: f32,
-    /// Colour a construction object is painted with.
-    #[serde(with = "hex_color", default = "section_construction_color_default")]
+    /// Colour a construction object is painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) construction_color: Color32,
     /// The line type a construction object is painted with.
     pub(crate) construction_style: ConstructionStyle,
     /// Extra diameter of the ring around an open point, in points, kept inside
     /// [`HIGHLIGHT_DIAMETER_MIN`]..=[`HIGHLIGHT_DIAMETER_MAX`].
     pub(crate) ring_diameter: f32,
-    /// Colour of the ring around an open point.
-    #[serde(with = "hex_color", default = "section_ring_color_default")]
+    /// Colour of the ring around an open point, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) ring_color: Color32,
-    /// Colour the highlight of a closed contour is filled with.
-    #[serde(with = "hex_color", default = "section_fill_color_default")]
+    /// Colour the highlight of a closed contour is filled with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) fill_color: Color32,
-    /// Transparency of the highlight, kept inside
-    /// [`SECTION_FILL_OPACITY_MIN`]..=[`SECTION_FILL_OPACITY_MAX`].
-    pub(crate) fill_opacity: f32,
     /// Colour the tessellation of the section is painted with: its edges and the user's mesh
-    /// nodes.
-    #[serde(with = "hex_color", default = "section_mesh_color_default")]
+    /// nodes, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) mesh_color: Color32,
     /// Size of an arc edge's handles, in millimetres, kept inside
     /// [`SECTION_HANDLE_SIZE_MIN`]..=[`SECTION_HANDLE_SIZE_MAX`].
     pub(crate) handle_size: f32,
-    /// Colour every arc edge's handles are painted with.
-    #[serde(with = "hex_color", default = "section_handle_color_default")]
+    /// Colour every arc edge's handles are painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) handle_color: Color32,
 }
 
-/// The point colour a settings file without a `point_color` key is drawn with.
-fn section_point_color_default() -> Color32 {
-    SECTION_POINT_COLOR_DEFAULT
+/// The keys of a `[section-editor]` table, with the legacy `fill_opacity` key the highlight's
+/// transparency used to be stored in.
+#[derive(Deserialize)]
+#[serde(default)]
+struct SectionDisplayFile {
+    /// Point marker diameter; the struct default already holds its default.
+    point_size: f32,
+    /// Point colour as written; `None` while the key is missing.
+    point_color: Option<String>,
+    /// Line thickness; the struct default already holds its default.
+    line_width: f32,
+    /// Line colour as written; `None` while the key is missing.
+    line_color: Option<String>,
+    /// Construction thickness; the struct default already holds its default.
+    construction_width: f32,
+    /// Construction colour as written; `None` while the key is missing.
+    construction_color: Option<String>,
+    /// Construction line type; the struct default already holds its default.
+    construction_style: ConstructionStyle,
+    /// Ring extra diameter; the struct default already holds its default.
+    ring_diameter: f32,
+    /// Ring colour as written; `None` while the key is missing.
+    ring_color: Option<String>,
+    /// Fill colour as written; `None` while the key is missing.
+    fill_color: Option<String>,
+    /// Transparency a file written before the fill colour carried its alpha has.
+    fill_opacity: Option<f32>,
+    /// Mesh colour as written; `None` while the key is missing.
+    mesh_color: Option<String>,
+    /// Handle size; the struct default already holds its default.
+    handle_size: f32,
+    /// Handle colour as written; `None` while the key is missing.
+    handle_color: Option<String>,
 }
 
-/// The line colour a settings file without a `line_color` key is drawn with.
-fn section_line_color_default() -> Color32 {
-    SECTION_LINE_COLOR_DEFAULT
+impl Default for SectionDisplayFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        let defaults = SectionDisplay::default();
+        Self {
+            point_size: defaults.point_size,
+            point_color: None,
+            line_width: defaults.line_width,
+            line_color: None,
+            construction_width: defaults.construction_width,
+            construction_color: None,
+            construction_style: defaults.construction_style,
+            ring_diameter: defaults.ring_diameter,
+            ring_color: None,
+            fill_color: None,
+            fill_opacity: None,
+            mesh_color: None,
+            handle_size: defaults.handle_size,
+            handle_color: None,
+        }
+    }
 }
 
-/// The construction colour a settings file without a `construction_color` key is drawn with.
-fn section_construction_color_default() -> Color32 {
-    SECTION_CONSTRUCTION_COLOR_DEFAULT
-}
-
-/// The ring colour a settings file without a `ring_color` key is drawn with.
-fn section_ring_color_default() -> Color32 {
-    SECTION_RING_COLOR_DEFAULT
-}
-
-/// The fill colour a settings file without a `fill_color` key is drawn with.
-fn section_fill_color_default() -> Color32 {
-    SECTION_FILL_COLOR_DEFAULT
-}
-
-/// The mesh colour a settings file without a `mesh_color` key is drawn with.
-fn section_mesh_color_default() -> Color32 {
-    SECTION_MESH_COLOR_DEFAULT
-}
-
-/// The handle colour a settings file without a `handle_color` key is drawn with.
-fn section_handle_color_default() -> Color32 {
-    SECTION_HANDLE_COLOR_DEFAULT
+impl<'de> Deserialize<'de> for SectionDisplay {
+    /// Reads a `[section-editor]` table, folding a legacy `fill_opacity` into the alpha of the
+    /// fill colour.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = SectionDisplayFile::deserialize(deserializer)?;
+        let defaults = SectionDisplay::default();
+        let fill_color = match (file.fill_color, file.fill_opacity) {
+            (Some(text), Some(opacity)) => legacy_alpha(
+                parse_hex_field(&text)?,
+                opacity,
+                SECTION_FILL_OPACITY_DEFAULT,
+            ),
+            (Some(text), None) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => {
+                legacy_alpha(defaults.fill_color, opacity, SECTION_FILL_OPACITY_DEFAULT)
+            }
+            (None, None) => defaults.fill_color,
+        };
+        Ok(Self {
+            point_size: file.point_size,
+            point_color: match file.point_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.point_color,
+            },
+            line_width: file.line_width,
+            line_color: match file.line_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.line_color,
+            },
+            construction_width: file.construction_width,
+            construction_color: match file.construction_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.construction_color,
+            },
+            construction_style: file.construction_style,
+            ring_diameter: file.ring_diameter,
+            ring_color: match file.ring_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.ring_color,
+            },
+            fill_color,
+            mesh_color: match file.mesh_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.mesh_color,
+            },
+            handle_size: file.handle_size,
+            handle_color: match file.handle_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.handle_color,
+            },
+        }
+        .clamped())
+    }
 }
 
 impl SectionDisplay {
@@ -2153,7 +2364,6 @@ impl SectionDisplay {
             ring_diameter: clamp_highlight_diameter(self.ring_diameter),
             ring_color: self.ring_color,
             fill_color: self.fill_color,
-            fill_opacity: clamp_section_fill_opacity(self.fill_opacity),
             mesh_color: self.mesh_color,
             handle_size: clamp_section_handle_size(self.handle_size),
             handle_color: self.handle_color,
@@ -2205,14 +2415,9 @@ impl SectionDisplay {
         self.ring_color
     }
 
-    /// Colour the highlight of a closed contour is filled with.
+    /// Colour the highlight of a closed contour is filled with, alpha included.
     pub(crate) fn fill_color(self) -> Color32 {
         self.fill_color
-    }
-
-    /// Transparency of the highlight of a closed contour, inside the allowed range.
-    pub(crate) fn fill_opacity(self) -> f32 {
-        self.clamped().fill_opacity
     }
 
     /// Colour the tessellation of the section is painted with: its edges and the user's mesh
@@ -2249,7 +2454,6 @@ impl Default for SectionDisplay {
             ring_diameter: SECTION_RING_DIAMETER_DEFAULT,
             ring_color: SECTION_RING_COLOR_DEFAULT,
             fill_color: SECTION_FILL_COLOR_DEFAULT,
-            fill_opacity: SECTION_FILL_OPACITY_DEFAULT,
             mesh_color: SECTION_MESH_COLOR_DEFAULT,
             handle_size: SECTION_HANDLE_SIZE_DEFAULT,
             handle_color: SECTION_HANDLE_COLOR_DEFAULT,
@@ -2297,18 +2501,6 @@ pub(crate) fn clamp_section_construction_width(width: f32) -> f32 {
     }
 }
 
-/// `opacity` floored and capped into
-/// [`SECTION_FILL_OPACITY_MIN`]..=[`SECTION_FILL_OPACITY_MAX`].
-///
-/// A non-finite value falls back to [`SECTION_FILL_OPACITY_DEFAULT`].
-pub(crate) fn clamp_section_fill_opacity(opacity: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(SECTION_FILL_OPACITY_MIN, SECTION_FILL_OPACITY_MAX)
-    } else {
-        SECTION_FILL_OPACITY_DEFAULT
-    }
-}
-
 /// `size` floored and capped into
 /// [`SECTION_HANDLE_SIZE_MIN`]..=[`SECTION_HANDLE_SIZE_MAX`].
 ///
@@ -2353,28 +2545,27 @@ pub(crate) const CURSOR_TEXT_SIZE_DEFAULT: f32 = FONT_SIZE_DEFAULT;
 /// Colour of the creation tool's name and of the coordinates beside it.
 pub(crate) const CURSOR_TEXT_COLOR_DEFAULT: Color32 = Color32::WHITE;
 
-/// Colour the plate of the field being entered starts with.
+/// Colour the plate of the field being entered starts with: green at the three-quarter alpha the
+/// plates have always been drawn with.
 ///
 /// Green: the field that takes the keystrokes reads as "go ahead, type here" at a glance, next to the
 /// red of the fields already locked and the frame surface of the ones not reached yet.
-pub(crate) const CURSOR_FIELD_COLOR_DEFAULT: Color32 = Color32::from_rgb(0x00, 0xFF, 0x00);
+pub(crate) const CURSOR_FIELD_COLOR_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0x00, 0xFF, 0x00, 191);
 
-/// Colour the plate of a locked field starts with.
+/// Colour the plate of a locked field starts with: red at the three-quarter alpha the plates have
+/// always been drawn with.
 ///
 /// Red: a field the user has locked with `,` reads as "done, out of reach" - the counterpart of the
 /// green of the field taking the keystrokes.
-pub(crate) const CURSOR_LOCKED_COLOR_DEFAULT: Color32 = Color32::from_rgb(0xFF, 0x00, 0x00);
+pub(crate) const CURSOR_LOCKED_COLOR_DEFAULT: Color32 =
+    Color32::from_rgba_unmultiplied_const(0xFF, 0x00, 0x00, 191);
 
-/// Smallest transparency the plates of the coordinate fields may be drawn with.
-pub(crate) const CURSOR_OPACITY_MIN: f32 = 0.1;
-
-/// Largest transparency the plates of the coordinate fields may be drawn with.
-pub(crate) const CURSOR_OPACITY_MAX: f32 = 1.0;
-
-/// Transparency the plates of the coordinate fields start with.
+/// Alpha the two coordinate plates were drawn with while the transparency was a setting of its own:
+/// the value a legacy `[cursor] opacity` key is read against.
 ///
 /// Three quarters: the colours stay clearly readable while the 3D view still shows through them.
-pub(crate) const CURSOR_OPACITY_DEFAULT: f32 = 0.75;
+const CURSOR_OPACITY_DEFAULT: f32 = 0.75;
 
 /// How the crosshair of an armed creation tool is drawn.
 ///
@@ -2387,56 +2578,114 @@ pub(crate) const CURSOR_OPACITY_DEFAULT: f32 = 0.75;
 ///
 /// The three fields are entered one after the other: the field taking the keystrokes is plated with
 /// `field_color`, a field the user has locked with `,` with `locked_color`, and a field that still
-/// reads the pointer with the frame surface; `opacity` is the transparency **all three** share, so
-/// the block reads as one group over the 3D view.
+/// reads the pointer with the frame surface at the alpha of `field_color` - so the block reads as
+/// one group over the 3D view and each plate carries its own transparency.
 ///
-/// All seven values are display preferences, not project state: they belong to the user, are stored
-/// in the `[cursor]` table of the settings file, and `cursor size 40` / `cursor field color
-/// #00FF00` mean exactly what the fields of the `Crosshair` tab of the UI Settings dialog mean.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+/// All six colours and sizes are display preferences, not project state: they belong to the user,
+/// are stored in the `[cursor]` table of the settings file, and `cursor size 40` / `cursor field
+/// color #00FF00` mean exactly what the fields of the `Crosshair` tab of the UI Settings dialog
+/// mean.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct CursorDisplay {
     /// Span of the crosshair, in points, kept inside
     /// [`CURSOR_SIZE_MIN`]..=[`CURSOR_SIZE_MAX`].
     pub(crate) size: f32,
-    /// Colour the crosshair is painted with.
-    #[serde(with = "hex_color", default = "cursor_color_default")]
+    /// Colour the crosshair is painted with, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) color: Color32,
     /// Size of the tool's name and of its coordinate fields, in points, kept inside
     /// [`CURSOR_TEXT_SIZE_MIN`]..=[`CURSOR_TEXT_SIZE_MAX`].
     pub(crate) text_size: f32,
-    /// Colour of the tool's name and of its coordinate fields.
-    #[serde(with = "hex_color", default = "cursor_text_color_default")]
+    /// Colour of the tool's name and of its coordinate fields, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) text_color: Color32,
-    /// Colour of the plate of the field the user is entering.
-    #[serde(with = "hex_color", default = "cursor_field_color_default")]
+    /// Colour of the plate of the field the user is entering, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) field_color: Color32,
-    /// Colour of the plate of a field the user has locked.
-    #[serde(with = "hex_color", default = "cursor_locked_color_default")]
+    /// Colour of the plate of a field the user has locked, alpha included.
+    #[serde(with = "hex_color")]
     pub(crate) locked_color: Color32,
-    /// Transparency of every plate, kept inside
-    /// [`CURSOR_OPACITY_MIN`]..=[`CURSOR_OPACITY_MAX`].
-    pub(crate) opacity: f32,
 }
 
-/// The crosshair colour a settings file without a `color` key is painted with.
-fn cursor_color_default() -> Color32 {
-    CURSOR_COLOR_DEFAULT
+/// The keys of a `[cursor]` table, with the legacy `opacity` key the plates' transparency used to
+/// be stored in.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct CursorDisplayFile {
+    /// Crosshair span; the struct default already holds [`CURSOR_SIZE_DEFAULT`].
+    size: f32,
+    /// Crosshair colour as written; `None` while the key is missing.
+    color: Option<String>,
+    /// Text size; the struct default already holds [`CURSOR_TEXT_SIZE_DEFAULT`].
+    text_size: f32,
+    /// Text colour as written; `None` while the key is missing.
+    text_color: Option<String>,
+    /// Field-plate colour as written; `None` while the key is missing.
+    field_color: Option<String>,
+    /// Locked-plate colour as written; `None` while the key is missing.
+    locked_color: Option<String>,
+    /// Transparency a file written before the plates had colours of their own carries.
+    opacity: Option<f32>,
 }
 
-/// The text colour a settings file without a `text-color` key is drawn with.
-fn cursor_text_color_default() -> Color32 {
-    CURSOR_TEXT_COLOR_DEFAULT
+impl Default for CursorDisplayFile {
+    /// Every missing key falls back to the default of the setting it names.
+    fn default() -> Self {
+        let defaults = CursorDisplay::default();
+        Self {
+            size: defaults.size,
+            color: None,
+            text_size: defaults.text_size,
+            text_color: None,
+            field_color: None,
+            locked_color: None,
+            opacity: None,
+        }
+    }
 }
 
-/// The plate colour a settings file without a `field-color` key is drawn with.
-fn cursor_field_color_default() -> Color32 {
-    CURSOR_FIELD_COLOR_DEFAULT
-}
-
-/// The plate colour a settings file without a `locked-color` key is drawn with.
-fn cursor_locked_color_default() -> Color32 {
-    CURSOR_LOCKED_COLOR_DEFAULT
+impl<'de> Deserialize<'de> for CursorDisplay {
+    /// Reads a `[cursor]` table, folding a legacy `opacity` into the alpha of both plate colours.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = CursorDisplayFile::deserialize(deserializer)?;
+        let defaults = CursorDisplay::default();
+        let field_color = match (file.field_color, file.opacity) {
+            (Some(text), Some(opacity)) => {
+                legacy_alpha(parse_hex_field(&text)?, opacity, CURSOR_OPACITY_DEFAULT)
+            }
+            (Some(text), None) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => {
+                legacy_alpha(defaults.field_color, opacity, CURSOR_OPACITY_DEFAULT)
+            }
+            (None, None) => defaults.field_color,
+        };
+        let locked_color = match (file.locked_color, file.opacity) {
+            (Some(text), Some(opacity)) => {
+                legacy_alpha(parse_hex_field(&text)?, opacity, CURSOR_OPACITY_DEFAULT)
+            }
+            (Some(text), None) => parse_hex_field(&text)?,
+            (None, Some(opacity)) => {
+                legacy_alpha(defaults.locked_color, opacity, CURSOR_OPACITY_DEFAULT)
+            }
+            (None, None) => defaults.locked_color,
+        };
+        Ok(Self {
+            size: file.size,
+            color: match file.color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.color,
+            },
+            text_size: file.text_size,
+            text_color: match file.text_color {
+                Some(text) => parse_hex_field(&text)?,
+                None => defaults.text_color,
+            },
+            field_color,
+            locked_color,
+        }
+        .clamped())
+    }
 }
 
 impl CursorDisplay {
@@ -2452,7 +2701,6 @@ impl CursorDisplay {
             text_color: self.text_color,
             field_color: self.field_color,
             locked_color: self.locked_color,
-            opacity: clamp_cursor_opacity(self.opacity),
         }
     }
 
@@ -2491,16 +2739,6 @@ impl CursorDisplay {
     pub(crate) fn locked_color(self) -> Color32 {
         self.locked_color
     }
-
-    /// Transparency of every plate, inside the allowed range.
-    pub(crate) fn opacity(self) -> f32 {
-        self.clamped().opacity
-    }
-
-    /// The alpha every plate is drawn with, from [`Self::opacity`].
-    pub(crate) fn plate_alpha(self) -> u8 {
-        (self.opacity() * 255.0).round().clamp(0.0, 255.0) as u8
-    }
 }
 
 impl Default for CursorDisplay {
@@ -2514,7 +2752,6 @@ impl Default for CursorDisplay {
             text_color: CURSOR_TEXT_COLOR_DEFAULT,
             field_color: CURSOR_FIELD_COLOR_DEFAULT,
             locked_color: CURSOR_LOCKED_COLOR_DEFAULT,
-            opacity: CURSOR_OPACITY_DEFAULT,
         }
     }
 }
@@ -2541,18 +2778,6 @@ pub(crate) fn clamp_cursor_text_size(size: f32) -> f32 {
         size.clamp(CURSOR_TEXT_SIZE_MIN, CURSOR_TEXT_SIZE_MAX)
     } else {
         CURSOR_TEXT_SIZE_DEFAULT
-    }
-}
-
-/// `opacity` floored and capped into [`CURSOR_OPACITY_MIN`]..=[`CURSOR_OPACITY_MAX`].
-///
-/// A non-finite value falls back to [`CURSOR_OPACITY_DEFAULT`], for the same reason as the two
-/// sizes above.
-pub(crate) fn clamp_cursor_opacity(opacity: f32) -> f32 {
-    if opacity.is_finite() {
-        opacity.clamp(CURSOR_OPACITY_MIN, CURSOR_OPACITY_MAX)
-    } else {
-        CURSOR_OPACITY_DEFAULT
     }
 }
 
@@ -2586,11 +2811,21 @@ pub(crate) const GRID_FADE_MAX: f32 = 5000.0;
 /// it, so a default scene keeps a readable ground plane out to the horizon.
 pub(crate) const GRID_FADE_DEFAULT: f32 = 200.0;
 
-/// Default colour of the thin, one-per-cell grid lines: RGB(100, 100, 100).
-const DEFAULT_GRID_MINOR: Color32 = Color32::from_rgb(100, 100, 100);
+/// Default colour of the thin, one-per-cell grid lines: RGB(100, 100, 100) at the `0.35` alpha the
+/// minor lines have always been drawn with.
+const DEFAULT_GRID_MINOR: Color32 = Color32::from_rgba_unmultiplied_const(100, 100, 100, 89);
 
-/// Default colour of the major lines, drawn every subdivision: RGB(90, 90, 90).
-const DEFAULT_GRID_MAJOR: Color32 = Color32::from_rgb(90, 90, 90);
+/// Default colour of the major lines, drawn every subdivision: RGB(90, 90, 90) at the `0.6` alpha
+/// the major lines have always been drawn with.
+const DEFAULT_GRID_MAJOR: Color32 = Color32::from_rgba_unmultiplied_const(90, 90, 90, 153);
+
+/// Alpha the minor grid lines were drawn with while the shader held it: the value a legacy
+/// six-digit `minor` grey is read against.
+const GRID_MINOR_ALPHA_DEFAULT: f32 = 0.35;
+
+/// Alpha the major grid lines were drawn with while the shader held it: the value a legacy
+/// six-digit `major` grey is read against.
+const GRID_MAJOR_ALPHA_DEFAULT: f32 = 0.6;
 
 /// One of the two greys the ground grid lines are drawn with.
 ///
@@ -2633,22 +2868,74 @@ impl GridColorTarget {
     }
 }
 
-/// The two greys the ground grid lines are drawn with.
+/// The two greys the ground grid lines are drawn with, alpha included.
 ///
 /// This is the only part of [`GridSettings`] that is a user setting: it lives in
-/// the `[grid]` table of `settings.toml`. The lines are drawn with a fixed
-/// opacity per level (see `viewport::grid`), so the colours themselves are stored
-/// opaque like every other colour the commands print. The `X` and `Y` axis lines
-/// are not configurable - they stay red and green.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
+/// the `[grid]` table of `settings.toml`. Each grey carries its own alpha factor, so the
+/// transparency of a level is part of its colour. The `X` and `Y` axis lines are not
+/// configurable - they stay red and green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) struct GridColors {
-    /// Thin lines, one every cell.
+    /// Thin lines, one every cell, alpha included.
     #[serde(with = "hex_color")]
     pub(crate) minor: Color32,
-    /// Lines every [`GridSettings::subdivision`] cells.
+    /// Lines every [`GridSettings::subdivision`] cells, alpha included.
     #[serde(with = "hex_color")]
     pub(crate) major: Color32,
+}
+
+/// The keys of the two greys as a `[grid]` table writes them.
+#[derive(Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct GridColorsFile {
+    /// Minor grey as written; `None` while the key is missing.
+    minor: Option<String>,
+    /// Major grey as written; `None` while the key is missing.
+    major: Option<String>,
+}
+
+impl Default for GridColorsFile {
+    /// Both colours missing: the caller falls back to [`GridColors::default`].
+    fn default() -> Self {
+        Self {
+            minor: None,
+            major: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GridColors {
+    /// Reads the two greys, giving a legacy six-digit grey the alpha its level was drawn with
+    /// while the shader held the opacity; an eight-digit grey keeps the alpha it names.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let file = GridColorsFile::deserialize(deserializer)?;
+        let defaults = GridColors::default();
+        let read = |text: &str, level_alpha: f32| -> Result<Color32, D::Error> {
+            let color = parse_hex_field(text)?;
+            Ok(grid_alpha(color, level_alpha))
+        };
+        Ok(Self {
+            minor: match file.minor {
+                Some(text) => read(&text, GRID_MINOR_ALPHA_DEFAULT)?,
+                None => defaults.minor,
+            },
+            major: match file.major {
+                Some(text) => read(&text, GRID_MAJOR_ALPHA_DEFAULT)?,
+                None => defaults.major,
+            },
+        })
+    }
+}
+
+/// `color` as a grid colour: a six-digit (opaque) grey takes the historical opacity of its level,
+/// any other colour keeps the alpha it carries.
+fn grid_alpha(color: Color32, level_alpha: f32) -> Color32 {
+    if color.a() == 255 {
+        with_alpha(color, level_alpha)
+    } else {
+        color
+    }
 }
 
 impl GridColors {
@@ -3248,46 +3535,101 @@ pub(crate) struct UnitSettings {
 }
 
 /// Converts an 8-bit sRGB color into a Bevy [`Color`].
+///
+/// The channels are read unmultiplied, so a translucent colour reaches the renderer with the
+/// alpha factor its colour dialog shows.
 pub(crate) fn to_color(color: Color32) -> Color {
-    Color::srgba_u8(color.r(), color.g(), color.b(), color.a())
+    let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
+    Color::srgba_u8(red, green, blue, alpha)
 }
 
-/// Parses a `#rrggbb` color; the leading `#` is optional.
+/// Parses a `#rrggbb` or `#rrggbbaa` color; the leading `#` is optional.
 ///
 /// One implementation of the syntax for everything that reads a color: the
-/// `colors` commands, the `settings.toml` file and the color dialog all accept
-/// and print the same text.
+/// commands, the `settings.toml` file and the color dialog all accept and print the
+/// same text. Six digits are an opaque color; two extra digits carry the alpha factor.
 pub(crate) fn parse_hex(text: &str) -> Option<Color32> {
     let digits = text.strip_prefix('#').unwrap_or(text);
     // Checked first so the byte slicing below can never split a character.
-    if digits.len() != 6 || !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+    if !(digits.len() == 6 || digits.len() == 8)
+        || !digits.chars().all(|digit| digit.is_ascii_hexdigit())
+    {
         return None;
     }
 
-    let mut channels = [0u8; 3];
-    for (index, channel) in channels.iter_mut().enumerate() {
+    let mut channels = [255u8; 4];
+    for (index, channel) in channels.iter_mut().take(digits.len() / 2).enumerate() {
         let start = index * 2;
         *channel = u8::from_str_radix(&digits[start..start + 2], 16).ok()?;
     }
-    Some(Color32::from_rgb(channels[0], channels[1], channels[2]))
+    Some(Color32::from_rgba_unmultiplied(
+        channels[0],
+        channels[1],
+        channels[2],
+        channels[3],
+    ))
 }
 
-/// Formats a color as `#rrggbb`, the syntax [`parse_hex`] accepts.
+/// Formats a color as `#RRGGBB`, or `#RRGGBBAA` while it is translucent - the syntax
+/// [`parse_hex`] accepts, in canonical upper case.
 pub(crate) fn format_hex(color: Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+    let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
+    if alpha == 255 {
+        format!("#{red:02X}{green:02X}{blue:02X}")
+    } else {
+        format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}")
+    }
 }
 
-/// `#RRGGBB` representation of the colors in `settings.toml`.
+/// `color` with `opacity` (`0 … 1`) as its alpha, the RGB channels kept as they are.
+fn with_alpha(color: Color32, opacity: f32) -> Color32 {
+    let [red, green, blue, _] = color.to_srgba_unmultiplied();
+    let alpha = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
+}
+
+/// `color` painted at the transparency a legacy `opacity` key carried.
+///
+/// The settings that stored the transparency apart from the colour wrote a six-digit colour and
+/// an `opacity` fraction; folding it into the colour here keeps a file written before the alpha
+/// factor moved into the colour looking as the user left it. A colour that already carries its
+/// own alpha (`#rrggbbaa`) is never touched, so saving and reloading never compounds the two.
+fn legacy_alpha(color: Color32, opacity: f32, fallback: f32) -> Color32 {
+    if color.a() != 255 {
+        return color;
+    }
+    let opacity = if opacity.is_finite() {
+        opacity
+    } else {
+        fallback
+    };
+    with_alpha(color, opacity)
+}
+
+/// Parses the colour text a settings key holds, naming the value in the error.
+fn parse_hex_field<E: serde::de::Error>(text: &str) -> Result<Color32, E> {
+    parse_hex(text)
+        .ok_or_else(|| E::custom(format!("`{text}` is not a #rrggbb or #rrggbbaa color")))
+}
+
+/// The colour a fresh group of the model is painted with - the near-white of
+/// `model::group::DEFAULT_GROUP_COLOR`, so the beam ghost of an older settings file can be seeded
+/// with it without this module depending on the model.
+fn default_group_colour() -> Color32 {
+    Color32::from_rgb(250, 250, 250)
+}
+
+/// `#RRGGBB` / `#RRGGBBAA` representation of the colors in `settings.toml`.
 ///
 /// `Color32` only implements serde behind an egui feature this build does not
 /// enable, and a four-number byte array in the file would not be editable by
-/// hand anyway, so the colors are stored with the syntax the `colors` commands
-/// print: a value copied out of the console can be pasted into the file.
+/// hand anyway, so the colors are stored with the syntax the commands and the colour
+/// dialog print: a value copied out of the console can be pasted into the file.
 pub(crate) mod hex_color {
     use bevy_egui::egui::Color32;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    /// Writes `color` as `#RRGGBB`.
+    /// Writes `color` as `#RRGGBB`, or `#RRGGBBAA` while it is translucent.
     pub(crate) fn serialize<S: Serializer>(
         color: &Color32,
         serializer: S,
@@ -3295,13 +3637,14 @@ pub(crate) mod hex_color {
         serializer.serialize_str(&super::format_hex(*color))
     }
 
-    /// Reads a `#RRGGBB` color, rejecting anything [`super::parse_hex`] rejects.
+    /// Reads a `#RRGGBB` or `#RRGGBBAA` color, rejecting anything [`super::parse_hex`] rejects.
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Color32, D::Error> {
         let text = String::deserialize(deserializer)?;
-        super::parse_hex(&text)
-            .ok_or_else(|| serde::de::Error::custom(format!("`{text}` is not a #rrggbb color")))
+        super::parse_hex(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!("`{text}` is not a #rrggbb or #rrggbbaa color"))
+        })
     }
 }
 
@@ -3763,29 +4106,15 @@ mod tests {
     #[test]
     fn menu_settings_default_and_clamp_their_numbers() {
         let default = MenuSettings::default();
-        assert_eq!(default.background, Color32::from_rgb(27, 27, 31));
+        assert_eq!(
+            default.background,
+            Color32::from_rgba_unmultiplied(0x1B, 0x1B, 0x1F, 217)
+        );
+        assert_eq!(default.background.a(), 217);
         assert_eq!(default.text, Color32::from_gray(235));
-        assert_eq!(default.opacity(), MENU_OPACITY_DEFAULT);
         assert_eq!(default.font_size(), FONT_SIZE_DEFAULT);
 
-        // Out-of-range opacities are pulled back into their range...
-        assert_eq!(
-            MenuSettings {
-                opacity: 0.0,
-                ..default
-            }
-            .opacity(),
-            MENU_OPACITY_MIN
-        );
-        assert_eq!(
-            MenuSettings {
-                opacity: 4.0,
-                ..default
-            }
-            .opacity(),
-            MENU_OPACITY_MAX
-        );
-        // ... and so is the text size, with the same limits as every other text.
+        // The text size is pulled into its range, with the same limits as every other text.
         assert_eq!(
             MenuSettings {
                 font_size: 1.0,
@@ -3803,39 +4132,41 @@ mod tests {
             FONT_SIZE_MAX
         );
 
-        // Non-finite numbers fall back to the defaults, the colours survive.
+        // A non-finite number falls back to the default, the colours survive.
         let broken = MenuSettings {
             background: Color32::from_rgb(1, 2, 3),
             text: Color32::from_rgb(4, 5, 6),
-            opacity: f32::NAN,
             font_size: f32::NAN,
         };
-        assert_eq!(broken.clamped().opacity(), MENU_OPACITY_DEFAULT);
         assert_eq!(broken.clamped().font_size(), FONT_SIZE_DEFAULT);
         assert_eq!(broken.clamped().background, Color32::from_rgb(1, 2, 3));
         assert_eq!(broken.clamped().text, Color32::from_rgb(4, 5, 6));
-        assert_eq!(clamp_menu_opacity(f32::INFINITY), MENU_OPACITY_DEFAULT);
     }
 
     #[test]
-    fn menu_fill_is_the_background_at_the_chosen_opacity() {
-        let menu = MenuSettings {
-            background: Color32::from_rgb(0x10, 0x20, 0x30),
-            opacity: 1.0,
-            ..MenuSettings::default()
-        };
-        assert_eq!(menu.fill(), Color32::from_rgb(0x10, 0x20, 0x30));
-
-        let half = MenuSettings {
-            opacity: 0.5,
-            ..menu
-        };
-        // The fill is premultiplied, like every egui colour with transparency.
+    fn a_legacy_menu_opacity_key_fades_the_background_colour() {
+        // `opacity` was the transparency of the background before the alpha factor moved into
+        // the colour: it multiplies into a six-digit colour, and an eight-digit one is kept.
+        let legacy: MenuSettings =
+            toml::from_str("background = \"#102030\"\nopacity = 0.5\n").unwrap();
         assert_eq!(
-            half.fill(),
+            legacy.background,
             Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 128)
         );
-        assert_eq!(half.fill().a(), 128);
+        assert_eq!(
+            legacy.background.to_srgba_unmultiplied()[..3],
+            [0x10, 0x20, 0x30]
+        );
+        let explicit: MenuSettings =
+            toml::from_str("background = \"#10203040\"\nopacity = 0.5\n").unwrap();
+        assert_eq!(
+            explicit.background,
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x40)
+        );
+        // A non-finite legacy opacity falls back to the default transparency.
+        let broken: MenuSettings =
+            toml::from_str("background = \"#102030\"\nopacity = nan\n").unwrap();
+        assert_eq!(broken.background.a(), 217);
     }
 
     #[test]
@@ -3934,9 +4265,8 @@ mod tests {
         assert_eq!(default.ring_diameter(), 8.0);
         assert_eq!(default.ring_color(), Color32::from_rgb(0xE1, 0x55, 0x55));
         assert_eq!(default.fill_color(), SECTION_FILL_COLOR_DEFAULT);
-        assert_eq!(default.fill_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
-        assert_eq!(default.fill_opacity(), SECTION_FILL_OPACITY_DEFAULT);
-        assert_eq!(default.fill_opacity(), 0.40);
+        // The highlight is the bright green at the 0.40 alpha it has always been filled with.
+        assert_eq!(default.fill_color().a(), 102);
         assert_eq!(default.mesh_color(), SECTION_MESH_COLOR_DEFAULT);
         assert_eq!(default.mesh_color(), Color32::from_rgb(0x4C, 0xF0, 0x50));
         // A construction object starts lighter than the outline: thinner, a muted grey, dashed.
@@ -4016,25 +4346,18 @@ mod tests {
         assert_eq!(green.point_size(), SECTION_POINT_SIZE_DEFAULT);
         assert_eq!(green.line_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
 
-        // The closed-contour highlight's transparency follows the same rule: pulled into
-        // `0 … 1`, a non-finite value back to the default, the colour untouched.
-        let opaque = |fill_opacity: f32| SectionDisplay {
-            fill_opacity,
-            ..default
-        };
-        assert_eq!(opaque(-1.0).fill_opacity(), SECTION_FILL_OPACITY_MIN);
-        assert_eq!(opaque(9.0).fill_opacity(), SECTION_FILL_OPACITY_MAX);
-        assert_eq!(
-            opaque(f32::NAN).fill_opacity(),
-            SECTION_FILL_OPACITY_DEFAULT
-        );
+        // A colour is never touched by a size clamp - the fill's transparency is its alpha
+        // factor, so it survives a non-finite size too.
         let tinted = SectionDisplay {
-            fill_color: Color32::from_rgb(0x00, 0xFF, 0x00),
-            fill_opacity: f32::INFINITY,
+            fill_color: Color32::from_rgba_unmultiplied(0x00, 0xFF, 0x00, 0x40),
+            point_size: f32::INFINITY,
             ..default
         };
-        assert_eq!(tinted.fill_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
-        assert_eq!(tinted.fill_opacity(), SECTION_FILL_OPACITY_DEFAULT);
+        assert_eq!(
+            tinted.fill_color(),
+            Color32::from_rgba_unmultiplied(0x00, 0xFF, 0x00, 0x40)
+        );
+        assert_eq!(tinted.fill_color().a(), 0x40);
     }
 
     #[test]
@@ -4120,24 +4443,29 @@ mod tests {
     }
 
     #[test]
-    fn the_field_plates_clamp_their_transparency_and_draw_at_it() {
+    fn the_field_plates_carry_their_own_alpha_factors() {
         let default = CursorDisplay::default();
-        assert_eq!(default.opacity(), CURSOR_OPACITY_DEFAULT);
-        assert_eq!(default.plate_alpha(), 191);
         assert_eq!(default.field_color(), CURSOR_FIELD_COLOR_DEFAULT);
         assert_eq!(default.locked_color(), CURSOR_LOCKED_COLOR_DEFAULT);
-        // Green marks the field taking the keystrokes, red the ones already locked.
-        assert_eq!(default.field_color(), Color32::from_rgb(0x00, 0xFF, 0x00));
-        assert_eq!(default.locked_color(), Color32::from_rgb(0xFF, 0x00, 0x00));
+        // Green marks the field taking the keystrokes, red the ones already locked - each at
+        // the three-quarter alpha the plates have always been drawn with.
+        assert_eq!(default.field_color().a(), 191);
+        assert_eq!(default.locked_color().a(), 191);
+        assert_eq!(
+            default.field_color().to_srgba_unmultiplied(),
+            [0x00, 0xFF, 0x00, 191]
+        );
+        assert_eq!(
+            default.locked_color().to_srgba_unmultiplied(),
+            [0xFF, 0x00, 0x00, 191]
+        );
 
-        // Out-of-range and non-finite transparencies are pulled back into the range.
-        let translucent = |opacity: f32| CursorDisplay { opacity, ..default };
-        assert_eq!(translucent(0.0).opacity(), CURSOR_OPACITY_MIN);
-        assert_eq!(translucent(5.0).opacity(), CURSOR_OPACITY_MAX);
-        assert_eq!(translucent(f32::NAN).opacity(), CURSOR_OPACITY_DEFAULT);
-        // A fully opaque plate carries every bit of its colour.
-        assert_eq!(translucent(1.0).plate_alpha(), 255);
-        assert_eq!(translucent(0.5).plate_alpha(), 128);
+        // A plate can be made fully opaque - the alpha is part of the colour.
+        let opaque = CursorDisplay {
+            field_color: Color32::from_rgb(0x00, 0xFF, 0x00),
+            ..default
+        };
+        assert_eq!(opaque.field_color().a(), 255);
     }
 
     #[test]
@@ -4148,8 +4476,8 @@ mod tests {
         assert_eq!(display, CursorDisplay::default());
         assert_eq!(display.color().a(), 255);
         assert_eq!(display.text_color().a(), 255);
-        assert_eq!(display.field_color().a(), 255);
-        assert_eq!(display.locked_color().a(), 255);
+        assert_eq!(display.field_color().a(), 191);
+        assert_eq!(display.locked_color().a(), 191);
     }
 
     #[test]
@@ -4167,39 +4495,17 @@ mod tests {
         );
         // ... and moving right is the enclosing one: light blue.
         assert_eq!(default.window_color(), Color32::from_rgb(0xAD, 0xD8, 0xE6));
+        // Each fill is its outline's colour at a fifth alpha (0.2 -> 51).
         assert_eq!(
-            default.fill_opacity(),
-            SELECTION_WINDOW_FILL_OPACITY_DEFAULT
-        );
-        assert_eq!(default.fill_alpha(), 51);
-
-        // Out-of-range and non-finite transparencies are pulled back into the range.
-        let translucent = |opacity: f32| SelectionWindowDisplay {
-            fill_opacity: opacity,
-            ..default
-        };
-        assert_eq!(
-            translucent(-1.0).fill_opacity(),
-            SELECTION_WINDOW_OPACITY_MIN
+            default.crossing_fill(),
+            Color32::from_rgba_unmultiplied(0x90, 0xEE, 0x90, 51)
         );
         assert_eq!(
-            translucent(5.0).fill_opacity(),
-            SELECTION_WINDOW_OPACITY_MAX
+            default.window_fill(),
+            Color32::from_rgba_unmultiplied(0xAD, 0xD8, 0xE6, 51)
         );
-        assert_eq!(
-            translucent(f32::NAN).fill_opacity(),
-            SELECTION_WINDOW_FILL_OPACITY_DEFAULT
-        );
-        // A colour is never touched by the opacity clamp.
-        let painted = SelectionWindowDisplay {
-            crossing_color: Color32::from_rgb(0x00, 0xFF, 0x00),
-            fill_opacity: 10_000.0,
-            ..default
-        };
-        assert_eq!(
-            painted.clamped().crossing_color(),
-            Color32::from_rgb(0x00, 0xFF, 0x00)
-        );
+        assert_eq!(default.crossing_fill().a(), 51);
+        assert_eq!(default.window_fill().a(), 51);
     }
 
     #[test]
@@ -4211,6 +4517,18 @@ mod tests {
         assert_eq!(display, SelectionWindowDisplay::default());
         assert_eq!(display.crossing_color().a(), 255);
         assert_eq!(display.window_color().a(), 255);
+        assert_eq!(display.crossing_fill().a(), 51);
+        assert_eq!(display.window_fill().a(), 51);
+    }
+
+    #[test]
+    fn a_legacy_fill_opacity_key_fades_both_selection_window_fills() {
+        let legacy: SelectionWindowDisplay =
+            toml::from_str("crossing-color = \"#90EE90\"\nfill-opacity = 0.5\n").unwrap();
+        assert_eq!(legacy.crossing_fill().a(), 128);
+        assert_eq!(legacy.window_fill().a(), 128);
+        // The fill is the outline's colour, not a grey of its own.
+        assert_ne!(legacy.crossing_fill().r(), legacy.crossing_fill().g());
     }
 
     #[test]
@@ -4298,9 +4616,18 @@ mod tests {
     #[test]
     fn grid_colors_start_with_two_distinct_greys() {
         let colors = GridColors::default();
-        // The two grey levels are told apart, so the structure reads.
-        assert_eq!(colors.minor, Color32::from_rgb(100, 100, 100));
-        assert_eq!(colors.major, Color32::from_rgb(90, 90, 90));
+        // The two grey levels are told apart, so the structure reads; each carries the alpha
+        // factor the shader used to hold (0.35 for the minor lines, 0.6 for the major ones).
+        assert_eq!(
+            colors.minor,
+            Color32::from_rgba_unmultiplied(100, 100, 100, 89)
+        );
+        assert_eq!(
+            colors.major,
+            Color32::from_rgba_unmultiplied(90, 90, 90, 153)
+        );
+        assert_eq!(colors.minor.a(), 89);
+        assert_eq!(colors.major.a(), 153);
         assert_ne!(colors.minor, colors.major);
         for target in GridColorTarget::ALL {
             let color = colors.get(target);
@@ -4577,60 +4904,34 @@ mod tests {
     }
 
     #[test]
-    fn the_two_ghosts_keep_their_transparency_and_turn_it_into_an_alpha() {
-        // Neither ghost is a full object: the node ghost keeps the marker's look under half
-        // opacity, and the member ghost is fainter still - a long glyph reads as a hint.
+    fn the_two_ghosts_carry_their_own_colour_and_alpha() {
+        // Neither ghost is a full object: each has a translucent colour of its own, the marker
+        // red and the default group's near-white at a quarter alpha (0.25 -> 64).
         let nodes = NodeDisplay::default();
-        assert_eq!(nodes.ghost_opacity(), NODE_GHOST_OPACITY_DEFAULT);
-        assert_eq!(nodes.ghost_alpha(), 64);
+        assert_eq!(nodes.ghost_color(), NODE_GHOST_COLOR_DEFAULT);
+        assert_eq!(nodes.ghost_color().a(), 64);
         let beams = BeamDisplay::default();
-        assert_eq!(beams.ghost_opacity(), BEAM_GHOST_OPACITY_DEFAULT);
-        assert_eq!(beams.ghost_alpha(), 64);
+        assert_eq!(beams.ghost_color(), BEAM_GHOST_COLOR_DEFAULT);
+        assert_eq!(beams.ghost_color().a(), 64);
 
-        // The band is closed at both ends, and a value inside it is left alone.
+        // A legacy `ghost_opacity` key is folded into a ghost that takes the marker colour - or
+        // the default group colour - the way the ghosts used to be drawn.
+        let legacy: NodeDisplay = toml::from_str("ghost_opacity = 0.5\n").unwrap();
         assert_eq!(
-            NodeDisplay {
-                ghost_opacity: 0.0,
-                ..nodes
-            }
-            .ghost_opacity(),
-            GHOST_OPACITY_MIN
+            legacy.ghost_color(),
+            Color32::from_rgba_unmultiplied(0xE1, 0x55, 0x55, 128)
         );
+        let legacy: BeamDisplay = toml::from_str("ghost_opacity = 0.5\n").unwrap();
         assert_eq!(
-            BeamDisplay {
-                ghost_opacity: 9.0,
-                ..beams
-            }
-            .ghost_opacity(),
-            GHOST_OPACITY_MAX
+            legacy.ghost_color(),
+            Color32::from_rgba_unmultiplied(0xFA, 0xFA, 0xFA, 128)
         );
+        // A ghost colour written out keeps its own alpha, legacy key or not.
+        let explicit: NodeDisplay =
+            toml::from_str("ghost_color = \"#10203040\"\nghost_opacity = 0.5\n").unwrap();
         assert_eq!(
-            BeamDisplay {
-                ghost_opacity: 0.35,
-                ..beams
-            }
-            .ghost_alpha(),
-            alpha_of(0.35)
+            explicit.ghost_color(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x40)
         );
-        // A value that is not a number falls back to the display's own default.
-        assert_eq!(
-            NodeDisplay {
-                ghost_opacity: f32::NAN,
-                ..nodes
-            }
-            .ghost_opacity(),
-            NODE_GHOST_OPACITY_DEFAULT
-        );
-        assert_eq!(
-            BeamDisplay {
-                ghost_opacity: f32::INFINITY,
-                ..beams
-            }
-            .ghost_opacity(),
-            BEAM_GHOST_OPACITY_DEFAULT
-        );
-        // An alpha is the rounded opacity over the whole byte range.
-        assert_eq!(alpha_of(GHOST_OPACITY_MIN), 26);
-        assert_eq!(alpha_of(GHOST_OPACITY_MAX), 255);
     }
 }

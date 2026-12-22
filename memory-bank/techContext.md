@@ -176,8 +176,15 @@ cargo add <crate>                                  # add deps; never hand-edit v
   (`physical_position`, `physical_width/height`) are spawned in `about_to_wait` *before* the first
   `app.update()`, so `Startup` systems can clamp a restored position against them.
 - `egui::Color32` implements `Default` but not serde (its `serde` feature is off): the settings file
-  stores colors as `#RRGGBB` through `app::settings::hex_color`, the same syntax the `colors`
-  commands parse (`settings::parse_hex` is the single implementation).
+  stores colors as `#RRGGBB`, or `#RRGGBBAA` while translucent, through `app::settings::hex_color`;
+  `settings::parse_hex` is the single implementation of the syntax and accepts both forms.
+- **`Color32` stores *premultiplied* bytes**: `r()`/`g()`/`b()` are scaled by the alpha. Use
+  `to_srgba_unmultiplied()` whenever the unmultiplied channel matters (`format_hex`, the colour
+  dialog's `R`/`G`/`B` fields, `model group color`'s bytes, a Bevy `Color::srgba_u8`) and
+  `Color32::from_rgba_unmultiplied` to build one. The conversion rounds, so a translucent colour can
+  read back ±1 in a channel after a hex round trip (that is egui's own behaviour); opaque colours are
+  exact. Bevy materials take the unmultiplied colour and need `AlphaMode::Blend` when it is
+  translucent.
 - `Panel::default_size` is laid out ~11 points larger than the rect `show()` reports, so mirroring
   the measured panel size every frame shrinks it by that margin per frame: the console write-back
   only runs while the pointer is down (a drag).

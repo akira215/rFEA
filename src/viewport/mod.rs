@@ -34,7 +34,6 @@ use orbit::{advance_view_transition, align_camera, orbit_controls, reset_camera,
 use selection::NodeSelectPlugin;
 use selection_window::SelectionWindowPlugin;
 
-pub(crate) use beam_tool::current_member_colour;
 pub(crate) use move_tool::{Kind, Live, MoveCapture, MoveMode, MoveTool, OriginCapture};
 pub(crate) use node_tool::{AimConstraint, AxisDirection, pick_axis};
 pub(crate) use orbit::{

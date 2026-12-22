@@ -59,22 +59,24 @@ impl std::fmt::Display for GroupId {
 /// Name of the group a fresh model holds.
 pub(crate) const DEFAULT_GROUP_NAME: &str = "Default";
 
-/// Colour of a fresh group, RGB 250/250/250 - a near-white member against the grey ground grid.
-pub(crate) const DEFAULT_GROUP_COLOR: [u8; 3] = [250, 250, 250];
+/// Colour of a fresh group, RGBA 250/250/250/255 - a near-white member against the grey ground
+/// grid.
+pub(crate) const DEFAULT_GROUP_COLOR: [u8; 4] = [250, 250, 250, 255];
 
 /// One group of the model: a name, a colour and the members that belong to it.
 ///
-/// The record carries the colour as three bytes rather than an `egui::Color32`, so the domain
+/// The record carries the colour as four bytes rather than an `egui::Color32`, so the domain
 /// stays independent of the GUI library and the record stays trivially serializable for `io/`;
-/// the viewport and the sheets turn it into a `Color32` where they draw it.
+/// the viewport and the sheets turn it into a `Color32` where they draw it. The fourth byte is
+/// the alpha factor, so a group paints its members as see-through as the user asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Group {
     /// Unique id of the group.
     pub(crate) id: GroupId,
     /// Name the user gave it - unique in the model.
     pub(crate) name: String,
-    /// Colour every member of the group is painted with, as `[r, g, b]`.
-    pub(crate) color: [u8; 3],
+    /// Colour every member of the group is painted with, as `[r, g, b, a]`.
+    pub(crate) color: [u8; 4],
     /// The section the members of the group are made of, or `None` while it has none.
     ///
     /// The section is a **model record** ([`super::Section`]), so a group keeps an id
@@ -91,7 +93,7 @@ pub(crate) struct Group {
 
 impl Group {
     /// A group with the given id, name and colour, with no section and no material yet.
-    pub(crate) fn new(id: GroupId, name: String, color: [u8; 3]) -> Self {
+    pub(crate) fn new(id: GroupId, name: String, color: [u8; 4]) -> Self {
         Self {
             id,
             name,
@@ -118,7 +120,7 @@ impl Group {
     }
 
     /// The same group, painted `color`.
-    pub(crate) fn with_color(&self, color: [u8; 3]) -> Self {
+    pub(crate) fn with_color(&self, color: [u8; 4]) -> Self {
         Self {
             color,
             ..self.clone()
@@ -161,28 +163,28 @@ mod tests {
 
     #[test]
     fn a_group_holds_its_name_and_its_colour() {
-        let group = Group::new(GroupId::new(2), "Walls".to_owned(), [1, 2, 3]);
+        let group = Group::new(GroupId::new(2), "Walls".to_owned(), [1, 2, 3, 255]);
         assert_eq!(group.id, GroupId::new(2));
         assert_eq!(group.name, "Walls");
-        assert_eq!(group.color, [1, 2, 3]);
+        assert_eq!(group.color, [1, 2, 3, 255]);
         assert!(group.is_named("Walls"));
         assert!(!group.is_named("walls"));
         // The default colour is the near-white one.
-        assert_eq!(DEFAULT_GROUP_COLOR, [250, 250, 250]);
+        assert_eq!(DEFAULT_GROUP_COLOR, [250, 250, 250, 255]);
         assert_eq!(DEFAULT_GROUP_NAME, "Default");
     }
 
     #[test]
     fn a_recolour_or_a_rename_keeps_the_identity() {
         let group = Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR);
-        let painted = group.with_color([0, 255, 0]);
+        let painted = group.with_color([0, 255, 0, 128]);
         assert_eq!(painted.id, group.id);
         assert_eq!(painted.name, group.name);
-        assert_eq!(painted.color, [0, 255, 0]);
+        assert_eq!(painted.color, [0, 255, 0, 128]);
 
         let renamed = painted.with_name("Ground".to_owned());
         assert_eq!(renamed.id, group.id);
         assert_eq!(renamed.name, "Ground");
-        assert_eq!(renamed.color, [0, 255, 0]);
+        assert_eq!(renamed.color, [0, 255, 0, 128]);
     }
 }

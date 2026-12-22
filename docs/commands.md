@@ -18,7 +18,7 @@ Everything listed here can be typed into the command-line console panel
 | Verb position | First token of the line; matched case-insensitively (`CONSOLE` = `console`). |
 | Arguments | Remainder of the line, whitespace-separated; **case-sensitive**. |
 | Quoting | `"…"` keeps one argument together (spaces included) and is stripped: `echo "a  b"` prints `a  b`. |
-| Colors | `#rrggbb`, the `#` is optional on input; output is always uppercase `#RRGGBB`. No named colors, no alpha. |
+| Colors | `#rrggbb`, or `#rrggbbaa` carrying the alpha factor, in the settings that store a transparency in the color (the view colors, the grid, the ghosts, the selection window and a group); the `#` is optional on input; output is always uppercase `#RRGGBB`, and `#RRGGBBAA` while the color is translucent. No named colors. Settings that store RGB only - `colors`, the command-line palette, the viewport background - refuse an eight-digit color. |
 | Empty line | Ignored (nothing is logged). |
 | Unknown verb | Prints `unknown command "xyz" - type "help" for the command reference`. |
 | Bad arguments | Prints `usage: <usage line>` for the command; nothing is changed. |
@@ -37,7 +37,7 @@ Everything listed here can be typed into the command-line console panel
 | Viewport background | gradient `#5B9EE8` -> `#999B9F`, direction `vertical` |
 | Console colors | background `#121214`, text `#7FEB80` (outline = 50/50 blend of both) |
 | UI font | menus `13` points, command line `13` points; both in the range `8 … 32`, set separately |
-| Context menus | background `#1B1B1F` at opacity `0.85` (range `0.2 … 1`), text `#EBEBEB` at `13` points (range `8 … 32`); right-click the orientation gizmo to open one |
+| Context menus | background `#1B1B1FD9` (the dark neutral `#1B1B1F` at an alpha factor of `0.85`, any alpha allowed), text `#EBEBEB` at `13` points (range `8 … 32`); right-click the orientation gizmo to open one |
 | Interface language | `english` (or `french`); commands and the command reference stay English in both |
 | 3D navigation | `blender`: middle drag orbits, `Shift` + middle drag pans, wheel zooms |
 | Camera | Z-up view: focus `(0, 0, 0.9)`, radius `9`, yaw `0.7 rad` measured from `+X`, pitch `0.35 rad` above the ground plane |
@@ -50,13 +50,13 @@ Everything listed here can be typed into the command-line console panel
 | Beam tool | disarmed; **project** state like the node tool, and the two are mutually exclusive - arming one puts the other down (see [`model`](#model)) |
 | Nodes | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a node carries its position only - one colour (`nodes color`) paints every marker; the nodes are **project** state, saved in the project document (`file save`, see [`file`](#file)) and never in `current.toml` (see [`model`](#model)) |
 | Beams | none at first start; the model attributes the id (`1`, `2`, `3`, …), and a beam carries the ids of its two ends, its **group** and an orientation about its own axis, measured from the horizontal - the **group's colour** paints the member; **project** state, saved in the project document (`file save`) (see [`model`](#model)) |
-| Groups | one, `Default` (id `1`), painted RGB `250/250/250`; a group carries a **unique name** and a colour, every member belongs to one, and the group is what paints it (`model group …`). One group is the **current** one - the group every member created from now on joins (`model group current`), named by the status bar and marked as the chosen line of the group table; like the model, it is **project** state, saved in the project document (`file save`) (see [`model`](#model)) |
+| Groups | one, `Default` (id `1`), painted RGBA `250/250/250/255` (`#FAFAFA`); a group carries a **unique name** and a colour - alpha included, so a group paints its members as see-through as the user asked - every member belongs to one, and the group is what paints it (`model group …`). One group is the **current** one - the group every member created from now on joins (`model group current`), named by the status bar and marked as the chosen line of the group table; like the model, it is **project** state, saved in the project document (`file save`) (see [`model`](#model)) |
 | Properties | shown, on the `Nodes` sheet, `320` points wide; **view** state, stored in `current.toml`; the panel holds the node table, the beam table, the group table and the section table as its four **tabs** (see [`properties`](#properties)) |
 | Selection | none; **view** state - session-only, **not** saved in `current.toml`, not undoable (see [`select`](#select)) |
-| Selection window | crossing (pointer left) `#90EE90`, enclosing (pointer right) `#ADD8E6`, fill at opacity `0.2` (range `0 … 1`); **view** state, stored in `[selection-window]` of `current.toml` (see [`select`](#select)) |
-| Node markers | `2.5` cm across (range `0 … 10`), painted `#E15555`; the hover ring `4` points wider than the marker in `#FAC882`, the selection ring `6` points wider in `#FAFAFA` (both `0 … 40`); the ghost marker the node tool previews at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
-| Beam display | `0.8` cm thick (range `0 … 50`); the hover line `2` points wider than the member in `#FAC882`, the selection line `2` points wider in `#FAFAFA` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); the mid handle of the middle snapping and the snap handle of the beam snapping are `16` points across (both range `0 … 40`, `0` hides one); the ghost member at an opacity of `0.25` (range `0.1 … 1`); **view** state, stored in `current.toml` (see [`beams`](#beams)). The members' **colour** is not a display setting: it is the one of their group (see [`model`](#model)) |
-| Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00`, a locked one `#FF0000`, at an opacity of `0.75` (range `0.1 … 1`); shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
+| Selection window | crossing (pointer left) outline `#90EE90`, fill `#91F09133`; enclosing (pointer right) outline `#ADD8E6`, fill `#AFD7E633` (each fill is its outline's colour at a fifth alpha); **view** state, stored in `[selection-window]` of `current.toml` (see [`select`](#select)) |
+| Node markers | `2.5` cm across (range `0 … 10`), painted `#E15555`; the hover ring `4` points wider than the marker in `#FAC882`, the selection ring `6` points wider in `#FAFAFA` (both `0 … 40`); the ghost marker the node tool previews in `#DF545440` (the marker red at a quarter alpha); **view** state, stored in `current.toml` (see [`nodes`](#nodes)) |
+| Beam display | `0.8` cm thick (range `0 … 50`); the hover line `2` points wider than the member in `#FAC882`, the selection line `2` points wider in `#FAFAFA` (both `0 … 20`); the local gizmo of a selected beam draws its axes `34` points long (range `8 … 120`); the mid handle of the middle snapping and the snap handle of the beam snapping are `16` points across (both range `0 … 40`, `0` hides one); the ghost member in `#FBFBFB40` (the default group's near-white at a quarter alpha); **view** state, stored in `current.toml` (see [`beams`](#beams)). The members' **colour** is not a display setting: it is the one of their group (see [`model`](#model)) |
+| Creation crosshair | `24` points across (range `6 … 120`), painted `#FFFFFF`; its text - the tool's name and the three coordinate fields - `13` points (range `8 … 32`) in `#FFFFFF`; the field taking the keystrokes plated `#00FF00BF`, a locked one `#FF0000BF` (four-fifths alpha), a field that still reads the pointer plated with the frame colour at the alpha of `cursor field color`; shown while a creation tool is armed, stored in `current.toml` (see [`cursor`](#cursor)) |
 | Units | length `m`, angles `deg`, forces `kN`; **project** state, saved in the project document (`file save`), never in `current.toml` (see [`units`](#units)) |
 | Recent projects | none; the last seven `.rfea` files opened or saved, most recent first, listed by `File ▸ Open recents` (`file recent`); **user** state, stored in `recent` of `current.toml` (see [`file`](#file)) |
 | Unsaved changes | a `file new` or `file open` that would replace a document with unsaved work opens the **Unsaved changes** dialog: `Save` (write first, then continue), `Discard` (continue without saving) or `Cancel` (`Esc`, the backdrop); the held-back action waits until one is chosen (see [`file`](#file)) |
@@ -90,19 +90,19 @@ Everything listed here can be typed into the command-line console panel
 | tool sidedock `Nodes` frame, node tool icon | `model node tool toggle` (lit while the tool is armed) |
 | tool sidedock `Nodes` frame, table icon | `properties tab nodes` (lit while the `Nodes` sheet is the open one) |
 | tool sidedock `Nodes` frame, `Style` group, size field | `nodes size <cm>`, sent once when the drag or the typed edit ends - one command per gesture |
-| tool sidedock `Nodes` frame, `Style` group, colour swatch | `nodes color <#rrggbb>`, sent once the picker's gesture ends - it repaints **every** node at once, and it shares the size field's row (a bar too narrow to hold both stacks them) |
-| tool sidedock `Nodes` frame, `Style` group, `Hover` row | `nodes hover diameter <points>` from the `Over diameter:` field and `nodes hover color <#rrggbb>` from the swatch, each sent once its gesture ends |
-| tool sidedock `Nodes` frame, `Style` group, `Selected` row | `nodes selection diameter <points>` from the `Over diameter:` field and `nodes selection color <#rrggbb>` from the swatch, each sent once its gesture ends |
-| tool sidedock `Nodes` frame, `Style` group, `Ghost` row | `nodes ghost opacity <0…1>` from the `Opacity:` field, sent once when the drag or the typed edit ends |
+| tool sidedock `Nodes` frame, `Style` group, colour swatch | `nodes color <color>` (alpha included), sent once the color dialog closes - it repaints **every** node at once, and it shares the size field's row (a bar too narrow to hold both stacks them) |
+| tool sidedock `Nodes` frame, `Style` group, `Hover` row | `nodes hover diameter <points>` from the `Over diameter:` field and `nodes hover color <color>` from the swatch, each sent once its gesture ends |
+| tool sidedock `Nodes` frame, `Style` group, `Selected` row | `nodes selection diameter <points>` from the `Over diameter:` field and `nodes selection color <color>` from the swatch, each sent once its gesture ends |
+| tool sidedock `Nodes` frame, `Style` group, `Ghost` row | `nodes ghost color <color>` from the swatch - the ghost marker's own translucent colour - sent once the color dialog closes |
 | tool sidedock `Beams` frame, beam tool icon | `model beam tool toggle` (lit while the tool is armed; arming it opens the `Beams` sheet and puts the node tool down) |
 | tool sidedock `Beams` frame, table icon | `properties tab beams` (lit while the `Beams` sheet is the open one) |
 | tool sidedock `Beams` frame, `Style` group, size field | `beams size <cm>`, sent once when the drag or the typed edit ends (the member's **colour** is its group's - see the group table below) |
 | tool sidedock `Beams` frame, `Style` group, `Local gizmo:` row | `beams gizmo size <points>` from the `Size:` field, sent once when the drag or the typed edit ends |
 | tool sidedock `Beams` frame, `Style` group, `Mid handle:` row | `beams middle size <points>` from the `Size:` field, sent once when the drag or the typed edit ends - the size of the mid handle the middle snapping draws |
 | tool sidedock `Beams` frame, `Style` group, `Snap handle:` row | `beams snap size <points>` from the `Size:` field, sent once when the drag or the typed edit ends - the size of the hourglass the beam snapping draws |
-| tool sidedock `Beams` frame, `Style` group, `Hover` row | `beams hover width <points>` from the `Over width:` field and `beams hover color <#rrggbb>` from the swatch |
-| tool sidedock `Beams` frame, `Style` group, `Selected` row | `beams selection width <points>` from the `Over width:` field and `beams selection color <#rrggbb>` from the swatch |
-| tool sidedock `Beams` frame, `Style` group, `Ghost` row | `beams ghost opacity <0…1>` from the `Opacity:` field, sent once when the drag or the typed edit ends |
+| tool sidedock `Beams` frame, `Style` group, `Hover` row | `beams hover width <points>` from the `Over width:` field and `beams hover color <color>` from the swatch |
+| tool sidedock `Beams` frame, `Style` group, `Selected` row | `beams selection width <points>` from the `Over width:` field and `beams selection color <color>` from the swatch |
+| tool sidedock `Beams` frame, `Style` group, `Ghost` row | `beams ghost color <color>` from the swatch - the ghost member's own translucent colour - sent once the color dialog closes |
 | tool sidedock frame header (`sections` tab) | opens or closes that frame - the same panel view state, not a command; a frame of this pane cannot be collapsed while the 3D view is the one in front |
 | tool sidedock `Sections` tab, `New Custom` button | `section custom` - the name dialog, the very line the `Custom` item of the method menu queues |
 | tool sidedock `Sections` tab, three icons beside `New Custom` (a gap between every control) | the **load from library** icon (an up arrow out of a tray) queues `section user` - it opens the user section library dialog at any time; the **save** icon (a floppy disk) queues `section save` and the **save to library** icon (a down arrow into a tray) queues `section user save` - icon-only, each its name on hover, and the two saves inert while the 3D view is the one in front or the draft cannot be saved (an open chain, a loose point) |
@@ -116,13 +116,13 @@ Everything listed here can be typed into the command-line console panel
 | Unsaved material dialog, `Save` / `Discard` / `Cancel` | `material unsaved save`, `material unsaved discard`, `material unsaved cancel` - the answers to the prompt that holds a tab switch or another material back (`Esc` and a backdrop click are Cancel) |
 | tool sidedock `Sections` tab, `Geometry` frame, eight icons | the first icon is the **select** cursor: `section tool select`, lit while no creation tool is in hand; then one icon per creation tool, in point, line, rectangle, circle, arc, fillet order - `section tool <point\|line\|rectangle\|circle\|arc\|fillet> toggle` - icon only, the tool's name on hover; the icon of the tool in the editor's hand reads as lit, and a second click puts it down; the **construction** icon (a dotted segment) closes the row - it is an **action on the pick**, not a tool in hand: `section construction toggle` marks the picked lines (straight or arc) and circles as construction objects, or turns them back, and reads lit while every picked line and circle is a construction object; the **rectangle** icon (a rectangle with its two opposite corners marked) toggles like the point and the line; the **circle** icon opens a menu of its three methods instead, queueing `section tool circle center`, `section tool circle diameter` and `section tool circle 3points`; the **arc** icon (an open quarter circle with its two ends marked) opens a menu of its three methods, queueing `section tool arc 3points`, `section tool arc start-center-end` and `section tool arc start-center-angle`; and the **fillet** icon (an `L` corner with a rounded turn) opens a menu of the two corners it makes, queueing `section tool fillet fillet` and `section tool fillet chamfer`; a method menu **owns the pointer and the keyboard while it is up**: `Esc` closes it, and a click back on the canvas is read as a click on the menu's **first** method - it queues that method (`section tool circle center`, `section tool arc 3points`, `section tool fillet fillet`), closes the menu and places nothing on the canvas, so the next click places the first point; a click on another control only closes the menu; the row is **inert while the 3D view is the one in front** |
 | tool sidedock `Sections` tab, `Geometry` frame, second row, eight icons | the **modifiers** of the section editor - the icons that act on the picked geometry instead of drawing - in order `Move` (`section move`), `Rotate` (`section rotate`), `Delete` (`section erase`), `Center on CoG` (`section center cog`), `Symmetry` (`section symmetry`), `Scale` (`section scale`), `Copy` (`section copy`) and `Offset` (`section offset`): icon-only, each its name on hover, and each icon lit while the gesture it arms is in hand. `Move`, `Rotate`, `Delete`, `Symmetry`, `Scale`, `Copy` and `Offset` are enabled **as soon as the draft holds one object** - a point, a line or a circle - and inert on an empty draft: with something picked they start their gesture at once (or remove it at once, for `Delete`) and with nothing picked they ask for the items first (`Select items`, confirmed with `Enter`); `Center on CoG` slides the whole draft so the centroid of its closed contour lands on the origin of the plane, nothing turning, and is inert while no closed contour encloses an area. The whole row is inert while the 3D view is the one in front |
-| UI Settings ▸ `Section view` tab, `Point` section | `sections point size <mm>` from the `Size:` field (millimetres, a world size) and `sections point color <#rrggbb>` from the swatch - sent on `OK`, with the whole tab |
-| UI Settings ▸ `Section view` tab, `Line` section | `sections line width <points>` from the `Width:` field and `sections line color <#rrggbb>` from the swatch - sent on `OK` |
-| UI Settings ▸ `Section view` tab, `Construction` section | `sections construction width <points>` from the `Width:` field, `sections construction color <#rrggbb>` from the swatch and `sections construction style <solid\|dashed\|dotted>` from the `Type:` combo - sent on `OK` |
-| UI Settings ▸ `Section view` tab, `Ring` section | `sections ring diameter <points>` from the `Over diameter:` field - how far the ring of an open point is drawn beyond its marker - and `sections ring color <#rrggbb>` from the swatch - sent on `OK` |
-| UI Settings ▸ `Section view` tab, `Fill` section | `sections fill color <#rrggbb>` from the swatch - the highlight of the material a closed contour encloses - and `sections fill opacity <0…1>` from the `Opacity:` field - sent on `OK` |
-| UI Settings ▸ `Section view` tab, `Mesh` section | `sections mesh color <#rrggbb>` from the swatch - the colour the tessellation's edges and the user's mesh nodes are painted with - sent on `OK` |
-| UI Settings ▸ `Section view` tab, `Handle` section | `sections handle size <mm>` from the `Size:` field (millimetres, a world size) and `sections handle color <#rrggbb>` from the swatch - the handles of an arc edge - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Point` section | `sections point size <mm>` from the `Size:` field (millimetres, a world size) and `sections point color <color>` from the swatch - sent on `OK`, with the whole tab |
+| UI Settings ▸ `Section view` tab, `Line` section | `sections line width <points>` from the `Width:` field and `sections line color <color>` from the swatch - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Construction` section | `sections construction width <points>` from the `Width:` field, `sections construction color <color>` from the swatch and `sections construction style <solid\|dashed\|dotted>` from the `Type:` combo - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Ring` section | `sections ring diameter <points>` from the `Over diameter:` field - how far the ring of an open point is drawn beyond its marker - and `sections ring color <color>` from the swatch - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Fill` section | `sections fill color <color>` from the swatch - the highlight of the material a closed contour encloses, whose alpha factor is the transparency of the fill - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Mesh` section | `sections mesh color <color>` from the swatch - the colour the tessellation's edges and the user's mesh nodes are painted with - sent on `OK` |
+| UI Settings ▸ `Section view` tab, `Handle` section | `sections handle size <mm>` from the `Size:` field (millimetres, a world size) and `sections handle color <color>` from the swatch - the handles of an arc edge - sent on `OK` |
 | tool sidedock `Sections` tab, `Tessellation` frame, `Size:` field | `section mesh size <mm>` from the target edge length field (millimetres), sent once when the drag or the typed edit ends; the tessellation of the closed contour is rebuilt with it |
 | tool sidedock `Sections` tab, `Tessellation` frame, mesh eye icon | `section mesh show toggle` (an icon-only button heading the frame body, just under its title, its name the hover text, lit while the mesh is painted) - the tessellation follows the draft, so no button builds or drops it; inert while the draft has no mesh and while the 3D view is the one in front |
 | tool sidedock `Sections` tab, `Tessellation` frame, local-density icon | `section mesh density toggle` (the second icon-only button of the frame, its name the hover text, lit while the gesture is in hand): the canvas then shows `Select items` - pick points, lines (straight or arc edges) and circles and confirm with `Enter` - and a `Factor` field beside the crosshair asks the increase (the default `2` until something is typed); `Enter`, `,`/`Tab` or a click takes the factor and opens the `Distance` field - how far the density reaches, in multiples of the mesh `Size` (the default `6` until something is typed) - and the same strokes there queue `section mesh density <factor> <distance>`, `Esc` queues `section mesh density off`; inert while the draft has no mesh and while the 3D view is the one in front |
@@ -172,10 +172,10 @@ Everything listed here can be typed into the command-line console panel
 | beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row - the new member joins the **current group**, named in the row's group cell |
 | group table, id cell | `model group current <id>` - the group becomes the one every member created from now on joins; its whole row is the **chosen line** of the sheet, and the status bar names it too. This is the second door to the pick the status bar opens |
 | group table, name cell | the name is read-out and editable: a typed name reaches the model when the field loses the focus, as `model group rename <id> "<name>"`; a name another group holds gets a number appended |
-| group table, colour swatch | `model group color <id> <#rrggbb>`, sent once the picker's gesture ends - it repaints **every member of that group** at once |
+| group table, colour swatch | `model group color <id> <color>` (alpha included, so a group can paint its members translucent), sent once the color dialog closes - it repaints **every member of that group** at once |
 | group table, members cell | a read-out, not a control: how many beams belong to the group |
 | group table, `×` | `model group delete <id>` - refused while the group holds members or is the last one |
-| group table, `+` row and `Add` | `model group add "<name>" <#rrggbb>`, with the name typed and the colour picked in the row; a name that is already taken gets a number appended by the command (`Walls`, `Walls 2`, …), so the log prints the name actually used |
+| group table, `+` row and `Add` | `model group add "<name>" <color>`, with the name typed and the colour picked in the row; a name that is already taken gets a number appended by the command (`Walls`, `Walls 2`, …), so the log prints the name actually used |
 | group table, material combo | `model group material <id> <material\|none>` - the combo lists `- None -` and the materials of the project |
 | group table, right click on a row | opens the group menu; `Select all objects` queues `select group <id>`, which selects every member of the group (see [`select`](#select)) |
 | section table, right click on a row | opens the section menu; its first item, `Edit Section`, queues `section edit <id>` - the section's outline, mesh and construction objects become the draft and the custom-section editor tab comes to the front (or switches to it when it is already open) |
@@ -219,7 +219,7 @@ Everything listed here can be typed into the command-line console panel
 | `Esc`, while an editing tool is armed | `model node tool off` / `model beam tool off` - the shortcut queues the line, and it is inert while a dialog, a popup or the console prompt owns the keyboard. With the beam tool it also **cancels the member the chain is drawing** |
 | `Esc`, while a move is in flight or its origin is being picked | drops the gesture and queues **nothing**: the gesture never changed the model, so there is no line to record, and the selection it was moving stays picked |
 | `Esc`, while no tool is armed and something is selected | `select clear` (a selection window that is armed takes the `Esc` first, and drops without a line) |
-| console | `select window [crossing|window [color <#rrggbb>] | fill [opacity <0…1>]]` - the selection window's colours and fill have **no GUI control** yet; the typed lines are the interface (see [`select`](#select)) |
+| console | `select window [crossing [color <color>\|fill <color>] \| window [color <color>\|fill <color>]]` - the selection window's colours and fills have **no GUI control** yet; the typed lines are the interface (see [`select`](#select)) |
 | tool sidedock pane, tile separator | resizes the pane (gesture) and writes `SidebarLayout.width`, the same field `sidebar width` writes; the separator is drawn in the **drag edge color** while it is dragged (hovering it only shows the resize cursor) |
 | `View ▸ Perspective mode` (submenu) | one radio item per mode: `view projection perspective` / `view projection parallel` |
 | `Settings ▸ Units…` | `units dialog` |
@@ -240,15 +240,15 @@ Everything listed here can be typed into the command-line console panel
 | `N` (`node-tool`) | `model node tool toggle` - the `Nodes` frame's node-tool icon |
 | `B` (`beam-tool`) | `model beam tool toggle` - the `Beams` frame's beam-tool icon; arming it puts the node tool down and opens the `Beams` sheet |
 | `Del` (`delete-selection`) | `delete` - the same line the context menu's `Delete` queues: every selected object, beams first, one change each |
-| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` + `cursor size …` + `cursor color …` + `cursor text size …` + `cursor text color …` + `cursor field color …` + `cursor field opacity …` + `cursor locked color …` + `sections point size …` + `sections point color …` + `sections line width …` + `sections line color …` + `sections ring diameter …` + `sections ring color …` + `sections fill color …` + `sections fill opacity …` + `sections mesh color …` + `sections handle size …` + `sections handle color …` + `sections construction width …` + `sections construction color …` + `sections construction style …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo`, `menu`, `cursor` and `sections` print) |
-| UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog`, `Background top level`, `Background intermediate`, `Background highlighted` and `Drag edge color` send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>`, `colors set top <#rrggbb>`, `colors set intermediate <#rrggbb>`, `colors set highlighted <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
+| UI Settings dialog `OK` | `colors set background …` + `colors set frame …` + `colors set dialog …` + `colors set top …` + `colors set intermediate …` + `colors set highlighted …` + `colors set edge …` + `colors set console …` + `font menu size …` + `font console size …` + `language …` + `view navigation …` + `gizmo corner …` + `gizmo size …` + `menu background …` + `menu text …` + `menu font size …` + `cursor size …` + `cursor color …` + `cursor text size …` + `cursor text color …` + `cursor field color …` + `cursor locked color …` + `sections point size …` + `sections point color …` + `sections line width …` + `sections line color …` + `sections ring diameter …` + `sections ring color …` + `sections fill color …` + `sections mesh color …` + `sections handle size …` + `sections handle color …` + `sections construction width …` + `sections construction color …` + `sections construction style …` (the lines `colors`, `font`, `language`, `view navigation`, `gizmo`, `menu`, `cursor` and `sections` print) |
+| UI Settings ▸ `Colors` tab | the pickers labelled `Background frame`, `Background dialog`, `Background top level`, `Background intermediate`, `Background highlighted` and `Drag edge color` open the color dialog (the wheel, the `RGB`/`HSV`/`Hex` modes; the `A` row is left out for these opaque colors) and send `colors set frame <#rrggbb>`, `colors set dialog <#rrggbb>`, `colors set top <#rrggbb>`, `colors set intermediate <#rrggbb>`, `colors set highlighted <#rrggbb>` and `colors set edge <#rrggbb>` on `OK`; the whole chrome previews the colour live while the dialog is open |
 | UI Settings ▸ `Language` tab | `language <en\|fr>` on `OK`; previews the language live while the dialog is open |
 | UI Settings ▸ `View control` tab | `view navigation <style>` on `OK`; previews the style live while the dialog is open, so the new mouse chords can be tried before accepting |
 | UI Settings ▸ `Gizmo` tab | `gizmo corner <corner>` + `gizmo size <points>` on `OK`; previews the corner and size live while the dialog is open, so the gizmo moves while it is being set |
-| UI Settings ▸ `Context menu` tab | `menu background <#rrggbb> <opacity>` + `menu text <#rrggbb>` + `menu font size <points>` on `OK`; previews the appearance and the text size live while the dialog is open |
+| UI Settings ▸ `Context menu` tab | `menu background <color>` (alpha included - the color dialog's alpha factor is the transparency of the menu) + `menu text <color>` + `menu font size <points>` on `OK`; previews the appearance and the text size live while the dialog is open |
 | UI Settings ▸ `Grid` tab | `grid show`/`grid hide` + `grid scale <units>` + `grid subdivision <cells>` + `grid fade <units>` + the two `grid color …` lines on `OK`; previews the grid live while the dialog is open, and its `Reset to defaults` button puts every control of the tab back to the `grid reset` values (applied on `OK`) |
-| UI Settings ▸ `Crosshair` tab | `cursor size <points>` + `cursor color <#rrggbb>` + `cursor text size <points>` + `cursor text color <#rrggbb>` + `cursor field color <#rrggbb>` + `cursor field opacity <0…1>` + `cursor locked color <#rrggbb>` on `OK`; previews the crosshair live while the dialog is open, so an armed creation tool already aims with the new span, colours, text and plate transparency |
-| UI Settings ▸ `Section view` tab | the fourteen `sections …` lines on `OK` - the `Point`, `Line`, `Construction`, `Ring`, `Fill`, `Mesh` and `Handle` sections standing for the point marker, the drawn line, a construction object, the open-point ring, the closed-contour highlight, the tessellation and the arc handles; previews the section editor live while the dialog is open, so an open section draft already follows the new look |
+| UI Settings ▸ `Crosshair` tab | `cursor size <points>` + `cursor color <color>` + `cursor text size <points>` + `cursor text color <color>` + `cursor field color <color>` + `cursor locked color <color>` on `OK` (each color dialog carries its alpha factor, which is the plate transparency); previews the crosshair live while the dialog is open, so an armed creation tool already aims with the new span, colours, text and plate transparency |
+| UI Settings ▸ `Section view` tab | the thirteen `sections …` lines on `OK` - the `Point`, `Line`, `Construction`, `Ring`, `Fill`, `Mesh` and `Handle` sections standing for the point marker, the drawn line, a construction object, the open-point ring, the closed-contour highlight, the tessellation and the arc handles; previews the section editor live while the dialog is open, so an open section draft already follows the new look |
 | orientation gizmo, click a ball | `view axis <x\|-x\|y\|-y\|z\|-z>` |
 | orientation gizmo, drag it | orbits the camera directly (gesture, like the console edge drag) and cancels a running `view axis` flight |
 | orientation gizmo, right-click | opens the contextual menu; its first item sends `view projection parallel` (or `perspective`, whichever is not in use) |
@@ -289,12 +289,22 @@ save dialog is pointed at) is a **snapshot** taken with `settings save as`.
 - Stored in `current.toml` today: GUI and console colors, the menu and command-line font sizes, the
   interface language, the 3D navigation style, the console's visibility, dock and size, the tool sidedock's
   visibility, dock, tab and width, the properties panel's visibility, sheet and width, the size and colour
-  the node markers are drawn with, the beams' thickness with both highlight widths, the creation
-  crosshair's span and colour with the size and colour of its text and the two plates with their
-  transparency, the selection window's two colours and its fill transparency, the orientation gizmo's corner and size, the contextual menus' background colour, opacity,
-  text colour and text size, the ground grid's fading distance and two grey levels, the arrangement of
-  the tiled workspace with its split shares (`[tiles]`), the window size and position and whether it is
-  maximized. The camera pose, the projection and the console history are **not** stored.
+  the node markers are drawn with (with the ghost marker's colour and alpha), the beams' thickness with both
+  highlight widths and the ghost member's colour, the creation crosshair's span and colour with the size and
+  colour of its text and the two plate colours - each plate carrying its own alpha factor - the selection
+  window's two outlines and two fills, the orientation gizmo's corner and size, the contextual menus'
+  background colour (alpha included), text colour and text size, the ground grid's fading distance and two
+  grey levels (alpha included), the arrangement of the tiled workspace with its split shares (`[tiles]`),
+  the window size and position and whether it is maximized. The camera pose, the projection and the console
+  history are **not** stored.
+- Every transparency is the alpha factor of a colour: the **color dialog** every swatch opens is a
+  Blender-style picker - a hue/saturation wheel (red at the bottom, the hue growing clockwise) with a
+  value slider beside it, a row of `RGB` / `HSV` / `Hex` mode tabs and the fields of the open mode
+  (`R`/`G`/`B` in `0 … 255`, `H`/`S`/`V` in `0 … 1`, or the `#RRGGBB` / `#RRGGBBAA` text field) - plus,
+  for the colours that carry one, an `A` field in percent. Settings files written before version 2 carry
+  the old separate keys (`menu` `opacity`, `cursor` `opacity`, `section-editor` `fill_opacity`,
+  `selection-window` `fill-opacity`, `nodes`/`beams` `ghost_opacity`); they are folded into the alpha of
+  the colour beside them when the file is read.
 - Also **not** stored: the grid's visibility, cell size and subdivision count. They describe the ground
   plane of the model, so they belong to the project rather than to the user - `file save` writes
   them in the project document (see [`grid`](#grid) and [`file`](#file)).
@@ -539,11 +549,11 @@ properties [show|hide|toggle | tab <nodes|beams|groups|sections|materials> | wid
   start id and the end id typed beside its `Add` button, which sends `model beam add <start> <end>` -
   the new member joins the **current group**, whose name the row shows.
 - One row per group: its id (**read-only**), its **name** (editable - a typed name reaches the model
-  when the field loses its focus, as `model group rename`), its **colour** (a swatch that paints every
-  member of the group when its gesture ends, `model group color`), the number of **members** it holds
-  (a read-out) and a `×` button that deletes it (`model group delete`, refused while the group holds
-  members or is the last one). The sheet's **last row** (`+`) creates a group: the name typed and the
-  colour picked beside its `Add` button, which sends `model group add "<name>" <#rrggbb>`. A name that
+  when the field loses its focus, as `model group rename`), its **colour** (a swatch whose color dialog
+  paints every member of the group when it closes, `model group color`), the number of **members** it
+  holds (a read-out) and a `×` button that deletes it (`model group delete`, refused while the group
+  holds members or is the last one). The sheet's **last row** (`+`) creates a group: the name typed and
+  the colour picked beside its `Add` button, which sends `model group add "<name>" <color>`. A name that
   is already taken is **not refused**: the command appends a number (`Walls`, `Walls 2`, `Walls 3`, …)
   and the log prints the name that was actually used. The **id cell picks** the group: a click makes
   it the **current** one (`model group current <id>`), so its whole row becomes the chosen line and
@@ -611,32 +621,31 @@ Effect: `Tiles(TilesFile)`.
 ### `nodes`
 
 ```
-nodes [size <centimetres> | color <#rrggbb> | hover [diameter <points> | color <#rrggbb>]
-      | selection [diameter <points> | color <#rrggbb>] | ghost [opacity <0…1>]]
+nodes [size <centimetres> | color <color> | hover [diameter <points> | color <color>]
+      | selection [diameter <points> | color <color>] | ghost [color <color>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `nodes` | Prints the seven canonical commands that reproduce how the markers, their two highlight rings and the ghost marker are drawn: `nodes size …`, `nodes color …`, the hover pair, the selection pair, then `nodes ghost opacity …`. |
+| `nodes` | Prints the seven canonical commands that reproduce how the markers, their two highlight rings and the ghost marker are drawn: `nodes size …`, `nodes color …`, the hover pair, the selection pair, then `nodes ghost color …`. |
 | `nodes size <cm>` | Diameter of the sphere a node is drawn as, in centimetres; clamped to `0 … 10` and rounded to a tenth. `0` collapses the markers, which is how they are hidden. |
-| `nodes color <#rrggbb>` | Colour **every** node marker is painted with. `#` is optional on input and the line prints it uppercase. |
+| `nodes color <color>` | Colour **every** node marker is painted with, alpha included (`#rrggbb` or `#rrggbbaa`, `#` optional on input, printed uppercase). |
 | `nodes hover` | Prints the two canonical commands of the ring drawn around the node under the pointer: `nodes hover diameter …` then `nodes hover color …`. |
 | `nodes hover diameter <points>` | How much **larger than the marker** that ring is drawn, in points; clamped to `0 … 40` and rounded to a tenth. `0` draws no ring. |
-| `nodes hover color <#rrggbb>` | Colour of that ring. |
+| `nodes hover color <color>` | Colour of that ring, alpha included. |
 | `nodes selection` | Prints the two canonical commands of the ring drawn around a selected node - and of the id beside it. |
 | `nodes selection diameter <points>` | Extra diameter of the selection ring, in points, `0 … 40`. |
-| `nodes selection color <#rrggbb>` | Colour of the selection ring **and** of the id tag of a selected node. |
-| `nodes ghost` | Prints the canonical command of the ghost marker the node tool previews: `nodes ghost opacity …`. |
-| `nodes ghost opacity <0…1>` | Transparency of that ghost - the marker shown on the point the next click would use; clamped to `0.1 … 1` and rounded to a hundredth. |
+| `nodes selection color <color>` | Colour of the selection ring **and** of the id tag of a selected node, alpha included. |
+| `nodes ghost` | Prints the canonical command of the ghost marker the node tool previews: `nodes ghost color …`. |
+| `nodes ghost color <color>` | Colour - alpha included - of that ghost, the marker shown on the point the next click would use. The default `#DF545440` is the marker red at a quarter alpha. |
 
 - A node is drawn as an unlit sphere, and `size` is how wide that sphere is while `color` is the one
   colour of every marker: both apply to the whole model at once, because a node carries its position
   and nothing else. The glyph is a unit sphere scaled per marker, so a change costs a rebuild of the
-  scene, not a new mesh.
-- The node tool's ghost marker takes the same size and colour, so the point about to be created looks
-  like the node it will become - at the transparency `nodes ghost opacity` sets, which is what tells it
-  from a node that exists. It stays on its point while the pointer is away from the view, exactly like
-  the crosshair (see [`cursor`](#cursor)).
+  scene, not a new mesh. A translucent `color` blends the markers over the scene.
+- The node tool's ghost marker takes the marker's size and is drawn in the ghost colour itself, so the
+  point about to be created reads apart from a node that exists. It stays on its point while the pointer
+  is away from the view, exactly like the crosshair (see [`cursor`](#cursor)).
 - The two rings are the highlight the viewport draws (see [`select`](#select)): a filled band **around**
   the node under the pointer and around every selected node, with the id of each selected one beside its
   ring. The marker shows through the ring's centre - the band starts on the marker's own edge - and its
@@ -646,9 +655,9 @@ nodes [size <centimetres> | color <#rrggbb> | hover [diameter <points> | color <
 - Every value is a **display** preference: the model carries none of them, so nothing here is a
   `Scope::Model` change and nothing here can be undone. They are stored in the `[nodes]` table of the
   active user settings file as `size`, `color`, `hover_diameter`, `hover_color`, `selection_diameter`,
-  `selection_color` and `ghost_opacity`; the `Nodes` frame of the tool sidedock holds the same values in
+  `selection_color` and `ghost_color`; the `Nodes` frame of the tool sidedock holds the same values in
   one titled `Style` group of four rows - the marker (`Size:`, `Color:`), the hover ring, the selection
-  ring (each `Over diameter:`, `Color:`) and the ghost (`Ghost:`, `Opacity:`) - and every row stacks its
+  ring (each `Over diameter:`, `Color:`) and the ghost (`Ghost:`, `Color:`) - and every row stacks its
   second control under the first when the bar is too narrow to hold both. A gesture sends one line: one
   per drag, typed edit or pick.
 - Hovering or selecting a node changes what the viewport **highlights**, never what the `Style` group
@@ -664,13 +673,13 @@ Effect: `Nodes(NodeDisplay)`.
 ```
 beams [size <centimetres> | gizmo size <points>
       | middle size <points> | snap size <points>
-      | hover [width <points> | color <#rrggbb>]
-      | selection [width <points> | color <#rrggbb>] | ghost [opacity <0…1>]]
+      | hover [width <points> | color <color>]
+      | selection [width <points> | color <color>] | ghost [color <color>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `beams` | Prints the nine canonical commands that reproduce how the members, their local gizmo, the mid handle and the snap handle of the snapping modes, and their two highlight lines and the ghost member are drawn: `beams size …`, `beams gizmo size …`, `beams middle size …`, `beams snap size …`, the hover pair, the selection pair, then `beams ghost opacity …`. |
+| `beams` | Prints the nine canonical commands that reproduce how the members, their local gizmo, the mid handle and the snap handle of the snapping modes, and their two highlight lines and the ghost member are drawn: `beams size …`, `beams gizmo size …`, `beams middle size …`, `beams snap size …`, the hover pair, the selection pair, then `beams ghost color …`. |
 | `beams size <cm>` | Diameter of the cylinder a beam is drawn as, in centimetres; clamped to `0 … 50` and rounded to a tenth. `0` collapses the members, which is how they are hidden. |
 | `beams gizmo` | Prints the canonical command of the local gizmo: `beams gizmo size <points>`. |
 | `beams gizmo size <points>` | How long each of the three axes of a selected beam's local gizmo is drawn, in points; clamped to `8 … 120` and rounded to a tenth. Each tip is the projection of a world point on that axis, so the gizmo is foreshortened by the view and `x` stays exactly on the drawn member. |
@@ -680,12 +689,12 @@ beams [size <centimetres> | gizmo size <points>
 | `beams snap size <points>` | How large the **snap handle** - the outlined hourglass the beam snapping draws on the point of the member it captured - is, in points; clamped to `0 … 40` and rounded to a tenth. It is drawn in the node hover colour, `1.5` points thick like the mid handle, and `0` draws nothing while the mode still captures. |
 | `beams hover` | Prints the two canonical commands of the line drawn over the beam under the pointer: `beams hover width …` then `beams hover color …`. |
 | `beams hover width <points>` | How much **wider than the beam** that line is drawn, in points; clamped to `0 … 20` and rounded to a tenth. |
-| `beams hover color <#rrggbb>` | Colour of that line. |
+| `beams hover color <color>` | Colour of that line, alpha included (`#rrggbb` or `#rrggbbaa`). |
 | `beams selection` | Prints the two canonical commands of the line drawn over a selected beam - and of the id beside it. |
 | `beams selection width <points>` | Extra width of the selection line, in points, `0 … 20`. |
-| `beams selection color <#rrggbb>` | Colour of the selection line **and** of the id of a selected beam. |
-| `beams ghost` | Prints the canonical command of the ghost member the creation crosshair previews: `beams ghost opacity …`. |
-| `beams ghost opacity <0…1>` | Transparency of that ghost - the member drawn while a beam is being created; clamped to `0.1 … 1` and rounded to a hundredth. |
+| `beams selection color <color>` | Colour of the selection line **and** of the id of a selected beam, alpha included. |
+| `beams ghost` | Prints the canonical command of the ghost member the creation crosshair previews: `beams ghost color …`. |
+| `beams ghost color <color>` | Colour - alpha included - of that ghost, the member drawn while a beam is being created. The default `#FBFBFB40` is the default group's near-white at a quarter alpha. |
 
 - A beam is drawn as an unlit cylinder between the positions of the two nodes it names, and
   `size` is how thick that member is. Its **colour is not a display setting**: a member belongs to a
@@ -695,12 +704,11 @@ beams [size <centimetres> | gizmo size <points>
   mesh.
 - The member being drawn is previewed as a **translucent ghost**: while the creation crosshair
   holds a member's first end, the scene draws the member about to be created as a cylinder in the
-  colour of the **current group** - the one the status bar names - and the thickness `beams size`
-  gives it, at the transparency `beams ghost opacity` sets, and the preview line beside the
-  crosshair carries that same colour and transparency. Once the far end is placed the real, opaque
-  member stands in its place - the ghost only ever shows a member that does not exist yet. The ghost
-  of the **graphical move** carries the colour of each moved member's own group, at the same
-  transparency.
+  `beams ghost color` and the thickness `beams size` gives it, and the preview line beside the
+  crosshair carries that same colour. Once the far end is placed the real member stands in its place -
+  the ghost only ever shows a member that does not exist yet. The ghost of the **graphical move**
+  carries the colour of each moved member's own group at the alpha factor of `beams ghost color`, so
+  the user sees which members are moving.
 - The two highlight lines are the selection overlay (see [`select`](#select)): a line over the
   member under the pointer and over every selected one, plus the id of each selected beam - and,
   for a selected beam, its **local gizmo** (three arrows from its start node). Their **width is how
@@ -712,12 +720,12 @@ beams [size <centimetres> | gizmo size <points>
   `Scope::Model` change and nothing here can be undone. They are stored in the `[beams]` table of
   the active user settings file as `size`, `gizmo_size`, `middle_size`, `snap_size`,
   `hover_width`,
-  `hover_color`, `selection_width`, `selection_color` and `ghost_opacity`; the `Beams` frame of the
+  `hover_color`, `selection_width`, `selection_color` and `ghost_color`; the `Beams` frame of the
   tool sidedock holds the same values in one titled `Style` group of six rows - the member
   (`Size:`), the local gizmo (`Size:`), the mid handle of the middle snapping
   (`Mid handle:`, `Size:`), the snap handle of the beam snapping (`Snap handle:`, `Size:`), the
   hover line, the selection line (each `Over width:`, `Color:`) and the ghost
-  (`Ghost:`, `Opacity:`) - and every row stacks its second control under the first when the bar is too
+  (`Ghost:`, `Color:`) - and every row stacks its second control under the first when the bar is too
   narrow to hold both. The member's **colour is not among them**: it is the group's (see
   [`model`](#model)).
 - Hovering or selecting a beam changes what the viewport **highlights**, never what the `Style`
@@ -728,23 +736,22 @@ Effect: `Beams(BeamDisplay)`.
 ### `cursor`
 
 ```
-cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
-      | field [color <#rrggbb> | opacity <0…1>] | locked [color <#rrggbb>] | reset]
+cursor [size <points> | color <color> | text [size <points> | color <color>]
+      | field [color <color>] | locked [color <color>] | reset]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `cursor` | Prints the seven canonical commands that reproduce the creation crosshair, its text and its plates: `cursor size …`, `cursor color …`, the text pair, the field pair, then `cursor locked color …`. |
+| `cursor` | Prints the six canonical commands that reproduce the creation crosshair, its text and its plates: `cursor size …`, `cursor color …`, the text pair, then `cursor field color …` and `cursor locked color …`. |
 | `cursor size <points>` | **Span** of the crosshair - the end-to-end length of each of its two strokes - in points; clamped to `6 … 120` and rounded to a tenth. |
-| `cursor color <#rrggbb>` | Colour the crosshair is painted with. `#` is optional on input and the line prints it uppercase. |
+| `cursor color <color>` | Colour the crosshair is painted with, alpha included (`#rrggbb` or `#rrggbbaa`, `#` optional on input, printed uppercase). |
 | `cursor text` | Prints the two canonical commands of the text written beside the crosshair: `cursor text size …` then `cursor text color …`. |
 | `cursor text size <points>` | Size of the tool's name (`Node`, `Beam`) **and** of its three coordinate fields, in points; clamped to `8 … 32`. |
-| `cursor text color <#rrggbb>` | Colour of the tool's name and of its three coordinate fields. |
-| `cursor field` | Prints the two canonical commands of the plate the field being entered is drawn on: `cursor field color …` then `cursor field opacity …`. |
-| `cursor field color <#rrggbb>` | Colour of the plate under the field that takes the keystrokes. |
-| `cursor field opacity <0…1>` | Transparency **all three plates** share - the field being entered, the locked ones and the untouched ones - clamped to `0.1 … 1` and rounded to a hundredth. |
-| `cursor locked color <#rrggbb>` | Colour of the plate under a field the user has locked with `,`. |
-| `cursor reset` | Puts all seven values back to the defaults (`24` points, `#FFFFFF`, `13` points, `#FFFFFF`, `#00FF00`, `0.75`, `#FF0000`) and prints them. |
+| `cursor text color <color>` | Colour of the tool's name and of its three coordinate fields, alpha included. |
+| `cursor field` | Prints the canonical command of the plate the field being entered is drawn on: `cursor field color …`. |
+| `cursor field color <color>` | Colour - alpha included - of the plate under the field that takes the keystrokes. A field that still reads the pointer takes the frame colour at this colour's alpha, so the three plates read as one group. |
+| `cursor locked color <color>` | Colour - alpha included - of the plate under a field the user has locked with `,`. |
+| `cursor reset` | Puts all six values back to the defaults (`24` points, `#FFFFFF`, `13` points, `#FFFFFF`, `#00FF00BF`, `#FF0000BF`) and prints them. |
 
 - While a creation tool is armed the pointer over the 3D view is replaced by a **crosshair**
   standing exactly on the point the tool would create - the ground point under the pointer (on the
@@ -815,12 +822,13 @@ cursor [size <points> | color <#rrggbb> | text [size <points> | color <#rrggbb>]
   cut node is where the member being drawn starts, and a far end is an ordinary `model beam add`
   whose landing on the member cuts it in the same change.
 - The field taking the keystrokes is plated with `field color`, a locked field with `locked color`,
-  and a field that still reads the pointer with the frame surface - all three at the one transparency.
+  and a field that still reads the pointer with the frame surface at the alpha of `field color` - each
+  plate carrying its own transparency.
 - Every value is a **display** preference: the model carries none of them, so nothing here is a
   `Scope::Model` change and nothing here can be undone. They are stored in the `[cursor]` table of
-  the active user settings file as `size`, `color`, `text_size`, `text_color`, `field_color`,
-  `locked_color` and `opacity`; the `Crosshair` tab of `UI Settings…` holds the same seven controls,
-  in a `Crosshair` section, a `Text` one and a `Field` one.
+  the active user settings file as `size`, `color`, `text_size`, `text_color`, `field_color` and
+  `locked_color`; the `Crosshair` tab of `UI Settings…` holds the same six controls, in a `Crosshair`
+  section, a `Text` one and a `Field` one.
 
 Effect: `Cursor(CursorDisplay)`.
 
@@ -828,7 +836,7 @@ Effect: `Cursor(CursorDisplay)`.
 
 ```
 select [node <id>...] [beam <id>...] [group <id>...] [add|remove|toggle] | select clear |
-       select window [crossing|window [color <#rrggbb>] | fill [opacity <0…1>]]
+       select window [crossing [color <color>|fill <color>] | window [color <color>|fill <color>]]
 ```
 
 | Form | Behaviour |
@@ -842,15 +850,14 @@ select [node <id>...] [beam <id>...] [group <id>...] [add|remove|toggle] | selec
 | `select … remove` | Drops the named objects from the selection. |
 | `select … toggle` | Adds each object that is not selected and drops each one that is - what a `Shift`+click queues, so the click and the line mean the same thing. |
 | `select clear` | Empties the selection, nodes and beams together. |
-| `select window` | Prints the three canonical lines that reproduce how the selection window is drawn. |
-| `select window crossing [color <#rrggbb>]` | Prints, or paints, the **crossing** window - the pointer moving left - and the lasso (light green, `#90EE90` by default). |
-| `select window window [color <#rrggbb>]` | Prints, or paints, the **enclosing** window - the pointer moving right (light blue, `#ADD8E6` by default). |
-| `select window fill [opacity <0…1>]` | Prints, or sets, the transparency of the fill inside the outline (`0.2` by default; `0` leaves the dashed outline on its own). |
+| `select window` | Prints the four canonical lines that reproduce how the selection window is drawn. |
+| `select window crossing [color <color>\|fill <color>]` | Prints, or paints, the **crossing** window - the pointer moving left - and the lasso: its outline (`color`, light green `#90EE90` by default) or its fill (`fill`, `#91F09133` by default, the outline colour at a fifth alpha). |
+| `select window window [color <color>\|fill <color>]` | Prints, or paints, the **enclosing** window - the pointer moving right: its outline (light blue `#ADD8E6` by default) or its fill (`#AFD7E633` by default). |
 
 - The **selection** is view state: the model says nothing about it, so the `select node|beam …` forms are not undoable and nothing about the selection is written to the project. The `select window …` forms are display preferences and are stored per user in `[selection-window]` of the settings file (see [Persistence](#persistence)).
 - This verb is the only writer of the selection. A click in the 3D view queues exactly these lines: a click on a node sends `select node <id>`, a click on a beam sends `select beam <id>` (a node wins when the pointer covers both - it is the handle a member hangs from), and `Shift`+click sends the `toggle` form. A click on the **empty view** no longer clears: it arms the **selection window** (below).
 - The **selection window** is what a click on the empty view starts. **Click, then move** draws a dashed rectangle that follows the pointer, and the direction from the point the click landed decides its selection: moving **left** is the **crossing** window (light green, `select window crossing color`) - every node inside the box and every beam with **any part** inside it; moving **right** is the **enclosing** window (light blue, `select window window color`) - only the nodes inside and the beams **whose two ends are inside**. The objects the box covers are highlighted **live** while it is resized with the **hover** highlight - the look of the object the pointer is about to pick, without ids; the validating click then turns them into the selection look (ring/line in the selection colours, with ids). The next left click validates: one canonical `select node … beam …` line (or `select clear` for an empty box), so the whole box is one command and one log line; `Shift` at that click queues the `… add` form instead of replacing. A **press and drag** from the empty view becomes a free-form **lasso** (the crossing colour, filled) once the pointer travels more than a few points; it follows the pointer, highlights what it covers live, and the release validates it with the same line. `Esc` drops a box or a lasso without a line - nothing was selected yet - and arming a tool drops it too.
-- The box is **drawn** in the outline colour the user picked (`select window crossing|window color`), with a dashed perimeter and the same colour at `select window fill opacity` for its fill; the lasso is filled the same way from its own outline (triangulated, so a concave path fills only what it really encloses). It is clipped to the band the 3D view keeps. Only objects in front of the camera can be inside it: the test is the node's projected centre and the member's projected segment, like the picking.
+- The box is **drawn** in the outline colour the user picked (`select window crossing|window color`), with a dashed perimeter and the fill colour beside it (`select window crossing|window fill`) for its fill - each colour carrying its own alpha factor; the lasso is filled the same way from the crossing fill (triangulated, so a concave path fills only what it really encloses). It is clipped to the band the 3D view keeps. Only objects in front of the camera can be inside it: the test is the node's projected centre and the member's projected segment, like the picking.
 - An empty box commits `select clear`, which logs nothing while there is nothing to clear; with `Shift` an empty box queues nothing at all.
 - `select group <id>` stands for the group's **members**: the beams that belong to it (`model beam group`), in id order. The **group table** binds it: a right click on a group row opens a menu whose `Select all objects` item queues that line. A group with no member names no object, so the replacing form empties the selection (like `select clear`) while `add` adds nothing; a node is not grouped, so it is never a member. Naming a group leaves the sheet focus alone, so the Groups sheet stays open while several groups are selected one after the other.
 - **Hovering is not a command.** The object under the pointer is highlighted by the viewport, a pointer transient deliberately kept out of the log - it changes with every pixel of the mouse. It is *kept* while the pointer is over a panel, so the highlight the user just made is the one the panel is still about.
@@ -872,7 +879,7 @@ select [node <id>...] [beam <id>...] [group <id>...] [add|remove|toggle] | selec
 - What the selection is *for*: [`delete`](#delete) removes it, and the context menu offers that and the graphical move (`Move`).
 - Graphical controls: the 3D view itself and the node and beam sheets of the properties panel (see the bindings table above); a group is not selectable, so its table never follows the selection.
 
-Effect: `Selection(<nodes and beams>)`; the `select window …` forms return `SelectionWindow(<crossing colour, window colour, fill opacity>)`.
+Effect: `Selection(<nodes and beams>)`; the `select window …` forms return `SelectionWindow(<crossing colour, crossing fill, window colour, window fill>)`.
 
 ### `delete`
 
@@ -1045,25 +1052,24 @@ Effect: `Fonts(FontSettings)`.
 ### `menu`
 
 ```
-menu [background <#rrggbb> <opacity> | text <#rrggbb> | font size <points> | reset]
+menu [background <color> | text <color> | font size <points> | reset]
 ```
 
 | Form | Behaviour |
 |---|---|
 | `menu` | Prints the three canonical commands that reproduce the current appearance (`menu background …`, `menu text …` and `menu font size …`). |
-| `menu background <color> <opacity>` | Sets the background colour of every contextual menu and its opacity. `<opacity>` is a fraction in `0 … 1`, clamped to `0.2 … 1`. |
-| `menu text <color>` | Sets the colour of the menu items. |
+| `menu background <color>` | Sets the background colour of every contextual menu, alpha included (`#rrggbb` or `#rrggbbaa`) - the alpha factor is the transparency of the menu. |
+| `menu text <color>` | Sets the colour of the menu items, alpha included. |
 | `menu font size <points>` | Sets the menu text size, clamped to `8 … 32` points like every other text size. |
-| `menu reset` | Background, opacity, text colour and text size back to their defaults (`#1B1B1F`, `0.85`, `#EBEBEB`, `13` points); the line it ran is echoed. |
+| `menu reset` | Background, text colour and text size back to their defaults (`#1B1B1FD9`, `#EBEBEB`, `13` points); the line it ran is echoed. |
 
 - A contextual menu opens on a **right-click on the orientation gizmo** (see [`gizmo`](#gizmo)); its
   first item switches the projection, i.e. it sends `view projection parallel` or
   `view projection perspective`.
-- The colours are stored opaque and the transparency separately (`background`, `opacity`, `text` and
-  `font-size` in the `[menu]` table of the active user settings file), so fading a menu never loses the colour that
-  was picked and the text colour is never faded along with the frame.
+- The background carries its own alpha factor (`background`, `text` and `font-size` in the `[menu]`
+  table of the active user settings file), so the text colour is never faded along with the frame.
 - The text size lives here rather than in [`font`](#font) because a menu is the only surface it sizes.
-- The `Context menu` tab of `ui settings` edits all four values and previews them on a checkerboard.
+- The `Context menu` tab of `ui settings` edits all three values and previews them on a checkerboard.
 
 Effect: `Menu(MenuSettings)`.
 
@@ -1105,8 +1111,9 @@ table of the `Orbit`/`Pan`/`Zoom` chords of each style and **clicking a row pick
 chords that actually apply stand out while the other styles stay comparable; the `Gizmo` tab holds a
 live preview of the view in which **clicking a corner places the gizmo there** (the zone under the
 pointer is outlined and named) plus the size slider (see [`gizmo`](#gizmo)); the `Context menu` tab is
-three sections, `Background` (colour and opacity), `Font` (text colour and size) and `Preview` (a menu
-item over a checkerboard, so the transparency is visible, see [`menu`](#menu)); the `Grid` tab is three
+three sections, `Background` (the translucent background colour), `Font` (text colour and size) and
+`Preview` (a menu item over a checkerboard, so the transparency is visible, see [`menu`](#menu)); the
+`Grid` tab is three
 sections, `Grid settings` (the `Show grid` switch, cell size, subdivision count and fading distance),
 `Line ticks` (the two line colours) and `Reset` (a `Reset to defaults` button, see
 [`grid`](#grid)); the `Crosshair` tab is three sections - the crosshair an armed tool aims with, its
@@ -1207,7 +1214,7 @@ Effect: `Gizmo(GizmoSettings)`.
 
 ```
 grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
-      color <minor|major> <#rrggbb> | reset]
+      color <minor|major> <color> | reset]
 ```
 
 | Form | Behaviour |
@@ -1217,7 +1224,7 @@ grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
 | `grid scale <units>` | Size of one minor cell in world units; clamped to `0.001 … 1000`. |
 | `grid subdivision <cells>` | Minor cells between two major lines; clamped to `1 … 100`; `1` draws a single-level grid. |
 | `grid fade <units>` | Fading distance in world units; clamped to `5 … 5000`. The grid starts to fade at half of it and is gone at the distance. |
-| `grid color <target> <color>` | Repaints one grey level. `<target>` is `minor` or `major` (case-insensitive). |
+| `grid color <target> <color>` | Repaints one grey level, alpha included (`#64646459` and `#5A5A5A99` by default: the lightest level at `0.35` alpha, the major one at `0.6`). `<target>` is `minor` or `major` (case-insensitive). |
 | `grid reset` | Visibility, cell size, subdivision count, fading distance and the two greys back to their defaults. |
 
 - The grid is the Blender-style ground grid: a thin grey line one cell apart, a line every subdivision,
@@ -1238,8 +1245,9 @@ grid [show|hide|toggle | scale <units> | subdivision <cells> | fade <units> |
   visibility, the cell size and the subdivision count describe the ground plane of the model, so they
   belong to the **project** - they are session state for now and will be saved with the project file
   rather than per user, and they start at their defaults on every launch.
-- The opacity of each level is a fixed style constant (minor lines faintest, then the major ones, the
-  axes strongest); the stored greys are opaque, like every other colour the commands print.
+- Each level's transparency is the alpha factor of its own grey (minor lines faintest, then the major
+  ones; the axes keep their fixed `0.95` alpha); the stored greys carry it, so fading a level is just
+  another `grid color`.
 - Each level **replaces** the fainter one: a major line is drawn in the major colour instead of a blend
   with the minor line under it, and an axis line hides both greys. What you set is what you see.
 - No menu item: the `Grid` tab of `ui settings` is the GUI control, and it sends these commands on `OK`.
@@ -1517,8 +1525,8 @@ model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
              | split <id> <distance>
              | orientation [<id> <angle>] | group <id> <group>
              | delete <id> | tool [on|off|toggle]]
-model group [list | add <name> [<#rrggbb>] | rename <id> <name>
-             | color <id> <#rrggbb> | current [<id>] | section <id> <section|none>
+model group [list | add <name> [<color>] | rename <id> <name>
+             | color <id> <color> | current [<id>] | section <id> <section|none>
              | material <id> <material|none> | delete <id>]
 ```
 
@@ -1542,9 +1550,9 @@ model group [list | add <name> [<#rrggbb>] | rename <id> <name>
 | `model beam delete <id>` | Deletes an existing beam. Its nodes stay: a member never owns them. |
 | `model beam tool [on\|off\|toggle]` | Prints or arms the beam tool; arming it puts the node tool down and opens the `Beams` sheet. |
 | `model group` \| `model group list` | Prints every group, in id order, as `group 1 Default #FAFAFA, 3 beams, no section, no material` - the id, the name, the colour, the number of members, the section its members are made of (`section 2 (Pipe 20)` when they are made of one) and the material they are made of (`material 1 (S235)` when a group names one). |
-| `model group add <name> [<#rrggbb>]` | Creates a group. The name is **user-defined and unique**: a name another group already holds is not refused, a number is appended instead (`Walls`, `Walls 2`, `Walls 3`, …) and the line prints the name that was used - `group 2 added: Walls 2 #FAFAFA`. The colour is optional and defaults to RGB `250/250/250`. An empty name, a name holding a double quote and an unreadable colour are refused. |
+| `model group add <name> [<color>]` | Creates a group. The name is **user-defined and unique**: a name another group already holds is not refused, a number is appended instead (`Walls`, `Walls 2`, `Walls 3`, …) and the line prints the name that was used - `group 2 added: Walls 2 #FAFAFA`. The colour is optional, alpha included (`#rrggbb` or `#rrggbbaa`), and defaults to RGBA `250/250/250/255`. An empty name, a name holding a double quote and an unreadable colour are refused. |
 | `model group rename <id> <name>` | Renames a group, under the same uniqueness rule (`group 1 renamed to Walls 2`). Renaming a group to the name it already holds changes nothing: `group 1 is already named Default`. |
-| `model group color <id> <#rrggbb>` | Paints **every member of the group** with that colour - one change, one undo entry: `group 1 recoloured #102030`. The colour a group already holds answers `group 1 is already painted #102030` and queues nothing. |
+| `model group color <id> <color>` | Paints **every member of the group** with that colour - alpha included, so a translucent group paints its members translucent (a blended material in the 3D view) - one change, one undo entry: `group 1 recoloured #102030`. The colour a group already holds answers `group 1 is already painted #102030` and queues nothing. |
 | `model group current [<id>]` | Prints the group a newly created member joins as the line that reproduces it (`model group current 1`), or makes `<id>` that group: `model group current 2`. The pick is **project** state - it is saved with the document - but it is **not** a change to the geometry, so the history never records it and `undo` never moves it. A group the model does not hold is refused, and picking the group that already is current queues nothing. The status bar's `Current Group` section and the id cell of the group table queue this same line. |
 | `model group section <id> <section\|none>` | Makes the members of group `<id>` be made of a section, or of none: `group 1 section 2` / `group 1 section none`. It is one `UpdateGroup` - one undo entry - and a section can be shared by several groups. The group table's section combo queues this line, with `- None -` as its `none`. |
 | `model group material <id> <material\|none>` | Makes the members of group `<id>` be made of a material, or of none: `group 1 material 2` / `group 1 material none`. One `UpdateGroup` - one undo entry - and a material several groups name is shared; a material a group names cannot be deleted. The group table's material combo queues this line, with `- None -` as its `none`. |
@@ -1692,43 +1700,42 @@ Effects: `Model { edit, label }` (one per change), `OpenSectionDialog` (`section
 ### `sections`
 
 ```
-sections [point [size <millimetres> | color <#rrggbb>]
-        | line [width <points> | color <#rrggbb>]
-        | ring [diameter <points> | color <#rrggbb>]
-        | fill [color <#rrggbb> | opacity <0…1>]
-        | mesh [color <#rrggbb>]
-        | handle [size <millimetres> | color <#rrggbb>]]
+sections [point [size <millimetres> | color <color>]
+        | line [width <points> | color <color>]
+        | ring [diameter <points> | color <color>]
+        | fill [color <color>]
+        | mesh [color <color>]
+        | handle [size <millimetres> | color <color>]]
 ```
 
 | Form | Behaviour |
 |---|---|
-| `sections` | Prints the fourteen values the section editor draws with, as the commands that set them again: `sections point size 2`, `sections point color #E15555`, `sections line width 1.6`, `sections line color #FAFAFA`, `sections ring diameter 8`, `sections ring color #E15555`, `sections fill color #4CF050`, `sections fill opacity 0.40`, `sections mesh color #4CF050`, `sections handle size 2.5`, `sections handle color #F0B040`, `sections construction width 1`, `sections construction color #9AA0A6`, `sections construction style dashed`. |
+| `sections` | Prints the thirteen values the section editor draws with, as the commands that set them again: `sections point size 2`, `sections point color #E15555`, `sections line width 1.6`, `sections line color #FAFAFA`, `sections ring diameter 8`, `sections ring color #E15555`, `sections fill color #4BF05066`, `sections mesh color #4CF050`, `sections handle size 2.5`, `sections handle color #F0B040`, `sections construction width 1`, `sections construction color #9AA0A6`, `sections construction style dashed`. |
 | `sections point` | The point marker's pair - its diameter, then its colour. |
 | `sections point size <millimetres>` | Diameter the marker of every draft point is drawn with, in **millimetres** - a world size, so it scales with the zoom like the lines do - `0 … 20`. `0` hides the markers; an open point is still marked by its ring. |
-| `sections point color <#rrggbb>` | Colour every draft point's marker is painted with. The default is the brand red `#E15555`, the colour of the 3D node markers. |
+| `sections point color <color>` | Colour every draft point's marker is painted with, alpha included. The default is the brand red `#E15555`, the colour of the 3D node markers. |
 | `sections line` | The drawn line's pair - its thickness, then its colour. |
 | `sections line width <points>` | Thickness a drawn line is painted with, in points of screen, `0 … 8`. |
-| `sections line color <#rrggbb>` | Colour every drawn line is painted with; the default `#FAFAFA` is the near-white the editor has always drawn with. |
-| `sections construction color <#rrggbb>` | Colour every construction object is painted with; the default `#9AA0A6` is a muted light grey, lighter than the near-white outline. |
+| `sections line color <color>` | Colour every drawn line is painted with, alpha included; the default `#FAFAFA` is the near-white the editor has always drawn with. |
+| `sections construction color <color>` | Colour every construction object is painted with, alpha included; the default `#9AA0A6` is a muted light grey, lighter than the near-white outline. |
 | `sections construction width <points>` | Thickness a construction object is painted with, in points of screen, `0 … 8`; the default `1` is lighter than the `1.6` pt outline. |
 | `sections construction style <solid\|dashed\|dotted>` | The line type every construction object is painted with; the default `dashed` draws short dashes with gaps, `solid` an unbroken line and `dotted` dots with gaps. |
 | `sections ring` | The open-point ring's pair - how far it is drawn beyond the marker, then its colour. |
 | `sections ring diameter <points>` | How far **beyond** a point's own marker the ring is drawn, in points of screen, `0 … 40`: the ring's diameter is the marker's on-screen diameter plus this much. The default `8` is 8 pt outside the point. |
-| `sections ring color <#rrggbb>` | Colour of the ring around an open point; the default red `#E15555` matches the marker it surrounds. |
-| `sections fill` | The closed-contour highlight's pair - its colour, then its transparency. |
-| `sections fill color <#rrggbb>` | Colour the material a **closed** contour encloses is filled with, under the outline. The default `#4CF050` is the bright green RGB 76 240 80. |
-| `sections fill opacity <0…1>` | Transparency of that highlight, `0 … 1` in hundredths - `0` hides it, `1` paints the material fully. The default is `0.40`. |
+| `sections ring color <color>` | Colour of the ring around an open point, alpha included; the default red `#E15555` matches the marker it surrounds. |
+| `sections fill` | The closed-contour highlight's colour - the one command that draws it, its alpha factor being the transparency of the fill. |
+| `sections fill color <color>` | Colour the material a **closed** contour encloses is filled with, under the outline, alpha included. The default `#4BF05066` is the bright green RGB 76 240 80 at a `0.40` alpha - `#4BF050` paints it fully, a zero alpha hides it. |
 | `sections mesh` | The tessellation's colour - the one command that draws it. |
-| `sections mesh color <#rrggbb>` | Colour the tessellation is painted with: every triangle edge, and a small square marker on each node the user added or refined (every other vertex is plain edge crossing). The default `#4CF050` is the same bright green as the fill highlight. |
+| `sections mesh color <color>` | Colour the tessellation is painted with, alpha included: every triangle edge, and a small square marker on each node the user added or refined (every other vertex is plain edge crossing). The default `#4CF050` is the same bright green as the fill highlight. |
 | `sections handle` | The arc handles' pair - their size, then their colour. |
 | `sections handle size <millimetres>` | Size an arc edge's **handles** are drawn with, in **millimetres** - a world size, so it scales with the zoom like the point markers - `0 … 20`, rounded to a tenth. The default `2.5` is the diamond at the middle of the arc and the cross at the centre of its circle; `0` draws none, and the handles still pick and snap. |
-| `sections handle color <#rrggbb>` | Colour every arc handle is painted with; the default `#F0B040` is an amber, distinct from the red point markers and the green fill highlight. |
+| `sections handle color <color>` | Colour every arc handle is painted with, alpha included; the default `#F0B040` is an amber, distinct from the red point markers and the green fill highlight. |
 
 - The draft is **points and the lines between them**: every line starts and ends at a point of the draft, a point the draft already holds is reused (two lines drawn onto the same place share one point), and a point no line uses is still a point of the draft. The degree of a point - how many lines meet it - is what the editor reads.
 - A point that fewer than two lines meet is **not part of the outline yet**, so it is ringed: one line or none draws the thin ring around it, and the ring disappears as the geometry progresses (the second line that joins the point drops it on the next frame). `section finish` refuses a contour that still has one - `! a point is connected to no line - connect it or leave it out of the outline` or `! the contour is not closed - close every chain first` - so no ring is left when the material is meshed.
-- A **closed contour is highlighted**: the moment a loop closes, the material its loops enclose (holes cut out) is filled under the outline with the fill colour at the fill opacity, and the highlight follows every later edit - an open chain adds nothing to it.
+- A **closed contour is highlighted**: the moment a loop closes, the material its loops enclose (holes cut out) is filled under the outline with the fill colour, whose alpha factor is the transparency of the fill, and the highlight follows every later edit - an open chain adds nothing to it.
 - The **tessellation** is painted under the outline in the mesh colour: every triangle edge, and a small square marker on each node the user added or refined - the mesh's own vertices carry no marker.
-- The fourteen values are **display preferences**, not project state: they belong to the user, are written to the `[section-editor]` table of `current.toml`, and never to the model or the undo history. The `Section view` tab of [`ui settings`](#ui) edits the very lines above and sends them on `OK` - the `Point` section its size and colour, the `Line` section its thickness and colour, the `Construction` section its width, colour and line type, the `Ring` section its extra diameter and colour, the `Fill` section its colour and transparency, the `Mesh` section the tessellation's colour and the `Handle` section its size and colour.
+- The thirteen values are **display preferences**, not project state: they belong to the user, are written to the `[section-editor]` table of `current.toml`, and never to the model or the undo history. The `Section view` tab of [`ui settings`](#ui) edits the very lines above and sends them on `OK` - the `Point` section its size and colour, the `Line` section its thickness and colour, the `Construction` section its width, colour and line type, the `Ring` section its extra diameter and colour, the `Fill` section its colour (alpha included, the transparency of the fill), the `Mesh` section the tessellation's colour and the `Handle` section its size and colour.
 
 Effects: `SectionDisplay(display)` - the whole display, clamped, exactly as the `Nodes` and `Beams` effects carry theirs.
 

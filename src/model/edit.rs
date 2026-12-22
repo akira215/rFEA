@@ -150,7 +150,7 @@ mod tests {
     }
 
     fn group(id: u64) -> Group {
-        Group::new(GroupId::new(id), format!("Group {id}"), [10, 20, 30])
+        Group::new(GroupId::new(id), format!("Group {id}"), [10, 20, 30, 255])
     }
 
     fn section(id: u64) -> Section {
@@ -195,7 +195,7 @@ mod tests {
             ModelEdit::RemoveGroup(group(3)),
             ModelEdit::UpdateGroup {
                 before: group(1),
-                after: group(1).with_color([0, 255, 0]),
+                after: group(1).with_color([0, 255, 0, 255]),
             },
             ModelEdit::AddSection(section(2)),
             ModelEdit::RemoveSection(section(3)),

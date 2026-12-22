@@ -523,27 +523,20 @@ const BAND_GAP: f32 = 4.0;
 /// The outline and the fill colour of a band.
 ///
 /// A rectangle selects **crossing** when the pointer went left (light green) and **enclosing**
-/// when it went right (light blue); the lasso is a crossing selection too. The fill is the
-/// outline colour at the transparency the user chose, so the two always match.
+/// when it went right (light blue); the lasso is a crossing selection too. Each mode has its own
+/// outline colour and its own fill colour, each carrying its own alpha factor.
 fn band_colors(band: Band<'_>, display: SelectionWindowDisplay) -> (egui::Color32, egui::Color32) {
-    let color = match band {
+    match band {
         Band::Rectangle {
             mode: SelectMode::Window,
             ..
-        } => display.window_color(),
+        } => (display.window_color(), display.window_fill()),
         Band::Rectangle {
             mode: SelectMode::Crossing,
             ..
         }
-        | Band::Lasso { .. } => display.crossing_color(),
-    };
-    let fill = egui::Color32::from_rgba_unmultiplied(
-        color.r(),
-        color.g(),
-        color.b(),
-        display.fill_alpha(),
-    );
-    (color, fill)
+        | Band::Lasso { .. } => (display.crossing_color(), display.crossing_fill()),
+    }
 }
 
 /// The rectangle of a band, in points from the top-left of the window.

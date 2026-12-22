@@ -82,9 +82,9 @@ onto them.
 - A layer no group holds creates one, named after the layer. A name another group
   already holds gets a number (`Walls 2`, …), exactly like `model group add`.
 - The new group is painted with the **layer's colour**, converted from its ACI or true
-  colour. AutoCAD's colour 7 - the default pen, white on a dark background and black on
-  a light one - and a layer without a usable colour take rFEA's default group colour,
-  RGB `250/250/250`.
+  colour - opaque, because a drawing has no alpha for a layer colour. AutoCAD's colour 7 -
+  the default pen, white on a dark background and black on a light one - and a layer without
+  a usable colour take rFEA's default group colour, RGBA `250/250/250/255`.
 - A layer that carries only points creates no group: a node has no group.
 
 ## Units
@@ -111,9 +111,11 @@ variable.
 ## What is exported
 
 - one **layer per group**, named after the group and painted with the group's colour.
-  DXF forbids `< > / \ " : ; ? * | =` in a table name, so those characters (and control
-  characters) become `_`; a name two groups would share after that (or by case) gets a
-  number, and a group named like the drawing's built-in `0` layer takes that layer over;
+  A DXF/DWG layer colour has no alpha, so a group's alpha factor stays in rFEA: the layer
+  takes the group's RGB. DXF forbids `< > / \ " : ; ? * | =` in a table name, so those
+  characters (and control characters) become `_`; a name two groups would share after that
+  (or by case) gets a number, and a group named like the drawing's built-in `0` layer takes
+  that layer over;
 - one `LINE` per beam, on the layer of its group, drawn ByLayer;
 - **no points**: a node is one end of a member, not a `POINT` entity;
 - no arcs, text, hatches or blocks - the model holds straight members only.

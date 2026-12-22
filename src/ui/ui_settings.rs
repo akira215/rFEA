@@ -23,20 +23,17 @@
 
 use bevy::prelude::*;
 use bevy::window::RequestRedraw;
-use bevy_egui::egui::widgets::color_picker::{Alpha, color_edit_button_srgba};
 use bevy_egui::{EguiContexts, egui};
 
 use crate::app::settings::{
-    BackgroundMode, CURSOR_OPACITY_MAX, CURSOR_OPACITY_MIN, CURSOR_SIZE_MAX, CURSOR_SIZE_MIN,
-    CURSOR_TEXT_SIZE_MAX, CURSOR_TEXT_SIZE_MIN, ConstructionStyle, CursorDisplay, FONT_SIZE_MAX,
-    FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX, GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN,
-    GRID_SCALE_MAX, GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GizmoCorner,
-    GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors,
-    HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MENU_OPACITY_MAX, MENU_OPACITY_MIN,
+    BackgroundMode, CURSOR_SIZE_MAX, CURSOR_SIZE_MIN, CURSOR_TEXT_SIZE_MAX, CURSOR_TEXT_SIZE_MIN,
+    ConstructionStyle, CursorDisplay, FONT_SIZE_MAX, FONT_SIZE_MIN, FontSettings, GIZMO_SIZE_MAX,
+    GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_MAX, GRID_SCALE_MIN,
+    GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GizmoCorner, GizmoSettings, GradientDirection,
+    GridColorTarget, GridSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN,
     MenuSettings, NavigationStyle, SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN,
-    SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SECTION_HANDLE_SIZE_MAX,
-    SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX, SECTION_LINE_WIDTH_MIN,
-    SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SectionDisplay,
+    SECTION_HANDLE_SIZE_MAX, SECTION_HANDLE_SIZE_MIN, SECTION_LINE_WIDTH_MAX,
+    SECTION_LINE_WIDTH_MIN, SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN, SectionDisplay,
 };
 use crate::command::{
     CommandRequest, color_commands, cursor_commands, font_commands, gizmo_commands, grid_commands,
@@ -45,6 +42,7 @@ use crate::command::{
 use crate::i18n::{Language, Translations};
 
 use super::chrome;
+use super::color_dialog;
 use super::modal_drag;
 
 /// Width of the dialog contents in egui points.
@@ -661,13 +659,14 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
                 BackgroundMode::Solid => t.label_color,
                 BackgroundMode::Gradient => t.label_start_color,
             });
-            color_edit_button_srgba(ui, &mut background.color, Alpha::Opaque);
+            // The viewport background stays opaque: the clear colour has no transparency.
+            color_dialog::color_edit_button(ui, &mut background.color, false, t);
         });
 
         if background.mode == BackgroundMode::Gradient {
             ui.horizontal(|ui| {
                 ui.label(t.label_end_color);
-                color_edit_button_srgba(ui, &mut background.gradient.end_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut background.gradient.end_color, false, t);
             });
             ui.horizontal(|ui| {
                 ui.label(t.label_direction);
@@ -711,7 +710,8 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
                     (t.label_drag_edge, &mut colors.drag_edge),
                 ] {
                     ui.label(label);
-                    color_edit_button_srgba(ui, color, Alpha::Opaque);
+                    // The application surfaces stay opaque: every widget sits on them.
+                    color_dialog::color_edit_button(ui, color, false, t);
                     ui.end_row();
                 }
             });
@@ -722,9 +722,9 @@ fn colors_tab(ui: &mut egui::Ui, colors: &mut GuiColors, t: &Translations) {
     chrome::section(ui, scheme, t.colors_section_command_line, |ui| {
         ui.horizontal(|ui| {
             ui.label(t.label_background);
-            color_edit_button_srgba(ui, &mut colors.console.background, Alpha::Opaque);
+            color_dialog::color_edit_button(ui, &mut colors.console.background, false, t);
             ui.label(t.label_text);
-            color_edit_button_srgba(ui, &mut colors.console.text, Alpha::Opaque);
+            color_dialog::color_edit_button(ui, &mut colors.console.text, false, t);
         });
     });
 }
@@ -1016,15 +1016,8 @@ fn context_menu_tab(
     chrome::section(ui, colors, t.menu_section_background, |ui| {
         ui.horizontal(|ui| {
             ui.label(t.label_background);
-            color_edit_button_srgba(ui, &mut menu.background, Alpha::Opaque);
-        });
-        ui.horizontal(|ui| {
-            ui.label(t.label_menu_opacity);
-            ui.add(
-                egui::Slider::new(&mut menu.opacity, MENU_OPACITY_MIN..=MENU_OPACITY_MAX)
-                    .step_by(0.05)
-                    .fixed_decimals(2),
-            );
+            // The background's alpha factor is the transparency the menu is drawn with.
+            color_dialog::color_edit_button(ui, &mut menu.background, true, t);
         });
     });
 
@@ -1033,7 +1026,7 @@ fn context_menu_tab(
     chrome::section(ui, colors, t.menu_section_font, |ui| {
         ui.horizontal(|ui| {
             ui.label(t.label_text);
-            color_edit_button_srgba(ui, &mut menu.text, Alpha::Opaque);
+            color_dialog::color_edit_button(ui, &mut menu.text, true, t);
         });
         ui.horizontal(|ui| {
             ui.label(t.label_context_font_size);
@@ -1078,7 +1071,7 @@ fn paint_context_menu_preview(ui: &egui::Ui, rect: egui::Rect, menu: MenuSetting
         }
     }
 
-    painter.rect_filled(rect, 4.0, menu.fill());
+    painter.rect_filled(rect, 4.0, menu.background);
     painter.rect_stroke(
         rect,
         4.0,
@@ -1148,7 +1141,8 @@ fn grid_tab(ui: &mut egui::Ui, grid: &mut GridSettings, colors: GuiColors, t: &T
                 ] {
                     ui.label(label);
                     let mut color = grid.colors.get(target);
-                    if color_edit_button_srgba(ui, &mut color, Alpha::Opaque).changed() {
+                    // Each grey's alpha factor is the transparency of its level.
+                    if color_dialog::color_edit_button(ui, &mut color, true, t).changed() {
                         grid.colors.set(target, color);
                     }
                     ui.end_row();
@@ -1210,7 +1204,7 @@ fn crosshair_tab(
                 ui.end_row();
 
                 ui.label(t.label_color);
-                color_edit_button_srgba(ui, &mut cursor.color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut cursor.color, true, t);
                 ui.end_row();
             });
     });
@@ -1233,7 +1227,7 @@ fn crosshair_tab(
                 ui.end_row();
 
                 ui.label(t.label_text);
-                color_edit_button_srgba(ui, &mut cursor.text_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut cursor.text_color, true, t);
                 ui.end_row();
             });
     });
@@ -1245,20 +1239,14 @@ fn crosshair_tab(
             .num_columns(2)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
+                // Each plate's alpha factor is its own transparency; a field that still reads
+                // the pointer takes the alpha factor of the field colour.
                 ui.label(t.label_cursor_field_color);
-                color_edit_button_srgba(ui, &mut cursor.field_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut cursor.field_color, true, t);
                 ui.end_row();
 
                 ui.label(t.label_cursor_locked_color);
-                color_edit_button_srgba(ui, &mut cursor.locked_color, Alpha::Opaque);
-                ui.end_row();
-
-                // One transparency governs all three plates, so the block reads as one group.
-                ui.label(t.label_menu_opacity);
-                ui.add(
-                    egui::Slider::new(&mut cursor.opacity, CURSOR_OPACITY_MIN..=CURSOR_OPACITY_MAX)
-                        .fixed_decimals(2),
-                );
+                color_dialog::color_edit_button(ui, &mut cursor.locked_color, true, t);
                 ui.end_row();
             });
     });
@@ -1323,7 +1311,7 @@ fn section_view_tab(
                 ui.end_row();
 
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.point_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.point_color, true, t);
                 ui.end_row();
             });
     });
@@ -1346,7 +1334,7 @@ fn section_view_tab(
                 ui.end_row();
 
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.line_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.line_color, true, t);
                 ui.end_row();
             });
     });
@@ -1369,7 +1357,7 @@ fn section_view_tab(
                 ui.end_row();
 
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.construction_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.construction_color, true, t);
                 ui.end_row();
 
                 ui.label(t.sections_frame_line_type);
@@ -1406,7 +1394,7 @@ fn section_view_tab(
                 ui.end_row();
 
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.ring_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.ring_color, true, t);
                 ui.end_row();
             });
     });
@@ -1418,17 +1406,9 @@ fn section_view_tab(
             .num_columns(2)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
+                // The fill colour's alpha factor is the transparency of the highlight.
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.fill_color, Alpha::Opaque);
-                ui.end_row();
-
-                ui.label(t.sections_frame_opacity);
-                ui.add(
-                    egui::DragValue::new(&mut display.fill_opacity)
-                        .speed(0.01)
-                        .range(SECTION_FILL_OPACITY_MIN..=SECTION_FILL_OPACITY_MAX)
-                        .max_decimals(2),
-                );
+                color_dialog::color_edit_button(ui, &mut display.fill_color, true, t);
                 ui.end_row();
             });
     });
@@ -1441,7 +1421,7 @@ fn section_view_tab(
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.mesh_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.mesh_color, true, t);
                 ui.end_row();
             });
     });
@@ -1464,7 +1444,7 @@ fn section_view_tab(
                 ui.end_row();
 
                 ui.label(t.sections_frame_color);
-                color_edit_button_srgba(ui, &mut display.handle_color, Alpha::Opaque);
+                color_dialog::color_edit_button(ui, &mut display.handle_color, true, t);
                 ui.end_row();
             });
     });
@@ -1551,8 +1531,7 @@ mod tests {
     /// A contextual menu appearance that differs from the default.
     fn sample_menu() -> MenuSettings {
         MenuSettings {
-            background: egui::Color32::from_rgb(0x20, 0x22, 0x28),
-            opacity: 0.5,
+            background: egui::Color32::from_rgba_unmultiplied(0x20, 0x22, 0x28, 0x80),
             text: egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
             font_size: 17.0,
         }
@@ -1579,9 +1558,8 @@ mod tests {
             color: egui::Color32::from_rgb(10, 20, 30),
             text_size: 20.0,
             text_color: egui::Color32::from_rgb(40, 50, 60),
-            field_color: egui::Color32::from_rgb(70, 80, 90),
-            locked_color: egui::Color32::from_rgb(100, 110, 120),
-            opacity: 0.4,
+            field_color: egui::Color32::from_rgba_unmultiplied(70, 80, 90, 0x80),
+            locked_color: egui::Color32::from_rgba_unmultiplied(100, 110, 120, 0x40),
         }
     }
 
@@ -1597,8 +1575,7 @@ mod tests {
             construction_style: ConstructionStyle::Dotted,
             ring_diameter: 12.0,
             ring_color: egui::Color32::from_rgb(100, 110, 120),
-            fill_color: egui::Color32::from_rgb(130, 140, 150),
-            fill_opacity: 0.6,
+            fill_color: egui::Color32::from_rgba_unmultiplied(130, 140, 150, 0x99),
             mesh_color: egui::Color32::from_rgb(160, 170, 180),
             handle_size: 5.0,
             handle_color: egui::Color32::from_rgb(190, 200, 210),
@@ -1992,10 +1969,9 @@ mod tests {
         let ctx = egui::Context::default();
         let t = Language::English.translations();
 
-        for opacity in [MENU_OPACITY_MIN, 0.5, MENU_OPACITY_MAX] {
+        for alpha in [0x33u8, 0x80, 0xFF] {
             let mut menu = MenuSettings {
-                background: egui::Color32::from_rgb(0x10, 0x20, 0x30),
-                opacity,
+                background: egui::Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, alpha),
                 ..MenuSettings::default()
             };
             let shown = menu;
@@ -2005,7 +1981,7 @@ mod tests {
 
             // The checkerboard, the translucent fill, the outline and the sample
             // text all reach the painter.
-            assert!(output.shapes.len() > 10, "opacity {opacity} drew little");
+            assert!(output.shapes.len() > 10, "alpha {alpha} drew little");
             // `Background`, `Font` and `Preview`: three sections on the top-level
             // surface.
             let colors = GuiColors::default();
@@ -2019,7 +1995,7 @@ mod tests {
                     _ => false,
                 })
                 .count();
-            assert_eq!(sections, 3, "opacity {opacity} drew {sections} sections");
+            assert_eq!(sections, 3, "alpha {alpha} drew {sections} sections");
             output.textures_delta.clear();
             // Laying the tab out never changes the values it shows.
             assert_eq!(menu, shown);
@@ -2158,7 +2134,6 @@ mod tests {
                 t.label_cursor_text_size,
                 t.label_cursor_field_color,
                 t.label_cursor_locked_color,
-                t.label_menu_opacity,
                 t.label_color,
                 t.label_text,
             ] {
@@ -2225,7 +2200,6 @@ mod tests {
                 t.sections_frame_width,
                 t.sections_frame_over_diameter,
                 t.sections_frame_color,
-                t.sections_frame_opacity,
                 t.sections_frame_line_type,
                 // The construction line type combo shows the style in the draft.
                 t.sections_frame_dotted,

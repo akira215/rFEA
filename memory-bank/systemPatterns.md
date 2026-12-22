@@ -25,9 +25,8 @@ src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, Fo
                            NodeDisplay / BeamDisplay = how the markers and the members are drawn
                            (size, colour, hover/selection emphasis, the length of a selected
                            beam's local-gizmo axes, the size of the mid handle that marks a
-                           captured member middle, and the
-                           transparency each tool's ghost is previewed with - `nodes ghost opacity`,
-                           `beams ghost opacity`),
+                           captured member middle, and the colour - alpha included - each tool's ghost
+                           is previewed with: `nodes ghost color`, `beams ghost color`),
                            SectionDisplay = how the section editor draws its draft: the point
                            marker (mm, a world size, red by default), the line (points of screen,
                            the near-white 1.6 pt the editor has always drawn with), the ring
@@ -584,6 +583,19 @@ src/ui/chrome.rs           chrome colour scheme: foregrounds/is_dark, tab_fill/t
                            intermediate (recessed well inside a section) and collapsible (a frame of a
                            tool pane: disclosure arrow, whole-row header, same top-level surface, and an
                            `enabled` flag that dims the title, refuses the click and disables the body)
+src/ui/color_dialog.rs     the colour dialog every colour swatch opens, laid out like Blender's picker:
+                           `color_edit_button(ui, &mut Color32, alpha, t) -> ColorEdit { response, open }`
+                           - a swatch (interact_size, so every layout is unchanged) whose popup is a
+                           hue/saturation wheel (mesh, red at the bottom, hue clockwise: `hue_of` /
+                           `wheel_marker_at` are inverses; a ring marker shows the pick) with a value
+                           slider beside it, a `RGB | HSV | Hex` tab row (`Button::selected`) and the
+                           fields of the mode (`R`/`G`/`B` 0-255, `H`/`S`/`V` 0-1 three decimals, or the
+                           hex TextEdit parsed with `settings::parse_hex`, tinted while malformed) plus
+                           `A` in percent (0-100) only when `alpha`, i.e. when the setting stores its
+                           transparency in the colour. A `Picker { mode, hsva, shown }` in egui temp
+                           memory is the state: the colour is derived from the HSV (`write_hsva`), so a
+                           grey keeps the dragged hue, and a colour changed from outside refreshes the
+                           HSV. Callers keep a draft while `open` and commit one command when it closes.
 src/ui/app_bar.rs          top menu bar (bar_height): File/Edit/View/Settings/Help; items queue commands
                            - the File menu shows the project document name (`Untitled` until the
                            session is attached to one) and holds New, Open…/Save/Save as…, an Open
@@ -1765,7 +1777,7 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   only mapping (the camera and the `View control` table are tested against the same three rows).
   `GizmoSettings` owns the gizmo corner and size the same way: the overlay draws itself from it and the
   `Gizmo` tab edits it. `MenuSettings` owns everything a contextual menu is painted with - background
-  colour, opacity (clamped to `0.2 … 1`), text colour and text size - and `ViewProjection` owns the
+  colour (alpha included), text colour and text size - and `ViewProjection` owns the
   projection (not persisted). `SidebarLayout` owns the docked tool bar's side, tab, width and
   visibility, and `GridSettings` owns the ground grid the viewport draws, with the split
   described above (colours persisted, geometry project-level). `SnapSettings` (`grid`, `node`,
@@ -1787,6 +1799,26 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   from it, `nodes size` / `nodes color` set it and the size field and colour swatch of the `Nodes`
   frame queue those lines. The dialog keeps a
   `draft` (previewed live) plus an `applied` snapshot it restores on cancel, per tab.
+- **Every transparency is the alpha factor of a colour**: no per-feature opacity setting exists. The
+  view colours of `NodeDisplay`, `BeamDisplay`, `CursorDisplay`, `SectionDisplay`,
+  `SelectionWindowDisplay`, `GridColors` and `MenuSettings` are `Color32` whose alpha is the
+  transparency (menu background, both coordinate plates, the section highlight fill, each grid
+  level, the two ghosts, the two selection-window fills), and a group's colour is `[u8; 4]`
+  (`model::group`, the 3D member material blends when translucent). One syntax everywhere:
+  `settings::parse_hex` accepts `#RRGGBB` or `#RRGGBBAA`, `format_hex` prints six digits while
+  opaque and eight while translucent; `parser::parse_color` refuses an eight-digit colour (the RGB
+  only settings: `colors`, the viewport background, the console palette) and `parse_color_alpha`
+  accepts both. The colour dialog is `src/ui/color_dialog.rs` (Blender-style: hue/saturation wheel,
+  value slider, `RGB`/`HSV`/`Hex` tabs); its hex field shows the
+  *unmultiplied* channels (`Color32::to_srgba_unmultiplied`), because `Color32` stores premultiplied
+  bytes - so a translucent colour can read back ±1 in a channel, the egui rounding. Files written
+  before settings version 2 keep their old keys (`menu`/`cursor` `opacity`, `section-editor`
+  `fill_opacity`, `selection-window` `fill-opacity`, `nodes`/`beams` `ghost_opacity`); each
+  struct's hand-written `Deserialize` (`legacy_alpha`) folds it into the alpha of the six-digit
+  colour beside it, and the grid's six-digit greys take the historical 0.35 / 0.6 alpha. The
+  section editor's 2D ghosts keep the geometry's colours at the ghost colour's alpha
+  (`ghost_alpha` in `section_view.rs`); the 3D node ghost is the ghost colour itself and the move
+  ghost keeps the members' group colour at `beams ghost color`'s alpha.
 - **Localization (`src/i18n`, compile-time only)**: the interface chrome is translated, commands are
   not. One flat `res/i18n/<code>.toml` per language; `build.rs` writes `$OUT_DIR/translations.rs` (a
   `Translations` struct of `&'static str` + one `static` per language + `all()`), which `src/i18n/mod.rs`

@@ -11,7 +11,7 @@ use bevy::math::{DVec2, DVec3};
 use bevy_egui::egui::Color32;
 
 use super::clean;
-use super::parser::{format_color, parse_color};
+use super::parser::{format_color, parse_color, parse_color_alpha};
 use super::registry::{CommandContext, CommandOutcome, CommandSpec, Scope, SettingsPaths};
 use super::{
     ArcMethod, BeamHighlight, CircleMethod, CommandError, ConstructionAction, Effect,
@@ -21,18 +21,16 @@ use super::{
 };
 use crate::app::settings::{
     AngleUnit, BackgroundMode, BackgroundTheme, BeamDisplay, ConstructionStyle, CursorDisplay,
-    DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
-    GizmoCorner, GizmoSettings, GradientDirection, GridColorTarget, GridSettings, GuiColors,
-    InputMode, LengthUnit, MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout,
-    PropertiesTab, SECTION_FILL_OPACITY_MAX, SECTION_FILL_OPACITY_MIN, SectionDisplay,
-    SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings, TilesFile,
-    UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
-    clamp_beam_snap_size, clamp_beam_width, clamp_cursor_opacity, clamp_cursor_size,
-    clamp_cursor_text_size, clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale,
-    clamp_grid_subdivision, clamp_highlight_diameter, clamp_menu_opacity, clamp_node_size,
-    clamp_properties_width, clamp_section_construction_width, clamp_section_handle_size,
-    clamp_section_line_width, clamp_section_point_size, clamp_selection_window_opacity,
-    clamp_sidebar_width, clamp_snap_radius,
+    DockSide, FONT_SIZE_DEFAULT, FontSettings, ForceUnit, GizmoCorner, GizmoSettings,
+    GradientDirection, GridColorTarget, GridSettings, GuiColors, InputMode, LengthUnit,
+    MenuSettings, NavigationStyle, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab,
+    SectionDisplay, SelectionWindowDisplay, SidebarLayout, SidebarSide, SidebarTab, SnapSettings,
+    TilesFile, UnitSettings, clamp_beam_gizmo_size, clamp_beam_middle_size, clamp_beam_size,
+    clamp_beam_snap_size, clamp_beam_width, clamp_cursor_size, clamp_cursor_text_size,
+    clamp_font_size, clamp_gizmo_size, clamp_grid_fade, clamp_grid_scale, clamp_grid_subdivision,
+    clamp_highlight_diameter, clamp_node_size, clamp_properties_width,
+    clamp_section_construction_width, clamp_section_handle_size, clamp_section_line_width,
+    clamp_section_point_size, clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
 use crate::io::material_file::{MaterialLibrary, NO_DEFAULT_MATERIALS, NO_USER_MATERIALS};
@@ -74,29 +72,29 @@ const PROPERTIES_USAGE: &str = "properties [show|hide|toggle | \
 const LAYOUT_USAGE: &str = "layout [reset]";
 
 /// Usage line of the `nodes` command.
-const NODES_USAGE: &str = "nodes [size <centimetres> | color <#rrggbb> | \
-                           hover [diameter <points> | color <#rrggbb>] | \
-                           selection [diameter <points> | color <#rrggbb>] | \
-                           ghost [opacity <0…1>]]";
+const NODES_USAGE: &str = "nodes [size <centimetres> | color <color> | \
+                           hover [diameter <points> | color <color>] | \
+                           selection [diameter <points> | color <color>] | \
+                           ghost [color <color>]]";
 
 /// Usage line of the `beams` command.
 const BEAMS_USAGE: &str = "beams [size <centimetres> | gizmo size <points> | \
                            middle size <points> | snap size <points> | \
-                           hover [width <points> | color <#rrggbb>] | \
-                           selection [width <points> | color <#rrggbb>] | \
-                           ghost [opacity <0…1>]]";
+                           hover [width <points> | color <color>] | \
+                           selection [width <points> | color <color>] | \
+                           ghost [color <color>]]";
 
 /// Usage line of the `cursor` command.
-const CURSOR_USAGE: &str = "cursor [size <points> | color <#rrggbb> | \
-                            text [size <points> | color <#rrggbb>] | \
-                            field [color <#rrggbb> | opacity <0…1>] | \
-                            locked [color <#rrggbb>] | reset]";
+const CURSOR_USAGE: &str = "cursor [size <points> | color <color> | \
+                            text [size <points> | color <color>] | \
+                            field [color <color>] | \
+                            locked [color <color>] | reset]";
 
 /// Usage line of the `select` command.
 const SELECT_USAGE: &str = "select [node <id>...] [beam <id>...] [group <id>...] [add|remove|toggle] | \
                             select clear | \
-                            select window [crossing|window [color <#rrggbb>] | \
-                            fill [opacity <0…1>]]";
+                            select window [crossing [color <color>|fill <color>] | \
+                            window [color <color>|fill <color>]]";
 
 /// Usage line of the `delete` command.
 const DELETE_USAGE: &str = "delete";
@@ -108,20 +106,20 @@ const NO_SELECTION_TO_DELETE: &str = "nothing is selected - click an object in t
 const SELECT_MODES: [&str; 3] = ["add", "remove", "toggle"];
 
 /// Usage line of the `sections` command.
-const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <#rrggbb>] | \
-                              line [width <points> | color <#rrggbb>] | \
-                              construction [width <points> | color <#rrggbb> | \
+const SECTIONS_USAGE: &str = "sections [point [size <millimetres> | color <color>] | \
+                              line [width <points> | color <color>] | \
+                              construction [width <points> | color <color> | \
                               style <solid|dashed|dotted>] | \
-                              ring [diameter <points> | color <#rrggbb>] | \
-                              fill [color <#rrggbb> | opacity <0…1>] | \
-                              mesh [color <#rrggbb>] | \
-                              handle [size <millimetres> | color <#rrggbb>]]";
+                              ring [diameter <points> | color <color>] | \
+                              fill [color <color>] | \
+                              mesh [color <color>] | \
+                              handle [size <millimetres> | color <color>]]";
 
 /// Usage line of the `font` command.
 const FONT_USAGE: &str = "font [menu|console] [size <points>|reset]";
 
 /// Usage line of the `menu` command.
-const MENU_USAGE: &str = "menu [background <#rrggbb> <opacity 0…1> | text <#rrggbb> | \
+const MENU_USAGE: &str = "menu [background <color> | text <color> | \
                           font size <points> | reset]";
 
 /// Usage line of the `language` command.
@@ -140,7 +138,7 @@ const GIZMO_USAGE: &str = "gizmo [corner <top-right|top-left|bottom-right|bottom
 
 /// Usage line of the `grid` command.
 const GRID_USAGE: &str = "grid [show|hide|toggle | scale <units> | subdivision <cells> | \
-                          fade <units> | color <minor|major> <#rrggbb> | reset]";
+                          fade <units> | color <minor|major> <color> | reset]";
 
 /// Usage line of the `snap` command.
 const SNAP_USAGE: &str =
@@ -169,8 +167,8 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            add <x1> <y1> <z1> <x2> <y2> <z2> | split <id> <distance> | \
                            orientation [<id> <angle>] | group <id> <group> | \
                            delete <id> | tool [on|off|toggle]] | \
-                           model group [list | add <name> [<#rrggbb>] | rename <id> <name> | \
-                           color <id> <#rrggbb> | current [<id>] | section <id> <section|none> | \
+                           model group [list | add <name> [<color>] | rename <id> <name> | \
+                           color <id> <color> | current [<id>] | section <id> <section|none> | \
                            material <id> <material|none> | \
                            delete <id>] | \
                            model clean";
@@ -901,9 +899,9 @@ fn layout(_context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutco
 /// same reason, and they read the same way: `nodes hover|selection` prints the pair, and
 /// `… diameter <points>` / `… color <#rrggbb>` sets one of them.
 ///
-/// `nodes ghost opacity` is the transparency of the **ghost marker** the node tool previews on
-/// the point the next click would use, so the node about to be created is told apart from the
-/// markers that exist.
+/// `nodes ghost color` is the colour - alpha included - of the **ghost marker** the node tool
+/// previews on the point the next click would use, so the node about to be created is told
+/// apart from the markers that exist.
 fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.nodes.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -923,7 +921,7 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             let [color] = rest else {
                 return Err(usage(NODES_USAGE));
             };
-            display.color = parse_color(color)?;
+            display.color = parse_color_alpha(color)?;
             super::node_color_command(display.color())
         }
         "hover" | "selection" => {
@@ -944,13 +942,13 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
         "ghost" => match rest {
             // Naming the ghost without an attribute only asks for its line.
             [] => {
-                return Ok(CommandOutcome::text(super::node_ghost_opacity_command(
-                    display.ghost_opacity(),
+                return Ok(CommandOutcome::text(super::node_ghost_color_command(
+                    display.ghost_color(),
                 )));
             }
-            [attribute, value] if attribute == "opacity" => {
-                display.ghost_opacity = parse_ghost_opacity(value)?;
-                super::node_ghost_opacity_command(display.ghost_opacity())
+            [attribute, value] if attribute == "color" => {
+                display.ghost_color = parse_color_alpha(value)?;
+                super::node_ghost_color_command(display.ghost_color())
             }
             _ => return Err(usage(NODES_USAGE)),
         },
@@ -982,9 +980,9 @@ fn nodes(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
 /// hover|selection` prints the pair, and `… width <points>` / `… color <#rrggbb>` sets one
 /// of them.
 ///
-/// `beams ghost opacity` is the transparency of the **ghost member** the creation crosshair
-/// previews while a beam is being drawn, so the member about to be created is told apart from
-/// the members that exist.
+/// `beams ghost color` is the colour - alpha included - of the **ghost member** the creation
+/// crosshair previews while a beam is being drawn, so the member about to be created is told
+/// apart from the members that exist.
 fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.beams.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1077,7 +1075,7 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
                     super::beam_width_command(highlight, highlight.width(display))
                 }
                 "color" => {
-                    let color = parse_color(value)?;
+                    let color = parse_color_alpha(value)?;
                     match highlight {
                         BeamHighlight::Hover => display.hover_color = color,
                         BeamHighlight::Selection => display.selection_color = color,
@@ -1090,13 +1088,13 @@ fn beams(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
         "ghost" => match rest {
             // Naming the ghost without an attribute only asks for its line.
             [] => {
-                return Ok(CommandOutcome::text(super::beam_ghost_opacity_command(
-                    display.ghost_opacity(),
+                return Ok(CommandOutcome::text(super::beam_ghost_color_command(
+                    display.ghost_color(),
                 )));
             }
-            [attribute, value] if attribute == "opacity" => {
-                display.ghost_opacity = parse_ghost_opacity(value)?;
-                super::beam_ghost_opacity_command(display.ghost_opacity())
+            [attribute, value] if attribute == "color" => {
+                display.ghost_color = parse_color_alpha(value)?;
+                super::beam_ghost_color_command(display.ghost_color())
             }
             _ => return Err(usage(BEAMS_USAGE)),
         },
@@ -1217,7 +1215,7 @@ impl Drawn {
                 super::section_point_size_command(display.point_size())
             }
             (Self::Point, "color") => {
-                display.point_color = parse_color(value)?;
+                display.point_color = parse_color_alpha(value)?;
                 super::section_point_color_command(display.point_color())
             }
             (Self::Line, "width") => {
@@ -1225,7 +1223,7 @@ impl Drawn {
                 super::section_line_width_command(display.line_width())
             }
             (Self::Line, "color") => {
-                display.line_color = parse_color(value)?;
+                display.line_color = parse_color_alpha(value)?;
                 super::section_line_color_command(display.line_color())
             }
             (Self::Construction, "width") => {
@@ -1233,7 +1231,7 @@ impl Drawn {
                 super::section_construction_width_command(display.construction_width())
             }
             (Self::Construction, "color") => {
-                display.construction_color = parse_color(value)?;
+                display.construction_color = parse_color_alpha(value)?;
                 super::section_construction_color_command(display.construction_color())
             }
             (Self::Construction, "style") => {
@@ -1251,19 +1249,15 @@ impl Drawn {
                 super::section_ring_diameter_command(display.ring_diameter())
             }
             (Self::Ring, "color") => {
-                display.ring_color = parse_color(value)?;
+                display.ring_color = parse_color_alpha(value)?;
                 super::section_ring_color_command(display.ring_color())
             }
             (Self::Fill, "color") => {
-                display.fill_color = parse_color(value)?;
+                display.fill_color = parse_color_alpha(value)?;
                 super::section_fill_color_command(display.fill_color())
             }
-            (Self::Fill, "opacity") => {
-                display.fill_opacity = parse_section_fill_opacity(value)?;
-                super::section_fill_opacity_command(display.fill_opacity())
-            }
             (Self::Mesh, "color") => {
-                display.mesh_color = parse_color(value)?;
+                display.mesh_color = parse_color_alpha(value)?;
                 super::section_mesh_color_command(display.mesh_color())
             }
             (Self::Handle, "size") => {
@@ -1271,7 +1265,7 @@ impl Drawn {
                 super::section_handle_size_command(display.handle_size())
             }
             (Self::Handle, "color") => {
-                display.handle_color = parse_color(value)?;
+                display.handle_color = parse_color_alpha(value)?;
                 super::section_handle_color_command(display.handle_color())
             }
             _ => return Err(usage(SECTIONS_USAGE)),
@@ -1391,8 +1385,8 @@ fn parse_beam_snap_size(text: &str) -> Result<f32, CommandError> {
 /// `text` names the second pair - the tool name and its three fields - so `cursor text
 /// size 18` reads like `nodes hover diameter`; naming it without an attribute prints the
 /// pair. `field` plates the field being entered and `locked` a field the user has finished,
-/// both at the transparency `cursor field opacity` sets. `reset` puts all seven values back
-/// to the defaults and prints them.
+/// each at the transparency the alpha factor of its colour carries. `reset` puts all six
+/// values back to the defaults and prints them.
 fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let mut display = context.cursor.clamped();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -1412,7 +1406,7 @@ fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
             let [color] = rest else {
                 return Err(usage(CURSOR_USAGE));
             };
-            display.color = parse_color(color)?;
+            display.color = parse_color_alpha(color)?;
             super::cursor_color_command(display.color())
         }
         "text" => {
@@ -1429,7 +1423,7 @@ fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
                     super::cursor_text_size_command(display.text_size())
                 }
                 "color" => {
-                    display.text_color = parse_color(value)?;
+                    display.text_color = parse_color_alpha(value)?;
                     super::cursor_text_color_command(display.text_color())
                 }
                 _ => return Err(usage(CURSOR_USAGE)),
@@ -1451,12 +1445,8 @@ fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
             };
             match attribute.as_str() {
                 "color" => {
-                    display.field_color = parse_color(value)?;
+                    display.field_color = parse_color_alpha(value)?;
                     super::cursor_field_color_command(display.field_color())
-                }
-                "opacity" => {
-                    display.opacity = parse_cursor_opacity(value)?;
-                    super::cursor_field_opacity_command(display.opacity())
                 }
                 _ => return Err(usage(CURSOR_USAGE)),
             }
@@ -1470,7 +1460,7 @@ fn cursor(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
             };
             match attribute.as_str() {
                 "color" => {
-                    display.locked_color = parse_color(value)?;
+                    display.locked_color = parse_color_alpha(value)?;
                     super::cursor_locked_color_command(display.locked_color())
                 }
                 _ => return Err(usage(CURSOR_USAGE)),
@@ -1497,12 +1487,9 @@ fn describe_cursor_text(display: CursorDisplay) -> CommandOutcome {
         .line(super::cursor_text_color_command(display.text_color()))
 }
 
-/// Prints the plates of the coordinate fields - the one being entered, then the transparency both
-/// share - as the two lines that set them again.
+/// Prints the plate of the field being entered as the line that sets it again.
 fn describe_cursor_field(display: CursorDisplay) -> CommandOutcome {
-    CommandOutcome::default()
-        .line(super::cursor_field_color_command(display.field_color()))
-        .line(super::cursor_field_opacity_command(display.opacity()))
+    CommandOutcome::text(super::cursor_field_color_command(display.field_color()))
 }
 
 /// Prints the plate of a locked field as the line that sets it again.
@@ -1539,70 +1526,6 @@ fn parse_cursor_text_size(text: &str) -> Result<f32, CommandError> {
         Ok(size) if size.is_finite() => {
             let size = clamp_cursor_text_size(size);
             Ok((size * 10.0).round() / 10.0)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-/// Parses the transparency of the coordinate plates, clamped into its range and rounded to a
-/// hundredth - the resolution the field of the `Crosshair` tab offers.
-fn parse_cursor_opacity(text: &str) -> Result<f32, CommandError> {
-    let invalid = || CommandError::InvalidValue {
-        value: text.to_owned(),
-        expected: "an opacity from 0 to 1",
-    };
-    match text.parse::<f32>() {
-        Ok(opacity) if opacity.is_finite() => {
-            let opacity = clamp_cursor_opacity(opacity);
-            Ok((opacity * 100.0).round() / 100.0)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-/// Parses a ghost's transparency, clamped into its range and rounded to a hundredth - the
-/// resolution the `Opacity:` field of the `Nodes` and `Beams` frames offers.
-fn parse_ghost_opacity(text: &str) -> Result<f32, CommandError> {
-    let invalid = || CommandError::InvalidValue {
-        value: text.to_owned(),
-        expected: "an opacity from 0 to 1",
-    };
-    match text.parse::<f32>() {
-        Ok(opacity) if opacity.is_finite() => {
-            let opacity = opacity.clamp(GHOST_OPACITY_MIN, GHOST_OPACITY_MAX);
-            Ok((opacity * 100.0).round() / 100.0)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-/// Parses the transparency of the closed-contour highlight, clamped into its range and rounded to
-/// a hundredth - the resolution the `Opacity:` field of the `Geometry` frame offers.
-fn parse_section_fill_opacity(text: &str) -> Result<f32, CommandError> {
-    let invalid = || CommandError::InvalidValue {
-        value: text.to_owned(),
-        expected: "an opacity from 0 to 1",
-    };
-    match text.parse::<f32>() {
-        Ok(opacity) if opacity.is_finite() => {
-            let opacity = opacity.clamp(SECTION_FILL_OPACITY_MIN, SECTION_FILL_OPACITY_MAX);
-            Ok((opacity * 100.0).round() / 100.0)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-/// Parses the transparency of the selection window's fill, clamped into the allowed range
-/// and rounded to a hundredth - the resolution the canonical line prints.
-fn parse_selection_window_opacity(text: &str) -> Result<f32, CommandError> {
-    let invalid = || CommandError::InvalidValue {
-        value: text.to_owned(),
-        expected: "an opacity from 0 to 1",
-    };
-    match text.parse::<f32>() {
-        Ok(opacity) if opacity.is_finite() => {
-            let opacity = clamp_selection_window_opacity(opacity);
-            Ok((opacity * 100.0).round() / 100.0)
         }
         _ => Err(invalid()),
     }
@@ -1650,7 +1573,7 @@ impl Ring {
                 Ok(line)
             }
             "color" => {
-                let color = parse_color(value)?;
+                let color = parse_color_alpha(value)?;
                 let line = match self {
                     Self::Hover => {
                         display.hover_color = color;
@@ -1772,16 +1695,16 @@ fn select(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcom
         .effect(Effect::Selection(selected)))
 }
 
-/// `select window [crossing|window [color <#rrggbb>] | fill [opacity <0…1>]]`: prints or
-/// changes how the selection window - the rubber band a click on the empty view starts - is
-/// drawn.
+/// `select window [crossing [color <color>|fill <color>] | window [color <color>|fill <color>]]`:
+/// prints or changes how the selection window - the rubber band a click on the empty view
+/// starts - is drawn.
 ///
-/// The two colours name the direction the pointer takes from the point the click landed on:
+/// The two modes name the direction the pointer takes from the point the click landed on:
 /// `crossing` while it moves **left** (light green, every object with any part inside the box,
 /// and the lasso) and `window` while it moves **right** (light blue, only the objects wholly
-/// inside). `fill` is the transparency of the surface inside the dashed outline, which is
-/// otherwise the same colour. Like every display preference these are **view** state stored per
-/// user in `[selection-window]` of the settings file - nothing here is undoable, and a form
+/// inside). Each mode has an **outline** colour (`color`) and a **fill** colour (`fill`), each
+/// carrying its own alpha factor. Like every display preference these are **view** state stored
+/// per user in `[selection-window]` of the settings file - nothing here is undoable, and a form
 /// with no attribute prints the canonical line(s) instead of changing anything.
 fn select_window(
     context: &CommandContext<'_>,
@@ -1789,7 +1712,7 @@ fn select_window(
 ) -> Result<CommandOutcome, CommandError> {
     let mut display: SelectionWindowDisplay = context.selection_window.clamped();
     let Some(target) = args.first().map(String::as_str) else {
-        // Naming the window without an attribute prints its three canonical lines.
+        // Naming the window without an attribute prints its four canonical lines.
         let mut outcome = CommandOutcome::default();
         for command in super::selection_window_commands(display) {
             outcome = outcome.line(command);
@@ -1798,24 +1721,26 @@ fn select_window(
     };
     let rest = &args[1..];
 
-    let line = match target {
-        "crossing" | "window" => {
-            let Some((attribute, value)) = rest.split_first() else {
-                // Naming one of the two modes only asks for its colour.
-                return Ok(CommandOutcome::text(if target == "crossing" {
-                    super::selection_window_crossing_color_command(display.crossing_color())
-                } else {
-                    super::selection_window_window_color_command(display.window_color())
-                }));
-            };
-            let [value] = value else {
-                return Err(usage(SELECT_USAGE));
-            };
-            if attribute != "color" {
-                return Err(usage(SELECT_USAGE));
-            }
-            let color = parse_color(value)?;
-            if target == "crossing" {
+    let crossing = target == "crossing";
+    if !crossing && target != "window" {
+        return Err(usage(SELECT_USAGE));
+    }
+    let Some((attribute, value)) = rest.split_first() else {
+        // Naming one of the two modes only asks for its pair.
+        let (color, fill) = if crossing {
+            (display.crossing_color(), display.crossing_fill())
+        } else {
+            (display.window_color(), display.window_fill())
+        };
+        return Ok(describe_selection_mode(crossing, color, fill));
+    };
+    let [value] = value else {
+        return Err(usage(SELECT_USAGE));
+    };
+    let line = match attribute.as_str() {
+        "color" => {
+            let color = parse_color_alpha(value)?;
+            if crossing {
                 display.crossing_color = color;
                 super::selection_window_crossing_color_command(display.crossing_color())
             } else {
@@ -1824,23 +1749,32 @@ fn select_window(
             }
         }
         "fill" => {
-            let Some((attribute, value)) = rest.split_first() else {
-                return Ok(CommandOutcome::text(super::selection_window_fill_command(
-                    display.fill_opacity(),
-                )));
-            };
-            let [value] = value else {
-                return Err(usage(SELECT_USAGE));
-            };
-            if attribute != "opacity" {
-                return Err(usage(SELECT_USAGE));
+            let fill = parse_color_alpha(value)?;
+            if crossing {
+                display.crossing_fill = fill;
+                super::selection_window_crossing_fill_command(display.crossing_fill())
+            } else {
+                display.window_fill = fill;
+                super::selection_window_window_fill_command(display.window_fill())
             }
-            display.fill_opacity = parse_selection_window_opacity(value)?;
-            super::selection_window_fill_command(display.fill_opacity())
         }
         _ => return Err(usage(SELECT_USAGE)),
     };
     Ok(CommandOutcome::text(line).effect(Effect::SelectionWindow(display)))
+}
+
+/// Prints the outline and the fill colour of one selection mode as the two lines that set them
+/// again.
+fn describe_selection_mode(crossing: bool, color: Color32, fill: Color32) -> CommandOutcome {
+    if crossing {
+        CommandOutcome::default()
+            .line(super::selection_window_crossing_color_command(color))
+            .line(super::selection_window_crossing_fill_command(fill))
+    } else {
+        CommandOutcome::default()
+            .line(super::selection_window_window_color_command(color))
+            .line(super::selection_window_window_fill_command(fill))
+    }
 }
 
 /// What a `select` line names: its two id groups and the kind of its **last group**.
@@ -2386,13 +2320,12 @@ fn font(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     Ok(outcome.effect(Effect::Fonts(fonts)))
 }
 
-/// `menu [background <#rrggbb> <opacity> | reset]`: prints or changes the
-/// contextual menu appearance.
+/// `menu [background <color> | text <color> | font size <points> | reset]`: prints or changes
+/// the contextual menu appearance.
 ///
-/// The colour is stored opaque and the transparency separately, so `reset` and a
-/// hand-edited `settings.toml` never have to deal with a faded colour value. The
-/// text size lives here rather than in `font` because a menu is the only surface it
-/// sizes.
+/// The background colour carries its own alpha factor, so the transparency of the menu is part
+/// of the colour `menu background` sets. The text size lives here rather than in `font` because
+/// a menu is the only surface it sizes.
 fn menu(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Ok(describe_menu(context.menu));
@@ -2410,17 +2343,16 @@ fn menu(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
     let mut settings = context.menu.clamped();
     match subcommand {
         "background" => {
-            let [color, opacity] = rest else {
+            let [color] = rest else {
                 return Err(usage(MENU_USAGE));
             };
-            settings.background = parse_color(color)?;
-            settings.opacity = parse_opacity(opacity)?;
+            settings.background = parse_color_alpha(color)?;
         }
         "text" => {
             let [color] = rest else {
                 return Err(usage(MENU_USAGE));
             };
-            settings.text = parse_color(color)?;
+            settings.text = parse_color_alpha(color)?;
         }
         "font" => {
             let [size, points] = rest else {
@@ -2444,18 +2376,6 @@ fn describe_menu(settings: MenuSettings) -> CommandOutcome {
         outcome = outcome.line(command);
     }
     outcome
-}
-
-/// Parses an opacity in `0 … 1`, clamped into the allowed range.
-fn parse_opacity(text: &str) -> Result<f32, CommandError> {
-    let invalid = || CommandError::InvalidValue {
-        value: text.to_owned(),
-        expected: "an opacity between 0 and 1",
-    };
-    match text.parse::<f32>() {
-        Ok(opacity) if opacity.is_finite() => Ok(clamp_menu_opacity(opacity)),
-        _ => Err(invalid()),
-    }
 }
 
 /// `language [<code>]`: prints or changes the interface language.
@@ -2664,7 +2584,7 @@ fn grid(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome,
                     value: name.clone(),
                     expected: GridColorTarget::EXPECTED_NAMES,
                 })?;
-            settings.colors.set(target, parse_color(color)?);
+            settings.colors.set(target, parse_color_alpha(color)?);
         }
         "reset" => {
             no_more_args(rest, GRID_USAGE)?;
@@ -6876,7 +6796,7 @@ fn add_group(
 ) -> Result<CommandOutcome, CommandError> {
     let (name, color) = match args {
         [name] => (name, DEFAULT_GROUP_COLOR),
-        [name, color] => (name, rgb(parse_color(color)?)),
+        [name, color] => (name, rgba(parse_color_alpha(color)?)),
         _ => return Err(usage(MODEL_USAGE)),
     };
     let wanted = group_name(name)?;
@@ -6935,7 +6855,7 @@ fn recolor_group(
         return Err(usage(MODEL_USAGE));
     };
     let before = existing_group(context, id)?.clone();
-    let color = rgb(parse_color(color)?);
+    let color = rgba(parse_color_alpha(color)?);
     if before.color == color {
         return Ok(CommandOutcome::text(format!(
             "group {} is already painted {}",
@@ -7038,15 +6958,17 @@ fn group_name(text: &str) -> Result<String, CommandError> {
     Ok(name.to_owned())
 }
 
-/// The three bytes of a parsed colour, the way the model stores a group's colour.
-fn rgb(color: Color32) -> [u8; 3] {
-    let [red, green, blue, _] = color.to_array();
-    [red, green, blue]
+/// The four bytes of a parsed colour, unmultiplied, the way the model stores a group's colour.
+fn rgba(color: Color32) -> [u8; 4] {
+    color.to_srgba_unmultiplied()
 }
 
-/// A group colour as the `#RRGGBB` the console prints and the `model group` lines accept.
-fn group_color_text(color: [u8; 3]) -> String {
-    format_color(Color32::from_rgb(color[0], color[1], color[2]))
+/// A group colour as the `#RRGGBB` - or `#RRGGBBAA` while translucent - the console prints and
+/// the `model group` lines accept.
+fn group_color_text(color: [u8; 4]) -> String {
+    format_color(Color32::from_rgba_unmultiplied(
+        color[0], color[1], color[2], color[3],
+    ))
 }
 
 /// Prints every group of the model, in id order, as `group 1 Default #FAFAFA, 3 beams`.
@@ -7480,8 +7402,8 @@ mod tests {
     use crate::app::settings::{
         BeamTool, ConsoleLayout, FONT_SIZE_MAX, FONT_SIZE_MIN, GIZMO_SIZE_DEFAULT, GIZMO_SIZE_MAX,
         GIZMO_SIZE_MIN, GRID_FADE_MAX, GRID_FADE_MIN, GRID_SCALE_DEFAULT, GRID_SCALE_MAX,
-        GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, MENU_OPACITY_MAX,
-        MENU_OPACITY_MIN, NODE_SIZE_DEFAULT, NODE_SIZE_MAX, NODE_SIZE_MIN,
+        GRID_SCALE_MIN, GRID_SUBDIVISION_MAX, GRID_SUBDIVISION_MIN, GridColors, NODE_SIZE_DEFAULT,
+        NODE_SIZE_MAX, NODE_SIZE_MIN,
     };
     use crate::app::settings::{
         HIGHLIGHT_DIAMETER_MAX, SECTION_CONSTRUCTION_WIDTH_MAX, SECTION_CONSTRUCTION_WIDTH_MIN,
@@ -8859,8 +8781,7 @@ mod tests {
                 "sections line color #FAFAFA",
                 "sections ring diameter 8",
                 "sections ring color #E15555",
-                "sections fill color #4CF050",
-                "sections fill opacity 0.40",
+                "sections fill color #4BF05066",
                 "sections mesh color #4CF050",
                 "sections handle size 2.5",
                 "sections handle color #F0B040",
@@ -8894,7 +8815,7 @@ mod tests {
         );
         assert_eq!(
             run("sections", &["fill"]).unwrap().lines,
-            ["sections fill color #4CF050", "sections fill opacity 0.40"]
+            ["sections fill color #4BF05066"]
         );
         assert_eq!(
             run("sections", &["mesh"]).unwrap().lines,
@@ -8950,16 +8871,22 @@ mod tests {
             sections_of(run("sections", &["ring", "color", "#010203"]).unwrap()).ring_color(),
             Color32::from_rgb(0x01, 0x02, 0x03)
         );
-        // The fill highlight's colour and transparency take the same parsing and rounding.
+        // The fill highlight's colour carries its transparency: an eight-digit colour is echoed
+        // back as it was given, and a six-digit one stays opaque.
         let filled = run("sections", &["fill", "color", "#AABBCC"]).unwrap();
         assert_eq!(filled.lines, ["sections fill color #AABBCC"]);
         assert_eq!(
             sections_of(filled).fill_color(),
             Color32::from_rgb(0xAA, 0xBB, 0xCC)
         );
-        let opacified = run("sections", &["fill", "opacity", "0.456"]).unwrap();
-        assert_eq!(opacified.lines, ["sections fill opacity 0.46"]);
-        assert_eq!(sections_of(opacified).fill_opacity(), 0.46);
+        let faded = run("sections", &["fill", "color", "#10203080"]).unwrap();
+        assert_eq!(faded.lines, ["sections fill color #10203080"]);
+        let faded = sections_of(faded);
+        assert_eq!(
+            faded.fill_color(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+        );
+        assert_eq!(faded.fill_color().a(), 0x80);
         // The tessellation's colour takes the same parser.
         let meshed = run("sections", &["mesh", "color", "#00FF00"]).unwrap();
         assert_eq!(meshed.lines, ["sections mesh color #00FF00"]);
@@ -9014,14 +8941,6 @@ mod tests {
         }
         let error = run("sections", &["construction", "style", "wavy"]).unwrap_err();
         assert!(error.to_string().contains("dashed"), "{error}");
-        assert_eq!(
-            sections_of(run("sections", &["fill", "opacity", "9"]).unwrap()).fill_opacity(),
-            SECTION_FILL_OPACITY_MAX
-        );
-        assert_eq!(
-            sections_of(run("sections", &["fill", "opacity", "-1"]).unwrap()).fill_opacity(),
-            SECTION_FILL_OPACITY_MIN
-        );
 
         // A missing, malformed or foreign attribute, an unknown part and a trailing argument are
         // all the usage line - the reference stays the single answer.
@@ -9033,7 +8952,8 @@ mod tests {
             vec!["ring", "width", "2"],
             vec!["ring", "diameter", "8", "extra"],
             vec!["fill", "size", "2"],
-            vec!["fill", "opacity", "opaque"],
+            vec!["fill", "opacity", "0.5"],
+            vec!["fill", "color", "blue"],
             vec!["fill", "color"],
             vec!["handle", "width", "2"],
             vec!["handle", "size", "big"],
@@ -9056,7 +8976,7 @@ mod tests {
                 "nodes hover color #FAC882",
                 "nodes selection diameter 6",
                 "nodes selection color #FAFAFA",
-                "nodes ghost opacity 0.25",
+                "nodes ghost color #DF545440",
             ]
         );
         assert!(printed.effects.is_empty(), "printing must change nothing");
@@ -9145,35 +9065,32 @@ mod tests {
 
     #[test]
     fn nodes_shape_the_ghost_marker() {
-        // The ghost marker the node tool previews: its one line prints on its own...
+        // The ghost marker the node tool previews: its one line prints on its own, in the
+        // translucent red it is drawn with...
         assert_eq!(
             run("nodes", &["ghost"]).unwrap().lines,
-            ["nodes ghost opacity 0.25"]
+            ["nodes ghost color #DF545440"]
         );
 
-        // ... and a transparency reaches the display, echoed at the hundredth the field offers.
-        let ghost = run("nodes", &["ghost", "opacity", "0.3"]).unwrap();
-        assert_eq!(ghost.lines, ["nodes ghost opacity 0.30"]);
-        assert_eq!(nodes_of(ghost).ghost_opacity(), 0.3);
+        // ... and a colour - alpha included - reaches the display, echoed as it was given.
+        let ghost = run("nodes", &["ghost", "color", "#10203080"]).unwrap();
+        assert_eq!(ghost.lines, ["nodes ghost color #10203080"]);
+        let ghost = nodes_of(ghost);
+        assert_eq!(
+            ghost.ghost_color(),
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+        );
+        assert_eq!(ghost.ghost_color().a(), 0x80);
         assert!(matches!(
-            only_effect(run("nodes", &["ghost", "opacity", "0.3"]).unwrap()),
+            only_effect(run("nodes", &["ghost", "color", "#10203080"]).unwrap()),
             Effect::Nodes(_)
         ));
 
-        // Out of range is pulled into `0.1 … 1` - a ghost is never invisible, and never opaque.
-        assert_eq!(
-            run("nodes", &["ghost", "opacity", "9"]).unwrap().lines,
-            ["nodes ghost opacity 1.00"]
-        );
-        assert_eq!(
-            run("nodes", &["ghost", "opacity", "0"]).unwrap().lines,
-            ["nodes ghost opacity 0.10"]
-        );
-        // A finer value is rounded to the hundredth the field stores.
-        assert_eq!(
-            nodes_of(run("nodes", &["ghost", "opacity", "0.333"]).unwrap()).ghost_opacity(),
-            0.33
-        );
+        // The legacy opacity form is gone: the alpha is part of the colour now.
+        assert!(run("nodes", &["ghost", "opacity", "0.3"]).is_err());
+        // A malformed colour is refused, not silently dropped.
+        let error = run("nodes", &["ghost", "color", "ghostly"]).unwrap_err();
+        assert!(error.to_string().contains("#rrggbbaa"), "{error}");
     }
 
     #[test]
@@ -9228,9 +9145,10 @@ mod tests {
             vec!["selection", "diameter", "4", "extra"],
             // The ghost has one attribute, and it needs its value.
             vec!["ghost", "size", "1"],
-            vec!["ghost", "opacity"],
-            vec!["ghost", "opacity", "opaque"],
-            vec!["ghost", "opacity", "0.5", "extra"],
+            vec!["ghost", "opacity", "0.5"],
+            vec!["ghost", "color"],
+            vec!["ghost", "color", "ghostly"],
+            vec!["ghost", "color", "#10203080", "extra"],
         ] {
             assert!(run("nodes", &args).is_err(), "accepted {args:?}");
         }
@@ -9253,8 +9171,8 @@ mod tests {
                 "grid scale 1",
                 "grid subdivision 10",
                 "grid fade 200",
-                "grid color minor #646464",
-                "grid color major #5A5A5A",
+                "grid color minor #64646459",
+                "grid color major #5A5A5A99",
             ]
         );
         assert!(outcome.effects.is_empty(), "printing must change nothing");
@@ -9706,7 +9624,7 @@ mod tests {
         assert_eq!(
             outcome.lines,
             [
-                "menu background #1B1B1F 0.85",
+                "menu background #1B1B1FD9",
                 "menu text #EBEBEB",
                 "menu font size 13"
             ]
@@ -9715,29 +9633,28 @@ mod tests {
     }
 
     #[test]
-    fn menu_sets_the_background_and_opacity() {
-        let set = run("menu", &["background", "#102030", "0.5"]).unwrap();
+    fn menu_sets_the_background_colour_with_its_alpha() {
+        let set = run("menu", &["background", "#10203080"]).unwrap();
         assert_eq!(
             set.lines,
             [
-                "menu background #102030 0.5",
+                "menu background #10203080",
                 "menu text #EBEBEB",
                 "menu font size 13"
             ]
         );
         let settings = menu_of(set);
-        assert_eq!(settings.background, Color32::from_rgb(0x10, 0x20, 0x30));
-        assert_eq!(settings.opacity(), 0.5);
+        assert_eq!(
+            settings.background,
+            Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80)
+        );
+        assert_eq!(settings.background.a(), 0x80);
 
-        // Out-of-range opacities are pulled into the allowed range.
-        assert_eq!(
-            menu_of(run("menu", &["background", "#000000", "0"]).unwrap()).opacity(),
-            MENU_OPACITY_MIN
-        );
-        assert_eq!(
-            menu_of(run("menu", &["background", "#000000", "7"]).unwrap()).opacity(),
-            MENU_OPACITY_MAX
-        );
+        // A six-digit colour is an opaque menu; the legacy opacity argument is gone.
+        let opaque = run("menu", &["background", "#102030"]).unwrap();
+        assert_eq!(opaque.lines[0], "menu background #102030");
+        assert!(menu_of(opaque).background.is_opaque());
+        assert!(run("menu", &["background", "#102030", "0.5"]).is_err());
     }
 
     #[test]
@@ -9746,18 +9663,22 @@ mod tests {
         assert_eq!(
             text.lines,
             [
-                "menu background #1B1B1F 0.85",
+                "menu background #1B1B1FD9",
                 "menu text #F0E0D0",
                 "menu font size 13"
             ]
         );
         assert_eq!(menu_of(text).text, Color32::from_rgb(0xF0, 0xE0, 0xD0));
+        // The text colour carries its own alpha factor as well.
+        let faded = run("menu", &["text", "#10203080"]).unwrap();
+        assert_eq!(faded.lines[1], "menu text #10203080");
+        assert_eq!(menu_of(faded).text.a(), 0x80);
 
         let sized = run("menu", &["font", "size", "20"]).unwrap();
         assert_eq!(
             sized.lines,
             [
-                "menu background #1B1B1F 0.85",
+                "menu background #1B1B1FD9",
                 "menu text #EBEBEB",
                 "menu font size 20"
             ]
@@ -9778,7 +9699,7 @@ mod tests {
         let reset = run("menu", &["reset"]).unwrap();
         assert_eq!(reset.effects, [Effect::Menu(MenuSettings::default())]);
         assert_eq!(reset.lines[0], "menu reset");
-        assert_eq!(reset.lines[1], "menu background #1B1B1F 0.85");
+        assert_eq!(reset.lines[1], "menu background #1B1B1FD9");
         assert_eq!(reset.lines[3], "menu font size 13");
     }
 
@@ -9787,11 +9708,10 @@ mod tests {
         for args in [
             vec!["nonsense"],
             vec!["background"],
-            vec!["background", "#102030"],
-            vec!["background", "#102030", "half"],
-            vec!["background", "#102030", "nan"],
-            vec!["background", "#12", "0.5"],
+            vec!["background", "grey"],
+            vec!["background", "#102030", "0.5"],
             vec!["background", "#102030", "0.5", "extra"],
+            vec!["background", "#12"],
             vec!["text"],
             vec!["text", "#12"],
             vec!["text", "#102030", "extra"],
@@ -9804,9 +9724,9 @@ mod tests {
         ] {
             assert!(run("menu", &args).is_err(), "accepted {args:?}");
         }
-        // A bad opacity says which range it expects.
-        let error = run("menu", &["background", "#102030", "half"]).unwrap_err();
-        assert!(error.to_string().contains("opacity"), "{error}");
+        // A bad colour names the syntax it accepts.
+        let error = run("menu", &["background", "grey"]).unwrap_err();
+        assert!(error.to_string().contains("#rrggbb"), "{error}");
     }
 
     #[test]
@@ -10465,7 +10385,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         assert_eq!(
@@ -10499,7 +10419,7 @@ mod tests {
         assert_eq!(group.id, GroupId::new(2));
         assert_eq!(group.name, "Walls");
         assert_eq!(group.color, DEFAULT_GROUP_COLOR);
-        assert_eq!(group.color, [250, 250, 250]);
+        assert_eq!(group.color, [250, 250, 250, 255]);
 
         // A name another group already holds gets a number appended instead of being refused - the
         // check the `+` row of the group table relies on.
@@ -10532,7 +10452,7 @@ mod tests {
         let ModelEdit::AddGroup(group) = edit else {
             panic!("`add` did not add a group: {edit:?}");
         };
-        assert_eq!(group.color, [0x10, 0x20, 0x30]);
+        assert_eq!(group.color, [0x10, 0x20, 0x30, 255]);
     }
 
     #[test]
@@ -10561,7 +10481,7 @@ mod tests {
         let ModelEdit::UpdateGroup { before, after } = edit else {
             panic!("`color` did not update a group: {edit:?}");
         };
-        assert_eq!(after.color, [0x10, 0x20, 0x30]);
+        assert_eq!(after.color, [0x10, 0x20, 0x30, 255]);
         assert_eq!(before.name, after.name, "a recolour never renames");
 
         // The colour a group already holds is not a command either.
@@ -10569,7 +10489,11 @@ mod tests {
         painted
             .apply(&ModelEdit::UpdateGroup {
                 before: Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR),
-                after: Group::new(GroupId::new(1), "Default".to_owned(), [0x10, 0x20, 0x30]),
+                after: Group::new(
+                    GroupId::new(1),
+                    "Default".to_owned(),
+                    [0x10, 0x20, 0x30, 255],
+                ),
             })
             .expect("the group exists");
         let outcome =
@@ -10585,7 +10509,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         // An empty group goes.
@@ -10623,7 +10547,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         let outcome = run_with_model("model", &["beam", "group", "1", "2"], &model).unwrap();
@@ -10700,7 +10624,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         let outcome = run_with_model("model", &["group", "current", "2"], &model).unwrap();
@@ -10729,7 +10653,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         assert!(model.set_current_group(GroupId::new(2)));
@@ -10757,7 +10681,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 GroupId::new(2),
                 "Walls".to_owned(),
-                [0x10, 0x20, 0x30],
+                [0x10, 0x20, 0x30, 255],
             )))
             .expect("the id is free");
         let pick = run_with_model("model", &["group", "current", "2"], &model).unwrap();
@@ -11267,7 +11191,7 @@ mod tests {
                 .apply(&ModelEdit::AddGroup(Group::new(
                     GroupId::new(id),
                     name.to_owned(),
-                    [0x10, 0x20, 0x30],
+                    [0x10, 0x20, 0x30, 255],
                 )))
                 .expect("the id is free");
         }
@@ -11329,28 +11253,31 @@ mod tests {
     }
 
     #[test]
-    fn select_window_prints_and_sets_its_two_colours_and_its_fill() {
-        // The bare form prints the three canonical lines.
+    fn select_window_prints_and_sets_its_two_modes() {
+        // The bare form prints the four canonical lines.
         assert_eq!(
             run("select", &["window"]).unwrap().lines,
             [
                 "select window crossing color #90EE90",
+                "select window crossing fill #91F09133",
                 "select window window color #ADD8E6",
-                "select window fill opacity 0.20",
+                "select window window fill #AFD7E633",
             ]
         );
-        // Naming one mode alone only asks for its colour.
+        // Naming one mode alone only asks for its pair.
         assert_eq!(
             run("select", &["window", "crossing"]).unwrap().lines,
-            ["select window crossing color #90EE90"]
+            [
+                "select window crossing color #90EE90",
+                "select window crossing fill #91F09133",
+            ]
         );
         assert_eq!(
             run("select", &["window", "window"]).unwrap().lines,
-            ["select window window color #ADD8E6"]
-        );
-        assert_eq!(
-            run("select", &["window", "fill"]).unwrap().lines,
-            ["select window fill opacity 0.20"]
+            [
+                "select window window color #ADD8E6",
+                "select window window fill #AFD7E633",
+            ]
         );
 
         // Every setting form prints the line it stored, and returns one display effect.
@@ -11371,37 +11298,30 @@ mod tests {
         };
         assert_eq!(display.window_color(), Color32::from_rgb(0x10, 0x20, 0x30));
 
-        let fill = run("select", &["window", "fill", "opacity", "0.4"]).unwrap();
-        assert_eq!(fill.lines, ["select window fill opacity 0.40"]);
+        // The fill colours carry their own alpha factor now.
+        let fill = run("select", &["window", "crossing", "fill", "#10203080"]).unwrap();
+        assert_eq!(fill.lines, ["select window crossing fill #10203080"]);
         let Effect::SelectionWindow(display) = only_effect(fill) else {
             panic!("a window form must send a selection window effect");
         };
-        assert_eq!(display.fill_opacity(), 0.4);
+        assert_eq!(display.crossing_fill().a(), 0x80);
+        let fill = run("select", &["window", "window", "fill", "#20302020"]).unwrap();
+        assert_eq!(fill.lines, ["select window window fill #20302020"]);
+        let Effect::SelectionWindow(display) = only_effect(fill) else {
+            panic!("a window form must send a selection window effect");
+        };
+        assert_eq!(display.window_fill().a(), 0x20);
     }
 
     #[test]
-    fn select_window_clamps_the_fill_and_rejects_bad_arguments() {
-        // Out-of-range transparencies are echoed clamped, so the line reproduces the value.
-        assert_eq!(
-            run("select", &["window", "fill", "opacity", "9"])
-                .unwrap()
-                .lines,
-            ["select window fill opacity 1.00"]
-        );
-        assert_eq!(
-            run("select", &["window", "fill", "opacity", "-1"])
-                .unwrap()
-                .lines,
-            ["select window fill opacity 0.00"]
-        );
-
+    fn select_window_rejects_bad_arguments() {
         for args in [
             vec!["window", "crossing", "color"],
             vec!["window", "crossing", "colour", "00FF00"],
             vec!["window", "crossing", "color", "00FF00", "extra"],
             vec!["window", "window", "color", "grey"],
             vec!["window", "fill", "colour", "00FF00"],
-            vec!["window", "fill", "opacity", "dark"],
+            vec!["window", "fill", "opacity", "0.5"],
             vec!["window", "fill", "opacity", "0.5", "extra"],
             vec!["window", "nonsense"],
         ] {
@@ -11411,7 +11331,7 @@ mod tests {
 
     #[test]
     fn cursor_prints_and_sets_the_creation_crosshair() {
-        // The bare form prints the seven canonical lines, the crosshair first.
+        // The bare form prints the six canonical lines, the crosshair first.
         assert_eq!(
             run("cursor", &[]).unwrap().lines,
             [
@@ -11419,9 +11339,8 @@ mod tests {
                 "cursor color #FFFFFF",
                 "cursor text size 13",
                 "cursor text color #FFFFFF",
-                "cursor field color #00FF00",
-                "cursor field opacity 0.75",
-                "cursor locked color #FF0000",
+                "cursor field color #00FF00BF",
+                "cursor locked color #FF0000BF",
             ]
         );
         // Every form prints the line it stored, and returns one effect.
@@ -11437,7 +11356,6 @@ mod tests {
                 vec!["field", "color", "#708090"],
                 "cursor field color #708090",
             ),
-            (vec!["field", "opacity", "0.4"], "cursor field opacity 0.40"),
             (
                 vec!["locked", "color", "#A0B0C0"],
                 "cursor locked color #A0B0C0",
@@ -11457,11 +11375,11 @@ mod tests {
         );
         assert_eq!(
             run("cursor", &["field"]).unwrap().lines,
-            ["cursor field color #00FF00", "cursor field opacity 0.75"]
+            ["cursor field color #00FF00BF"]
         );
         assert_eq!(
             run("cursor", &["locked"]).unwrap().lines,
-            ["cursor locked color #FF0000"]
+            ["cursor locked color #FF0000BF"]
         );
         // `reset` puts every value back to the default and says so.
         assert_eq!(
@@ -11471,9 +11389,8 @@ mod tests {
                 "cursor color #FFFFFF",
                 "cursor text size 13",
                 "cursor text color #FFFFFF",
-                "cursor field color #00FF00",
-                "cursor field opacity 0.75",
-                "cursor locked color #FF0000",
+                "cursor field color #00FF00BF",
+                "cursor locked color #FF0000BF",
             ]
         );
         // Out-of-range values are clamped, and junk is refused.
@@ -11484,10 +11401,6 @@ mod tests {
         assert_eq!(
             run("cursor", &["text", "size", "1"]).unwrap().lines,
             ["cursor text size 8"]
-        );
-        assert_eq!(
-            run("cursor", &["field", "opacity", "9"]).unwrap().lines,
-            ["cursor field opacity 1.00"]
         );
         for args in [
             vec!["size"],
@@ -11521,7 +11434,7 @@ mod tests {
                 "beams hover color #FAC882",
                 "beams selection width 2",
                 "beams selection color #FAFAFA",
-                "beams ghost opacity 0.25",
+                "beams ghost color #FBFBFB40",
             ]
         );
         // Every form prints the line it stored, and returns one effect.
@@ -11540,7 +11453,10 @@ mod tests {
                 vec!["selection", "color", "#405060"],
                 "beams selection color #405060",
             ),
-            (vec!["ghost", "opacity", "0.3"], "beams ghost opacity 0.30"),
+            (
+                vec!["ghost", "color", "#20406080"],
+                "beams ghost color #20406080",
+            ),
         ] {
             let outcome = run("beams", &args).unwrap();
             assert_eq!(outcome.lines, [line], "{args:?}");
@@ -11566,15 +11482,17 @@ mod tests {
         );
         assert_eq!(
             run("beams", &["ghost"]).unwrap().lines,
-            ["beams ghost opacity 0.25"]
+            ["beams ghost color #FBFBFB40"]
         );
-        // The ghost's line reaches the display, rounded to the hundredth the field offers.
-        let ghost = run("beams", &["ghost", "opacity", "0.333"]).unwrap();
-        assert_eq!(ghost.lines, ["beams ghost opacity 0.33"]);
+        // The ghost's colour - alpha included - reaches the display, echoed as it was given.
+        let ghost = run("beams", &["ghost", "color", "#10203080"]).unwrap();
+        assert_eq!(ghost.lines, ["beams ghost color #10203080"]);
         let Effect::Beams(display) = only_effect(ghost) else {
-            panic!("`beams ghost opacity` does not change the beam display");
+            panic!("`beams ghost color` does not change the beam display");
         };
-        assert_eq!(display.ghost_opacity(), 0.33);
+        assert_eq!(display.ghost_color().a(), 0x80);
+        // The legacy opacity form is gone.
+        assert!(run("beams", &["ghost", "opacity", "0.3"]).is_err());
         // Out-of-range values are clamped, and junk is refused.
         assert_eq!(
             run("beams", &["size", "999"]).unwrap().lines,
@@ -11599,14 +11517,6 @@ mod tests {
         assert_eq!(
             run("beams", &["snap", "size", "-4"]).unwrap().lines,
             ["beams snap size 0"]
-        );
-        assert_eq!(
-            run("beams", &["ghost", "opacity", "9"]).unwrap().lines,
-            ["beams ghost opacity 1.00"]
-        );
-        assert_eq!(
-            run("beams", &["ghost", "opacity", "0"]).unwrap().lines,
-            ["beams ghost opacity 0.10"]
         );
         for args in [
             vec!["size"],

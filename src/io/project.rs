@@ -46,10 +46,11 @@ use crate::model::{
 /// custom section (`construction` in the section record); version 4 adds the optional local
 /// density curves of the tessellation (`curves` in `[sections.mesh]`, `section mesh density`);
 /// version 5 turns the reserved `[materials]` table into the typed `[[materials]]` array and
-/// adds the optional `material` key to a group. A file carrying a higher number is refused, never
-/// guessed at: a converter migrates the older direction, the application never has to read a
-/// layout it does not know.
-pub(crate) const PROJECT_VERSION: u32 = 5;
+/// adds the optional `material` key to a group; version 6 adds the alpha factor to a group's
+/// colour (`color = [r, g, b, a]`; a version-5 three-number colour reads as opaque). A file
+/// carrying a higher number is refused, never guessed at: a converter migrates the older
+/// direction, the application never has to read a layout it does not know.
+pub(crate) const PROJECT_VERSION: u32 = 6;
 
 /// The file extension of a project document, without the dot.
 pub(crate) const PROJECT_EXTENSION: &str = "rfea";
@@ -242,14 +243,30 @@ pub(crate) struct GroupRecord {
     pub(crate) id: u64,
     /// The unique name the user gave it.
     pub(crate) name: String,
-    /// The colour every member of the group is painted with.
-    pub(crate) color: [u8; 3],
+    /// The colour every member of the group is painted with, as `[r, g, b, a]`.
+    ///
+    /// A version-5 document carries three numbers; the missing alpha reads as opaque.
+    #[serde(deserialize_with = "group_color_of")]
+    pub(crate) color: [u8; 4],
     /// The section the members of the group are made of; missing means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) section: Option<u64>,
     /// The material the members of the group are made of; missing means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) material: Option<u64>,
+}
+
+/// Reads a group's colour: `[r, g, b]` from a version-5 document - opaque - or `[r, g, b, a]`
+/// from version 6 on.
+fn group_color_of<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; 4], D::Error> {
+    let channels = Vec::<u8>::deserialize(deserializer)?;
+    match channels.as_slice() {
+        [red, green, blue] => Ok([*red, *green, *blue, 255]),
+        [red, green, blue, alpha] => Ok([*red, *green, *blue, *alpha]),
+        other => Err(serde::de::Error::custom(format!(
+            "a group colour is [r, g, b] or [r, g, b, a], not {other:?}"
+        ))),
+    }
 }
 
 impl Default for GroupRecord {
@@ -1220,7 +1237,7 @@ mod tests {
             .with_field(MaterialField::SpecificHeat, 450.0);
         let groups = vec![
             Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR),
-            Group::new(GroupId::new(2), "Walls".to_owned(), [10, 20, 30])
+            Group::new(GroupId::new(2), "Walls".to_owned(), [10, 20, 30, 255])
                 .with_section(Some(SectionId::new(1)))
                 .with_material(Some(MaterialId::new(1))),
         ];

@@ -73,11 +73,9 @@ use crate::app::settings::{
 };
 use crate::command::{CommandRequest, beam_add_command, beam_split_command, node_add_command};
 use crate::i18n::Language;
-use crate::model::Model;
 use crate::model::units::{format_length, parse_length};
 use crate::viewport::{
-    AimConstraint, AxisDirection, MoveTool, OrbitCamera, ViewProjection, current_member_colour,
-    pick_axis, world,
+    AimConstraint, AxisDirection, MoveTool, OrbitCamera, ViewProjection, pick_axis, world,
 };
 
 /// Id of the egui layer the crosshair is painted in.
@@ -587,12 +585,14 @@ fn preview_line(
     }
 }
 
-/// The plate a coordinate field is drawn on: the surface it represents, translucent.
+/// The plate a coordinate field is drawn on: the surface it represents, at `alpha`.
 ///
 /// The fills come from the crosshair settings - and, for a field that was never reached, from the
-/// colour scheme - so nothing in the block is a colour of its own.
+/// colour scheme at the alpha factor of the field being entered - so nothing in the block is a
+/// colour of its own.
 fn plate(surface: egui::Color32, alpha: u8) -> egui::Color32 {
-    egui::Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), alpha)
+    let [red, green, blue, _] = surface.to_srgba_unmultiplied();
+    egui::Color32::from_rgba_unmultiplied(red, green, blue, alpha)
 }
 
 /// Whether the pointer is inside the primary window.
@@ -648,11 +648,9 @@ pub(crate) struct CursorScene<'w> {
     beam_tool: ResMut<'w, BeamTool>,
     /// The modes of the editing tools: the ortho lock decides what the fields of the block are.
     snap: Res<'w, SnapSettings>,
-    /// The beam display: the preview of the end already taken is drawn at its thickness and
-    /// transparency.
+    /// The beam display: the preview of the end already taken is drawn at its thickness and in
+    /// the ghost colour.
     beams: Res<'w, BeamDisplay>,
-    /// The model: the preview line takes the colour of the group the member will join.
-    model: Res<'w, Model>,
     /// The projection the point is projected with.
     projection: Res<'w, ViewProjection>,
     /// The graphical move: while its origin pick is armed it owns the aim constraint, so the
@@ -888,8 +886,8 @@ pub(crate) fn tool_cursor(
     // model only applies the queued line on the next frame - so a preview that collapsed onto the
     // end would leave the member the user just drew off screen until the scene derives it. The
     // member just placed stands in for it while the chain preview is that short (`preview_line`).
-    // The line carries the same transparency as the 3D ghost the beam tool draws (`beams ghost
-    // opacity`), so the two are one preview - and the member turns opaque once it exists.
+    // The line is the ghost of the member being drawn, so it wears the `beams ghost color` the
+    // 3D ghost cylinder is painted with - and the member turns opaque once it exists.
     if tool == Tool::Beam && state.phase == Phase::Second {
         let project = |point: DVec3| screen_point(camera, area, *scene.projection, point);
         let chain = state.origin.and_then(project).map(|from| [from, centre]);
@@ -897,20 +895,9 @@ pub(crate) fn tool_cursor(
             .placed
             .and_then(|placed| Some([project(placed.from)?, project(placed.to)?]));
         if let Some([from, to]) = preview_line(chain, placed) {
-            // The member the line promises will join the current group, so it is painted in the
-            // colour of that group - the same one the ghost cylinder uses.
-            let colour = current_member_colour(&scene.model);
             painter.line_segment(
                 [from, to],
-                egui::Stroke::new(
-                    PREVIEW_WIDTH,
-                    egui::Color32::from_rgba_unmultiplied(
-                        colour.r(),
-                        colour.g(),
-                        colour.b(),
-                        scene.beams.ghost_alpha(),
-                    ),
-                ),
+                egui::Stroke::new(PREVIEW_WIDTH, scene.beams.ghost_color()),
             );
         }
     }
@@ -1055,9 +1042,9 @@ fn draw_block(ctx: &egui::Context, block: Block<'_>) {
 ///
 /// The field taking the keystrokes is plated with the crosshair's `field` colour, a field the user
 /// has locked with its `locked` colour, and a field that still reads the pointer with the frame
-/// surface - all three at the one transparency the crosshair settings share. Shared with the move
-/// block (`crate::ui::move_block`), whose rows name and format their quantities differently but are
-/// drawn exactly like these.
+/// surface at the alpha factor of the field being entered - each plate carrying its own
+/// transparency. Shared with the move block (`crate::ui::move_block`), whose rows name and format
+/// their quantities differently but are drawn exactly like these.
 pub(crate) fn field_row(
     ui: &mut egui::Ui,
     letter: &str,
@@ -1071,7 +1058,7 @@ pub(crate) fn field_row(
     } else if matches!(axis, Axis::Locked(_)) {
         display.locked_color()
     } else {
-        colors.background_frame
+        plate(colors.background_frame, display.field_color().a())
     };
     let font = egui::FontId::proportional(display.text_size());
     ui.horizontal(|ui| {
@@ -1084,7 +1071,7 @@ pub(crate) fn field_row(
             .selectable(false),
         );
         egui::Frame::NONE
-            .fill(plate(surface, display.plate_alpha()))
+            .fill(surface)
             .inner_margin(egui::Margin::symmetric(PLATE_PADDING, 1))
             .show(ui, |ui| {
                 // A constant width, so the block does not jump as the digits of a value arrive.
@@ -1109,7 +1096,7 @@ pub(crate) fn field_row(
 pub(crate) fn prompt_row(ui: &mut egui::Ui, text: &str, display: CursorDisplay, colors: GuiColors) {
     let font = egui::FontId::proportional(display.text_size());
     egui::Frame::NONE
-        .fill(plate(colors.background_frame, display.plate_alpha()))
+        .fill(plate(colors.background_frame, display.field_color().a()))
         .inner_margin(egui::Margin::symmetric(PLATE_PADDING, 1))
         .show(ui, |ui| {
             ui.add(
@@ -2385,7 +2372,7 @@ mod tests {
         // It is plated the way the field taking the keystrokes always is.
         let display = CursorDisplay::default();
         assert!(
-            fills(&shapes).contains(&plate(display.field_color(), display.plate_alpha())),
+            fills(&shapes).contains(&display.field_color()),
             "the beam-snap field is not plated"
         );
         // What is typed replaces the live distance, exactly like the three coordinates.
@@ -2417,14 +2404,17 @@ mod tests {
             );
         }
 
-        // Each field is plated with the surface its state calls for, at the one transparency.
+        // Each field is plated with the surface its state calls for, alpha included; a field
+        // that still reads the pointer takes the frame surface at the field colour's alpha.
         let display = CursorDisplay::default();
-        let alpha = display.plate_alpha();
         let painted = fills(&shapes);
         for expected in [
-            plate(display.locked_color(), alpha),
-            plate(display.field_color(), alpha),
-            plate(GuiColors::default().background_frame, alpha),
+            display.locked_color(),
+            display.field_color(),
+            plate(
+                GuiColors::default().background_frame,
+                display.field_color().a(),
+            ),
         ] {
             assert!(
                 painted.contains(&expected),
@@ -2459,7 +2449,7 @@ mod tests {
         // It is plated the way the field taking the keystrokes always is.
         let display = CursorDisplay::default();
         assert!(
-            fills(&shapes).contains(&plate(display.field_color(), display.plate_alpha())),
+            fills(&shapes).contains(&display.field_color()),
             "the ortho field is not plated"
         );
     }
@@ -2505,25 +2495,20 @@ mod tests {
 
     #[test]
     fn a_plate_is_the_surface_it_stands_for_at_the_chosen_alpha() {
-        let opaque = CursorDisplay {
-            opacity: 1.0,
-            ..CursorDisplay::default()
-        };
-        assert_eq!(opaque.plate_alpha(), 255);
         let surface = egui::Color32::from_rgb(0x30, 0x30, 0x30);
-        assert_eq!(plate(surface, opaque.plate_alpha()), surface);
+        assert_eq!(plate(surface, 255), surface);
 
-        // A translucent plate keeps the colour it was asked for and takes the alpha from the
-        // setting - `Color32` stores it premultiplied, so the check goes through the unmultiplied
-        // value.
-        let half = CursorDisplay {
-            opacity: 0.5,
-            ..CursorDisplay::default()
-        };
-        let plate = plate(surface, half.plate_alpha());
-        assert_eq!(half.plate_alpha(), 128);
-        assert_eq!(plate.a(), 128);
-        assert_eq!(plate.to_srgba_unmultiplied(), [0x30, 0x30, 0x30, 128]);
+        // A translucent plate keeps the colour it was asked for and takes the alpha it is given -
+        // `Color32` stores it premultiplied, so the check goes through the unmultiplied value.
+        let half = plate(surface, 128);
+        assert_eq!(half.a(), 128);
+        assert_eq!(half.to_srgba_unmultiplied(), [0x30, 0x30, 0x30, 128]);
+
+        // The plate colours of the crosshair take their alpha from the colour itself: the
+        // defaults carry the three-quarter alpha the plates have always been drawn with.
+        let display = CursorDisplay::default();
+        assert_eq!(display.field_color().a(), 191);
+        assert_eq!(display.locked_color().a(), 191);
     }
 
     #[test]

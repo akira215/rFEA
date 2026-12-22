@@ -43,12 +43,6 @@ const MAJOR_WIDTH: f32 = 1.0;
 /// Width of an axis line, in pixels.
 const AXIS_WIDTH: f32 = 1.2;
 
-/// Opacity of the minor lines, so they read as the faintest level.
-const MINOR_ALPHA: f32 = 0.35;
-
-/// Opacity of the major lines: clearly stronger than the minor ones.
-const MAJOR_ALPHA: f32 = 0.6;
-
 /// Opacity of the two axis lines: the strongest level of the grid.
 const AXIS_ALPHA: f32 = 0.95;
 
@@ -136,8 +130,8 @@ impl GridUniform {
                 0.0,
             ),
             widths: Vec4::new(MINOR_WIDTH, MAJOR_WIDTH, AXIS_WIDTH, 0.0),
-            minor_color: linear(settings.colors.minor, MINOR_ALPHA),
-            major_color: linear(settings.colors.major, MAJOR_ALPHA),
+            minor_color: linear(settings.colors.minor, alpha_of(settings.colors.minor)),
+            major_color: linear(settings.colors.major, alpha_of(settings.colors.major)),
             axis_x_color: linear(AXIS_X_COLOR, AXIS_ALPHA),
             axis_y_color: linear(AXIS_Y_COLOR, AXIS_ALPHA),
         }
@@ -164,6 +158,11 @@ impl GridUniform {
 fn linear(color: Color32, alpha: f32) -> Vec4 {
     let linear = to_color(color).to_linear();
     Vec4::new(linear.red, linear.green, linear.blue, alpha)
+}
+
+/// The alpha factor `color` carries, in `0 … 1`, which a level of the grid blends with.
+fn alpha_of(color: Color32) -> f32 {
+    f32::from(color.a()) / 255.0
 }
 
 /// Material that paints the ground grid.
@@ -646,8 +645,12 @@ mod tests {
             uniform.widths.truncate(),
             Vec3::new(MINOR_WIDTH, MAJOR_WIDTH, AXIS_WIDTH)
         );
-        assert_eq!(uniform.minor_color.w, MINOR_ALPHA);
-        assert_eq!(uniform.major_color.w, MAJOR_ALPHA);
+        // Each level blends with the alpha factor its own grey carries: 0.35 for the minor
+        // lines, 0.6 for the major ones, as the shader used to hold them.
+        assert_eq!(uniform.minor_color.w, alpha_of(settings.colors.minor));
+        assert_eq!(uniform.major_color.w, alpha_of(settings.colors.major));
+        assert!((uniform.minor_color.w - 0.35).abs() < 1e-3);
+        assert!((uniform.major_color.w - 0.6).abs() < 1e-3);
         // The axis lines are not settings: they always carry the fixed colours.
         assert_eq!(uniform.axis_x_color, linear(AXIS_X_COLOR, AXIS_ALPHA));
         assert_eq!(uniform.axis_y_color, linear(AXIS_Y_COLOR, AXIS_ALPHA));

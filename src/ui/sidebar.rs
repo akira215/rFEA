@@ -17,6 +17,7 @@ use bevy_egui::{EguiContexts, egui};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::color_dialog;
 use super::gizmo::context_menu_style;
 use super::material_view::MaterialView;
 use super::section_view::SectionView;
@@ -26,16 +27,16 @@ use crate::app::input::UiPointerCapture;
 use crate::app::settings::{
     BEAM_GIZMO_SIZE_MAX, BEAM_GIZMO_SIZE_MIN, BEAM_MIDDLE_SIZE_MAX, BEAM_MIDDLE_SIZE_MIN,
     BEAM_SIZE_MAX, BEAM_SIZE_MIN, BEAM_SNAP_SIZE_MAX, BEAM_SNAP_SIZE_MIN, BEAM_WIDTH_MAX,
-    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GHOST_OPACITY_MAX, GHOST_OPACITY_MIN,
-    GuiColors, HIGHLIGHT_DIAMETER_MAX, HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX,
-    NODE_SIZE_MIN, NodeDisplay, NodeTool, PropertiesLayout, PropertiesTab, SIDEBAR_MAX_FRACTION,
-    SIDEBAR_WIDTH_MIN, SidebarLayout, SidebarSide, SidebarTab, clamp_sidebar_width,
+    BEAM_WIDTH_MIN, BeamDisplay, BeamTool, FontSettings, GuiColors, HIGHLIGHT_DIAMETER_MAX,
+    HIGHLIGHT_DIAMETER_MIN, MenuSettings, NODE_SIZE_MAX, NODE_SIZE_MIN, NodeDisplay, NodeTool,
+    PropertiesLayout, PropertiesTab, SIDEBAR_MAX_FRACTION, SIDEBAR_WIDTH_MIN, SidebarLayout,
+    SidebarSide, SidebarTab, clamp_sidebar_width,
 };
 use crate::command::{
     ArcMethod, BeamHighlight, CircleMethod, CommandRequest, FilletMethod, SectionMethod,
-    SectionModifier, SectionTool, beam_ghost_opacity_command, beam_gizmo_size_command,
+    SectionModifier, SectionTool, beam_ghost_color_command, beam_gizmo_size_command,
     beam_highlight_color_command, beam_middle_size_command, beam_size_command,
-    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_opacity_command,
+    beam_snap_size_command, beam_width_command, node_color_command, node_ghost_color_command,
     node_hover_color_command, node_hover_diameter_command, node_selection_color_command,
     node_selection_diameter_command, node_size_command, section_mesh_size_command,
     sidebar_tab_command,
@@ -138,9 +139,6 @@ const WIDEST_BEAM_MIDDLE_SIZE: &str = "40.0 pt";
 
 /// The widest snap handle a field ever shows, with its unit.
 const WIDEST_BEAM_SNAP_SIZE: &str = "40.0 pt";
-
-/// The widest opacity a ghost field ever shows: the range is `0.1 … 1`, in hundredths.
-const WIDEST_OPACITY: &str = "1.00";
 
 /// Unit suffix of the tessellation's target edge length field: millimetres, the section's own
 /// unit.
@@ -565,8 +563,8 @@ struct NodeDrafts {
     selection_diameter: Option<f32>,
     /// Colour of the selection ring and of the id beside a selected node.
     selection_color: Option<egui::Color32>,
-    /// Opacity of the ghost marker the node tool previews.
-    ghost_opacity: Option<f32>,
+    /// Colour of the ghost marker the node tool previews, alpha included.
+    ghost_color: Option<egui::Color32>,
 }
 
 /// The values the `Beams` frame is editing, kept across the frames of a gesture.
@@ -592,8 +590,8 @@ struct BeamDrafts {
     middle_size: Option<f32>,
     /// Size of the snap handle the beam snapping marks a captured point with, in points.
     snap_size: Option<f32>,
-    /// Opacity of the ghost member the creation crosshair previews.
-    ghost_opacity: Option<f32>,
+    /// Colour of the ghost member the creation crosshair previews, alpha included.
+    ghost_color: Option<egui::Color32>,
 }
 
 /// The value the `Tessellation` frame's `Size:` field is editing while it is being dragged or
@@ -2119,6 +2117,7 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 t.nodes_frame_color,
                 node_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
@@ -2155,6 +2154,7 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 t.nodes_frame_color,
                 node_hover_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
@@ -2183,17 +2183,18 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 t.nodes_frame_color,
                 node_selection_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
     );
 
-    // The ghost marker the node tool previews on the point the next click would use, at the
-    // transparency it is drawn with.
+    // The ghost marker the node tool previews on the point the next click would use, in its own
+    // translucent colour.
     let ghost_width = row_width(
         ui,
-        [t.nodes_frame_ghost, t.nodes_frame_opacity],
-        [0.0, field_width(ui, WIDEST_OPACITY)],
+        [t.nodes_frame_ghost, t.nodes_frame_color],
+        [0.0, swatch_width(ui)],
     );
     ui.add_space(FRAME_FIELD_GAP);
     style_row(
@@ -2203,12 +2204,14 @@ fn nodes_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
             ui.label(t.nodes_frame_ghost);
         },
         |ui, commands| {
-            number_control(
+            color_control(
                 ui,
-                &mut pane.node_style.ghost_opacity,
-                nodes.ghost_opacity(),
-                ghost_opacity_control(t.nodes_frame_opacity, node_ghost_opacity_command),
+                &mut pane.node_style.ghost_color,
+                nodes.ghost_color(),
+                t.nodes_frame_color,
+                node_ghost_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
@@ -2378,6 +2381,7 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 t.beams_frame_color,
                 beam_hover_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
@@ -2406,17 +2410,18 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
                 t.beams_frame_color,
                 beam_selection_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
     );
 
-    // The ghost member the creation crosshair previews while a beam is drawn, at the transparency
-    // it is drawn with.
+    // The ghost member the creation crosshair previews while a beam is drawn, in its own
+    // translucent colour.
     let ghost_width = row_width(
         ui,
-        [t.beams_frame_ghost, t.beams_frame_opacity],
-        [0.0, field_width(ui, WIDEST_OPACITY)],
+        [t.beams_frame_ghost, t.beams_frame_color],
+        [0.0, swatch_width(ui)],
     );
     ui.add_space(FRAME_FIELD_GAP);
     style_row(
@@ -2426,12 +2431,14 @@ fn beams_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
             ui.label(t.beams_frame_ghost);
         },
         |ui, commands| {
-            number_control(
+            color_control(
                 ui,
-                &mut pane.beam_style.ghost_opacity,
-                beams.ghost_opacity(),
-                ghost_opacity_control(t.beams_frame_opacity, beam_ghost_opacity_command),
+                &mut pane.beam_style.ghost_color,
+                beams.ghost_color(),
+                t.beams_frame_color,
+                beam_ghost_color_command,
                 commands,
+                t,
             );
         },
         pane.commands,
@@ -2570,22 +2577,6 @@ fn ring_diameter_control(
     }
 }
 
-/// The `Opacity:` field of a ghost row: `0.1 … 1`, in hundredths, with no unit.
-fn ghost_opacity_control(
-    label: &'static str,
-    command: fn(f32) -> String,
-) -> NumberControl<'static> {
-    NumberControl {
-        label,
-        suffix: "",
-        step: 0.01,
-        min: GHOST_OPACITY_MIN,
-        max: GHOST_OPACITY_MAX,
-        decimals: 2,
-        command,
-    }
-}
-
 /// Draws the label and the field of a numeric control.
 ///
 /// The field edits a draft, not the applied value: `DragValue` writes into its value only on
@@ -2622,8 +2613,8 @@ fn number_control(
 
 /// Draws a labelled colour swatch of the `Style` group.
 ///
-/// The picker edits a draft too - it writes the colour while it is open - and the colour only
-/// becomes a command once the pointer is up (`color_commit`), so a whole pick is one line.
+/// The dialog edits a draft too - it writes the colour while it is open - and the colour only
+/// becomes a command once the dialog closes (`color_commit`), so a whole pick is one line.
 fn color_control(
     ui: &mut egui::Ui,
     draft: &mut Option<egui::Color32>,
@@ -2631,19 +2622,15 @@ fn color_control(
     label: &str,
     command: fn(egui::Color32) -> String,
     commands: &mut Vec<String>,
+    t: &Translations,
 ) {
     ui.label(label);
     let mut color = draft.unwrap_or(applied);
-    let response = egui::widgets::color_picker::color_edit_button_srgba(
-        ui,
-        &mut color,
-        egui::widgets::color_picker::Alpha::Opaque,
-    );
-    if response.changed() {
+    let edit = color_dialog::color_edit_button(ui, &mut color, true, t);
+    if edit.changed() {
         *draft = Some(color);
     }
-    let pointer_down = ui.ctx().input(|input| input.pointer.any_down());
-    if let Some(line) = color_commit(draft, pointer_down, command) {
+    if let Some(line) = color_commit(draft, edit.open, command) {
         commands.push(line);
     }
 }
@@ -2715,18 +2702,18 @@ fn swatch_width(ui: &egui::Ui) -> f32 {
     ui.spacing().interact_size.y
 }
 
-/// The line a colour pick queues, or `None` while the picker's gesture is still running.
+/// The line a colour pick queues, or `None` while the colour dialog is still open.
 ///
-/// A picker is a drag of its own: the colour reaches the display when the pointer is up, so
-/// a whole pick is one command and one log line. `draft` holds the colour across the frames
-/// of the gesture - the same rule as a number field, which cannot be seeded from the
-/// resource on the release frame either.
+/// The dialog stays open across the whole pick: the colour reaches the display when it closes,
+/// so a whole pick is one command and one log line. `draft` holds the colour across the frames
+/// the dialog is open - the same rule as a number field, which cannot be seeded from the
+/// resource on the closing frame either.
 fn color_commit(
     draft: &mut Option<egui::Color32>,
-    pointer_down: bool,
+    open: bool,
     command: fn(egui::Color32) -> String,
 ) -> Option<String> {
-    if pointer_down {
+    if open {
         return None;
     }
     draft.take().map(command)
@@ -4525,27 +4512,27 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_pick_reaches_the_display_once_the_pointer_is_up() {
+    fn a_colour_pick_reaches_the_display_once_the_dialog_closes() {
         // Nothing picked: nothing queued.
         let mut draft = None;
         assert_eq!(color_commit(&mut draft, false, node_color_command), None);
 
-        // The picker writes its colour on the frames it is dragged, and that is not yet
-        // a command - one pick is one line, sent on the release.
+        // The dialog writes its colour on the frames it is open, and that is not yet
+        // a command - one pick is one line, sent when the dialog closes.
         let green = egui::Color32::from_rgb(0x00, 0xFF, 0x00);
         draft = Some(green);
         assert_eq!(
             color_commit(&mut draft, true, node_color_command),
             None,
-            "a running gesture is not a command"
+            "an open dialog is not a command"
         );
         assert_eq!(
             draft,
             Some(green),
-            "the draft holds the colour across the gesture"
+            "the draft holds the colour while the dialog is open"
         );
 
-        // The release queues the very line the user could have typed.
+        // The closing queues the very line the user could have typed.
         assert_eq!(
             color_commit(&mut draft, false, node_color_command),
             Some("nodes color #00FF00".to_owned())

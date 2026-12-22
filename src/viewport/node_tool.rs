@@ -19,7 +19,7 @@ use bevy::shape::Ray3d;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 
 use crate::app::input::{TilesView, UiPointerCapture};
-use crate::app::settings::{BeamSnap, GridSettings, NodeDisplay, NodeTool, SnapSettings};
+use crate::app::settings::{BeamSnap, GridSettings, NodeDisplay, NodeTool, SnapSettings, to_color};
 use crate::model::Model;
 
 use super::orbit::{OrbitCamera, ViewProjection, sync_camera};
@@ -625,18 +625,13 @@ fn spawn_ghost(
     ));
 }
 
-/// The material of the ghost: the node colour, at the transparency `nodes ghost opacity` sets.
+/// The material of the ghost: the `nodes ghost color` of the ghost marker the node tool previews.
 ///
 /// Unlit and blended like the markers it previews, so the ghost is the node as it will look -
-/// only translucent, which is what tells it from a node that exists.
+/// only drawn in its own translucent colour, which is what tells it from a node that exists.
 fn ghost_material(nodes: NodeDisplay) -> StandardMaterial {
     StandardMaterial {
-        base_color: Color::srgba_u8(
-            nodes.color().r(),
-            nodes.color().g(),
-            nodes.color().b(),
-            nodes.ghost_alpha(),
-        ),
+        base_color: to_color(nodes.ghost_color()),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         ..default()

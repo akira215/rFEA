@@ -953,9 +953,8 @@ pub(crate) fn menu_commands(menu: MenuSettings) -> [String; 3] {
     let menu = menu.clamped();
     [
         format!(
-            "menu background {} {}",
-            crate::app::settings::format_hex(menu.background),
-            menu.opacity()
+            "menu background {}",
+            crate::app::settings::format_hex(menu.background)
         ),
         format!("menu text {}", crate::app::settings::format_hex(menu.text)),
         format!("menu font size {}", menu.font_size()),
@@ -1042,12 +1041,9 @@ pub(crate) fn node_selection_color_command(color: bevy_egui::egui::Color32) -> S
     )
 }
 
-/// The command that sets the transparency of the ghost marker the node tool previews.
-///
-/// Rounded to a hundredth - the resolution the `Opacity:` field of the `Nodes` frame offers -
-/// so a dragged value and a typed one produce the same line.
-pub(crate) fn node_ghost_opacity_command(opacity: f32) -> String {
-    format!("nodes ghost opacity {opacity:.2}")
+/// The command that paints the ghost marker the node tool previews with `color`.
+pub(crate) fn node_ghost_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("nodes ghost color {}", format_color(color))
 }
 
 /// `value` rounded to a tenth, the resolution the `Nodes` frame's fields offer.
@@ -1087,7 +1083,7 @@ pub(crate) fn nodes_commands(display: NodeDisplay) -> [String; 7] {
         hover_color,
         selection_diameter,
         selection_color,
-        node_ghost_opacity_command(display.ghost_opacity()),
+        node_ghost_color_command(display.ghost_color()),
     ]
 }
 
@@ -1162,12 +1158,6 @@ pub(crate) fn section_fill_color_command(color: bevy_egui::egui::Color32) -> Str
     )
 }
 
-/// The command that sets the transparency the highlight of a closed contour is filled with, in
-/// hundredths - the resolution the `Opacity:` field of the frame offers.
-pub(crate) fn section_fill_opacity_command(opacity: f32) -> String {
-    format!("sections fill opacity {opacity:.2}")
-}
-
 /// The command that paints the tessellation of a section with `color`.
 pub(crate) fn section_mesh_color_command(color: bevy_egui::egui::Color32) -> String {
     format!(
@@ -1229,13 +1219,10 @@ pub(crate) fn section_ring_commands(display: SectionDisplay) -> [String; 2] {
     ]
 }
 
-/// The commands that would restore the highlight of a closed contour: its colour, then its
-/// transparency.
-pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 2] {
-    [
-        section_fill_color_command(display.fill_color()),
-        section_fill_opacity_command(display.fill_opacity()),
-    ]
+/// The command that would restore the highlight of a closed contour: its colour - whose alpha
+/// factor is the transparency of the fill.
+pub(crate) fn section_fill_commands(display: SectionDisplay) -> [String; 1] {
+    [section_fill_color_command(display.fill_color())]
 }
 
 /// The commands that would restore a construction object of the section editor: its thickness,
@@ -1254,11 +1241,11 @@ pub(crate) fn section_construction_commands(display: SectionDisplay) -> [String;
 ///
 /// Like [`nodes_commands`], these are the lines the console prints, so the log always contains the
 /// exact commands that reproduce what the section editor draws.
-pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 14] {
+pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 13] {
     let [point_size, point_color] = section_point_commands(display);
     let [line_width, line_color] = section_line_commands(display);
     let [ring_diameter, ring_color] = section_ring_commands(display);
-    let [fill_color, fill_opacity] = section_fill_commands(display);
+    let [fill_color] = section_fill_commands(display);
     let [mesh_color] = section_mesh_commands(display);
     let [handle_size, handle_color] = section_handle_commands(display);
     let [construction_width, construction_color, construction_style] =
@@ -1271,7 +1258,6 @@ pub(crate) fn sections_commands(display: SectionDisplay) -> [String; 14] {
         ring_diameter,
         ring_color,
         fill_color,
-        fill_opacity,
         mesh_color,
         handle_size,
         handle_color,
@@ -1331,35 +1317,43 @@ pub(crate) fn selection_command(selection: &Selection) -> String {
     line
 }
 
-/// The commands that restore how the selection window is drawn: its crossing colour, its
-/// enclosing-window colour, then the transparency of its fill.
+/// The commands that restore how the selection window is drawn: the crossing outline and fill,
+/// then the enclosing-window outline and fill.
 ///
 /// Like every other canonical line, these are the very commands the console accepts and the
 /// lines the log records, so a replayed log reproduces the box.
-pub(crate) fn selection_window_commands(display: SelectionWindowDisplay) -> [String; 3] {
+pub(crate) fn selection_window_commands(display: SelectionWindowDisplay) -> [String; 4] {
     let display = display.clamped();
     [
         selection_window_crossing_color_command(display.crossing_color()),
+        selection_window_crossing_fill_command(display.crossing_fill()),
         selection_window_window_color_command(display.window_color()),
-        selection_window_fill_command(display.fill_opacity()),
+        selection_window_window_fill_command(display.window_fill()),
     ]
 }
 
-/// The command that paints the **crossing** selection window - the pointer moving left, and
-/// the lasso - with `color`.
+/// The command that paints the **crossing** selection window's outline - the pointer moving
+/// left, and the lasso's - with `color`.
 pub(crate) fn selection_window_crossing_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("select window crossing color {}", format_color(color))
 }
 
-/// The command that paints the **enclosing** selection window - the pointer moving right -
-/// with `color`.
+/// The command that fills the **crossing** selection window - the pointer moving left, and the
+/// lasso - with `color`.
+pub(crate) fn selection_window_crossing_fill_command(color: bevy_egui::egui::Color32) -> String {
+    format!("select window crossing fill {}", format_color(color))
+}
+
+/// The command that paints the **enclosing** selection window's outline - the pointer moving
+/// right - with `color`.
 pub(crate) fn selection_window_window_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("select window window color {}", format_color(color))
 }
 
-/// The command that sets the transparency of the fill inside the selection window's outline.
-pub(crate) fn selection_window_fill_command(opacity: f32) -> String {
-    format!("select window fill opacity {opacity:.2}")
+/// The command that fills the **enclosing** selection window - the pointer moving right - with
+/// `color`.
+pub(crate) fn selection_window_window_fill_command(color: bevy_egui::egui::Color32) -> String {
+    format!("select window window fill {}", format_color(color))
 }
 
 /// The command that sets the thickness the beams are drawn with, in centimetres.
@@ -2422,12 +2416,9 @@ pub(crate) fn beam_highlight_color_command(
     format!("beams {} color {}", highlight.name(), format_color(color))
 }
 
-/// The command that sets the transparency of the ghost member the creation crosshair previews.
-///
-/// Rounded to a hundredth - the resolution the `Opacity:` field of the `Beams` frame offers - so
-/// a dragged value and a typed one produce the same line.
-pub(crate) fn beam_ghost_opacity_command(opacity: f32) -> String {
-    format!("beams ghost opacity {opacity:.2}")
+/// The command that colours the ghost member the creation crosshair previews.
+pub(crate) fn beam_ghost_color_command(color: bevy_egui::egui::Color32) -> String {
+    format!("beams ghost color {}", format_color(color))
 }
 
 /// The commands that would restore how the beams are drawn, size first.
@@ -2446,7 +2437,7 @@ pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 9] {
         beam_highlight_color_command(BeamHighlight::Hover, display.hover_color()),
         beam_width_command(BeamHighlight::Selection, display.selection_width()),
         beam_highlight_color_command(BeamHighlight::Selection, display.selection_color()),
-        beam_ghost_opacity_command(display.ghost_opacity()),
+        beam_ghost_color_command(display.ghost_color()),
     ]
 }
 
@@ -2455,7 +2446,7 @@ pub(crate) fn beams_commands(display: BeamDisplay) -> [String; 9] {
 /// Like [`beams_commands`], these are the lines the console prints and the lines the fields of the
 /// `Crosshair` tab of the UI Settings dialog stand for, so the log always contains the exact
 /// commands that reproduce what the creation tools draw.
-pub(crate) fn cursor_commands(display: CursorDisplay) -> [String; 7] {
+pub(crate) fn cursor_commands(display: CursorDisplay) -> [String; 6] {
     let display = display.clamped();
     [
         cursor_size_command(display.size()),
@@ -2463,7 +2454,6 @@ pub(crate) fn cursor_commands(display: CursorDisplay) -> [String; 7] {
         cursor_text_size_command(display.text_size()),
         cursor_text_color_command(display.text_color()),
         cursor_field_color_command(display.field_color()),
-        cursor_field_opacity_command(display.opacity()),
         cursor_locked_color_command(display.locked_color()),
     ]
 }
@@ -2492,14 +2482,6 @@ pub(crate) fn cursor_text_color_command(color: bevy_egui::egui::Color32) -> Stri
 /// The command that plates the field the user is entering with `color`.
 pub(crate) fn cursor_field_color_command(color: bevy_egui::egui::Color32) -> String {
     format!("cursor field color {}", format_color(color))
-}
-
-/// The command that sets the transparency the three plates are drawn with.
-///
-/// Rounded to a hundredth, the resolution the field of the `Crosshair` tab offers, so a dragged
-/// value and a typed one produce the same line.
-pub(crate) fn cursor_field_opacity_command(opacity: f32) -> String {
-    format!("cursor field opacity {:.2}", opacity)
 }
 
 /// The command that plates a locked field with `color`.
@@ -5378,23 +5360,23 @@ mod tests {
         assert_eq!(
             menu_commands(MenuSettings::default()),
             [
-                "menu background #1B1B1F 0.85",
+                "menu background #1B1B1FD9",
                 "menu text #EBEBEB",
                 "menu font size 13"
             ]
         );
 
-        // Out-of-range values are echoed clamped, like `font` does.
+        // Out-of-range values are echoed clamped, like `font` does; the colour carries its own
+        // alpha factor.
         let clamped = MenuSettings {
             background: bevy_egui::egui::Color32::from_rgb(0x10, 0x20, 0x30),
             text: bevy_egui::egui::Color32::from_rgb(0xF0, 0xE0, 0xD0),
-            opacity: 0.0,
             font_size: 99.0,
         };
         assert_eq!(
             menu_commands(clamped),
             [
-                "menu background #102030 0.2",
+                "menu background #102030",
                 "menu text #F0E0D0",
                 "menu font size 32"
             ]
@@ -5403,9 +5385,8 @@ mod tests {
         // ... and running the lines again applies the same appearance.
         let registry = CommandRegistry::default();
         for line in menu_commands(MenuSettings {
-            background: bevy_egui::egui::Color32::from_rgb(1, 2, 3),
+            background: bevy_egui::egui::Color32::from_rgba_unmultiplied(1, 2, 3, 0x80),
             text: bevy_egui::egui::Color32::from_rgb(4, 5, 6),
-            opacity: 0.5,
             font_size: 18.0,
         }) {
             let (_, effects) = run_line(&registry, &line, &context(&registry));
@@ -5503,7 +5484,7 @@ mod tests {
                 "nodes hover color #FAC882",
                 "nodes selection diameter 6",
                 "nodes selection color #FAFAFA",
-                "nodes ghost opacity 0.25",
+                "nodes ghost color #DF545440",
             ]
         );
 
@@ -5552,9 +5533,8 @@ mod tests {
                 "cursor color #FFFFFF",
                 "cursor text size 13",
                 "cursor text color #FFFFFF",
-                "cursor field color #00FF00",
-                "cursor field opacity 0.75",
-                "cursor locked color #FF0000",
+                "cursor field color #00FF00BF",
+                "cursor locked color #FF0000BF",
             ]
         );
 
@@ -5573,18 +5553,18 @@ mod tests {
             &cursor_commands(display(999.0, 30.25))[2..4],
             ["cursor text size 30.3", "cursor text color #FFFFFF"]
         );
-        // The transparency is rounded to the hundredth the field offers.
+        // Each plate colour carries its own alpha factor.
         let translucent = CursorDisplay {
-            opacity: 0.75,
+            field_color: bevy_egui::egui::Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x80),
             ..CursorDisplay::default()
         };
         assert_eq!(
-            cursor_commands(translucent)[5],
-            "cursor field opacity 0.75",
-            "the plate transparency is not the one the field shows"
+            cursor_commands(translucent)[4],
+            "cursor field color #10203080",
+            "the plate colour is not the one the field shows"
         );
 
-        // ... and replaying the seven lines rebuilds the same crosshair from the defaults.
+        // ... and replaying the six lines rebuilds the same crosshair from the defaults.
         let registry = CommandRegistry::default();
         let expected = CursorDisplay {
             size: 40.0,
@@ -5593,7 +5573,6 @@ mod tests {
             text_color: bevy_egui::egui::Color32::from_rgb(0x44, 0x55, 0x66),
             field_color: bevy_egui::egui::Color32::from_rgb(0x77, 0x88, 0x99),
             locked_color: bevy_egui::egui::Color32::from_rgb(0xAA, 0xBB, 0xCC),
-            opacity: 0.42,
         };
         let mut replay = CursorDisplay::default();
         for line in cursor_commands(expected) {
@@ -5611,22 +5590,24 @@ mod tests {
     }
 
     #[test]
-    fn selection_window_commands_reproduce_its_two_colours_and_its_fill() {
+    fn selection_window_commands_reproduce_its_two_modes() {
         assert_eq!(
             selection_window_commands(SelectionWindowDisplay::default()),
             [
                 "select window crossing color #90EE90",
+                "select window crossing fill #91F09133",
                 "select window window color #ADD8E6",
-                "select window fill opacity 0.20",
+                "select window window fill #AFD7E633",
             ]
         );
 
-        // Replaying the three lines rebuilds the same box from the defaults.
+        // Replaying the four lines rebuilds the same box from the defaults.
         let registry = CommandRegistry::default();
         let expected = SelectionWindowDisplay {
             crossing_color: bevy_egui::egui::Color32::from_rgb(0x00, 0xFF, 0x00),
+            crossing_fill: bevy_egui::egui::Color32::from_rgba_unmultiplied(0x00, 0xFF, 0x00, 0x40),
             window_color: bevy_egui::egui::Color32::from_rgb(0x10, 0x20, 0x30),
-            fill_opacity: 0.35,
+            window_fill: bevy_egui::egui::Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 0x20),
         };
         let mut replay = SelectionWindowDisplay::default();
         for line in selection_window_commands(expected) {
@@ -5652,8 +5633,8 @@ mod tests {
                 "grid scale 1",
                 "grid subdivision 10",
                 "grid fade 200",
-                "grid color minor #646464",
-                "grid color major #5A5A5A",
+                "grid color minor #64646459",
+                "grid color major #5A5A5A99",
             ]
         );
 

@@ -1142,7 +1142,7 @@ mod tests {
     }
 
     /// A group with id `id`, named `name`, painted `color`.
-    fn group(id: u64, name: &str, color: [u8; 3]) -> Group {
+    fn group(id: u64, name: &str, color: [u8; 4]) -> Group {
         Group::new(GroupId::new(id), name.to_owned(), color)
     }
 
@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(model.groups().count(), 1);
         let default = model.group(GroupId::new(1)).expect("the default group");
         assert_eq!(default.name, "Default");
-        assert_eq!(default.color, [250, 250, 250]);
+        assert_eq!(default.color, [250, 250, 250, 255]);
         assert_eq!(model.default_group(), GroupId::new(1));
         assert_eq!(model.next_group_id(), GroupId::new(2));
         assert_eq!(model.beams_in(GroupId::new(1)), 0);
@@ -1164,7 +1164,7 @@ mod tests {
     #[test]
     fn adding_a_group_keeps_its_name_and_moves_the_counter_on() {
         let mut model = Model::default();
-        let walls = group(2, "Walls", [10, 20, 30]);
+        let walls = group(2, "Walls", [10, 20, 30, 255]);
         model
             .apply(&ModelEdit::AddGroup(walls.clone()))
             .expect("the id is free");
@@ -1179,11 +1179,11 @@ mod tests {
             Err(ModelError::GroupAlreadyExists(GroupId::new(2)))
         );
         assert_eq!(
-            model.apply(&ModelEdit::AddGroup(group(3, "Walls", [0, 0, 0]))),
+            model.apply(&ModelEdit::AddGroup(group(3, "Walls", [0, 0, 0, 255]))),
             Err(ModelError::GroupNameTaken("Walls".to_owned()))
         );
         assert_eq!(
-            model.apply(&ModelEdit::AddGroup(group(3, "  ", [0, 0, 0]))),
+            model.apply(&ModelEdit::AddGroup(group(3, "  ", [0, 0, 0, 255]))),
             Err(ModelError::EmptyGroupName)
         );
         // A refused addition leaves no id behind.
@@ -1191,7 +1191,7 @@ mod tests {
         // A replayed addition keeps its number, like a node's.
         model.apply(&ModelEdit::RemoveGroup(walls.clone())).unwrap();
         model
-            .apply(&ModelEdit::AddGroup(group(5, "Roof", [1, 1, 1])))
+            .apply(&ModelEdit::AddGroup(group(5, "Roof", [1, 1, 1, 255])))
             .unwrap();
         assert_eq!(model.next_group_id(), GroupId::new(6));
         model.apply(&ModelEdit::AddGroup(walls.clone())).unwrap();
@@ -1223,27 +1223,35 @@ mod tests {
         let mut model = model_with_two_nodes();
         // The last group stays: a member needs one to take its colour from.
         assert_eq!(
-            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0]))),
+            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0, 255]))),
             Err(ModelError::LastGroup)
         );
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
 
         // A group that holds a member keeps it: the member would have no colour.
         assert_eq!(
-            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0]))),
+            model.apply(&ModelEdit::RemoveGroup(group(1, "Default", [0, 0, 0, 255]))),
             Err(ModelError::GroupInUse(GroupId::new(1)))
         );
         assert_eq!(model.groups().count(), 2);
         // An empty one goes.
         model
-            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::RemoveGroup(group(
+                2,
+                "Walls",
+                [10, 20, 30, 255],
+            )))
             .unwrap();
         assert_eq!(model.group(GroupId::new(2)), None);
         assert_eq!(
-            model.apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30]))),
+            model.apply(&ModelEdit::RemoveGroup(group(
+                2,
+                "Walls",
+                [10, 20, 30, 255]
+            ))),
             Err(ModelError::GroupNotFound(GroupId::new(2)))
         );
     }
@@ -1253,7 +1261,7 @@ mod tests {
         let mut model = model_with_two_nodes();
         model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
         let before = model.group(GroupId::new(1)).unwrap().clone();
-        let after = before.with_color([0, 0, 255]);
+        let after = before.with_color([0, 0, 255, 255]);
         let edit = ModelEdit::UpdateGroup {
             before: before.clone(),
             after: after.clone(),
@@ -1267,7 +1275,7 @@ mod tests {
 
         // A rename cannot take a name another group holds, and cannot be empty.
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         assert_eq!(
             model.apply(&ModelEdit::UpdateGroup {
@@ -1287,14 +1295,14 @@ mod tests {
         model
             .apply(&ModelEdit::UpdateGroup {
                 before: before.clone(),
-                after: before.with_color([1, 2, 3]),
+                after: before.with_color([1, 2, 3, 255]),
             })
             .expect("a recolour that keeps its name is fine");
         // A group may not be renamed onto another id.
         assert_eq!(
             model.apply(&ModelEdit::UpdateGroup {
                 before: before.clone(),
-                after: group(9, "Elsewhere", [0, 0, 0]),
+                after: group(9, "Elsewhere", [0, 0, 0, 255]),
             }),
             Err(ModelError::GroupRenamed(GroupId::new(1)))
         );
@@ -1304,7 +1312,7 @@ mod tests {
     fn beams_in_counts_the_members_of_a_group() {
         let mut model = model_with_two_nodes();
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         model.apply(&ModelEdit::AddBeam(beam(1, 1, 2))).unwrap();
         model
@@ -1326,7 +1334,11 @@ mod tests {
         assert_eq!(model.beams_in(GroupId::new(2)), 0);
         // A group holding no member can go, and one that does may not.
         model
-            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::RemoveGroup(group(
+                2,
+                "Walls",
+                [10, 20, 30, 255],
+            )))
             .unwrap();
         assert!(model.group(GroupId::new(2)).is_none());
     }
@@ -1336,7 +1348,7 @@ mod tests {
         let mut model = Model::default();
         assert_eq!(model.default_group(), GroupId::new(1));
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         assert_eq!(model.default_group(), GroupId::new(1));
         // Deleting it would leave the new members joining the next one - but it is only
@@ -1345,7 +1357,7 @@ mod tests {
             .apply(&ModelEdit::RemoveGroup(group(
                 1,
                 "Default",
-                [250, 250, 250],
+                [250, 250, 250, 255],
             )))
             .unwrap();
         assert_eq!(model.default_group(), GroupId::new(2));
@@ -1359,25 +1371,29 @@ mod tests {
         assert!(!model.set_current_group(GroupId::new(9)), "no such group");
 
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         assert!(model.set_current_group(GroupId::new(2)));
         assert_eq!(model.current_group(), GroupId::new(2));
 
         // Adding another group never steals the pick: only `model group current` moves it.
         model
-            .apply(&ModelEdit::AddGroup(group(3, "Roof", [1, 1, 1])))
+            .apply(&ModelEdit::AddGroup(group(3, "Roof", [1, 1, 1, 255])))
             .unwrap();
         assert_eq!(model.current_group(), GroupId::new(2));
 
         // Removing the group that is current falls back to the default one.
         let mut model = Model::default();
         model
-            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::AddGroup(group(2, "Walls", [10, 20, 30, 255])))
             .unwrap();
         assert!(model.set_current_group(GroupId::new(2)));
         model
-            .apply(&ModelEdit::RemoveGroup(group(2, "Walls", [10, 20, 30])))
+            .apply(&ModelEdit::RemoveGroup(group(
+                2,
+                "Walls",
+                [10, 20, 30, 255],
+            )))
             .unwrap();
         assert_eq!(model.current_group(), GroupId::new(1));
         assert!(
@@ -1389,8 +1405,8 @@ mod tests {
     #[test]
     fn a_document_rebuilds_the_model_from_its_records() {
         let groups = vec![
-            group(1, "Default", [250, 250, 250]),
-            group(2, "Walls", [10, 20, 30]),
+            group(1, "Default", [250, 250, 250, 255]),
+            group(2, "Walls", [10, 20, 30, 255]),
         ];
         let nodes = vec![
             Node::at(NodeId::new(1), position(1.0)),
@@ -1415,8 +1431,8 @@ mod tests {
     #[test]
     fn a_document_names_a_current_group_the_model_holds_or_takes_the_default_one() {
         let groups = vec![
-            group(1, "Default", [250, 250, 250]),
-            group(2, "Walls", [10, 20, 30]),
+            group(1, "Default", [250, 250, 250, 255]),
+            group(2, "Walls", [10, 20, 30, 255]),
         ];
         for wanted in [None, Some(GroupId::new(9))] {
             let model = Model::from_parts(groups.clone(), Vec::new(), Vec::new(), wanted)
@@ -1427,7 +1443,7 @@ mod tests {
 
     #[test]
     fn inconsistent_documents_are_refused() {
-        let groups = vec![group(1, "Default", [250, 250, 250])];
+        let groups = vec![group(1, "Default", [250, 250, 250, 255])];
         let nodes = vec![
             Node::at(NodeId::new(1), position(1.0)),
             Node::at(NodeId::new(2), position(2.0)),
@@ -1450,7 +1466,10 @@ mod tests {
         );
         assert_eq!(
             Model::from_parts(
-                vec![group(1, "Default", [0, 0, 0]), group(1, "Other", [0, 0, 0])],
+                vec![
+                    group(1, "Default", [0, 0, 0, 255]),
+                    group(1, "Other", [0, 0, 0, 255])
+                ],
                 Vec::new(),
                 Vec::new(),
                 None,
@@ -1461,8 +1480,8 @@ mod tests {
         assert_eq!(
             Model::from_parts(
                 vec![
-                    group(1, "Default", [0, 0, 0]),
-                    group(2, "Default", [0, 0, 0])
+                    group(1, "Default", [0, 0, 0, 255]),
+                    group(2, "Default", [0, 0, 0, 255])
                 ],
                 Vec::new(),
                 Vec::new(),

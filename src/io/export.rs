@@ -80,6 +80,7 @@ pub(crate) fn document(model: &Model, unit: LengthUnit) -> Result<CadDocument, C
     for group in model.groups() {
         let name = unique_layer_name(&claimed, &group.name);
         claimed.push(name.clone());
+        // A DXF/DWG layer colour has no alpha: the group's RGB goes out, its alpha stays in rFEA.
         document.layers.add_or_replace(Layer::with_color(
             name.clone(),
             Color::from_rgb(group.color[0], group.color[1], group.color[2]),
@@ -180,8 +181,12 @@ mod tests {
         let second = NodeId::new(first.get() + 1);
         let third = NodeId::new(first.get() + 2);
         let batch = ModelEdit::Batch(vec![
-            ModelEdit::AddGroup(Group::new(walls, "Walls".to_owned(), [255, 0, 0])),
-            ModelEdit::AddGroup(Group::new(steel, "Steel beams".to_owned(), [0, 128, 255])),
+            ModelEdit::AddGroup(Group::new(walls, "Walls".to_owned(), [255, 0, 0, 255])),
+            ModelEdit::AddGroup(Group::new(
+                steel,
+                "Steel beams".to_owned(),
+                [0, 128, 255, 255],
+            )),
             ModelEdit::Add(Node::new(first, DVec3::ZERO)),
             ModelEdit::Add(Node::new(second, DVec3::new(4.0, 0.0, 0.0))),
             ModelEdit::Add(Node::new(third, DVec3::new(4.0, 3.0, 0.0))),
@@ -266,8 +271,8 @@ mod tests {
         let end = NodeId::new(start.get() + 1);
         model
             .apply(&ModelEdit::Batch(vec![
-                ModelEdit::AddGroup(Group::new(first, "A/B".to_owned(), [1, 2, 3])),
-                ModelEdit::AddGroup(Group::new(second, "A_B".to_owned(), [4, 5, 6])),
+                ModelEdit::AddGroup(Group::new(first, "A/B".to_owned(), [1, 2, 3, 255])),
+                ModelEdit::AddGroup(Group::new(second, "A_B".to_owned(), [4, 5, 6, 255])),
                 ModelEdit::Add(Node::new(start, DVec3::ZERO)),
                 ModelEdit::Add(Node::new(end, DVec3::new(1.0, 0.0, 0.0))),
                 ModelEdit::AddBeam(Beam::new(BeamId::new(1), start, end, 0.0, first)),
@@ -292,7 +297,7 @@ mod tests {
         let end = NodeId::new(start.get() + 1);
         model
             .apply(&ModelEdit::Batch(vec![
-                ModelEdit::AddGroup(Group::new(zero, "0".to_owned(), [10, 20, 30])),
+                ModelEdit::AddGroup(Group::new(zero, "0".to_owned(), [10, 20, 30, 255])),
                 ModelEdit::Add(Node::new(start, DVec3::ZERO)),
                 ModelEdit::Add(Node::new(end, DVec3::new(1.0, 0.0, 0.0))),
                 ModelEdit::AddBeam(Beam::new(BeamId::new(1), start, end, 0.0, zero)),
@@ -359,7 +364,7 @@ mod tests {
         let walls = fresh
             .group_named("Walls")
             .expect("the layer became a group");
-        assert_eq!(walls.color, [255, 0, 0]);
+        assert_eq!(walls.color, [255, 0, 0, 255]);
         assert_eq!(fresh.beams_in(walls.id), 1);
     }
 
@@ -371,7 +376,7 @@ mod tests {
         let walls = fresh
             .group_named("Walls")
             .expect("the layer became a group");
-        assert_eq!(walls.color, [255, 0, 0]);
+        assert_eq!(walls.color, [255, 0, 0, 255]);
     }
 
     #[test]

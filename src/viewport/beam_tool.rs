@@ -39,12 +39,11 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, RequestRedraw};
 use bevy::winit::WINIT_WINDOWS;
-use bevy_egui::egui::Color32;
 use winit::dpi::LogicalPosition;
 
 use crate::app::input::{TilesView, UiPointerCapture};
 use crate::app::settings::{
-    BeamDisplay, BeamSnap, BeamTool, GridSettings, NodeDisplay, NodeTool, SnapSettings,
+    BeamDisplay, BeamSnap, BeamTool, GridSettings, NodeDisplay, NodeTool, SnapSettings, to_color,
 };
 use crate::model::Model;
 
@@ -183,9 +182,8 @@ fn spawn_ghost(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     beams: Res<BeamDisplay>,
-    model: Res<Model>,
 ) {
-    let material = materials.add(ghost_material(*beams, current_member_colour(&model)));
+    let material = materials.add(ghost_material(*beams));
     commands.insert_resource(BeamGhostMaterial(material.clone()));
     commands.spawn((
         BeamGhost,
@@ -198,25 +196,15 @@ fn spawn_ghost(
     ));
 }
 
-/// The material of the ghost: the colour of the group the member will join and the beam
-/// thickness, at the transparency `beams ghost opacity` sets - the member as it will look, before
-/// it exists - unlit, like the members themselves.
-fn ghost_material(display: BeamDisplay, colour: Color32) -> StandardMaterial {
+/// The material of the ghost: the colour and alpha factor `beams ghost color` sets, the beam
+/// thickness - the member as it will look, before it exists - unlit, like the members themselves.
+fn ghost_material(display: BeamDisplay) -> StandardMaterial {
     StandardMaterial {
-        base_color: Color::srgba_u8(colour.r(), colour.g(), colour.b(), display.ghost_alpha()),
+        base_color: to_color(display.ghost_color()),
         unlit: true,
         alpha_mode: AlphaMode::Blend,
         ..default()
     }
-}
-
-/// The colour of the member the crosshair is drawing: the one of the **current** group.
-///
-/// `model beam add` puts a new member in the group the status bar names (`Current Group`), so that
-/// is the colour of the ghost cylinder and of the preview line - and a recolour of that group, or
-/// another pick, repaints both.
-pub(crate) fn current_member_colour(model: &Model) -> Color32 {
-    super::beams::group_colour(model, model.current_group())
 }
 
 /// Whether the ghost has anything new to show: another member was published, or the beams are
@@ -259,17 +247,16 @@ fn ghost_transform(from: DVec3, to: DVec3, display: BeamDisplay) -> Option<Trans
 fn preview_ghost(
     tool: Res<BeamTool>,
     display: Res<BeamDisplay>,
-    model: Res<Model>,
     handle: Res<BeamGhostMaterial>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut ghost: Query<(&mut Transform, &mut Visibility), With<BeamGhost>>,
     mut painted: Local<Option<Color>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    // The ghost promises the colour, the thickness and the transparency the member will have: one
-    // material edit per change of the display or of the group, so a recolour never leaks a material
-    // and an idle frame never touches the asset.
-    let wanted = ghost_material(*display, current_member_colour(&model)).base_color;
+    // The ghost promises the colour and the transparency of the `beams ghost color`: one material
+    // edit per change of the display, so a recolour never leaks a material and an idle frame never
+    // touches the asset.
+    let wanted = ghost_material(*display).base_color;
     if *painted != Some(wanted) {
         *painted = Some(wanted);
         if let Some(mut material) = materials.get_mut(&handle.0) {
@@ -505,7 +492,7 @@ fn pointer_position(windows: &Query<&Window, With<PrimaryWindow>>) -> Option<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelEdit;
+    use bevy_egui::egui::Color32;
 
     #[test]
     fn the_ghost_is_the_member_the_crosshair_is_drawing() {
@@ -530,67 +517,28 @@ mod tests {
     }
 
     #[test]
-    fn the_ghost_is_the_group_colour_with_transparency() {
-        // The default ghost: the colour of the group the member will join - the near-white
-        // default group - at `beams ghost opacity` (0.25 -> alpha 64).
-        let member = Color32::from_rgb(250, 250, 250);
-        let material = ghost_material(BeamDisplay::default(), member);
+    fn the_ghost_is_the_ghost_colour_at_its_alpha() {
+        // The default ghost: the near-white of the default group at the quarter alpha a ghost
+        // has always been drawn with (0.25 -> alpha 64).
+        let material = ghost_material(BeamDisplay::default());
         assert!(material.unlit);
         assert_eq!(material.alpha_mode, AlphaMode::Blend);
         assert_eq!(
             material.base_color,
-            Color::srgba_u8(250, 250, 250, 64),
-            "the ghost is the member's colour at the transparency setting"
+            Color::srgba_u8(0xFB, 0xFB, 0xFB, 64),
+            "the ghost is the ghost colour at its alpha factor"
         );
         // It is transparent...
-        assert_ne!(material.base_color, Color::srgba_u8(250, 250, 250, u8::MAX));
-        // ... and it follows the transparency the user sets.
-        let half = ghost_material(
-            BeamDisplay {
-                ghost_opacity: 0.5,
-                ..BeamDisplay::default()
-            },
-            member,
+        assert_ne!(
+            material.base_color,
+            Color::srgba_u8(0xFB, 0xFB, 0xFB, u8::MAX)
         );
-        assert_eq!(half.base_color, Color::srgba_u8(250, 250, 250, 128));
-    }
-
-    #[test]
-    fn the_ghost_promises_the_colour_of_the_current_group() {
-        let mut model = Model::default();
-        assert_eq!(
-            current_member_colour(&model),
-            Color32::from_rgb(250, 250, 250)
-        );
-        // A recolour of the group repaints the ghost: the member will take that colour.
-        let before = model
-            .group(model.default_group())
-            .expect("the default group")
-            .clone();
-        model
-            .apply(&ModelEdit::UpdateGroup {
-                before: before.clone(),
-                after: before.with_color([0x10, 0x20, 0x30]),
-            })
-            .expect("the group exists");
-        assert_eq!(
-            current_member_colour(&model),
-            Color32::from_rgb(0x10, 0x20, 0x30)
-        );
-
-        // Another group, picked as the current one, is what the next member promises.
-        model
-            .apply(&ModelEdit::AddGroup(crate::model::Group::new(
-                crate::model::GroupId::new(2),
-                "Walls".to_owned(),
-                [0xAB, 0xCD, 0xEF],
-            )))
-            .expect("the id is free");
-        assert!(model.set_current_group(crate::model::GroupId::new(2)));
-        assert_eq!(
-            current_member_colour(&model),
-            Color32::from_rgb(0xAB, 0xCD, 0xEF)
-        );
+        // ... and it follows the colour the user sets, alpha included.
+        let half = ghost_material(BeamDisplay {
+            ghost_color: Color32::from_rgba_unmultiplied(0x10, 0x20, 0x30, 128),
+            ..BeamDisplay::default()
+        });
+        assert_eq!(half.base_color, Color::srgba_u8(0x10, 0x20, 0x30, 128));
     }
 
     #[test]

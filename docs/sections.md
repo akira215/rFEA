@@ -74,9 +74,8 @@ under, a name the project already has.
   sit on is cut into arc edges between them (a line crossing a circle twice leaves two
   selectable arcs, as two crossing circles cut each other into arcs); and a line ending on
   another line or an arc cuts it. The line
-  in hand is drawn as a **ghost** - the draft line's width and colour at the `Beams ▸ Ghost`
-  transparency
-  (`beams ghost opacity`), like the 3D beam tool's ghost member - so the edge being edited reads
+  in hand is drawn as a **ghost** - the draft line's width in the `Beams ▸ Ghost` colour
+  (`beams ghost color`), like the 3D beam tool's ghost member - so the edge being edited reads
   apart from the lines already placed until it is validated. `Esc` puts the
   tool down - the console records `section tool line off` - and the line in hand goes with it; the
   drawn ones stay.
@@ -480,13 +479,13 @@ under, a name the project already has.
   on the origin and then reads `0.00 mm`.
 - **How the draft is drawn is a user setting** - `sections point size|color`, `sections line
   width|color`, `sections construction width|color|style`, `sections ring diameter|color`,
-  `sections fill color|opacity`,
+  `sections fill color` (alpha included - the transparency of the highlight),
   `sections mesh color` and `sections handle size|color`, edited by the `Section view` tab of
   `UI Settings` (`ui settings`) and stored in `[section-editor]` of `current.toml`: the point marker 2 mm in red,
   the line the near-white 1.6 pt the editor has always drawn with, a construction object 1 pt in
   the muted light grey `#9AA0A6` drawn **dashed** (solid, dashed or dotted), the ring of an open
   point 8 pt beyond the marker in red, the highlight of a closed contour the bright green
-  `#4CF050` (RGB 76 240 80) at `0.40` transparency, the tessellation the same bright green
+  `#4BF05066` (RGB 76 240 80 at a `0.40` alpha), the tessellation the same bright green
   `#4CF050` and the arc handles 2.5 mm across in the amber `#F0B040`.
   A point marker is a **world** size (millimetres, scaled by the zoom); a line and a
   ring are screen sizes (points), so the ring keeps its weight at any zoom.

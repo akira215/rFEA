@@ -465,19 +465,19 @@ fn unique_group_name(taken: &[String], wanted: &str) -> String {
 
 /// The colour a group created from `layer` is painted with.
 ///
-/// The layer's own colour. AutoCAD's colour 7 is the default pen - white on a dark
-/// background, black on a light one - so it takes rFEA's default group colour instead;
-/// a layer without a usable colour does too.
-fn layer_colour(document: &CadDocument, layer: &str) -> [u8; 3] {
+/// The layer's own colour, opaque: a drawing has no alpha for a layer colour. AutoCAD's
+/// colour 7 is the default pen - white on a dark background, black on a light one - so it
+/// takes rFEA's default group colour instead; a layer without a usable colour does too.
+fn layer_colour(document: &CadDocument, layer: &str) -> [u8; 4] {
     let Some(entry) = document.layers.get(layer) else {
         return DEFAULT_GROUP_COLOR;
     };
     match entry.color {
-        Color::Rgb { r, g, b } => [r, g, b],
+        Color::Rgb { r, g, b } => [r, g, b, 255],
         Color::Index(7) => DEFAULT_GROUP_COLOR,
         other => other
             .rgb()
-            .map(|(r, g, b)| [r, g, b])
+            .map(|(r, g, b)| [r, g, b, 255])
             .unwrap_or(DEFAULT_GROUP_COLOR),
     }
 }
@@ -521,9 +521,16 @@ fn unit_line(document: &CadDocument, fallback: LengthUnit) -> String {
     }
 }
 
-/// A colour as the `#RRGGBB` the console prints.
-fn hex(color: [u8; 3]) -> String {
-    format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2])
+/// A colour as the `#RRGGBB` the console prints - or `#RRGGBBAA` while it is translucent.
+fn hex(color: [u8; 4]) -> String {
+    if color[3] == 255 {
+        format!("{:02X}{:02X}{:02X}", color[0], color[1], color[2])
+    } else {
+        format!(
+            "{:02X}{:02X}{:02X}{:02X}",
+            color[0], color[1], color[2], color[3]
+        )
+    }
 }
 
 /// The name an ignored entity is logged under.
@@ -627,7 +634,7 @@ mod tests {
 
         // The layer became a group painted with its colour, and both members are in it.
         let group = model.group_named("Walls").expect("the layer made a group");
-        assert_eq!(group.color, [255, 0, 0]);
+        assert_eq!(group.color, [255, 0, 0, 255]);
         assert_eq!(model.beams_in(group.id), 2);
     }
 
@@ -678,7 +685,7 @@ mod tests {
             .apply(&ModelEdit::AddGroup(Group::new(
                 walls,
                 "Walls".to_owned(),
-                [1, 2, 3],
+                [1, 2, 3, 255],
             )))
             .expect("the group is added");
 
@@ -694,7 +701,11 @@ mod tests {
         let (model, plan) = import(&model, &document, 1.0);
         assert_eq!(model.groups().count(), 2);
         let group = model.group_named("Walls").expect("the group is reused");
-        assert_eq!(group.color, [1, 2, 3], "an import never recolours a group");
+        assert_eq!(
+            group.color,
+            [1, 2, 3, 255],
+            "an import never recolours a group"
+        );
         assert_eq!(model.beams_in(walls), 1);
         // No group was created, so the log says nothing about one.
         assert!(!plan.lines.iter().any(|line| line.starts_with("group ")));

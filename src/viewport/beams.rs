@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use bevy::light::NotShadowCaster;
+use bevy::material::AlphaMode;
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
 
@@ -85,6 +86,12 @@ impl BeamMaterials {
                     // Unlit: a member must show the colour the user chose, not the key
                     // light's idea of it.
                     unlit: true,
+                    // A member whose group is translucent blends over the scene.
+                    alpha_mode: if colour.is_opaque() {
+                        AlphaMode::Opaque
+                    } else {
+                        AlphaMode::Blend
+                    },
                     ..default()
                 })
             })
@@ -146,12 +153,12 @@ pub(super) fn member_colour(model: &Model, beam: &Beam) -> Color32 {
 /// such group (a state `Model::apply` refuses to create).
 ///
 /// One answer for every place that promises a member's colour: the scene, the ghosts, the
-/// crosshair's preview line and the group table.
+/// crosshair's preview line and the group table. The group's alpha factor is part of it.
 pub(crate) fn group_colour(model: &Model, group: GroupId) -> Color32 {
-    let [red, green, blue] = model
+    let [red, green, blue, alpha] = model
         .group(group)
         .map_or(DEFAULT_GROUP_COLOR, |group| group.color);
-    Color32::from_rgb(red, green, blue)
+    Color32::from_rgba_unmultiplied(red, green, blue, alpha)
 }
 
 /// Replaces the previous scene with the one the model describes.
@@ -270,7 +277,7 @@ mod tests {
 
         // A second group, painted another colour, and a second member that belongs to it: the
         // two are drawn differently, and the display has no say in it.
-        let walls = Group::new(GroupId::new(2), "Walls".to_owned(), [0x10, 0x20, 0x30]);
+        let walls = Group::new(GroupId::new(2), "Walls".to_owned(), [0x10, 0x20, 0x30, 255]);
         model
             .apply(&ModelEdit::AddGroup(walls.clone()))
             .expect("the id is free");
@@ -294,7 +301,7 @@ mod tests {
         model
             .apply(&ModelEdit::UpdateGroup {
                 before,
-                after: walls.with_color([0xAB, 0xCD, 0xEF]),
+                after: walls.with_color([0xAB, 0xCD, 0xEF, 255]),
             })
             .expect("the group exists");
         assert_eq!(

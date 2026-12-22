@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 
 use bevy::light::NotShadowCaster;
+use bevy::material::AlphaMode;
 use bevy::prelude::*;
 use bevy_egui::egui::Color32;
 
@@ -82,6 +83,12 @@ impl NodeMaterials {
                     // Unlit: a node must show the colour the user chose, not the key
                     // light's idea of it.
                     unlit: true,
+                    // A translucent marker blends over the scene, the way the ghost does.
+                    alpha_mode: if color.is_opaque() {
+                        AlphaMode::Opaque
+                    } else {
+                        AlphaMode::Blend
+                    },
                     ..default()
                 })
             })
