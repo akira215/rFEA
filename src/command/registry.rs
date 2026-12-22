@@ -18,7 +18,7 @@ use crate::io::section_file::LibraryEntry;
 use crate::model::{ContourClose, MaterialId, Model, SectionId};
 use crate::shortcut::ShortcutBindings;
 use crate::ui::section_view::SectionSelection;
-use crate::viewport::{Selection, ViewProjection};
+use crate::viewport::{BeamVisibility, Selection, ViewProjection};
 
 /// A command handler: receives the app snapshot and the parsed arguments.
 pub(crate) type CommandFn =
@@ -243,6 +243,9 @@ pub(crate) struct CommandContext<'a> {
     /// Taken by value, unlike the model: a selection is a handful of ids, and the
     /// `toggle` form has to compute its answer from it.
     pub(crate) selection: Selection,
+    /// The beams whose line or profile the user hid, as they stand: what `model beam line|profile`
+    /// prints and what its `toggle` form answers from.
+    pub(crate) beam_visibility: BeamVisibility,
     /// The custom-section draft as it stands: whether one is open, how large it is, what the user
     /// picked in it and which tool is in hand.
     pub(crate) section: SectionSnapshot,

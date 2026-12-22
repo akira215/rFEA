@@ -47,7 +47,7 @@ use crate::model::{
     arc_by_center_angle, arc_by_center_end, arc_through, circumcircle, rectangle_corners,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
-use crate::viewport::{Focus, ViewAxis, ViewProjection};
+use crate::viewport::{BeamPart, Focus, ViewAxis, ViewProjection};
 
 /// Usage line of the `colors` command, also used by its sub-command errors.
 const COLORS_USAGE: &str = "colors [set background solid <#rrggbb> | \
@@ -166,6 +166,7 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            model beam [list | add <start> <end> | \
                            add <x1> <y1> <z1> <x2> <y2> <z2> | split <id> <distance> | \
                            orientation [<id> <angle>] | group <id> <group> | \
+                           line <id> [on|off|toggle] | profile <id> [on|off|toggle] | \
                            delete <id> | tool [on|off|toggle]] | \
                            model group [list | add <name> [<color>] | rename <id> <name> | \
                            color <id> <color> | current [<id>] | section <id> <section|none> | \
@@ -2982,6 +2983,8 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             "split" => split_beam(context, &rest[1..]),
             "orientation" => orient_beam(context, &rest[1..]),
             "group" => regroup_beam(context, &rest[1..]),
+            "line" => beam_shown(context, BeamPart::Line, &rest[1..]),
+            "profile" => beam_shown(context, BeamPart::Profile, &rest[1..]),
             "delete" => delete_beam(context, &rest[1..]),
             "tool" => beam_tool(context, &rest[1..]),
             _ => Err(usage(MODEL_USAGE)),
@@ -6784,6 +6787,45 @@ fn beam_tool(
     Ok(outcome)
 }
 
+/// `model beam line <id> [on|off|toggle]` / `model beam profile <id> [on|off|toggle]`: shows or
+/// hides one drawing of one beam.
+///
+/// A beam is drawn in two parts - its **line**, the thin cylinder standing for the member, and its
+/// **profile**, the section of its group extruded along it - and the two eyes of the `Beams` sheet
+/// queue these very `toggle` lines. The bare form prints the line that reproduces the state as it
+/// stands.
+///
+/// It is **view** state, like the selection: the command returns a view effect, never a model
+/// change, so `undo` cannot touch it and the project document never carries it. `profile … on` on
+/// a beam whose group names no section is accepted - the flag is held until the group names one.
+fn beam_shown(
+    context: &CommandContext<'_>,
+    part: BeamPart,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let (id, action) = match args {
+        [id] => (id.as_str(), None),
+        [id, action] => (id.as_str(), Some(action.as_str())),
+        _ => return Err(usage(MODEL_USAGE)),
+    };
+    let beam = existing_beam(context, id)?.id;
+    let current = context.beam_visibility.shown(part, beam);
+    let shown = match action {
+        None => current,
+        Some("on") => true,
+        Some("off") => false,
+        Some("toggle") => !current,
+        Some(_) => return Err(usage(MODEL_USAGE)),
+    };
+    let line = super::beam_shown_command(beam, part, Some(shown));
+    let outcome = CommandOutcome::text(line);
+    // The bare form only reads the state: it queues nothing for the view to apply.
+    Ok(match action {
+        Some(_) => outcome.effect(Effect::BeamShown { beam, part, shown }),
+        None => outcome,
+    })
+}
+
 /// `model group add <name> [<#rrggbb>]`: creates a group.
 ///
 /// The name is user-defined and **unique**: a name another group already holds gets a number
@@ -7415,7 +7457,7 @@ mod tests {
     use crate::io::section_file::LibraryEntry;
     use crate::model::Model;
     use crate::ui::section_view::SectionSelection;
-    use crate::viewport::Selection;
+    use crate::viewport::{BeamVisibility, Selection};
     use bevy_egui::egui::Color32;
 
     use crate::app::settings::NodeTool;
@@ -7474,6 +7516,7 @@ mod tests {
             projection: ViewProjection::default(),
             model,
             selection: Selection::default(),
+            beam_visibility: BeamVisibility::default(),
             section: SectionSnapshot::default(),
             section_close: None,
             settings: SettingsPaths::default(),
@@ -10051,6 +10094,98 @@ mod tests {
             )))
             .expect("both ends exist");
         model
+    }
+
+    /// Runs `model` with `args` against `model` and a beam visibility of `visibility`.
+    fn run_with_visibility(
+        args: &[&str],
+        model: &Model,
+        visibility: BeamVisibility,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            beam_visibility: visibility,
+            ..context_of(&registry, model)
+        };
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (registry.find("model").expect("command is registered").run)(&context, &args)
+    }
+
+    #[test]
+    fn model_beam_line_and_profile_show_or_hide_one_drawing_of_a_member() {
+        let model = model_with_a_beam();
+
+        // Hiding one drawing prints the canonical line and queues the view effect.
+        let outcome = run_with_visibility(
+            &["beam", "line", "1", "off"],
+            &model,
+            BeamVisibility::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["model beam line 1 off"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::BeamShown {
+                beam: BeamId::new(1),
+                part: BeamPart::Line,
+                shown: false,
+            }
+        );
+
+        // The bare form reads the state as it stands and queues nothing - a beam whose group
+        // names no section still answers for its profile: the flag is simply held.
+        let outcome =
+            run_with_visibility(&["beam", "profile", "1"], &model, BeamVisibility::default())
+                .unwrap();
+        assert_eq!(outcome.lines, ["model beam profile 1 on"]);
+        assert!(outcome.effects.is_empty());
+
+        // `toggle` flips the state the view holds, of that part only.
+        let mut hidden = BeamVisibility::default();
+        hidden.set(BeamPart::Profile, BeamId::new(1), false);
+        let outcome =
+            run_with_visibility(&["beam", "profile", "1", "toggle"], &model, hidden.clone())
+                .unwrap();
+        assert_eq!(outcome.lines, ["model beam profile 1 on"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::BeamShown {
+                beam: BeamId::new(1),
+                part: BeamPart::Profile,
+                shown: true,
+            }
+        );
+        // The line was never hidden, so its own toggle hides it.
+        let outcome =
+            run_with_visibility(&["beam", "line", "1", "toggle"], &model, hidden).unwrap();
+        assert_eq!(outcome.lines, ["model beam line 1 off"]);
+    }
+
+    #[test]
+    fn model_beam_line_and_profile_refuse_what_they_cannot_name() {
+        let model = model_with_a_beam();
+        let error = run_with_visibility(
+            &["beam", "line", "9", "off"],
+            &model,
+            BeamVisibility::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("the id of an existing beam"),
+            "{error}"
+        );
+        for args in [
+            vec!["beam", "line"],
+            vec!["beam", "line", "1", "maybe"],
+            vec!["beam", "line", "1", "on", "extra"],
+            vec!["beam", "profile"],
+            vec!["beam", "profile", "1", "maybe"],
+        ] {
+            assert!(
+                run_with_visibility(&args, &model, BeamVisibility::default()).is_err(),
+                "accepted {args:?}"
+            );
+        }
     }
 
     #[test]

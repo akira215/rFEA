@@ -134,6 +134,12 @@ pub(crate) fn ear_clip(points: &[DVec2]) -> Result<Vec<[u32; 3]>, TriangulateErr
 /// The mesher calls this with a ring that has the holes bridged into it: the ring may visit a
 /// position twice (the two sides of a bridge), which is why the ring is a list of indices rather
 /// than the points themselves - a bridge is two copies of a point, not one point visited twice.
+///
+/// An ear is a convex corner with **no other vertex inside it or on its boundary**, apart from a
+/// twin sitting on one of its own corners - the way the two sides of a bridge read. Blocking the
+/// boundary is what stops a vertex that lines up with the ear's diagonal from folding the ring
+/// over itself; the flat, collinear ring a polygon can be clipped down to encloses no area and
+/// simply ends the clip.
 pub(crate) fn ear_clip_ring(
     points: &[DVec2],
     mut ring: Vec<usize>,
@@ -142,6 +148,7 @@ pub(crate) fn ear_clip_ring(
         return Err(TriangulateError::TooFewPoints);
     }
     let eps = tolerance(points);
+    let touch = length_tolerance(points);
     let mut area = 0.0;
     let mut previous = ring.len() - 1;
     for (index, at) in ring.iter().enumerate() {
@@ -176,12 +183,22 @@ pub(crate) fn ear_clip_ring(
                 continue;
             }
             let blocked = ring.iter().copied().any(|other| {
-                other != previous
-                    && other != current
-                    && other != next
-                    // Only a point *strictly* inside the ear blocks it; a point on its edge - the
-                    // twin of a bridge, say - does not.
-                    && point_in_triangle(points[other], a, b, c, -eps)
+                if other == previous || other == current || other == next {
+                    return false;
+                }
+                let point = points[other];
+                // A point on a corner of the ear is a twin - the two sides of a bridge, or one
+                // corner visited twice - and lies in no interior.
+                if [a, b, c]
+                    .iter()
+                    .any(|corner| corner.distance(point) <= touch)
+                {
+                    return false;
+                }
+                // A point inside the ear **or on its boundary** blocks it: a vertex sitting on the
+                // ear's diagonal would fold the ring over it when the ear is clipped, and the
+                // remainder would stop being a polygon (the corners of an I shape line up so).
+                point_in_triangle(point, a, b, c, eps)
             });
             if blocked {
                 continue;
@@ -192,7 +209,20 @@ pub(crate) fn ear_clip_ring(
             break;
         }
         if !clipped {
-            return Err(TriangulateError::SelfIntersecting);
+            // A ring that still has a convex corner but no ear crosses itself. A ring with **no
+            // convex corner left** is the flat remainder ear clipping can end on - an I shape
+            // leaves its last corners on one line - and it encloses no area, so it is dropped
+            // (the triangles already clipped cover the material) rather than refused.
+            let convex = (0..count).any(|index| {
+                let previous = ring[(index + count - 1) % count];
+                let current = ring[index];
+                let next = ring[(index + 1) % count];
+                cross(points[previous], points[current], points[next]) > eps
+            });
+            if convex {
+                return Err(TriangulateError::SelfIntersecting);
+            }
+            break;
         }
     }
     // The three points left are the last ear, unless they lie exactly on one line.
@@ -296,6 +326,59 @@ mod tests {
         assert!(
             (area - exact).abs() < exact * 1e-2,
             "the triangles cover the sampled circle: {area} vs {exact}"
+        );
+    }
+
+    #[test]
+    fn an_i_shaped_ring_clips_down_to_its_collinear_remainder() {
+        // The twelve corners of an I: two flanges joined by a web (the shape of the `heb` section
+        // of the test project, in metres). Ear clipping runs out of convex corners while four of
+        // them are still left, all on the line `z = -0.029114`: the flat remainder encloses no
+        // area and must be dropped, not refused as a self-crossing ring.
+        let i_shape = vec![
+            DVec2::new(-0.019313, -0.039113999999999996),
+            DVec2::new(0.034938000000000004, -0.039113999999999996),
+            DVec2::new(0.034938000000000004, -0.029114),
+            DVec2::new(0.017188, -0.029114),
+            DVec2::new(0.017188, 0.029114),
+            DVec2::new(0.034938000000000004, 0.029114),
+            DVec2::new(0.034938000000000004, 0.039113999999999996),
+            DVec2::new(-0.019313, 0.039113999999999996),
+            DVec2::new(-0.019313, 0.029114),
+            DVec2::new(0.007813, 0.029114),
+            DVec2::new(0.007813, -0.029114),
+            DVec2::new(-0.019313, -0.029114),
+        ];
+        let triangles = ear_clip(&i_shape).expect("the I clips");
+        assert_eq!(triangles.len(), i_shape.len() - 2, "n - 2 triangles");
+        // Every triangle turns the same way, and together they cover the I exactly: the two
+        // flanges of 10 mm and the web between them.
+        for [a, b, c] in &triangles {
+            assert!(
+                cross(
+                    i_shape[*a as usize],
+                    i_shape[*b as usize],
+                    i_shape[*c as usize]
+                ) > 0.0,
+                "a triangle turned backwards"
+            );
+        }
+        let area: f64 = triangles
+            .iter()
+            .map(|[a, b, c]| {
+                cross(
+                    i_shape[*a as usize],
+                    i_shape[*b as usize],
+                    i_shape[*c as usize],
+                ) / 2.0
+            })
+            .sum();
+        let flanges = 2.0 * 0.054251 * 0.01;
+        let web = 0.009375 * 0.058228;
+        let exact = flanges + web;
+        assert!(
+            (area - exact).abs() < 1e-9 * exact.max(1.0),
+            "the triangles cover the I: {area} vs {exact}"
         );
     }
 

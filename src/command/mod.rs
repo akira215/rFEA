@@ -59,7 +59,9 @@ use crate::ui::tiles::{LayoutRequest, Pane, TileSide, TilesState};
 use crate::ui::ui_settings::UiSettingsDialog;
 use crate::ui::units_dialog::UnitsDialog;
 use crate::ui::unsaved_dialog::UnsavedDialog;
-use crate::viewport::{Focus, MoveTool, Selection, ViewAxis, ViewProjection};
+use crate::viewport::{
+    BeamPart, BeamVisibility, Focus, MoveTool, Selection, ViewAxis, ViewProjection,
+};
 
 mod builtin;
 mod clean;
@@ -376,6 +378,18 @@ pub(crate) enum Effect {
     CurrentGroup(GroupId),
     /// Replace how the beams are drawn and highlighted.
     Beams(BeamDisplay),
+    /// Show or hide one drawing of one beam (`model beam line|profile <id> on|off|toggle`).
+    ///
+    /// **View** state, like the selection: it is never a model change, so `undo` cannot touch it
+    /// and the project document never carries it.
+    BeamShown {
+        /// The beam whose drawing changes.
+        beam: BeamId,
+        /// Which of its two drawings the change is about - its line or its profile.
+        part: BeamPart,
+        /// Whether that drawing is shown.
+        shown: bool,
+    },
     /// Replace how the custom-section editor draws the draft: its points, its lines and the ring
     /// around a point that is still open.
     SectionDisplay(SectionDisplay),
@@ -2368,6 +2382,27 @@ pub(crate) fn beam_group_command(id: BeamId, group: GroupId) -> String {
     format!("model beam group {} {}", id, group)
 }
 
+/// The word a part of a beam's drawing is named by on the command line.
+pub(crate) fn beam_part_token(part: BeamPart) -> &'static str {
+    match part {
+        BeamPart::Line => "line",
+        BeamPart::Profile => "profile",
+    }
+}
+
+/// The command that shows or hides one drawing of beam `id`, or flips it when `shown` is `None`.
+///
+/// The two eyes of the `Beams` sheet queue this very line: `… toggle` for the row they sit in,
+/// and `… on` / `… off` per beam when the click fills a multiple selection.
+pub(crate) fn beam_shown_command(beam: BeamId, part: BeamPart, shown: Option<bool>) -> String {
+    let state = match shown {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "toggle",
+    };
+    format!("model beam {} {beam} {state}", beam_part_token(part))
+}
+
 /// Which of the two highlight lines a `beams` command is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BeamHighlight {
@@ -2696,6 +2731,8 @@ pub(crate) struct CommandTargets<'w> {
     model: ResMut<'w, Model>,
     /// The nodes selected in the 3D view.
     selection: ResMut<'w, Selection>,
+    /// The beams whose line or profile the user hid (`model beam line|profile`).
+    beam_visibility: ResMut<'w, BeamVisibility>,
     /// The graphical move of the 3D selection: what `model node move` arms and the block ends.
     move_tool: ResMut<'w, MoveTool>,
     /// The custom-section draft the editor draws into.
@@ -2826,6 +2863,7 @@ pub(crate) fn dispatch_commands(
             projection: *targets.projection,
             model: &targets.model,
             selection: targets.selection.clone(),
+            beam_visibility: targets.beam_visibility.clone(),
             section: SectionSnapshot {
                 open: targets.section_view.has_draft(),
                 name: targets.section_view.title().map(str::to_owned),
@@ -2930,6 +2968,13 @@ pub(crate) fn dispatch_commands(
                     *targets.beam_tool = next;
                 }
                 Effect::Beams(next) => *targets.beams = next.clamped(),
+                Effect::BeamShown { beam, part, shown } => {
+                    // Only a real change takes a new value: a redundant write would mark the
+                    // visibility changed and rebuild the beam scene for nothing.
+                    if targets.beam_visibility.shown(part, beam) != shown {
+                        targets.beam_visibility.set(part, beam, shown);
+                    }
+                }
                 Effect::Cursor(next) => *targets.cursor = next.clamped(),
                 Effect::SelectionWindow(next) => *targets.selection_window = next.clamped(),
                 Effect::Shortcuts(next) => {
@@ -2997,7 +3042,11 @@ pub(crate) fn dispatch_commands(
                         // must ask before throwing it away.
                         targets.project.mark_dirty();
                     }
-                    prune_selection(&targets.model, &mut targets.selection);
+                    prune_view_state(
+                        &targets.model,
+                        &mut targets.selection,
+                        &mut targets.beam_visibility,
+                    );
                 }
                 Effect::Undo => {
                     match apply_undo(
@@ -3008,7 +3057,11 @@ pub(crate) fn dispatch_commands(
                     ) {
                         Undone::Model => {
                             targets.project.mark_dirty();
-                            prune_selection(&targets.model, &mut targets.selection);
+                            prune_view_state(
+                                &targets.model,
+                                &mut targets.selection,
+                                &mut targets.beam_visibility,
+                            );
                         }
                         // A draft edit is not part of the project document: nothing to mark
                         // dirty, only the canvas to repaint.
@@ -3027,7 +3080,11 @@ pub(crate) fn dispatch_commands(
                     ) {
                         Undone::Model => {
                             targets.project.mark_dirty();
-                            prune_selection(&targets.model, &mut targets.selection);
+                            prune_view_state(
+                                &targets.model,
+                                &mut targets.selection,
+                                &mut targets.beam_visibility,
+                            );
                         }
                         Undone::Draft => {
                             redraw.write(RequestRedraw);
@@ -4024,7 +4081,11 @@ pub(crate) fn dispatch_commands(
                                     // Imported geometry is unsaved work like any other.
                                     targets.project.mark_dirty();
                                 }
-                                prune_selection(&targets.model, &mut targets.selection);
+                                prune_view_state(
+                                    &targets.model,
+                                    &mut targets.selection,
+                                    &mut targets.beam_visibility,
+                                );
                             }
                             Err(error) => lines.push(LogLine::new(
                                 LogKind::Error,
@@ -4228,6 +4289,7 @@ fn open_project_document(targets: &mut CommandTargets<'_>, path: &Path, lines: &
             }
             *targets.model = loaded.model;
             *targets.selection = Selection::default();
+            *targets.beam_visibility = BeamVisibility::default();
             // A document replaces the model as a whole, so no change of the previous one
             // could be undone against it: the stacks start empty.
             targets.history.clear();
@@ -4305,6 +4367,7 @@ fn save_project_document(
 fn start_new_project(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>) {
     *targets.model = Model::default();
     *targets.selection = Selection::default();
+    *targets.beam_visibility = BeamVisibility::default();
     targets.history.clear();
     *targets.units = UnitSettings::default();
     let defaults = GridSettings::default();
@@ -4887,13 +4950,15 @@ fn apply_redo(
     redone
 }
 
-/// Keeps the selection to the nodes the model still holds.
+/// Keeps the selection and the beams' eyes to the objects the model still holds.
 ///
 /// Called after every change to the model - a command, an undo, a redo - because the
 /// selection is what the overlays draw: an id the model no longer holds would be a ring
-/// around nothing, or a `select node 9` line that fails when it is replayed.
-fn prune_selection(model: &Model, selection: &mut Selection) {
+/// around nothing, or a `select node 9` line that fails when it is replayed. A hidden beam's
+/// id is dropped the same way, so a member created again under a fresh id comes back drawn.
+fn prune_view_state(model: &Model, selection: &mut Selection, visibility: &mut BeamVisibility) {
     selection.retain_existing(model);
+    visibility.retain_existing(model);
 }
 
 /// The pane whose tab the new selection opens, or `None` when the sheets stay as they are.
@@ -5107,6 +5172,7 @@ mod tests {
             projection: ViewProjection::default(),
             model: empty_model(),
             selection: Selection::default(),
+            beam_visibility: BeamVisibility::default(),
             section: SectionSnapshot::default(),
             section_close: None,
             settings: SettingsPaths::default(),
@@ -8342,6 +8408,7 @@ mod tests {
         world.init_resource::<UnitSettings>();
         world.init_resource::<Model>();
         world.init_resource::<Selection>();
+        world.init_resource::<BeamVisibility>();
         world.init_resource::<MoveTool>();
         world.init_resource::<SectionView>();
         world.init_resource::<History>();
@@ -8397,6 +8464,7 @@ mod tests {
             .init_resource::<UnitSettings>()
             .init_resource::<Model>()
             .init_resource::<Selection>()
+            .init_resource::<BeamVisibility>()
             .init_resource::<MoveTool>()
             .init_resource::<SectionView>()
             .init_resource::<MaterialView>()

@@ -74,7 +74,10 @@ src/app/input.rs           UiPointerCapture: the panels' hit test the camera hon
 src/app/icon.rs            AppIconPlugin: runtime title-bar icon
 src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, CommandTargets,
                            CommandPanels, dispatch_commands (the only writer), canonical-line
-                           helpers, COMMAND_REFERENCE; `SectionMethod` = the five ways a section
+                           helpers (`beam_shown_command`/`beam_part_token`), COMMAND_REFERENCE;
+                           `Effect::BeamShown { beam, part, shown }` -> `BeamVisibility` (view
+                           state, `prune_view_state` prunes the selection and the eyes after every
+                           model change and clears both on `file new|open`); `SectionMethod` = the five ways a section
                            can be described (the `Sections` sheet's menu), each a `section …`
                            line; `MeshMethod { Refine, Node }` (the mesh tool's two methods,
                            `section tool mesh …`) and the section-mesh effects
@@ -168,6 +171,9 @@ src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behav
                            `model node add` / `model beam add` cut the member a created node
                            lands inside, `model beam split <id> <distance>` cuts one at a distance from
                            its start - the middle snapping is that same cut at half the length -
+                           `model beam line|profile <id> [on|off|toggle]` (`beam_shown`: hides or
+                           shows that drawing of a member, prints the canonical line, answers the
+                           bare form with the state as it stands, returns `Effect::BeamShown`) -
                            `split_edits` / `split_member` - `model node move by <dx> <dy> <dz>` and the
                            `translate_edits` plan behind every move: the selection by one vector, the
                            cuts it makes and the merges a node landing on another one causes, all in
@@ -237,7 +243,12 @@ src/model/section/mod.rs   SectionId and Section (id, unique name, the parametri
                            mesh was built around, restored by `section edit`), SectionError
                            (Shape/Contour/Region/Tessellation/Draft),
                            `Section::new`/`restore`/`new_custom` (checked_tessellation: a stored
-                           mesh must cover the outline) - the profiles of the model
+                           mesh must cover the outline), `profile()` -> `Option<Profile>` (the 3D
+                           view's extrusion, see `profile.rs`) - the profiles of the model
+src/model/section/profile.rs  `Profile { rings, caps }` + `Profile::of(&Contours)`: what the 3D view
+                           extrudes - every solid part's boundary rings sampled at `MESH_CHORD`
+                           (outline CCW, holes CW, `Regions`' own winding) and the material
+                           triangulated (`SectionMesh::of`) for the caps - derived, never stored
 src/model/section/contour.rs  the section geometry: Edge (straight or on a circular Arc), the
                            closed Loop/Outline builders and Contours, whose moments are integrated
                            in closed form (Green's theorem over line and arc edges, the trig powers
@@ -477,7 +488,14 @@ src/model/section/tessellation.rs  the quality mesh the FEM runs on: SizeSite { 
 src/model/triangulate.rs   the one ear clipper: `ear_clip`/`ear_clip_ring` (a ring, so a bridged
                            polygon with copies of a point clips), the strict self-intersection
                            check, and the geometry predicates `cross`/`point_in_triangle`/
-                           `segments_intersect`/`on_segment`/`self_intersects`/`tolerance`
+                           `segments_intersect`/`on_segment`/`self_intersects`/`tolerance`;
+                           an ear is **blocked** by a vertex inside it **or on its boundary**
+                           (except a twin at one of its corners - the two sides of a bridge;
+                           `touch` = `length_tolerance`), because a vertex on the ear's diagonal
+                           would fold the ring when the ear is clipped (the corners of an I shape
+                           line up that way); a ring with no convex corner left is a **flat
+                           remainder** (all collinear) and is dropped, only a ring that still has
+                           a convex corner but no ear is `SelfIntersecting`
 src/model/node.rs          NodeId (attributed by the model, never reused) and Node (id + SI position)
 src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, its group, and its
                            orientation: a rotation about its own axis in radians, measured from the
@@ -643,6 +661,9 @@ src/ui/tiles.rs            the tiled workspace: Pane (Viewport, Console, ToolSid
                            `TabStrip` is the `SystemParam` bundling `TabRename` +
                            `MessageWriter<CommandRequest>` + `Res<MenuSettings>` (the system is
                            at Bevy's 16-parameter limit)
+src/ui/eye_glyph.rs        the eye glyph drawn in more than one place: `paint_eye` - the mesh eye of
+                           the `Tessellation` frame of the `sections` pane and both eyes of every row
+                           of the `Beams` sheet (the member's line and its profile) are one drawing
 src/ui/snap_glyph.rs       the snapping marks drawn in more than one place: `paint_tangent_glyph`
                            (a circle of `radius` with its 45-degree tangent line, touching it at the
                            upper-right diagonal point) - the status bar's `Tangent` icon and the
@@ -726,11 +747,21 @@ src/ui/node_table.rs       the `Nodes` sheet of the properties panel: an egui_ex
                            command per committed gesture, never per frame; no colour column (one colour
                            paints them all) and no body title (the panel's tab names the sheet)
 src/ui/beam_table.rs       the `Beams` sheet of the properties panel: the same sheet idiom over the
-                           model's beams - id, the two (read-only) ends, a group combo box (colour
+                           model's beams - id, the two (read-only) ends (the three id columns are
+                           sized for `ID_DIGITS` = 5 digits: `ID_WIDTH` = `DIGIT_WIDTH` 7.34375 x 5
+                           + 1.3 = 38 pt, and `END_WIDTH`/`END_MIN` are that same width, so the ends
+                           can only be widened; guard test `the_id_columns_hold_five_digits`), a
+                           group combo box (colour
                            swatch + name, `model beam group <id> <group>`), an editable orientation,
-                           delete, and a `+` row that joins two typed node ids; a committed orientation
-                           or a picked group fills every beam selected in the 3D view when the edited
-                           row is one of them; it carries no body title either
+                           two **eye** columns headed `Line` and `Sect.` (`beam_table_line_title` /
+                           `beam_table_profile_title`, `EYE_WIDTH` 34 to hold the title; the
+                           member's line and its profile: `eye_cell`, lit while that part is drawn,
+                           dim while hidden, dimmed further and inert for a profile whose group names
+                           no section; a click queues `model beam line|profile <id> toggle`), delete,
+                           and a `+` row that joins
+                           two typed node ids; a committed orientation, a picked group or an eye
+                           click fills every beam selected in the 3D view when the edited row is one
+                           of them; it carries no body title either
 src/ui/group_table.rs      the `Groups` sheet of the properties panel: id, an editable name
                            (`model group rename`), the colour swatch (`model group color`, one command
                            per pick), the **section combo** (`model group section`, with `- None -`
@@ -1178,10 +1209,17 @@ src/shortcut/file.rs       ShortcutStore: the user file `shortcuts.toml` (load o
                            `parse`/`to_text`, and the test that keeps `res/shortcuts/default.toml`
                            equal to the actions in code
 src/i18n/mod.rs            Language + include!(translations.rs): compile-time strings only
-src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + key light), the WindowClear `Camera2d`
-                           that paints the window behind the tiled workspace, the EguiHost `Camera2d`
-                           that owns the egui context (rendered after the 3D view), plugin chain,
-                           camera system order
+src/viewport/mod.rs        ViewportPlugin: Z-up scene (camera + **studio light**), the WindowClear
+                           `Camera2d` that paints the window behind the tiled workspace, the
+                           EguiHost `Camera2d` that owns the egui context (rendered after the 3D
+                           view), plugin chain, camera system order, `BeamVisibility` resource
+                           init, re-exports `BeamPart`/`BeamVisibility`; the **studio light**:
+                           `KeyLight` is a *child of the `ViewportCamera`* entity with the fixed
+                           camera-space rotation `studio_light_transform()` (`looking_to` along
+                           `STUDIO_LIGHT_DIRECTION` - from the upper left of the view, in front
+                           of the viewer, so it follows the view like a CAD viewport's light), and
+                           `GlobalAmbientLight` is raised to `AMBIENT_BRIGHTNESS` (2600 cd/m2, ~35 %
+                           of the 10 000 lux key - Bevy's 80 would leave the dark side black)
 src/viewport/orbit.rs      OrbitCamera, ViewAxis, ViewProjection, ViewTransition, drag_gesture,
                            `view_drag`/`ViewDrag` (the one chord table every view asks - the 3D
                            camera and the section editor's 2D canvas); `ViewAxis` and its
@@ -1194,10 +1232,33 @@ src/viewport/nodes.rs      NodeMarkersPlugin: the scene derived from the Model (
                            node in the one `NodeDisplay` colour, rebuilt on change); each marker
                            carries the `NodeId` it stands for, so the graphical move can hide it while
                            the ghost stands in its place
-src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model (one unlit cylinder per
-                           beam, between the positions of its two nodes, painted in the colour of
-                           **its group** - `group_colour`, the one answer the ghosts share - rebuilt on
-                           change); each member carries the `BeamId`, for the same reason
+src/viewport/beams.rs      BeamMarkersPlugin: the scene derived from the Model - a beam in up to **two
+                           drawings**, each with an eye in the `Beams` sheet (`BeamVisibility`): its
+                           **line** (one unlit cylinder between the positions of its two nodes, unit
+                           glyph scaled to `BeamDisplay`) and its **profile** - `profiles_for` +
+                           `profile_frame` + `profile_transform`: the section of its group, extruded
+                           along the member, its origin on the start node, its frame the member's own
+                           (`x` axis, `y` `reference_axis`, `z = x × y`, where the section's **Z**
+                           stands), scaled to the length - when the group names one; both painted in
+                           the colour of **its group** (`group_colour`, alpha included, the one answer
+                           the ghosts share) and rebuilt on a change of model, display or eyes; each
+                           entity carries the `BeamId` (`BeamMember`), for the same reason.
+                           `BeamMaterials` keeps **two caches per colour** - `line` (flat, `unlit`)
+                           and `profile` (`member_material(colour, false)`: matte, `metallic 0`,
+                           `roughness 1`, `reflectance 0`), so the extruded shape is shaded by the
+                           studio light while the line stays flat
+src/viewport/profiles.rs   the extruded section of a beam's group: `Extrusion::of(&Profile)` - the
+                           side walls of every ring (`(0, dz, −dy)` normals: an outline CCW, a hole
+                           CW, so the bore faces its void) and a cap at each end (the cap mesh faces
+                           `+x`, the near one is reversed), flat normals, **one metre long** along the
+                           member's local `x` (the entity's `x` scale is the member's length);
+                           `ProfileMeshes` = the `SectionId -> Handle<Mesh>` cache, cleared with a
+                           model change
+src/viewport/visibility.rs `BeamPart { Line, Profile }` and `BeamVisibility` (Resource): the beams
+                           whose line / profile the user hid (`hidden_lines` / `hidden_profiles`
+                           sets, `shown`/`set`, `retain_existing` pruned with the selection) - **view**
+                           state: written only by `Effect::BeamShown`, never undoable, never in the
+                           project document
 src/viewport/move_tool.rs  MoveToolPlugin: the graphical move - the grab a press on a node **of the
                            selection** (`MoveTool::grab`), on a selected **member, by its middle**
                            (`MoveTool::grab_beam`), or the **origin pick** (`arm_origin` ->
@@ -1459,7 +1520,13 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
     `GroupNameTaken` check is the safety net. The one colour conversion (`group_colour` in
     `viewport/beams.rs`) is what the scene, the two ghosts and the crosshair's preview line all
     promise, and there is no user beam colour any more: `BeamDisplay` carries the thickness and the
-    highlights only;
+    highlights only. A member whose **group names a section** is drawn in a second part as well -
+    that section extruded along it (`viewport/profiles.rs`), the same group colour and alpha, its
+    section Z on the member's local `z = x × y` so it turns with the ends and the orientation -
+    and **shaded**: matte PBR under the view-fixed studio light (`viewport/mod.rs`), so the faces
+    of the extrusion read in 3D, while the line stays flat and unlit. Each part has its own eye in
+    the `Beams` sheet (`model beam line|profile`, `BeamVisibility`, session-only view state:
+    `file save` never writes it and `undo` never touches it);
   - **a gesture is one command**: the node table keeps a `NodeDraft` per row and commits with
     `model node move` when the drag or the typed edit ends, and the node tool
     queues one `model node add` per click (press and release on the same spot), so one user action is

@@ -20,6 +20,7 @@ use egui_extras::{Column, TableBuilder, TableRow};
 
 use super::app_bar::bar_height;
 use super::chrome;
+use super::eye_glyph::paint_eye;
 use super::group_table::colour_of;
 use super::properties::PropertiesPanel;
 use super::sidebar::{self, SidebarPanel};
@@ -30,11 +31,11 @@ use crate::app::settings::{
     AngleUnit, FontSettings, GuiColors, PROPERTIES_MAX_FRACTION, PROPERTIES_WIDTH_MIN,
     PropertiesLayout, PropertiesTab, SidebarLayout, UnitSettings, clamp_properties_width,
 };
-use crate::command::{CommandRequest, beam_group_command};
+use crate::command::{CommandRequest, beam_group_command, beam_shown_command};
 use crate::i18n::{Language, Translations};
 use crate::model::units::{SAME_ANGLE, format_number, from_radians, to_radians};
 use crate::model::{Beam, BeamId, GroupId, Model};
-use crate::viewport::Selection;
+use crate::viewport::{BeamPart, BeamVisibility, Selection};
 
 /// Id of the root ui the panel is built in.
 const ROOT_UI_ID: &str = "rfea_beam_table_root";
@@ -54,14 +55,22 @@ const GRAB_WIDTH: f32 = 8.0;
 /// Inner margin of the panel, in egui points.
 const MARGIN: i8 = 8;
 
-/// Width of the id column, in egui points.
-const ID_WIDTH: f32 = 34.0;
+/// Width one digit of the body font advances, in egui points: the default font gives every digit
+/// the same advance, `7.34375` pt at the default 13 pt menu size.
+const DIGIT_WIDTH: f32 = 7.34375;
 
-/// Width a node-id column starts with, in egui points.
-const END_WIDTH: f32 = 44.0;
+/// Most digits an id column is sized for: five. Every id column - the beam's own `#` and the two
+/// ends - holds that many, and no narrower: five digits are 36.7 pt wide.
+const ID_DIGITS: usize = 5;
 
-/// Narrowest a node-id column can be dragged to, in egui points.
-const END_MIN: f32 = 34.0;
+/// Width of the id column, in egui points: [`ID_DIGITS`] digits and a little slack.
+const ID_WIDTH: f32 = DIGIT_WIDTH * ID_DIGITS as f32 + 1.3;
+
+/// Width a node-id column starts with, in egui points: the [`ID_DIGITS`] digits of [`ID_WIDTH`].
+const END_WIDTH: f32 = ID_WIDTH;
+
+/// Narrowest a node-id column can be dragged to, in egui points: the same five digits.
+const END_MIN: f32 = ID_WIDTH;
 
 /// Widest a node-id column can be dragged to, in egui points.
 const END_MAX: f32 = 160.0;
@@ -87,6 +96,19 @@ const GROUP_MAX: f32 = 220.0;
 /// Width of the action column - the delete button of a row, the add button of the last
 /// one - in egui points.
 const ACTION_WIDTH: f32 = 44.0;
+
+/// Width of an eye column - the line and the profile of a member - in egui points.
+///
+/// It holds the column's title (`Line`, `Sect.`) as well as the eye below it, so it is wider than
+/// the glyph of the control.
+const EYE_WIDTH: f32 = 34.0;
+
+/// Side of the square an eye glyph is painted in, centred in its cell, in egui points.
+const EYE_GLYPH: f32 = 14.0;
+
+/// Alpha an eye that has nothing to show - the profile of a beam whose group names no section -
+/// is dimmed with, multiplied into the well's idle foreground.
+const DISABLED_GLYPH: f32 = 0.35;
 
 /// Height of the header and of one row, in egui points.
 const ROW_HEIGHT: f32 = 21.0;
@@ -158,6 +180,8 @@ pub(crate) struct BeamTablePanel {
 struct TableData<'a> {
     /// The model the rows list.
     model: &'a Model,
+    /// Which part of each beam the 3D view draws: the two eyes of every row read it.
+    visibility: &'a BeamVisibility,
     /// Display units of the project.
     units: UnitSettings,
     /// The objects selected in the 3D view: the rows of the selected beams are the chosen
@@ -220,6 +244,7 @@ pub(crate) fn beam_table_panel(
     model: Res<Model>,
     units: Res<UnitSettings>,
     selected: Res<Selection>,
+    visibility: Res<BeamVisibility>,
     sidebar_layout: Res<SidebarLayout>,
     sidebar: Res<SidebarPanel>,
     mut panel: ResMut<BeamTablePanel>,
@@ -282,6 +307,7 @@ pub(crate) fn beam_table_panel(
     } = &mut *panel;
     let mut data = TableData {
         model: &model,
+        visibility: &visibility,
         units: *units,
         selected: &selected,
         hovered_row,
@@ -400,7 +426,8 @@ fn draw_beam_table(
     response.response.rect
 }
 
-/// The columns of the sheet: the id, the two ends, the group, the orientation and the action.
+/// The columns of the sheet: the id, the two ends, the group, the orientation, the two eyes and
+/// the action.
 ///
 /// Nothing is a `remainder`: a column that shares "what is left" cannot be sized against the
 /// infinitely wide content ui of the scroll area the sheet pans in, and a `clip`ped
@@ -422,17 +449,24 @@ fn columns() -> [Column; COLUMNS] {
             .resizable(true)
             .range(ANGLE_MIN..=ANGLE_MAX)
             .clip(true),
+        Column::exact(EYE_WIDTH).resizable(false),
+        Column::exact(EYE_WIDTH).resizable(false),
         Column::exact(ACTION_WIDTH).resizable(false),
     ]
 }
 
-/// Number of columns: the id, the two ends, the group, the orientation and the action.
-const COLUMNS: usize = 6;
+/// Number of columns: the id, the two ends, the group, the orientation, the two eyes (the line
+/// and the profile) and the action.
+const COLUMNS: usize = 8;
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
     /// The model the rows list.
     model: &'a Model,
+    /// Which part of each beam the 3D view draws: the two eyes of the row read it.
+    visibility: &'a BeamVisibility,
+    /// The chrome colours the well is drawn with.
+    colors: GuiColors,
     /// Angle unit of the project.
     unit: AngleUnit,
     /// The rows an edit is in flight for.
@@ -499,6 +533,8 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
 
     let mut context = RowContext {
         model,
+        visibility: data.visibility,
+        colors,
         unit,
         drafts,
         selected: data.selected,
@@ -525,7 +561,8 @@ fn table(ui: &mut egui::Ui, data: &mut TableData<'_>) {
     drafts.retain(|id, _| model.beam(*id).is_some());
 }
 
-/// The header labels: the id, the two ends, the orientation and the action column.
+/// The header labels: the id, the two ends, the group, the orientation, the two eyes (the line
+/// and the profile) and the action column.
 ///
 /// The labels are centred in their column and plain, so they take the text colour of the
 /// well they sit in. `RichText::strong()` must **not** be used here: it resolves to
@@ -537,6 +574,8 @@ fn header_cells(row: &mut TableRow<'_, '_>, t: &Translations) {
         t.beam_table_end,
         t.beam_table_group,
         t.beam_table_orientation,
+        t.beam_table_line_title,
+        t.beam_table_profile_title,
         "",
     ] {
         row.col(|ui| {
@@ -700,6 +739,38 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
         }
     }
 
+    // The two eyes: the line of the member and its profile - the section of its group, extruded
+    // along it. A click flips one part of the row's beam, or of the whole selection when the row
+    // is one of several selected members; the state itself is view state, and the command bus
+    // is the one that writes it.
+    let mut toggled: Vec<(BeamPart, bool)> = Vec::new();
+    for part in [BeamPart::Line, BeamPart::Profile] {
+        // A member whose group names no section has no profile to show: the eye is inert.
+        let section = context
+            .model
+            .group(beam.group)
+            .is_some_and(|group| group.section.is_some());
+        let enabled = part == BeamPart::Line || section;
+        let on = context.visibility.shown(part, id);
+        let label = match part {
+            BeamPart::Line => t.beam_table_line,
+            BeamPart::Profile => t.beam_table_profile,
+        };
+        let colors = context.colors;
+        let (_, cell) = row.col(|ui| {
+            let response = eye_cell(ui, on, enabled, label, colors);
+            hovered |= response.hovered();
+            if enabled && response.clicked() {
+                toggled.push((part, !on));
+            }
+        });
+        hovered |= cell.hovered();
+    }
+    for (part, shown) in toggled {
+        let lines = filled_visibility(id, part, shown, context.selected, context.visibility);
+        context.commands.extend(lines);
+    }
+
     let (_, delete_response) = row.col(|ui| {
         let delete = ui.add(egui::Button::new("×").small());
         hovered |= delete.hovered();
@@ -713,6 +784,56 @@ fn beam_row(row: &mut TableRow<'_, '_>, beam: &Beam, context: &mut RowContext<'_
     // Report the row the pointer is over now: its band is painted on the next pass.
     if hovered {
         *context.next_hovered = Some(id);
+    }
+}
+
+/// Draws one eye cell of a row: the square of one part of a member, centred in its column.
+///
+/// An eye whose part is **drawn** reads lit - the raised plate and the strong glyph, like an open
+/// tab - and one whose part the user hid stays flat in the well's idle colour. An eye with
+/// nothing to show - the profile of a member whose group names no section - is dimmed further and
+/// takes no click. The hover text is the control's name, like every icon-only control.
+fn eye_cell(
+    ui: &mut egui::Ui,
+    on: bool,
+    enabled: bool,
+    label: &str,
+    colors: GuiColors,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    // The whole cell is the target, so a click anywhere in the column flips the eye.
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ui.available_height()),
+        sense,
+    );
+    let on_well = chrome::foregrounds(colors.background_intermediate);
+    let fill = if enabled {
+        chrome::tab_fill(on, response.hovered(), colors)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let color = if !enabled {
+        on_well.idle.gamma_multiply(DISABLED_GLYPH)
+    } else if on {
+        on_well.strong
+    } else if response.hovered() {
+        on_well.hovered
+    } else {
+        on_well.idle
+    };
+    let glyph = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(EYE_GLYPH));
+    ui.painter()
+        .rect_filled(glyph.expand(3.0), egui::CornerRadius::same(3), fill);
+    paint_eye(ui.painter(), glyph, color);
+    let response = response.on_hover_text(label);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
     }
 }
 
@@ -749,6 +870,9 @@ fn add_row(
             ui.label(format_number(0.0));
         });
     });
+    // The two eye columns belong to a member that exists: a new one is drawn in both parts.
+    row.col(|_ui| {});
+    row.col(|_ui| {});
     row.col(|ui| {
         // Two ends that name no node, or the same one, cannot make a beam.
         let ready = add.0 > 0 && add.1 > 0 && add.0 != add.1;
@@ -860,6 +984,36 @@ fn filled_group(
         }
     }
     lines
+}
+
+/// The lines one eye click writes, the same fill a committed orientation or a picked group does.
+///
+/// The clicked beam always takes the state the click asks for - the opposite of what it shows.
+/// When its row is part of a **multiple selection** of beams, the whole selection does: the
+/// selection is the subject of the edit, so one eye flips every selected member. Every member is
+/// written **once**, and one the view already draws as asked gets no line - so a click over a
+/// mixed selection only touches the members it really flips.
+///
+/// Nothing here changes the view: the lines go to the command bus, so each flipped member is its
+/// own log line. The state is view state, so no line is an undo entry either.
+fn filled_visibility(
+    edited: BeamId,
+    part: BeamPart,
+    shown: bool,
+    selected: &Selection,
+    visibility: &BeamVisibility,
+) -> Vec<String> {
+    // One selected beam is not a fan-out: its own row carries the flip already.
+    let targets: Vec<BeamId> = if selected.beam_count() > 1 && selected.contains_beam(edited) {
+        selected.iter_beams().collect()
+    } else {
+        vec![edited]
+    };
+    targets
+        .into_iter()
+        .filter(|id| visibility.shown(part, *id) != shown)
+        .map(|id| beam_shown_command(id, part, Some(shown)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1164,5 +1318,113 @@ mod tests {
         let mut picked = model.clone();
         assert!(picked.set_current_group(GroupId::new(2)));
         assert_eq!(group_name(&picked, picked.current_group()), "Walls");
+    }
+
+    #[test]
+    fn the_id_columns_hold_five_digits() {
+        // The id column and the two end columns are sized for an id of up to `ID_DIGITS` digits:
+        // a wider id would wrap or be clipped in the 21 pt row. The default font's digits all have
+        // the same advance, so the widest id is that many nines.
+        const BODY: f32 = 13.0;
+        let ctx = egui::Context::default();
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            width = ui
+                .painter()
+                .layout_no_wrap(
+                    "9".repeat(ID_DIGITS),
+                    egui::FontId::proportional(BODY),
+                    egui::Color32::WHITE,
+                )
+                .size()
+                .x;
+        });
+        output.textures_delta.clear();
+        for (column, available) in [
+            ("id", ID_WIDTH),
+            ("start/end", END_WIDTH),
+            ("start/end at its narrowest", END_MIN),
+        ] {
+            assert!(
+                width <= available,
+                "a {ID_DIGITS}-digit id is {width} pt wide, wider than the {available} pt {column} column"
+            );
+        }
+    }
+
+    #[test]
+    fn the_eye_column_titles_fit_their_columns() {
+        // The header of each eye column is centred in the column: a title wider than `EYE_WIDTH`
+        // would wrap or be clipped in the 21 pt header row. Measured in the body font at the
+        // default menu size (13 pt), for both languages - `Ligne` is the widest of them.
+        const BODY: f32 = 13.0;
+        let ctx = egui::Context::default();
+        let titles = ["Line", "Sect.", "Ligne"];
+        let mut widths = Vec::new();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for title in titles {
+                widths.push(
+                    ui.painter()
+                        .layout_no_wrap(
+                            title.to_owned(),
+                            egui::FontId::proportional(BODY),
+                            egui::Color32::WHITE,
+                        )
+                        .size()
+                        .x,
+                );
+            }
+        });
+        // The pass laid the text out; the font atlas it touched is not ours to keep.
+        output.textures_delta.clear();
+        for (title, width) in titles.iter().zip(widths) {
+            assert!(
+                width <= EYE_WIDTH,
+                "{title:?} is {width} pt wide, wider than the {EYE_WIDTH} pt eye column"
+            );
+        }
+    }
+
+    #[test]
+    fn an_eye_flip_fills_the_whole_selection() {
+        let selection = selected(&[1, 2]);
+        let visibility = BeamVisibility::default();
+
+        // Hiding the line of a selected row hides it for every selected member - never beam 3.
+        assert_eq!(
+            filled_visibility(
+                BeamId::new(1),
+                BeamPart::Line,
+                false,
+                &selection,
+                &visibility
+            ),
+            ["model beam line 1 off", "model beam line 2 off"]
+        );
+
+        // A member the view already draws as asked gets no line.
+        let mut hidden = BeamVisibility::default();
+        hidden.set(BeamPart::Line, BeamId::new(2), false);
+        assert_eq!(
+            filled_visibility(BeamId::new(1), BeamPart::Line, false, &selection, &hidden),
+            ["model beam line 1 off"]
+        );
+        // Showing the selection again writes only the member that is hidden.
+        assert_eq!(
+            filled_visibility(BeamId::new(1), BeamPart::Line, true, &selection, &hidden),
+            ["model beam line 2 on"]
+        );
+
+        // A row outside the selection flips only itself, and the profile is its own eye.
+        assert_eq!(
+            filled_visibility(
+                BeamId::new(3),
+                BeamPart::Profile,
+                false,
+                &selection,
+                &visibility
+            ),
+            ["model beam profile 3 off"]
+        );
     }
 }

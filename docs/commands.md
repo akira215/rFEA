@@ -168,6 +168,8 @@ Everything listed here can be typed into the command-line console panel
 | beam table, id cell | `select beam <id>`, or `select beam <id> toggle` with `Shift` held - the same lines the 3D view queues |
 | beam table, orientation field | `model beam orientation <id> <angle>`, sent once when the drag or the typed edit ends - one command per gesture; when the edited row is part of a **multi-beam selection**, one line per selected beam the angle really turns, so all of them take the typed angle at once |
 | beam table, group cell | a combo box listing the groups of the model (each with its colour): picking one queues `model beam group <id> <group>` - one command per pick, and when the edited row is part of a **multi-beam selection** one line per selected beam the pick really moves |
+| beam table, line eye | `model beam line <id> toggle` - shows or hides the thin cylinder standing for the member: the eye is **lit** while the line is drawn and dim while it is hidden, its name `line` is the hover text, and when the edited row is part of a **multi-beam selection** the click fills the selection with one `model beam line <id> on\|off` per member it really flips |
+| beam table, profile eye | `model beam profile <id> toggle` - shows or hides the **profile**: the section of the member's group, extruded along the member; lit while it is drawn, dim while hidden, dimmed further and inert while the group names no section (nothing to show); the same fill over a multi-beam selection |
 | beam table, `×` | `model beam delete <id>` (its nodes stay) |
 | beam table, `+` row and `Add` | `model beam add <start> <end>`, with the two node ids typed in the row - the new member joins the **current group**, named in the row's group cell |
 | group table, id cell | `model group current <id>` - the group becomes the one every member created from now on joins; its whole row is the **chosen line** of the sheet, and the status bar names it too. This is the second door to the pick the status bar opens |
@@ -545,7 +547,14 @@ properties [show|hide|toggle | tab <nodes|beams|groups|sections|materials> | wid
   drag - and when the edited row is part of a **multiple selection** of beams the typed angle fills
   the whole selection: one line per selected beam the angle really turns (a member already at that
   angle gets none). Picking another group is one `model beam group <id> <group>` per member the pick
-  really moves, filled over the same selection. The sheet's **last row** (`+`) creates a beam: the
+  really moves, filled over the same selection. Two eye columns follow the orientation, headed
+  `Line` and `Sect.`, one per part of the member's drawing: the **line** (the cylinder standing for
+  the member) and the **profile** (the section of its group, extruded along the member, `Sect.`) -
+  lit while that part is drawn and dim
+  while the user hid it, the profile eye dimmed further and inert while the group names no section.
+  A click queues `model beam line <id> toggle` or `model beam profile <id> toggle`, filled over a
+  multiple selection exactly like the group and orientation cells. The sheet's **last row** (`+`)
+  creates a beam: the
   start id and the end id typed beside its `Add` button, which sends `model beam add <start> <end>` -
   the new member joins the **current group**, whose name the row shows.
 - One row per group: its id (**read-only**), its **name** (editable - a typed name reaches the model
@@ -696,12 +705,28 @@ beams [size <centimetres> | gizmo size <points>
 | `beams ghost` | Prints the canonical command of the ghost member the creation crosshair previews: `beams ghost color …`. |
 | `beams ghost color <color>` | Colour - alpha included - of that ghost, the member drawn while a beam is being created. The default `#FBFBFB40` is the default group's near-white at a quarter alpha. |
 
-- A beam is drawn as an unlit cylinder between the positions of the two nodes it names, and
-  `size` is how thick that member is. Its **colour is not a display setting**: a member belongs to a
-  **group** (`model beam group`), and the group's colour paints it (`model group color`), so a run of
-  members takes one colour at once and the 3D view can never disagree with the group table. The
-  glyph is a unit cylinder scaled per member, so a change costs a rebuild of the scene, not a new
-  mesh.
+- A beam's **line** is drawn as an unlit cylinder between the positions of the two nodes it names,
+  and `size` is how thick that member is. Its **colour is not a display setting**: a member belongs
+  to a **group** (`model beam group`), and the group's colour paints it (`model group color`), so a
+  run of members takes one colour at once and the 3D view can never disagree with the group table.
+  The glyph is a unit cylinder scaled per member, so a change costs a rebuild of the scene, not a
+  new mesh. The line is drawn **flat** (unlit), so it shows the colour the user picked and nothing
+  else.
+- A member is drawn in **two parts**, each with an eye of its own in the `Beams` sheet: its **line**
+  - the cylinder `size` and `beams` describe - and its **profile**: when the member's group names a
+  section (`model group section`), the section is **extruded along the member** - its side walls
+  follow the outline and its holes, and a cap closes each end. The section's **Z** axis stands on
+  the member's local `z` (`x` along the member, `y` its reference axis, `z = x × y`), so the profile
+  stands upright at a zero orientation and turns with the member whenever its ends or its
+  orientation move. The profile carries the **group's colour, alpha included**, exactly like the
+  line - one translucent group draws both blended - and `beams size` sizes the line only: a profile
+  is drawn at the section's own dimensions. Either part is shown or hidden per beam with
+  [`model beam line|profile`](#model). Where the line is flat, the **profile is shaded**: it is
+  drawn matte - no metal, no specular reflection - and lit by the view's **studio light**, a
+  directional light fixed to the camera (from the upper left of the view, in front of the viewer),
+  with enough ambient light that the dark side keeps its colour. Every face of the extrusion takes
+  that light at its own angle, so the shape of the section reads in 3D whichever way the model is
+  orbited - like the default viewport of a CAD tool. Neither the light nor the ambient is a setting.
 - The member being drawn is previewed as a **translucent ghost**: while the creation crosshair
   holds a member's first end, the scene draws the member about to be created as a cylinder in the
   `beams ghost color` and the thickness `beams size` gives it, and the preview line beside the
@@ -1524,6 +1549,7 @@ model node  [add <x> <y> <z> | move [<id> <x> <y> <z> | by <dx> <dy> <dz>] | del
 model beam  [add <start> <end> | add <x1> <y1> <z1> <x2> <y2> <z2>
              | split <id> <distance>
              | orientation [<id> <angle>] | group <id> <group>
+             | line <id> [on|off|toggle] | profile <id> [on|off|toggle]
              | delete <id> | tool [on|off|toggle]]
 model group [list | add <name> [<color>] | rename <id> <name>
              | color <id> <color> | current [<id>] | section <id> <section|none>
@@ -1547,6 +1573,8 @@ model group [list | add <name> [<color>] | rename <id> <name>
 | `model beam split <id> <distance>` | Cuts a beam `distance` from its **start**, in the project length unit: the node is created there and the member is replaced by its two halves - in the member's **group** - in one change: `node 5 added at (…)` then `beam 2 split into beams 6 and 7`, and one `undo` puts the member back. The distance must fall inside the member: a negative one, or one past its far end, fails with `invalid value "…" - expected a distance between 0 and the length of the beam` and changes nothing. A distance that lands on an end (within the model's on-beam tolerance) creates nothing either and answers `beam 2 starts on node 1` / `beam 2 ends on node 4`, naming the node the next operation can use. The [crosshair's](#cursor) `From start` field queues this line, and the middle snapping is the special case of it (half the length). |
 | `model beam orientation` | Opens the **Beam orientation** dialog for the selection: `OK` sends one `model beam orientation <id> <angle>` per selected beam. It fails with `no beams are selected - select the beams to orient first` while the selection holds no beam. |
 | `model beam group <id> <group>` | Moves a member into group `<group>` - the group is what paints it, so this recolours one member: `beam 3 moved to group 2 (Walls)`. A member already in that group changes nothing and answers `beam 3 is already in group 2 (Walls)`. |
+| `model beam line <id> [on\|off\|toggle]` | Shows or hides the **line** of a member - the thin cylinder that stands for it - and prints the canonical line (`model beam line 3 off`); the bare form prints the state as it stands and changes nothing. It is **view** state: never a model change, never on the undo history and never in the project document. The `line` eye of the `Beams` sheet queues `… toggle`. |
+| `model beam profile <id> [on\|off\|toggle]` | Shows or hides the **profile** of a member - the section of its group, extruded along the member ([`beams`](#beams)) - under the same rules; the `profile` eye of the `Beams` sheet queues `… toggle`. A member whose group names no section has nothing to draw: the flag is held all the same, so it takes effect the moment the group names a section. |
 | `model beam delete <id>` | Deletes an existing beam. Its nodes stay: a member never owns them. |
 | `model beam tool [on\|off\|toggle]` | Prints or arms the beam tool; arming it puts the node tool down and opens the `Beams` sheet. |
 | `model group` \| `model group list` | Prints every group, in id order, as `group 1 Default #FAFAFA, 3 beams, no section, no material` - the id, the name, the colour, the number of members, the section its members are made of (`section 2 (Pipe 20)` when they are made of one) and the material they are made of (`material 1 (S235)` when a group names one). |
@@ -1574,6 +1602,7 @@ model group [list | add <name> [<color>] | rename <id> <name>
 - **A node that lands on another node is merged with it**: one point always holds one node, and the **lower id** is the one that stays - the other node is deleted, its members are re-hung on the node that stays (a member that would join that node to itself is deleted with it), and the point is unchanged. The whole change is one batch, so `undo` puts the node and its members back exactly as they were. `model node add` at an occupied point is the same rule from the other side: it adds nothing and names the node that is already there.
 - The **graphical move** of the 3D view (a click on a node of the selection, or on a selected beam - which grabs the member by its **middle**, marked on the ghost by the node snapping's ring while the gesture runs - or the context menu's `Move`, which picks the origin point first through the `Select Origin` crosshair) translates everything the selection moves by one vector and ends with the very line a user could type - [`model node move by <dx> <dy> <dz>`](#model) - so aiming with the pointer and typing the vector are one action and one history entry. Pressing `!`, `@` or `#` during the move chooses how the vector is displayed and read - `Dist`/`θ` polar, `ΔX`/`ΔY`/`ΔZ` relative, `X`/`Y`/`Z` absolute of the origin point - for the rest of the gesture, whatever snapping mode aims the pointer; a new move starts automatic. **A selected member is its two nodes**: its ends travel with the gesture exactly as if they had been picked, and a member grabbed by its middle moves as a whole. The move aims in one of three geometries, from the grabbed point: the free plane through it (`Dist`, `θ`), an existing node or a member's middle the object snapping captured (`ΔX`, `ΔY`, `ΔZ`), or one world axis under `snap ortho` (one field named `+ΔX`/`-ΔY`/…, the signed distance along that axis); a node or a member that travels with the gesture is never captured. Landing **on** another node merges the two, and landing **on** a member's middle inserts the node into that member, in the same change.
 - A beam also carries an **orientation**: the angle between the horizontal and its local reference axis - a rotation about the member's own axis, measured positive from its start towards its end. Nothing consumes it yet; the sections will.
+- **What the 3D view shows of a beam is view state**: `model beam line` and `model beam profile` hide or show its two drawings ([`beams`](#beams)) and return a view effect, never a model change - `undo` cannot touch them, the project document never carries them, and a member deleted and created again comes back drawn. Everything the model itself holds - the ends, the orientation and the group - stays project state and is on the undo history.
 - A node carries its **position and nothing else**; a beam its ends, its orientation and its **group**. No per-node or per-beam colour: one display paints every marker (see [`nodes`](#nodes)), and a member takes the colour of its group (see [`model`](#model) and the group table of the [properties panel](#properties)).
 - The **node tool** and the **beam tool** arm the *aiming*: while one is armed, the creation crosshair ([`cursor`](#cursor)) stands on the point the next click would use - the ground point (`z = 0`) under the pointer, a node under it while `snap node` is on, the middle of a member while `snap middle` is on, or a point along a member while `snap beam` is on - and the point is placed by `Enter` or a left click. The node tool places one node; the beam tool takes an end and then its pair, so a member is two placements, and each finished member **hands its far end to the next one** - members chain, so a run of members is a run of placements until `Esc` puts the tool down. A view exactly edge-on to the ground has no point to aim at, and the overlay previews the member being drawn.
 - With [`snap grid on`](#snap) both tools land on the nearest node of the ground grid (its cell size is [`grid scale`](#grid)); with it off they use the exact point under the pointer. With [`snap node on`](#snap) the **beam tool** goes further and captures a node of the model - the one whose marker is within the snap radius of the pointer - so the end of the member is exactly where that node is and no duplicate node is created; the overlay marks that node with its ring from the moment the tool is armed, so an end shows where it will land before it is placed, and the pointer itself is carried onto the node while it is captured, so the click lands on it. The capture and the magnet are **off while the [crosshair](#cursor) has an axis locked**: the lock owns that coordinate, and a highlight must never promise an end the member cannot land on. With [`snap middle on`](#snap) **both tools** capture the **middle of the member** under the pointer within that same radius: the overlay marks it with a small triangle in the node hover colour, the pointer is carried onto it, and a node placed there cuts the member in two. With [`snap ortho on`](#snap) the member's far end is locked on the `X`, `Y` or `Z` axis through its first end, and the crosshair writes that direction in one field instead of the three coordinates.
@@ -1587,7 +1616,7 @@ model group [list | add <name> [<color>] | rename <id> <name>
 - Right-clicking the 3D view while something is selected opens the **context menu**, whose items follow the selection: nodes → `Move` and `Delete`; beams → `Move`, `Delete` and `Orientation…`; both → `Move` and `Delete`. `Delete` queues the [`delete`](#delete) verb, which removes every selected object - **beams first**, one change each, so the cascade of a node deletion never names a beam that is already gone. The menu never opens over a panel, a dialog or the orientation gizmo, which answer their own right-clicks.
 - While a tool is armed the **status bar** names it on its **left edge**: `Creating Node` or `Creating Beam` instead of `Select`. Beside it, the strip counts the selection (`3 nodes`, `2 beams`, or `5 multiple items` when both kinds are picked).
 
-Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` / `BeamTool(BeamTool)` (`model node tool` / `model beam tool`), `Properties(PropertiesLayout)` (arming the beam tool opens the `Beams` sheet), `ArmMoveOrigin` (`model node move` with no node: the graphical move's origin pick), `OpenBeamOrientationDialog` (`model beam orientation` with no beam).
+Effects: `Model { edit, label }` (one per change), `Tool(NodeTool)` / `BeamTool(BeamTool)` (`model node tool` / `model beam tool`), `BeamShown { beam, part, shown }` (`model beam line|profile`: which drawing of the member the 3D view shows), `Properties(PropertiesLayout)` (arming the beam tool opens the `Beams` sheet), `ArmMoveOrigin` (`model node move` with no node: the graphical move's origin pick), `OpenBeamOrientationDialog` (`model beam orientation` with no beam).
 
 ### `section`
 

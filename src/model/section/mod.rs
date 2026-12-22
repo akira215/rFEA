@@ -17,6 +17,7 @@
 mod contour;
 mod draft;
 mod mesh;
+mod profile;
 mod properties;
 mod region;
 mod report;
@@ -36,6 +37,7 @@ pub(crate) use draft::{
 #[cfg(test)]
 pub(crate) use mesh::MESH_CHORD;
 pub(crate) use mesh::SectionMesh;
+pub(crate) use profile::Profile;
 pub(crate) use properties::SectionProperties;
 pub(crate) use report::{CENTRED_TOLERANCE, SectionMeasurements, SectionReport};
 pub(crate) use shapes::{Dimensions, Shape};
@@ -251,6 +253,16 @@ impl Section {
     /// Whether the section is named `name`.
     pub(crate) fn is_named(&self, name: &str) -> bool {
         self.name == name
+    }
+
+    /// The section as the 3D view extrudes it along a member: the boundary rings of each solid
+    /// part and the caps that close the two ends of a member ([`Profile`]).
+    ///
+    /// Derived from the outline like the properties and the tessellation, never stored. `None`
+    /// when the outline describes no inside to cap, which a section the model holds never is -
+    /// [`Section::new`] measured it through the same regions already.
+    pub(crate) fn profile(&self) -> Option<Profile> {
+        Profile::of(&self.geometry)
     }
 
     /// The profile as the command line spells it, e.g. `round d=20`.

@@ -25,6 +25,7 @@ pub(crate) mod beam_table;
 pub(crate) mod chrome;
 pub(crate) mod color_dialog;
 pub(crate) mod console;
+pub(crate) mod eye_glyph;
 
 mod fonts;
 pub(crate) mod gizmo;
