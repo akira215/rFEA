@@ -32,18 +32,22 @@ use crate::app::settings::{
     SelectionWindowDisplay, SidebarLayout, SidebarTab, SnapSettings, TilesFile, UnitSettings,
 };
 use crate::i18n::Language;
+use crate::io::material_file::{DefaultMaterials, MaterialEntry, MaterialLibrary, UserMaterials};
 use crate::io::project::{PendingProjectAction, ProjectFile, ProjectState};
 use crate::io::section_file::{SectionFile, UserSections};
 use crate::io::{CadFormat, DrawingVersion};
 use crate::model::units::{SECTION_UNIT, format_length, format_number};
 use crate::model::{
-    ArcHandle, BeamId, DraftArc, Group, GroupId, Model, ModelEdit, Section, SectionId, Split,
-    SplitKind,
+    ArcHandle, BeamId, DraftArc, Group, GroupId, Material, MaterialField, MaterialId, Model,
+    ModelEdit, Section, SectionId, Split, SplitKind,
 };
 use crate::shortcut::{ShortcutBindings, ShortcutStore};
 use crate::ui::beam_orientation_dialog::BeamOrientationDialog;
 use crate::ui::console::ConsolePanel;
 use crate::ui::help::HelpDialog;
+use crate::ui::material_library_dialog::MaterialLibraryDialog;
+use crate::ui::material_unsaved_dialog::MaterialUnsavedDialog;
+use crate::ui::material_view::MaterialView;
 use crate::ui::properties::PropertiesPanel;
 use crate::ui::section_name_dialog::SectionNameDialog;
 use crate::ui::section_unsaved_dialog::SectionUnsavedDialog;
@@ -65,7 +69,9 @@ mod registry;
 
 use history::{History, HistoryEntry, NOTHING_TO_REDO, NOTHING_TO_UNDO, RecordedChange};
 use parser::format_color;
-use registry::{CommandContext, CommandRegistry, Scope, SectionSnapshot, SettingsPaths};
+use registry::{
+    CommandContext, CommandRegistry, MaterialSnapshot, Scope, SectionSnapshot, SettingsPaths,
+};
 
 /// How many lines the console keeps; older lines are dropped.
 ///
@@ -700,6 +706,76 @@ pub(crate) enum Effect {
     SectionDraftName(String),
     /// Open a section of the model in the editor (`section edit`), with its mesh.
     EditSection(SectionId),
+    /// Open a blank custom material in the `Materials` tab (`material custom`).
+    MaterialCustom,
+    /// Load a library entry into the `Materials` tab (`material load default|user "<name>"`).
+    MaterialLoad {
+        /// The library the line names.
+        library: MaterialLibrary,
+        /// The entry to load.
+        name: String,
+    },
+    /// Add a library entry to the project as a material of its own (`material add
+    /// default|user "<name>"`).
+    ///
+    /// One `AddMaterial` under the next id, the name made unique in the model: one undo entry,
+    /// the project dirty, and the material is selectable by a group at once. The row click of the
+    /// material library dialog is this line.
+    AddLibraryMaterial {
+        /// The library the line names.
+        library: MaterialLibrary,
+        /// The entry to add.
+        name: String,
+    },
+    /// Open a project material in the `Materials` tab (`material edit <id>`), bringing the tool
+    /// sidedock's `Materials` tab to the front.
+    MaterialEdit(MaterialId),
+    /// Rename the material being edited (`material name "<name>"`).
+    MaterialName(String),
+    /// Give the material being edited another standard (`material standard "<text>"`; an empty
+    /// text clears it).
+    MaterialStandard(Option<String>),
+    /// Set one characteristic of the material being edited (`material set <field> <value>`), in
+    /// SI.
+    MaterialSet {
+        /// The characteristic the line names.
+        field: MaterialField,
+        /// The value, in SI.
+        value: f64,
+    },
+    /// Save the material being edited as a record of the project (`material save [<name>]`).
+    ///
+    /// One model change - `AddMaterial` under a fresh id, or `UpdateMaterial` when the draft was
+    /// opened from a project material (`material edit`) - so one undo entry, and the project is
+    /// unsaved work from here.
+    SaveMaterial {
+        /// The name the record takes, made unique in the model.
+        name: String,
+    },
+    /// Save the material being edited into the user material library (`material user save
+    /// [<name>]`): user data beside the settings, never an undo entry, never dirty.
+    SaveUserMaterial {
+        /// The name the library entry takes.
+        name: String,
+    },
+    /// Remove an entry from the user material library (`material user delete <name>`).
+    DeleteUserMaterial {
+        /// The library entry to remove.
+        name: String,
+    },
+    /// Store a material of the project in the user material library (`material user export <id>`).
+    ExportUserMaterial(MaterialId),
+    /// Open the material library dialog on one of the two libraries (`material library
+    /// [default|user]`).
+    OpenMaterialLibraryDialog(MaterialLibrary),
+    /// Answer the unsaved-material prompt with Save: store the draft in the project and perform
+    /// the held-back action.
+    MaterialUnsavedSave,
+    /// Answer the unsaved-material prompt with Discard: drop the draft and perform the held-back
+    /// action.
+    MaterialUnsavedDiscard,
+    /// Answer the unsaved-material prompt with Cancel: leave the material as it was.
+    MaterialUnsavedCancel,
     /// Open the `Command Reference` dialog.
     OpenHelpDialog,
     /// Move keyboard focus to the console prompt.
@@ -1359,6 +1435,14 @@ pub(crate) fn group_section_command(group: GroupId, section: Option<SectionId>) 
     }
 }
 
+/// The command that makes the members of `group` be made of `material`, or of none.
+pub(crate) fn group_material_command(group: GroupId, material: Option<MaterialId>) -> String {
+    match material {
+        Some(material) => format!("model group material {} {}", group, material),
+        None => format!("model group material {} none", group),
+    }
+}
+
 /// The command that renames section `id` to `name`, quoted like [`group_rename_command`].
 pub(crate) fn section_rename_command(id: SectionId, name: &str) -> String {
     format!("section rename {} \"{name}\"", id)
@@ -1400,6 +1484,31 @@ pub(crate) fn section_custom_command(name: &str) -> String {
 /// line rather than breaking its quoting.
 pub(crate) fn section_name_command(name: &str) -> String {
     format!("section name \"{}\"", name.replace('"', ""))
+}
+
+/// The line the material library dialog queues: add the entry `name` of `library` to the project
+/// as a material of its own.
+pub(crate) fn material_add_command(library: MaterialLibrary, name: &str) -> String {
+    format!("material add {} \"{name}\"", library.name())
+}
+
+/// The line the material library dialog queues: remove the entry `name` from the user library.
+pub(crate) fn material_user_delete_command(name: &str) -> String {
+    format!("material user delete \"{name}\"")
+}
+
+/// The command that opens material `id` in the `Materials` tab.
+///
+/// It is what a row of the `Materials` sheet of the properties panel queues on a click: the verb
+/// loads the record into the tab and brings the tool sidedock's `Materials` tab to the front,
+/// exactly as a typed line does.
+pub(crate) fn material_edit_command(id: MaterialId) -> String {
+    format!("material edit {}", id)
+}
+
+/// The command that deletes material `id` - the `×` of its row in the `Materials` sheet.
+pub(crate) fn material_delete_command(id: MaterialId) -> String {
+    format!("material delete {}", id)
 }
 
 /// One drawn edge of the custom section - the line the section view's tool queues.
@@ -2609,6 +2718,12 @@ pub(crate) struct CommandTargets<'w> {
     move_tool: ResMut<'w, MoveTool>,
     /// The custom-section draft the editor draws into.
     section_view: ResMut<'w, SectionView>,
+    /// The material the `Materials` tab is editing, and the action a dirty draft holds back.
+    material_view: ResMut<'w, MaterialView>,
+    /// The default material library shipped with the software (read-only).
+    default_materials: ResMut<'w, DefaultMaterials>,
+    /// The user material library beside the settings, re-read after every write.
+    user_materials: ResMut<'w, UserMaterials>,
     /// The undo and redo stacks of the model.
     history: ResMut<'w, History>,
     /// Projection of the 3D view.
@@ -2665,6 +2780,10 @@ pub(crate) struct CommandPanels<'w> {
     section_user: ResMut<'w, SectionUserDialog>,
     /// The "Unsaved section" prompt (`section discard` with an unsaved draft).
     section_unsaved: ResMut<'w, SectionUnsavedDialog>,
+    /// The material library dialog (`material library`).
+    material_library: ResMut<'w, MaterialLibraryDialog>,
+    /// The "Unsaved material" prompt (leaving an edited material).
+    material_unsaved: ResMut<'w, MaterialUnsavedDialog>,
     /// The "Unsaved changes" dialog.
     unsaved: ResMut<'w, UnsavedDialog>,
 }
@@ -2763,6 +2882,17 @@ pub(crate) fn dispatch_commands(
             },
             recent: targets.store.recent().paths().to_vec(),
             user_sections: targets.user_sections.entries(),
+            material: MaterialSnapshot {
+                open: targets.material_view.has_draft(),
+                name: targets
+                    .material_view
+                    .draft()
+                    .map(|material| material.name.clone()),
+                source: targets.material_view.source(),
+                unsaved: targets.material_view.unsaved(),
+            },
+            default_materials: targets.default_materials.entries(),
+            user_materials: targets.user_materials.entries(),
             registry: &registry,
         };
         let (mut lines, effects) = run_line(&registry, &request.line, &context);
@@ -2770,7 +2900,11 @@ pub(crate) fn dispatch_commands(
         // label. Read before the effects below add their own read-outs to the log.
         let label = printed_label(&lines, &request.line);
 
-        for effect in effects {
+        // A queue rather than a list: an answer to a prompt (`material unsaved save|discard`)
+        // puts the action it held back back into the effects, so the answer and the action it
+        // releases are applied in one pass.
+        let mut effects: VecDeque<Effect> = effects.into();
+        while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::Colors(next) => *targets.colors = next,
                 Effect::Fonts(next) => *targets.fonts = next,
@@ -2945,6 +3079,16 @@ pub(crate) fn dispatch_commands(
                     *targets.layout = next;
                 }
                 Effect::Sidebar(next) => {
+                    // Leaving the `Materials` tab - another tab, or the bar hidden - waits for
+                    // the unsaved-material prompt while the draft holds work nothing saved.
+                    if leaves_material(next)
+                        && targets.material_view.has_draft()
+                        && targets.material_view.unsaved()
+                    {
+                        targets.material_view.hold(Effect::Sidebar(next));
+                        panels.material_unsaved.open();
+                        continue;
+                    }
                     let next = next.clamped();
                     if (next.width - targets.sidebar.width()).abs() > f32::EPSILON {
                         // Like the console: only the panel knows how wide the bar
@@ -3691,6 +3835,143 @@ pub(crate) fn dispatch_commands(
                     redraw.write(RequestRedraw);
                 }
                 Effect::SectionUnsavedPrompt => panels.section_unsaved.open(),
+                Effect::MaterialCustom => {
+                    if targets.material_view.unsaved() {
+                        targets.material_view.hold(Effect::MaterialCustom);
+                        panels.material_unsaved.open();
+                    } else {
+                        targets.material_view.open_new();
+                        show_material_tab(&mut targets);
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialLoad { library, name } => {
+                    if targets.material_view.unsaved() {
+                        targets
+                            .material_view
+                            .hold(Effect::MaterialLoad { library, name });
+                        panels.material_unsaved.open();
+                    } else {
+                        load_material_library(&mut targets, library, &name, &mut lines);
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::AddLibraryMaterial { library, name } => {
+                    // Adding hands the tab the new record, so a dirty draft is asked about
+                    // first, like any other command that would leave it.
+                    if targets.material_view.unsaved() {
+                        targets
+                            .material_view
+                            .hold(Effect::AddLibraryMaterial { library, name });
+                        panels.material_unsaved.open();
+                    } else {
+                        add_library_material(&mut targets, library, &name, &mut lines);
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialEdit(id) => {
+                    if targets.material_view.unsaved() {
+                        targets.material_view.hold(Effect::MaterialEdit(id));
+                        panels.material_unsaved.open();
+                    } else {
+                        open_material_record(&mut targets, id);
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialName(name) => {
+                    targets.material_view.set_name(name);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialStandard(standard) => {
+                    targets.material_view.set_standard(standard);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialSet { field, value } => {
+                    targets.material_view.set_field(field, value);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SaveMaterial { name } => {
+                    save_material(&mut targets, &name, &mut lines);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::SaveUserMaterial { name } => {
+                    save_user_material(&mut targets, &name, &mut lines);
+                    redraw.write(RequestRedraw);
+                }
+                Effect::DeleteUserMaterial { name } => {
+                    match targets.user_materials.delete(&name) {
+                        Ok(()) => lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!("user material \"{name}\" deleted"),
+                        )),
+                        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::ExportUserMaterial(id) => match targets.model.material(id).cloned() {
+                    Some(material) => {
+                        report_material_saved(
+                            &mut targets,
+                            &material.name,
+                            &MaterialEntry::of(&material),
+                            &mut lines,
+                        );
+                    }
+                    None => lines.push(LogLine::new(
+                        LogKind::Error,
+                        format!("material {id} does not exist"),
+                    )),
+                },
+                Effect::OpenMaterialLibraryDialog(library) => {
+                    // The file is read again: an entry added or edited elsewhere shows up now,
+                    // and a file that no longer reads is reported.
+                    let notes = match library {
+                        MaterialLibrary::Default => targets.default_materials.refresh(),
+                        MaterialLibrary::User => targets.user_materials.refresh(),
+                    };
+                    lines.extend(notes);
+                    panels.material_library.open(library);
+                }
+                Effect::MaterialUnsavedSave => {
+                    panels.material_unsaved.close();
+                    let name = targets
+                        .material_view
+                        .draft()
+                        .map(|material| material.name.clone())
+                        .unwrap_or_default();
+                    if save_material(&mut targets, &name, &mut lines) {
+                        if let Some(pending) = targets.material_view.take_pending() {
+                            effects.push_back(pending);
+                        }
+                    } else {
+                        // The save was refused: the question has been answered, so the
+                        // held-back action is dropped rather than left to fire later.
+                        targets.material_view.drop_pending();
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialUnsavedDiscard => {
+                    panels.material_unsaved.close();
+                    if let Some(draft) = targets.material_view.draft() {
+                        lines.push(LogLine::new(
+                            LogKind::Output,
+                            format!("the material \"{}\" was discarded", draft.name),
+                        ));
+                    }
+                    targets.material_view.drop_draft();
+                    if let Some(pending) = targets.material_view.take_pending() {
+                        effects.push_back(pending);
+                    }
+                    redraw.write(RequestRedraw);
+                }
+                Effect::MaterialUnsavedCancel => {
+                    panels.material_unsaved.close();
+                    targets.material_view.drop_pending();
+                    lines.push(LogLine::new(
+                        LogKind::Output,
+                        "cancelled - the material was left as it was",
+                    ));
+                }
                 Effect::FocusConsole => panels.console.request_focus(),
                 Effect::ClearLog => targets.log.clear(),
                 Effect::ResetCamera => {
@@ -3970,8 +4251,9 @@ fn open_project_document(targets: &mut CommandTargets<'_>, path: &Path, lines: &
             targets.history.clear();
             // A draft open over the previous project is not the opened one's: the editor closes
             // with it, so `section save` cannot reach a section of the new project by a stale
-            // `source` id.
+            // `source` id. The material being edited closes with it as well.
             close_section_editor(targets, lines);
+            targets.material_view.close();
             targets
                 .project
                 .set_loaded(path.to_path_buf(), loaded.reserved);
@@ -4052,8 +4334,10 @@ fn start_new_project(targets: &mut CommandTargets<'_>, lines: &mut Vec<LogLine>)
     }
     .clamped();
     // The editor goes with the old drawing: the draft is not the new project's, and the pane
-    // hides as the editor's `visible` goes down.
+    // hides as the editor's `visible` goes down. The material being edited goes with it too -
+    // its id named a material of the previous project.
     close_section_editor(targets, lines);
+    targets.material_view.close();
     // No file, no reserved sections, nothing unsaved: `file save` asks for a name again.
     targets.project.reset();
     lines.push(LogLine::new(LogKind::Output, "started a new project"));
@@ -4127,6 +4411,245 @@ fn report_section_saved(
         Err(error) => lines.push(LogLine::new(
             LogKind::Error,
             format!("user section \"{name}\" not saved: {error}"),
+        )),
+    }
+}
+
+/// Whether `next` takes the tool sidedock away from the `Materials` tab: another tab, or the bar
+/// hidden.
+fn leaves_material(next: SidebarLayout) -> bool {
+    next.tab != SidebarTab::Materials || !next.visible
+}
+
+/// Loads the library entry `name` of `library` into the `Materials` tab.
+///
+/// Both libraries are read from memory; the branch that opened them refreshed the file, and a
+/// file that no longer reads is reported there. The loaded material is brought into view: the
+/// tool sidedock shows its `Materials` tab, where the pane opens the `Material Characteristics`
+/// frame with the entry's fields.
+fn load_material_library(
+    targets: &mut CommandTargets<'_>,
+    library: MaterialLibrary,
+    name: &str,
+    lines: &mut Vec<LogLine>,
+) {
+    let entry = match library {
+        MaterialLibrary::Default => targets.default_materials.read(name),
+        MaterialLibrary::User => targets.user_materials.read(name),
+    };
+    match entry {
+        Ok(entry) => match entry.to_material(MaterialId::new(0)) {
+            Ok(material) => {
+                targets.material_view.load(&material);
+                show_material_tab(targets);
+            }
+            Err(error) => lines.push(LogLine::new(
+                LogKind::Error,
+                format!("material \"{name}\": {error}"),
+            )),
+        },
+        Err(error) => lines.push(LogLine::new(LogKind::Error, error.to_string())),
+    }
+}
+
+/// Adds the library entry `name` of `library` to the project (`material add`).
+///
+/// The entry becomes a **project record of its own** under the next id, the name made unique in
+/// the model: one `AddMaterial` through the history - one undo entry - the project dirty, and the
+/// material is selectable by a group at once. A library file is never written here. The added
+/// record is then what the `Materials` tab shows - a clean draft bound to it - so its
+/// characteristics are in view and `material save` edits that very record.
+fn add_library_material(
+    targets: &mut CommandTargets<'_>,
+    library: MaterialLibrary,
+    name: &str,
+    lines: &mut Vec<LogLine>,
+) {
+    let entry = match library {
+        MaterialLibrary::Default => targets.default_materials.read(name),
+        MaterialLibrary::User => targets.user_materials.read(name),
+    };
+    let entry = match entry {
+        Ok(entry) => entry,
+        Err(error) => {
+            lines.push(LogLine::new(LogKind::Error, error.to_string()));
+            return;
+        }
+    };
+    let id = targets.model.next_material_id();
+    let material = match entry.to_material(id) {
+        Ok(material) => material,
+        Err(error) => {
+            lines.push(LogLine::new(
+                LogKind::Error,
+                format!("material \"{name}\": {error}"),
+            ));
+            return;
+        }
+    };
+    let unique = targets.model.unique_material_name(&material.name, None);
+    let material = material.with_name(unique);
+    let label = format!("material {} added: {}", material.id, material.name);
+    let record = material.clone();
+    if apply_model_edit(
+        &mut targets.model,
+        &mut targets.history,
+        ModelEdit::AddMaterial(material),
+        label.clone(),
+        lines,
+        targets.units.length,
+    ) {
+        lines.push(LogLine::new(LogKind::Output, label));
+        targets.project.mark_dirty();
+        targets.material_view.open_existing(&record);
+        show_material_tab(targets);
+    }
+}
+
+/// Shows the tool sidedock on its `Materials` tab and brings it to the front (`tile focus`
+/// included), so a material the tab has just been given is on screen.
+fn show_material_tab(targets: &mut CommandTargets<'_>) {
+    targets.sidebar.tab = SidebarTab::Materials;
+    targets.sidebar.visible = true;
+    targets.tiles.request(LayoutRequest::Focus {
+        pane: Pane::ToolSidedock,
+    });
+}
+
+/// Opens the project material `id` in the `Materials` tab and brings the tool sidedock's
+/// `Materials` tab to the front.
+fn open_material_record(targets: &mut CommandTargets<'_>, id: MaterialId) {
+    let Some(material) = targets.model.material(id).cloned() else {
+        return;
+    };
+    targets.material_view.open_existing(&material);
+    show_material_tab(targets);
+}
+
+/// Saves the draft of the `Materials` tab as a record of the project (`material save`).
+///
+/// One model change: `AddMaterial` under the next id, or `UpdateMaterial` when the draft was
+/// opened from a project material (`material edit`); the name is made unique in the model. The
+/// record the model now holds becomes the draft's baseline. Answers whether the save went in.
+fn save_material(targets: &mut CommandTargets<'_>, name: &str, lines: &mut Vec<LogLine>) -> bool {
+    let Some(draft) = targets.material_view.draft().cloned() else {
+        lines.push(LogLine::new(
+            LogKind::Error,
+            "no material is being edited - type \"material custom\" or \"material load\" first",
+        ));
+        return false;
+    };
+    if let Err(error) = draft.validated() {
+        lines.push(LogLine::new(
+            LogKind::Error,
+            format!("material \"{}\" not saved: {error}", draft.name),
+        ));
+        return false;
+    }
+    let source = targets.material_view.source();
+    let wanted = if name.trim().is_empty() {
+        draft.name.trim().to_owned()
+    } else {
+        name.trim().to_owned()
+    };
+    let unique = targets.model.unique_material_name(&wanted, source);
+    let (edit, after) = match source.and_then(|id| targets.model.material(id).cloned()) {
+        Some(before) => {
+            let after = Material {
+                id: before.id,
+                name: unique,
+                ..draft
+            };
+            (
+                ModelEdit::UpdateMaterial {
+                    before,
+                    after: after.clone(),
+                },
+                after,
+            )
+        }
+        None => {
+            let id = targets.model.next_material_id();
+            let after = Material {
+                id,
+                name: unique,
+                ..draft
+            };
+            (ModelEdit::AddMaterial(after.clone()), after)
+        }
+    };
+    if let ModelEdit::UpdateMaterial { before, after } = &edit
+        && before == after
+    {
+        lines.push(LogLine::new(
+            LogKind::Output,
+            format!("material {} is unchanged: {}", after.id, after.name),
+        ));
+        targets.material_view.mark_saved(after);
+        return true;
+    }
+    let label = if matches!(edit, ModelEdit::AddMaterial(_)) {
+        format!("material {} added: {}", after.id, after.name)
+    } else {
+        format!("material {} updated: {}", after.id, after.name)
+    };
+    if !apply_model_edit(
+        &mut targets.model,
+        &mut targets.history,
+        edit,
+        label.clone(),
+        lines,
+        targets.units.length,
+    ) {
+        return false;
+    }
+    lines.push(LogLine::new(LogKind::Output, label));
+    targets.project.mark_dirty();
+    targets.material_view.mark_saved(&after);
+    true
+}
+
+/// Writes the draft of the `Materials` tab into the user material library (`material user
+/// save`): user data beside the settings, never an undo entry, never dirty.
+fn save_user_material(targets: &mut CommandTargets<'_>, name: &str, lines: &mut Vec<LogLine>) {
+    let Some(draft) = targets.material_view.draft().cloned() else {
+        lines.push(LogLine::new(
+            LogKind::Error,
+            "no material is being edited - type \"material custom\" or \"material load\" first",
+        ));
+        return;
+    };
+    if let Err(error) = draft.validated() {
+        lines.push(LogLine::new(
+            LogKind::Error,
+            format!("material \"{}\" not saved: {error}", draft.name),
+        ));
+        return;
+    }
+    report_material_saved(targets, name, &MaterialEntry::of(&draft), lines);
+}
+
+/// Writes `entry` into the user material library under `name` and reports it on the console.
+///
+/// Shared by `material user save` (from the open draft) and `material user export <id>` (from
+/// the model): one line saying whether the entry was written or replaced, or why it was not.
+fn report_material_saved(
+    targets: &mut CommandTargets<'_>,
+    name: &str,
+    entry: &MaterialEntry,
+    lines: &mut Vec<LogLine>,
+) {
+    match targets.user_materials.save(name, entry) {
+        Ok((path, replaced)) => {
+            let verb = if replaced { "replaced" } else { "saved" };
+            lines.push(LogLine::new(
+                LogKind::Output,
+                format!("user material \"{name}\" {verb}: {}", path.display()),
+            ));
+        }
+        Err(error) => lines.push(LogLine::new(
+            LogKind::Error,
+            format!("user material \"{name}\" not saved: {error}"),
         )),
     }
 }
@@ -4607,6 +5130,9 @@ mod tests {
             settings: SettingsPaths::default(),
             recent: Vec::new(),
             user_sections: Vec::new(),
+            material: MaterialSnapshot::default(),
+            default_materials: Vec::new(),
+            user_materials: Vec::new(),
             registry,
         }
     }
@@ -7844,12 +8370,310 @@ mod tests {
         world.init_resource::<NodeDisplay>();
         world.init_resource::<SectionDisplay>();
         world.init_resource::<UserSections>();
+        world.init_resource::<DefaultMaterials>();
+        world.init_resource::<UserMaterials>();
+        world.init_resource::<MaterialView>();
+        world.init_resource::<MaterialLibraryDialog>();
+        world.init_resource::<MaterialUnsavedDialog>();
         world.init_resource::<ProjectState>();
         world.init_resource::<TilesState>();
         world.init_resource::<CommandLog>();
         world.insert_resource(ConfigStore::in_memory());
         world.insert_resource(ShortcutStore::load(None));
         world
+    }
+
+    /// An `App` that runs `dispatch_commands` over the resources it writes, so a line goes
+    /// through the dispatcher exactly like the console's.
+    fn dispatcher() -> App {
+        let mut app = App::new();
+        app.add_message::<CommandRequest>()
+            .add_message::<RequestRedraw>()
+            .add_message::<ResetCamera>()
+            .add_message::<AlignCamera>()
+            .add_message::<OpenDrawingDialog>()
+            .add_message::<OpenSettingsDialog>()
+            .add_message::<OpenProjectDialog>()
+            .add_message::<ApplyWindow>()
+            .add_message::<AppExit>()
+            .init_resource::<CommandRegistry>()
+            .init_resource::<GuiColors>()
+            .init_resource::<FontSettings>()
+            .init_resource::<Language>()
+            .init_resource::<NavigationStyle>()
+            .init_resource::<GizmoSettings>()
+            .init_resource::<MenuSettings>()
+            .init_resource::<GridSettings>()
+            .init_resource::<SnapSettings>()
+            .init_resource::<InputMode>()
+            .init_resource::<NodeTool>()
+            .init_resource::<BeamTool>()
+            .init_resource::<BeamDisplay>()
+            .init_resource::<CursorDisplay>()
+            .init_resource::<SelectionWindowDisplay>()
+            .init_resource::<ShortcutBindings>()
+            .init_resource::<PropertiesLayout>()
+            .init_resource::<UnitSettings>()
+            .init_resource::<Model>()
+            .init_resource::<Selection>()
+            .init_resource::<MoveTool>()
+            .init_resource::<SectionView>()
+            .init_resource::<MaterialView>()
+            .init_resource::<History>()
+            .init_resource::<ViewProjection>()
+            .init_resource::<ConsoleLayout>()
+            .init_resource::<SidebarLayout>()
+            .init_resource::<NodeDisplay>()
+            .init_resource::<SectionDisplay>()
+            .init_resource::<UserSections>()
+            .init_resource::<UserMaterials>()
+            .init_resource::<ProjectState>()
+            .init_resource::<TilesState>()
+            .init_resource::<CommandLog>()
+            .init_resource::<ConsolePanel>()
+            .init_resource::<SidebarPanel>()
+            .init_resource::<PropertiesPanel>()
+            .init_resource::<UiSettingsDialog>()
+            .init_resource::<HelpDialog>()
+            .init_resource::<UnitsDialog>()
+            .init_resource::<ShortcutsDialog>()
+            .init_resource::<BeamOrientationDialog>()
+            .init_resource::<crate::ui::section_dialog::SectionDialog>()
+            .init_resource::<SectionNameDialog>()
+            .init_resource::<SectionUserDialog>()
+            .init_resource::<SectionUnsavedDialog>()
+            .init_resource::<MaterialLibraryDialog>()
+            .init_resource::<MaterialUnsavedDialog>()
+            .init_resource::<UnsavedDialog>()
+            .insert_resource(ConfigStore::in_memory())
+            .insert_resource(ShortcutStore::load(None))
+            .insert_resource(DefaultMaterials::load(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("res").as_path(),
+            ))
+            .add_systems(Update, dispatch_commands);
+        app
+    }
+
+    /// Runs `line` through the dispatcher and answers the lines it logged.
+    fn dispatch(app: &mut App, line: &str) -> Vec<String> {
+        let before = app.world().resource::<CommandLog>().lines().len();
+        app.world_mut()
+            .resource_mut::<Messages<CommandRequest>>()
+            .write(CommandRequest::new(line));
+        app.update();
+        app.world()
+            .resource::<CommandLog>()
+            .lines()
+            .skip(before)
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_dispatcher_saves_the_edited_material_as_one_undo_entry() {
+        let mut app = dispatcher();
+        dispatch(&mut app, "sidebar tab materials");
+        // Load `S235` from the shipped library: the draft is the entry, not unsaved.
+        dispatch(&mut app, "material load default \"S235\"");
+        assert!(app.world().resource::<MaterialView>().has_draft());
+        assert!(!app.world().resource::<MaterialView>().unsaved());
+        assert_eq!(app.world().resource::<Model>().materials().count(), 0);
+
+        // A field edit makes the draft unsaved; the model is untouched until `material save`.
+        dispatch(&mut app, "material set young 220");
+        assert!(app.world().resource::<MaterialView>().unsaved());
+        assert_eq!(app.world().resource::<Model>().materials().count(), 0);
+
+        // `material save` stores one record: one undo entry, the project dirty.
+        let lines = dispatch(&mut app, "material save");
+        assert!(
+            lines.iter().any(|line| line == "material 1 added: S235"),
+            "{lines:?}"
+        );
+        let model = app.world().resource::<Model>();
+        let saved = model
+            .material(MaterialId::new(1))
+            .expect("the material is stored");
+        assert_eq!(saved.name, "S235");
+        assert_eq!(saved.young, 220e9);
+        assert_eq!(saved.standard.as_deref(), Some("EN 10025-2"));
+        assert!(app.world().resource::<ProjectState>().dirty());
+        // The draft is saved under the record it became.
+        let view = app.world().resource::<MaterialView>();
+        assert!(!view.unsaved());
+        assert_eq!(view.source(), Some(MaterialId::new(1)));
+        // And the save sits on the undo history as the one entry.
+        let undo = app.world_mut().resource_mut::<History>().take_undo();
+        assert!(undo.is_some(), "the save is on the undo stack");
+        assert!(
+            app.world_mut()
+                .resource_mut::<History>()
+                .take_undo()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_library_material_added_to_the_project_is_ready_for_a_group() {
+        let mut app = dispatcher();
+        // `material add default "S235"` puts a record of the project beside the geometry: one
+        // undo entry, the project dirty, no `material save` in between.
+        let lines = dispatch(&mut app, "material add default \"S235\"");
+        assert!(
+            lines.iter().any(|line| line == "material 1 added: S235"),
+            "{lines:?}"
+        );
+        let model = app.world().resource::<Model>();
+        let added = model
+            .material(MaterialId::new(1))
+            .expect("the material is in the project");
+        assert_eq!(added.name, "S235");
+        assert_eq!(added.standard.as_deref(), Some("EN 10025-2"));
+        assert_eq!(added.young, 210e9);
+        assert_eq!(added.yield_strength, 235e6);
+        // The tensile strength of the shipped grade comes with it.
+        assert_eq!(added.tensile_strength, 360e6);
+        assert!(app.world().resource::<ProjectState>().dirty());
+        // The added record is what the `Materials` tab shows now: a clean draft bound to it,
+        // with the tool sidedock on its `Materials` tab - where the pane opens the
+        // `Material Characteristics` frame for it.
+        {
+            let view = app.world().resource::<MaterialView>();
+            assert!(view.has_draft(), "the added material is not in the tab");
+            assert!(!view.unsaved());
+            assert_eq!(view.source(), Some(MaterialId::new(1)));
+            assert_eq!(
+                view.draft().map(|material| material.name.as_str()),
+                Some("S235")
+            );
+            assert_eq!(view.opened(), 1);
+        }
+        let sidebar = app.world().resource::<SidebarLayout>();
+        assert_eq!(sidebar.tab, SidebarTab::Materials);
+        assert!(sidebar.visible);
+
+        // The material is selectable by a group at once.
+        dispatch(&mut app, "model group material 1 1");
+        let bound = app
+            .world()
+            .resource::<Model>()
+            .group(GroupId::new(1))
+            .and_then(|group| group.material);
+        assert_eq!(bound, Some(MaterialId::new(1)));
+
+        // Adding the same entry again makes the name unique instead of colliding.
+        dispatch(&mut app, "material add default \"S235\"");
+        let names: Vec<String> = app
+            .world()
+            .resource::<Model>()
+            .materials()
+            .map(|material| material.name.clone())
+            .collect();
+        assert_eq!(names, ["S235", "S235 2"]);
+        // The undo stack holds the three model changes: the two adds and the binding.
+        let mut history = app.world_mut().resource_mut::<History>();
+        assert!(history.take_undo().is_some());
+        assert!(history.take_undo().is_some());
+        assert!(history.take_undo().is_some());
+        assert!(history.take_undo().is_none());
+    }
+
+    #[test]
+    fn adding_a_library_material_over_an_unsaved_one_asks_first() {
+        let mut app = dispatcher();
+        dispatch(&mut app, "material load default \"S235\"");
+        dispatch(&mut app, "material set young 220");
+        assert!(app.world().resource::<MaterialView>().unsaved());
+
+        // `material add` hands the tab another material, so it is held back: the prompt opens
+        // and nothing has been added yet.
+        dispatch(&mut app, "material add default \"S275\"");
+        assert!(app.world().resource::<MaterialUnsavedDialog>().is_open());
+        assert_eq!(app.world().resource::<Model>().materials().count(), 0);
+
+        // Cancel: nothing was added, the dirty draft is still the one being edited.
+        dispatch(&mut app, "material unsaved cancel");
+        assert_eq!(app.world().resource::<Model>().materials().count(), 0);
+        assert!(app.world().resource::<MaterialView>().unsaved());
+
+        // Discard: the add goes in and the added record becomes the material of the tab.
+        dispatch(&mut app, "material add default \"S275\"");
+        dispatch(&mut app, "material unsaved discard");
+        let model = app.world().resource::<Model>();
+        let names: Vec<&str> = model
+            .materials()
+            .map(|material| material.name.as_str())
+            .collect();
+        assert_eq!(names, ["S275"]);
+        let view = app.world().resource::<MaterialView>();
+        assert_eq!(
+            view.draft().map(|material| material.name.as_str()),
+            Some("S275")
+        );
+        assert!(!view.unsaved());
+        assert_eq!(view.source(), Some(MaterialId::new(1)));
+    }
+
+    #[test]
+    fn leaving_a_dirty_material_asks_first_and_the_three_answers_act() {
+        let mut app = dispatcher();
+        dispatch(&mut app, "sidebar tab materials");
+        dispatch(&mut app, "material load default \"S235\"");
+        dispatch(&mut app, "material set young 220");
+        assert_eq!(
+            app.world().resource::<SidebarLayout>().tab,
+            SidebarTab::Materials
+        );
+
+        // `sidebar tab geometry` is held back while the draft holds unsaved work: the prompt
+        // opens and the bar stays where it was.
+        dispatch(&mut app, "sidebar tab geometry");
+        assert!(app.world().resource::<MaterialUnsavedDialog>().is_open());
+        assert_eq!(
+            app.world().resource::<SidebarLayout>().tab,
+            SidebarTab::Materials
+        );
+        assert!(app.world().resource::<MaterialView>().unsaved());
+
+        // Cancel leaves everything as it was: the prompt closes, the draft stays dirty.
+        dispatch(&mut app, "material unsaved cancel");
+        assert!(!app.world().resource::<MaterialUnsavedDialog>().is_open());
+        assert!(app.world().resource::<MaterialView>().unsaved());
+        assert_eq!(
+            app.world().resource::<SidebarLayout>().tab,
+            SidebarTab::Materials
+        );
+
+        // Discard drops the draft and performs the held-back action: the bar switches tab.
+        dispatch(&mut app, "sidebar tab geometry");
+        assert!(app.world().resource::<MaterialUnsavedDialog>().is_open());
+        dispatch(&mut app, "material unsaved discard");
+        assert!(!app.world().resource::<MaterialUnsavedDialog>().is_open());
+        assert!(!app.world().resource::<MaterialView>().has_draft());
+        assert_eq!(
+            app.world().resource::<SidebarLayout>().tab,
+            SidebarTab::Geometry
+        );
+        assert_eq!(app.world().resource::<Model>().materials().count(), 0);
+
+        // Save stores the draft and then performs the held-back action.
+        dispatch(&mut app, "sidebar tab materials");
+        dispatch(&mut app, "material load default \"S275\"");
+        dispatch(&mut app, "material set yield 300");
+        dispatch(&mut app, "sidebar tab geometry");
+        assert!(app.world().resource::<MaterialUnsavedDialog>().is_open());
+        dispatch(&mut app, "material unsaved save");
+        assert!(!app.world().resource::<MaterialUnsavedDialog>().is_open());
+        let model = app.world().resource::<Model>();
+        let saved = model
+            .materials()
+            .find(|material| material.name == "S275")
+            .expect("a material was stored");
+        assert_eq!(saved.yield_strength, 300e6);
+        assert_eq!(
+            app.world().resource::<SidebarLayout>().tab,
+            SidebarTab::Geometry
+        );
     }
 
     #[test]

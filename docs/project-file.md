@@ -7,12 +7,13 @@ to preserve. See [`commands.md`](commands.md#file) for the command forms.
 
 ## What the document holds
 
-- the **geometry**: every section, group, node and beam, with the ids the model attributed;
+- the **geometry**: every section, material, group, node and beam, with the ids the model
+  attributed;
 - the **current group** - the group a member created next joins;
 - the **project units** (length, angle, force);
 - the **project-level fields of the ground grid** (visibility, cell size, subdivision);
-- the **reserved sections** of the features that will consume the model: `[materials]`,
-  `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and `[results]`.
+- the **reserved sections** of the features that will consume the model: `[supports]`,
+  `[loads]`, `[load-combos]`, `[joints]` and `[results]`.
 
 It never holds **view state** (camera, projection, colours, panels, selection) and never a
 **user setting** (fonts, colours, console, tiles): those live in `current.toml` (see
@@ -21,11 +22,11 @@ its two line greys are a user setting, its visibility, cell size and subdivision
 model's ground plane and therefore the document's. The same split applies to the **recent
 projects** list of `File ▸ Open recents`: it is stored in `current.toml`, not in the document.
 
-## Layout (version 4)
+## Layout (version 5)
 
 ```toml
 # rFEA project document - see docs/project-file.md
-version = 4
+version = 5
 
 [units]
 length = "m"            # m | cm | mm
@@ -69,11 +70,26 @@ radius = 0.01                           # the global length is back this far awa
 from = [0.0, 0.005]                      # an edge, metres - a construction circle is two arcs
 to = [0.01, 0.005]
 
+[[materials]]
+id = 1
+name = "S235"
+standard = "EN 10025-2" # optional: the standard it refers to
+young = 2.1e11          # Pa
+poisson = 0.3           # -
+shear = 8.1e10          # Pa
+density = 7850.0        # kg/m3
+expansion = 1.2e-5      # 1/K
+yield = 2.35e8          # Pa
+tensile = 3.6e8         # Pa, optional like every characteristic
+conductivity = 50.0     # W/(m*K)
+specific-heat = 450.0   # J/(kg*K)
+
 [[groups]]
 id = 1
 name = "Default"
 color = [250, 250, 250]
 section = 1             # optional: the section its members are made of
+material = 1            # optional: the material its members are made of
 
 [[nodes]]
 id = 1
@@ -89,7 +105,6 @@ group = 1               # group id - its colour paints the member
 orientation = 0.0       # radians about the member axis, from the horizontal
 
 # --- reserved for the features that will consume the model ---
-[materials]
 [supports]
 [loads]
 [load-combos]
@@ -150,6 +165,29 @@ element computation on its mesh lands.
 `section = N` in a `[[groups]]` entry makes that group's members be made of section `N`; it is
 optional, and a group without one has no profile (`- None -` in the group table).
 
+## Materials
+
+A `[[materials]]` record is the nine characteristics of a material **in SI** (Pa, kg/m³,
+1/K, W/(m·K), J/(kg·K)) with the id the model attributed, its unique name and the optional
+`standard` it refers to (`EN 10025-2`, `ASTM A572/A572M`, …). The record is validated on open
+the way `material save` validates it: a blank name, a non-finite value, a Young modulus,
+shear modulus, density or specific heat that is not greater than zero, a negative yield
+strength, tensile strength or conductivity or a Poisson ratio outside `(-1, 0.5)` refuses the
+document with `material N: …`. Every key is optional: a record written before the tensile
+strength existed reads `tensile` as zero, which is a strength "not stated".
+
+`material = N` in a `[[groups]]` entry makes that group's members be made of material `N`;
+it is optional, and a group naming a material the document does not hold is refused. A
+material a group names cannot be deleted (`material delete`).
+
+**Every material the model holds is written here**, wherever it came from: `material custom`
+with `material save`, an entry loaded from the default or user library (`material load`), or
+a project record edited through `material edit`. A library entry becomes the project's **own
+copy** under a fresh id, so the document is self-contained - `file open` brings the whole list
+back without the library files, and saving or editing the project never writes the libraries
+(`res/materials/default.toml` is read-only; `user_settings/materials.toml` changes only on
+`material user save|export|delete`).
+
 **Every section the model holds is written here**, wherever it came from: a parametric profile
 (`section add parametric`, the Section dialog), a profile drawn in the custom-section editor
 (`section save`), or an entry added from the user section library (`section user add`). A
@@ -160,7 +198,7 @@ library (`user_settings/sections/` changes only on `section user save|export|del
 
 ## Reserved sections
 
-`[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and
+`[supports]`, `[loads]`, `[load-combos]`, `[joints]` and
 `[results]` are **not interpreted by this build**. They are read as opaque TOML and written
 back unchanged when the project is saved again, so a document written by a build that fills
 them keeps its content here. When the corresponding feature lands, it defines the records
@@ -172,17 +210,19 @@ solver produced, and a project opened without a solver build keeps it.
 
 ## Version and converters
 
-`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `4`).
+`version` is the schema version (`PROJECT_VERSION` in `src/io/project.rs`, currently `5`).
 
 - A file with a **higher** version is refused: `the project file is from a newer rFEA
-  (version N, this build reads 4)`. It is never guessed at, and an open that fails changes
+  (version N, this build reads 5)`. It is never guessed at, and an open that fails changes
   nothing.
 - A **converter** reads an older version and writes the current one. The version is the first
   thing to inspect; every field of the current schema is optional (bar `version`), so a
   layout that only gained keys reads an older file with the defaults. Version 1 files (no
-  `[sections.mesh]`), version 2 files (no `[[sections.construction]]`) and version 3 files (no
-  `[[sections.mesh.curves]]`) open unchanged.
-- `file save` always writes `version = 4` and the current key set.
+  `[sections.mesh]`), version 2 files (no `[[sections.construction]]`), version 3 files (no
+  `[[sections.mesh.curves]]`) and version 4 files (no `[[materials]]` - the reserved
+  `[materials]` table's empty form reads as "no material", and a group carries no `material`
+  key) open unchanged.
+- `file save` always writes `version = 5` and the current key set.
 
 ## Validation on open
 

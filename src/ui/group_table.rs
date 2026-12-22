@@ -35,10 +35,11 @@ use crate::app::settings::{
 };
 use crate::command::{
     CommandRequest, group_add_command, group_color_command, group_current_command,
-    group_delete_command, group_rename_command, group_section_command, group_select_command,
+    group_delete_command, group_material_command, group_rename_command, group_section_command,
+    group_select_command,
 };
 use crate::i18n::{Language, Translations};
-use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, Model, SectionId};
+use crate::model::{DEFAULT_GROUP_COLOR, Group, GroupId, MaterialId, Model, SectionId};
 
 use super::gizmo::context_menu_style;
 
@@ -83,6 +84,15 @@ const SECTION_MIN: f32 = 70.0;
 
 /// Widest the section column can be dragged to, in egui points.
 const SECTION_MAX: f32 = 260.0;
+
+/// Width the material column starts with, in egui points.
+const MATERIAL_WIDTH: f32 = 130.0;
+
+/// Narrowest the material column can be dragged to, in egui points.
+const MATERIAL_MIN: f32 = 70.0;
+
+/// Widest the material column can be dragged to, in egui points.
+const MATERIAL_MAX: f32 = 260.0;
 
 /// Width of the (read-only) members column, in egui points.
 const COUNT_WIDTH: f32 = 52.0;
@@ -167,6 +177,14 @@ fn section_name(model: &Model, section: Option<SectionId>, none: &str) -> String
     section
         .and_then(|id| model.section(id))
         .map(|section| section.name.clone())
+        .unwrap_or_else(|| none.to_owned())
+}
+
+/// The name of the material `material` stands for, or `none` while the group has none.
+fn material_name(model: &Model, material: Option<MaterialId>, none: &str) -> String {
+    material
+        .and_then(|id| model.material(id))
+        .map(|material| material.name.clone())
         .unwrap_or_else(|| none.to_owned())
 }
 
@@ -455,13 +473,18 @@ fn columns() -> [Column; COLUMNS] {
             .resizable(true)
             .range(SECTION_MIN..=SECTION_MAX)
             .clip(true),
+        Column::initial(MATERIAL_WIDTH)
+            .resizable(true)
+            .range(MATERIAL_MIN..=MATERIAL_MAX)
+            .clip(true),
         Column::exact(COUNT_WIDTH).resizable(false),
         Column::exact(ACTION_WIDTH).resizable(false),
     ]
 }
 
-/// Number of columns: the id, the name, the colour, the section, the member count and the action.
-const COLUMNS: usize = 6;
+/// Number of columns: the id, the name, the colour, the section, the material, the member count
+/// and the action.
+const COLUMNS: usize = 7;
 
 /// What a row draws from and reports to.
 struct RowContext<'a> {
@@ -568,6 +591,7 @@ fn header_cells(row: &mut TableRow<'_, '_>, t: &Translations) {
         t.group_table_name,
         t.group_table_color,
         t.group_table_section,
+        t.group_table_material,
         t.group_table_beams,
         "",
     ] {
@@ -708,6 +732,40 @@ fn group_row(row: &mut TableRow<'_, '_>, group: &Group, context: &mut RowContext
     hovered |= cell.hovered();
     if let Some(section) = bound {
         context.commands.push(group_section_command(id, section));
+    }
+
+    // The material the group's members are made of. Picking one is one `model group material`
+    // line, and `- None -` clears it; a material shared with another group is the same record.
+    let current_material = group.material;
+    let mut bound_material = None;
+    let (_, cell) = row.col(|ui| {
+        egui::ComboBox::from_id_salt(("rfea_group_material", id.get()))
+            .selected_text(material_name(
+                context.model,
+                current_material,
+                context.t.section_none,
+            ))
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current_material.is_none(), context.t.section_none)
+                    .clicked()
+                {
+                    bound_material = Some(None);
+                }
+                for material in context.model.materials() {
+                    if ui
+                        .selectable_label(current_material == Some(material.id), &material.name)
+                        .clicked()
+                    {
+                        bound_material = Some(Some(material.id));
+                    }
+                }
+            });
+    });
+    hovered |= cell.hovered();
+    if let Some(material) = bound_material {
+        context.commands.push(group_material_command(id, material));
     }
 
     // The members of the group: a read-out of the model, never a control.

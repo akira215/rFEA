@@ -1,0 +1,144 @@
+# rFEA default material library - see docs/materials.md
+#
+# Shipped with the software and read-only: the application never writes this file.
+# A user library lives beside the settings (`user_settings/materials.toml`), in exactly
+# this format, and is the file `material user save` writes.
+#
+# Units: yield MPa, tensile MPa, young GPa, poisson -, shear GPa, density kg/m3,
+#        expansion 1e-6/K, conductivity W/(m*K), specific-heat J/(kg*K)
+
+version = 1
+
+# --- European structural steel (EN 10025) ---
+
+[[materials]]
+name = "S235"
+standard = "EN 10025-2"
+young = 210.0
+poisson = 0.3
+shear = 81.0
+density = 7850.0
+expansion = 12.0
+yield = 235.0
+tensile = 360.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "S275"
+standard = "EN 10025-2"
+young = 210.0
+poisson = 0.3
+shear = 81.0
+density = 7850.0
+expansion = 12.0
+yield = 275.0
+tensile = 430.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "S355"
+standard = "EN 10025-2"
+young = 210.0
+poisson = 0.3
+shear = 81.0
+density = 7850.0
+expansion = 12.0
+yield = 355.0
+tensile = 510.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "S420"
+standard = "EN 10025-3"
+young = 210.0
+poisson = 0.3
+shear = 81.0
+density = 7850.0
+expansion = 12.0
+yield = 420.0
+tensile = 520.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "S460"
+standard = "EN 10025-3"
+young = 210.0
+poisson = 0.3
+shear = 81.0
+density = 7850.0
+expansion = 12.0
+yield = 460.0
+tensile = 540.0
+conductivity = 50.0
+specific-heat = 450.0
+
+# --- American structural steel (ASTM A572/A572M) ---
+
+[[materials]]
+name = "A572 Gr 42"
+standard = "ASTM A572/A572M"
+young = 200.0
+poisson = 0.3
+shear = 77.2
+density = 7850.0
+expansion = 12.0
+yield = 290.0
+tensile = 415.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "A572 Gr 50"
+standard = "ASTM A572/A572M"
+young = 200.0
+poisson = 0.3
+shear = 77.2
+density = 7850.0
+expansion = 12.0
+yield = 345.0
+tensile = 450.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "A572 Gr 55"
+standard = "ASTM A572/A572M"
+young = 200.0
+poisson = 0.3
+shear = 77.2
+density = 7850.0
+expansion = 12.0
+yield = 380.0
+tensile = 485.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "A572 Gr 60"
+standard = "ASTM A572/A572M"
+young = 200.0
+poisson = 0.3
+shear = 77.2
+density = 7850.0
+expansion = 12.0
+yield = 415.0
+tensile = 520.0
+conductivity = 50.0
+specific-heat = 450.0
+
+[[materials]]
+name = "A572 Gr 65"
+standard = "ASTM A572/A572M"
+young = 200.0
+poisson = 0.3
+shear = 77.2
+density = 7850.0
+expansion = 12.0
+yield = 450.0
+tensile = 550.0
+conductivity = 50.0
+specific-heat = 450.0

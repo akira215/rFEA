@@ -28,6 +28,10 @@ mod fonts;
 pub(crate) mod gizmo;
 pub(crate) mod group_table;
 pub(crate) mod help;
+pub(crate) mod material_library_dialog;
+pub(crate) mod material_table;
+pub(crate) mod material_unsaved_dialog;
+pub(crate) mod material_view;
 pub(crate) mod modal_drag;
 pub(crate) mod move_block;
 pub(crate) mod native_file_dialog;
@@ -59,6 +63,10 @@ use fonts::apply_font_size;
 use gizmo::{ViewportGizmo, orientation_gizmo};
 use group_table::{GroupTablePanel, group_table_panel};
 use help::{HelpDialog, help_dialog};
+use material_library_dialog::{MaterialLibraryDialog, material_library_dialog};
+use material_table::{MaterialTablePanel, material_table_panel};
+use material_unsaved_dialog::{MaterialUnsavedDialog, material_unsaved_dialog};
+use material_view::MaterialView;
 use move_block::{MoveBlock, move_block};
 use native_file_dialog::{open_drawing_dialog, open_project_dialog, open_settings_dialog};
 use node_table::{NodeTablePanel, node_table_panel};
@@ -110,11 +118,15 @@ impl Plugin for UiPlugin {
             .init_resource::<BeamTablePanel>()
             .init_resource::<GroupTablePanel>()
             .init_resource::<SectionTablePanel>()
+            .init_resource::<MaterialTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<MaterialLibraryDialog>()
+            .init_resource::<MaterialUnsavedDialog>()
+            .init_resource::<MaterialView>()
             .init_resource::<PropertiesPanel>()
             .init_resource::<ViewportGizmo>()
             // The tile tree and the rectangle the 3D view takes. The tree is laid
@@ -175,6 +187,7 @@ impl Plugin for UiPlugin {
                         beam_table_panel,
                         group_table_panel,
                         section_table_panel,
+                        material_table_panel,
                         console_panel,
                         // The rings, the ids and the highlight lines of the selection: an
                         // overlay on the 3D view, drawn after the panels so it knows the
@@ -205,6 +218,8 @@ impl Plugin for UiPlugin {
                         section_name_dialog,
                         section_user_dialog,
                         section_unsaved_dialog,
+                        material_library_dialog,
+                        material_unsaved_dialog,
                         // The "Unsaved changes" prompt sits above the dialogs a command
                         // opened and below the help viewer: it is a question about a file,
                         // not a working surface.
@@ -359,6 +374,10 @@ pub(crate) struct Modals<'w> {
     section_user: Res<'w, SectionUserDialog>,
     /// The "Unsaved section" prompt.
     section_unsaved: Res<'w, SectionUnsavedDialog>,
+    /// The material library dialog.
+    material_library: Res<'w, MaterialLibraryDialog>,
+    /// The "Unsaved material" prompt.
+    material_unsaved: Res<'w, MaterialUnsavedDialog>,
 }
 
 impl Modals<'_> {
@@ -374,6 +393,8 @@ impl Modals<'_> {
             || self.section_name.is_open()
             || self.section_user.is_open()
             || self.section_unsaved.is_open()
+            || self.material_library.is_open()
+            || self.material_unsaved.is_open()
     }
 
     /// Whether the UI owns the keyboard, so `Esc` means "close" or "release" and a
@@ -502,11 +523,15 @@ mod tests {
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
             .init_resource::<SectionTablePanel>()
+            .init_resource::<MaterialTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<MaterialLibraryDialog>()
+            .init_resource::<MaterialUnsavedDialog>()
+            .init_resource::<MaterialView>()
             .init_resource::<SidebarPanel>()
             .init_resource::<UiPointerCapture>()
             .add_systems(Update, capture_modal_pointer);
@@ -537,11 +562,15 @@ mod tests {
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
             .init_resource::<SectionTablePanel>()
+            .init_resource::<MaterialTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<MaterialLibraryDialog>()
+            .init_resource::<MaterialUnsavedDialog>()
+            .init_resource::<MaterialView>()
             .init_resource::<SidebarPanel>()
             .init_resource::<Selection>()
             .init_resource::<SelectionWindow>()
@@ -857,11 +886,15 @@ mod tests {
             .init_resource::<GroupPicker>()
             .init_resource::<GroupTablePanel>()
             .init_resource::<SectionTablePanel>()
+            .init_resource::<MaterialTablePanel>()
             .init_resource::<SectionDialog>()
             .init_resource::<SectionNameDialog>()
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<MaterialLibraryDialog>()
+            .init_resource::<MaterialUnsavedDialog>()
+            .init_resource::<MaterialView>()
             .init_resource::<SidebarPanel>()
             .add_systems(Update, keep_tab_for_the_blocks);
         let entity = app

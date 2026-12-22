@@ -643,11 +643,19 @@ pub(crate) enum PropertiesTab {
     Groups,
     /// The section table: the profiles the groups' members are made of.
     Sections,
+    /// The material table: the materials the groups' members are made of.
+    Materials,
 }
 
 impl PropertiesTab {
     /// Every tab, in the order the panel's tab strip shows them.
-    pub(crate) const ALL: [Self; 4] = [Self::Nodes, Self::Beams, Self::Groups, Self::Sections];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Nodes,
+        Self::Beams,
+        Self::Groups,
+        Self::Sections,
+        Self::Materials,
+    ];
 
     /// The name this tab has on the command line, e.g. `nodes`.
     pub(crate) fn name(self) -> &'static str {
@@ -656,6 +664,7 @@ impl PropertiesTab {
             Self::Beams => "beams",
             Self::Groups => "groups",
             Self::Sections => "sections",
+            Self::Materials => "materials",
         }
     }
 
@@ -665,7 +674,8 @@ impl PropertiesTab {
     }
 
     /// The names the `tab` sub-command accepts, for the `invalid value` error.
-    pub(crate) const EXPECTED_NAMES: &'static str = "`nodes`, `beams`, `groups` or `sections`";
+    pub(crate) const EXPECTED_NAMES: &'static str =
+        "`nodes`, `beams`, `groups`, `sections` or `materials`";
 }
 
 /// Whether the properties panel is shown, which sheet it lists and how wide it is.

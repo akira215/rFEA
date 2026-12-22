@@ -13,8 +13,9 @@ use crate::app::settings::{
     SectionDisplay, SelectionWindowDisplay, SidebarLayout, SnapSettings, UnitSettings,
 };
 use crate::i18n::Language;
+use crate::io::material_file::LibraryEntry as MaterialEntryInfo;
 use crate::io::section_file::LibraryEntry;
-use crate::model::{ContourClose, Model, SectionId};
+use crate::model::{ContourClose, MaterialId, Model, SectionId};
 use crate::shortcut::ShortcutBindings;
 use crate::ui::section_view::SectionSelection;
 use crate::viewport::{Selection, ViewProjection};
@@ -163,6 +164,24 @@ impl SectionSnapshot {
     }
 }
 
+/// The material the `Materials` tab is editing, as a command sees it.
+///
+/// The draft is not a model record until `material save`: what a command must know is whether
+/// one is open, the name it carries, the project material it was opened from, and whether it
+/// holds work the record it came from does not (`material unsaved …` asks before leaving it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MaterialSnapshot {
+    /// Whether a material is being edited.
+    pub(crate) open: bool,
+    /// The name the draft carries, `None` while no draft is open.
+    pub(crate) name: Option<String>,
+    /// The project material the draft was opened from (`material edit`), `None` for a library
+    /// entry or a custom material.
+    pub(crate) source: Option<MaterialId>,
+    /// Whether the draft holds an edit the record it came from does not.
+    pub(crate) unsaved: bool,
+}
+
 /// Read-only view of the application state a command may inspect while it runs.
 ///
 /// Commands never receive `Res`/`ResMut`; they get a copy of what they need and
@@ -239,6 +258,15 @@ pub(crate) struct CommandContext<'a> {
     /// The sections of the user library, by name: what `section user list` prints and
     /// `section user add|delete` look a name up in. The dispatcher reads the files.
     pub(crate) user_sections: Vec<LibraryEntry>,
+    /// The material the `Materials` tab is editing: whether one is open, its name, the project
+    /// material it was opened from and whether it holds unsaved work.
+    pub(crate) material: MaterialSnapshot,
+    /// The entries of the default material library: what `material default list` prints and
+    /// `material load default` looks a name up in.
+    pub(crate) default_materials: Vec<MaterialEntryInfo>,
+    /// The entries of the user material library: what `material user list` prints and
+    /// `material load user|delete` looks a name up in.
+    pub(crate) user_materials: Vec<MaterialEntryInfo>,
     /// Every registered command, so `help` can list them.
     pub(crate) registry: &'a CommandRegistry,
 }
@@ -353,10 +381,14 @@ mod tests {
             .filter(|spec| spec.scope == Scope::Model)
             .map(|spec| spec.name)
             .collect();
-        // `model` edits the structure, `section` adds and edits the profiles the groups are
-        // made of, `delete` removes what the selection names and `file` imports geometry: all
-        // four can change the model, so all four are recorded on the undo history.
-        assert_eq!(model_scoped, ["delete", "file", "model", "section"]);
+        // `model` edits the structure, `section` and `material` add and edit the profiles and the
+        // materials the groups are made of, `delete` removes what the selection names and `file`
+        // imports geometry: all five can change the model, so all five are recorded on the undo
+        // history.
+        assert_eq!(
+            model_scoped,
+            ["delete", "file", "model", "section", "material"]
+        );
 
         // The history verbs act on the history, never on the model: reverting a
         // change must not record itself as a change.

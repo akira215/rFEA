@@ -22,9 +22,15 @@
 //! The **user section library** ([`section_file`]) is the third: one `*.toml` per saved beam
 //! profile in the user's `sections/` folder, so a section can be reused in another project
 //! (`section user`).
+//!
+//! The **material libraries** ([`material_file`]) are the fourth: the default library shipped
+//! with the software (`res/materials/default.toml`, read-only) and the user's own file
+//! (`user_settings/materials.toml`), both in the same format (`material load`, `material
+//! user`).
 
 mod export;
 mod import;
+pub(crate) mod material_file;
 pub(crate) mod project;
 pub(crate) mod section_file;
 

@@ -129,6 +129,8 @@ mod tests {
             .init_resource::<SectionUserDialog>()
             .init_resource::<SectionUnsavedDialog>()
             .init_resource::<SectionView>()
+            .init_resource::<crate::ui::material_library_dialog::MaterialLibraryDialog>()
+            .init_resource::<crate::ui::material_unsaved_dialog::MaterialUnsavedDialog>()
             .init_resource::<SidebarPanel>()
             .insert_resource(bindings)
             .add_message::<CommandRequest>()

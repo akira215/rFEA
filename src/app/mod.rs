@@ -20,6 +20,7 @@ use bevy_egui::input::EguiWantsInput;
 
 use crate::command::CommandPlugin;
 use crate::io::ProjectPlugin;
+use crate::io::material_file::{DefaultMaterials, UserMaterials};
 use crate::io::section_file::UserSections;
 use crate::model::ModelPlugin;
 use crate::shortcut::{ShortcutPlugin, ShortcutStore};
@@ -49,7 +50,7 @@ const ASSET_ROOT: &str = "res";
 /// `target/<profile>/res` and lost its shaders. The folder is resolved here instead:
 /// a packaged build keeps `res/` next to the executable, and a development build
 /// falls back to the workspace copy it was built from.
-fn asset_root() -> PathBuf {
+pub(crate) fn asset_root() -> PathBuf {
     let packaged = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(ASSET_ROOT)))
@@ -91,6 +92,11 @@ impl Plugin for AppShellPlugin {
         // The user section library: the profiles saved with `section user save`, read from the
         // `sections/` folder beside `current.toml` before the command bus exists.
         let user_sections = UserSections::load(store.folder());
+        // The two material libraries: the default one shipped in the asset root (`res/`,
+        // read-only) and the user's own file beside `current.toml`, both read before the
+        // command bus exists.
+        let default_materials = DefaultMaterials::load(&asset_root());
+        let user_materials = UserMaterials::load(store.folder());
         let window = store.settings().window();
         let colors = store.settings().colors();
         let console = store.settings().console();
@@ -192,6 +198,9 @@ impl Plugin for AppShellPlugin {
             .insert_resource(shortcut_store)
             // The profiles the user saved: the `sections/` folder of the settings layout.
             .insert_resource(user_sections)
+            // The material libraries: the read-only default one and the user's own file.
+            .insert_resource(default_materials)
+            .insert_resource(user_materials)
             .init_resource::<UiPointerCapture>()
             // Reactive low power for both focus states: the app sleeps until an
             // event arrives, and mutating systems emit `RequestRedraw` when the
@@ -308,6 +317,7 @@ mod tests {
             "shaders/viewport_background.wgsl",
             "icons/app/rfea.ico",
             "i18n/en.toml",
+            "materials/default.toml",
         ] {
             assert!(
                 root.join(asset).is_file(),

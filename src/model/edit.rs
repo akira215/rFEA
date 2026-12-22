@@ -6,7 +6,7 @@
 //! undo history exact - one model change is one entry carrying the change itself, so
 //! `undo` and `redo` replay edits instead of trying to reconstruct state.
 
-use super::{Beam, Group, Node, Section};
+use super::{Beam, Group, Material, Node, Section};
 
 /// One reversible change to the model.
 ///
@@ -68,6 +68,17 @@ pub(crate) enum ModelEdit {
         /// The section as it is after the change.
         after: Section,
     },
+    /// A material was created.
+    AddMaterial(Material),
+    /// A material was deleted.
+    RemoveMaterial(Material),
+    /// A material was edited - its name, its standard or one of its characteristics.
+    UpdateMaterial {
+        /// The material as it was before the change.
+        before: Material,
+        /// The material as it is after the change.
+        after: Material,
+    },
     /// Several changes that belong to one action.
     ///
     /// Applied in order and taken back as a whole: an edit that fails is reported
@@ -107,6 +118,12 @@ impl ModelEdit {
                 before: after.clone(),
                 after: before.clone(),
             },
+            Self::AddMaterial(material) => Self::RemoveMaterial(material.clone()),
+            Self::RemoveMaterial(material) => Self::AddMaterial(material.clone()),
+            Self::UpdateMaterial { before, after } => Self::UpdateMaterial {
+                before: after.clone(),
+                after: before.clone(),
+            },
             Self::Batch(edits) => {
                 Self::Batch(edits.iter().rev().map(ModelEdit::inverted).collect())
             }
@@ -119,7 +136,8 @@ mod tests {
     use bevy::math::DVec3;
 
     use super::super::{
-        Beam, BeamId, Dimensions, Group, GroupId, NodeId, Section, SectionId, Shape,
+        Beam, BeamId, Dimensions, Group, GroupId, Material, MaterialField, MaterialId, NodeId,
+        Section, SectionId, Shape,
     };
     use super::*;
 
@@ -143,6 +161,15 @@ mod tests {
             Dimensions::of(Shape::Round, [("d", 0.02)]).expect("a round bar"),
         )
         .expect("the profile is a section")
+    }
+
+    fn material(id: u64) -> Material {
+        Material::new(MaterialId::new(id), format!("Material {id}"))
+            .with_field(MaterialField::Young, 210e9)
+            .with_field(MaterialField::Poisson, 0.3)
+            .with_field(MaterialField::Shear, 81e9)
+            .with_field(MaterialField::Density, 7850.0)
+            .with_field(MaterialField::SpecificHeat, 450.0)
     }
 
     #[test]
@@ -175,6 +202,12 @@ mod tests {
             ModelEdit::UpdateSection {
                 before: section(1),
                 after: section(1).with_name("Renamed".to_owned()),
+            },
+            ModelEdit::AddMaterial(material(2)),
+            ModelEdit::RemoveMaterial(material(3)),
+            ModelEdit::UpdateMaterial {
+                before: material(1),
+                after: material(1).with_name("Renamed".to_owned()),
             },
             ModelEdit::Batch(vec![ModelEdit::Add(node(7)), ModelEdit::AddBeam(turn)]),
         ];
@@ -244,6 +277,16 @@ mod tests {
         assert_eq!(
             ModelEdit::RemoveSection(section.clone()).inverted(),
             ModelEdit::AddSection(section)
+        );
+
+        let material = material(4);
+        assert_eq!(
+            ModelEdit::AddMaterial(material.clone()).inverted(),
+            ModelEdit::RemoveMaterial(material.clone())
+        );
+        assert_eq!(
+            ModelEdit::RemoveMaterial(material.clone()).inverted(),
+            ModelEdit::AddMaterial(material)
         );
     }
 

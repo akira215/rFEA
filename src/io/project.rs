@@ -5,14 +5,16 @@
 //! older file and a newer one is refused instead of being misread. What it holds:
 //!
 //! - the **geometry**: `[[groups]]`, `[[nodes]]` and `[[beams]]`, with the ids the model
-//!   attributed (a beam names its ends and its group);
+//!   attributed (a beam names its ends and its group, a group its section and its material);
 //! - the **project state** that belongs to the model rather than to the user: `[units]`
 //!   (the display units) and `[grid]` (visibility, cell size, subdivision - the fading
 //!   distance and the two greys stay in `current.toml`), plus `[model] current-group`;
-//! - the **reserved sections** of the features that will consume the model - `[sections]`,
-//!   `[materials]`, `[supports]`, `[loads]`, `[load-combos]`, `[joints]` and `[results]`.
-//!   They are TOML tables this build does not interpret: it carries them through unchanged,
-//!   so a file written by a later build keeps its content when this one saves it again.
+//! - the **typed records** of the features that own a model record - the `[[sections]]` array
+//!   and the `[[materials]]` array, both in SI;
+//! - the **reserved sections** of the features that will consume the model still - `[supports]`,
+//!   `[loads]`, `[load-combos]`, `[joints]` and `[results]`. They are TOML tables this build
+//!   does not interpret: it carries them through unchanged, so a file written by a later build
+//!   keeps its content when this one saves it again.
 //!
 //! The format never holds view state (camera, colours, panels, selection) and never a user
 //! setting. `docs/project-file.md` is the user-facing reference.
@@ -32,9 +34,9 @@ use thiserror::Error;
 use crate::app::persist::write_text;
 use crate::app::settings::{AngleUnit, ForceUnit, GridSettings, LengthUnit, UnitSettings};
 use crate::model::{
-    Beam, BeamId, Contours, DEFAULT_GROUP_COLOR, Dimensions, Edge, Group, GroupId, Loop, Model,
-    Node, NodeId, Section, SectionId, Shape, SizeCurve, SizeSite, Tessellation,
-    TessellationSettings,
+    Beam, BeamId, Contours, DEFAULT_GROUP_COLOR, Dimensions, Edge, Group, GroupId, Loop, Material,
+    MaterialField, MaterialId, Model, Node, NodeId, Section, SectionId, Shape, SizeCurve, SizeSite,
+    Tessellation, TessellationSettings,
 };
 
 /// Schema version this build writes and reads.
@@ -42,10 +44,12 @@ use crate::model::{
 /// Version 1 held the sections' outlines and recipes; version 2 adds the optional tessellation
 /// record of a section (`[sections.mesh]`); version 3 adds the optional construction curves of a
 /// custom section (`construction` in the section record); version 4 adds the optional local
-/// density curves of the tessellation (`curves` in `[sections.mesh]`, `section mesh density`). A
-/// file carrying a higher number is refused, never guessed at: a converter migrates the older
-/// direction, the application never has to read a layout it does not know.
-pub(crate) const PROJECT_VERSION: u32 = 4;
+/// density curves of the tessellation (`curves` in `[sections.mesh]`, `section mesh density`);
+/// version 5 turns the reserved `[materials]` table into the typed `[[materials]]` array and
+/// adds the optional `material` key to a group. A file carrying a higher number is refused, never
+/// guessed at: a converter migrates the older direction, the application never has to read a
+/// layout it does not know.
+pub(crate) const PROJECT_VERSION: u32 = 5;
 
 /// The file extension of a project document, without the dot.
 pub(crate) const PROJECT_EXTENSION: &str = "rfea";
@@ -82,6 +86,13 @@ pub(crate) struct ProjectFile {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) sections: Vec<SectionRecord>,
+    /// Every material, in id order - the physical law the groups are made of.
+    #[serde(
+        default,
+        deserialize_with = "materials_of",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) materials: Vec<MaterialRecord>,
     /// Every group, in id order.
     #[serde(default)]
     pub(crate) groups: Vec<GroupRecord>,
@@ -91,9 +102,6 @@ pub(crate) struct ProjectFile {
     /// Every beam, in id order.
     #[serde(default)]
     pub(crate) beams: Vec<BeamRecord>,
-    /// Reserved: the future material records. Carried through unchanged.
-    #[serde(default = "empty_table")]
-    pub(crate) materials: toml::Value,
     /// Reserved: the future node supports. Carried through unchanged.
     #[serde(default = "empty_table")]
     pub(crate) supports: toml::Value,
@@ -113,8 +121,8 @@ pub(crate) struct ProjectFile {
 
 /// The empty table a reserved section starts as.
 ///
-/// `toml::Value` rather than `toml::Table`, so a section can be a table (`[materials]`) or
-/// an array of tables (`[[loads]]`) and is carried through exactly as it was read.
+/// `toml::Value` rather than `toml::Table`, so a section can be a table (`[joints]`) or an
+/// array of tables (`[[loads]]`) and is carried through exactly as it was read.
 fn empty_table() -> toml::Value {
     toml::Value::Table(toml::Table::new())
 }
@@ -239,6 +247,9 @@ pub(crate) struct GroupRecord {
     /// The section the members of the group are made of; missing means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) section: Option<u64>,
+    /// The material the members of the group are made of; missing means none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) material: Option<u64>,
 }
 
 impl Default for GroupRecord {
@@ -248,6 +259,7 @@ impl Default for GroupRecord {
             name: String::new(),
             color: DEFAULT_GROUP_COLOR,
             section: None,
+            material: None,
         }
     }
 }
@@ -259,6 +271,7 @@ impl From<&Group> for GroupRecord {
             name: group.name.clone(),
             color: group.color,
             section: group.section.map(SectionId::get),
+            material: group.material.map(MaterialId::get),
         }
     }
 }
@@ -536,6 +549,93 @@ impl From<&Section> for SectionRecord {
     }
 }
 
+/// One material of the document: its name, its standard and its nine characteristics, in SI.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub(crate) struct MaterialRecord {
+    /// The id the model attributed to it.
+    pub(crate) id: u64,
+    /// The unique name the user gave it.
+    pub(crate) name: String,
+    /// The standard it refers to, e.g. `EN 10025-2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) standard: Option<String>,
+    /// Young's modulus, in Pa.
+    pub(crate) young: f64,
+    /// Poisson's ratio, dimensionless.
+    pub(crate) poisson: f64,
+    /// Shear modulus, in Pa.
+    pub(crate) shear: f64,
+    /// Density, in kg/m³.
+    pub(crate) density: f64,
+    /// Coefficient of thermal expansion, in 1/K.
+    pub(crate) expansion: f64,
+    /// Yield strength, in Pa.
+    #[serde(rename = "yield")]
+    pub(crate) yield_strength: f64,
+    /// Tensile (ultimate) strength, in Pa.
+    #[serde(rename = "tensile")]
+    pub(crate) tensile_strength: f64,
+    /// Thermal conductivity, in W/(m·K).
+    pub(crate) conductivity: f64,
+    /// Specific heat capacity, in J/(kg·K).
+    pub(crate) specific_heat: f64,
+}
+
+impl From<&Material> for MaterialRecord {
+    fn from(material: &Material) -> Self {
+        Self {
+            id: material.id.get(),
+            name: material.name.clone(),
+            standard: material.standard.clone(),
+            young: material.young,
+            poisson: material.poisson,
+            shear: material.shear,
+            density: material.density,
+            expansion: material.expansion,
+            yield_strength: material.yield_strength,
+            tensile_strength: material.tensile_strength,
+            conductivity: material.conductivity,
+            specific_heat: material.specific_heat,
+        }
+    }
+}
+
+/// The material a document record describes.
+///
+/// # Errors
+///
+/// [`ProjectError::Invalid`] when the record has no id, no name or a characteristic that does
+/// not describe a usable material.
+pub(crate) fn material_of(record: MaterialRecord) -> Result<Material, ProjectError> {
+    if record.id == 0 {
+        return Err(invalid("material 0 is not a valid id"));
+    }
+    let values = [
+        (MaterialField::Young, record.young),
+        (MaterialField::Poisson, record.poisson),
+        (MaterialField::Shear, record.shear),
+        (MaterialField::Density, record.density),
+        (MaterialField::Expansion, record.expansion),
+        (MaterialField::Yield, record.yield_strength),
+        (MaterialField::Tensile, record.tensile_strength),
+        (MaterialField::Conductivity, record.conductivity),
+        (MaterialField::SpecificHeat, record.specific_heat),
+    ];
+    let mut material = Material::new(MaterialId::new(record.id), record.name).with_standard(
+        record
+            .standard
+            .filter(|standard| !standard.trim().is_empty()),
+    );
+    for (field, value) in values {
+        material = material.with_field(field, value);
+    }
+    material
+        .validated()
+        .map_err(|error| invalid(format!("material {}: {error}", record.id)))?;
+    Ok(material)
+}
+
 /// The document records of the outline `contours`.
 fn contour_records(contours: &Contours) -> Vec<LoopRecord> {
     contours
@@ -672,15 +772,39 @@ where
     }
 }
 
+/// Reads the `materials` key of a document.
+///
+/// The twin of [`sections_of`]: an older build wrote its reserved `[materials]` table empty,
+/// so an empty table is "no material" rather than an error.
+fn materials_of<'de, D>(deserializer: D) -> Result<Vec<MaterialRecord>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    match value {
+        toml::Value::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                item.try_into::<MaterialRecord>()
+                    .map_err(serde::de::Error::custom)
+            })
+            .collect(),
+        toml::Value::Table(_) => Ok(Vec::new()),
+        other => Err(serde::de::Error::custom(format!(
+            "materials is not a list of tables: {}",
+            other.type_str()
+        ))),
+    }
+}
+
 /// The reserved sections of the document, carried from one save to the next.
 ///
 /// This build does not interpret them; it only makes sure a file written by a build that
-/// does keeps its content when this one opens and saves it again. Beam sections are no
-/// longer reserved: they are the typed `[[sections]]` array of [`ProjectFile`].
+/// does keeps its content when this one opens and saves it again. Beam sections and materials
+/// are no longer reserved: they are the typed `[[sections]]` and `[[materials]]` arrays of
+/// [`ProjectFile`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReservedSections {
-    /// Future material records.
-    pub(crate) materials: toml::Value,
     /// Future node supports.
     pub(crate) supports: toml::Value,
     /// Future loads.
@@ -696,7 +820,6 @@ pub(crate) struct ReservedSections {
 impl Default for ReservedSections {
     fn default() -> Self {
         Self {
-            materials: empty_table(),
             supports: empty_table(),
             loads: empty_table(),
             load_combos: empty_table(),
@@ -726,10 +849,10 @@ impl ProjectFile {
                 current_group: Some(model.current_group().get()),
             },
             sections: model.sections().map(SectionRecord::from).collect(),
+            materials: model.materials().map(MaterialRecord::from).collect(),
             groups: model.groups().map(GroupRecord::from).collect(),
             nodes: model.nodes().map(NodeRecord::from).collect(),
             beams: model.beams().map(BeamRecord::from).collect(),
-            materials: reserved.materials,
             supports: reserved.supports,
             loads: reserved.loads,
             load_combos: reserved.load_combos,
@@ -741,7 +864,6 @@ impl ProjectFile {
     /// The reserved tables, to hand to [`Self::from_model`] on the next save.
     pub(crate) fn reserved(&self) -> ReservedSections {
         ReservedSections {
-            materials: self.materials.clone(),
             supports: self.supports.clone(),
             loads: self.loads.clone(),
             load_combos: self.load_combos.clone(),
@@ -781,6 +903,11 @@ impl ProjectFile {
             sections.push(section_of(record)?);
         }
 
+        let mut materials = Vec::with_capacity(self.materials.len());
+        for record in self.materials {
+            materials.push(material_of(record)?);
+        }
+
         let mut groups = Vec::with_capacity(self.groups.len());
         for record in self.groups {
             if record.id == 0 {
@@ -788,7 +915,8 @@ impl ProjectFile {
             }
             groups.push(
                 Group::new(GroupId::new(record.id), record.name, record.color)
-                    .with_section(record.section.map(SectionId::new)),
+                    .with_section(record.section.map(SectionId::new))
+                    .with_material(record.material.map(MaterialId::new)),
             );
         }
 
@@ -828,7 +956,7 @@ impl ProjectFile {
         }
 
         let current_group = self.model.current_group.map(GroupId::new);
-        let model = Model::from_document(sections, groups, nodes, beams, current_group)
+        let model = Model::from_document(sections, materials, groups, nodes, beams, current_group)
             .map_err(|error| invalid(error.to_string()))?;
         let units = match self.units {
             Some(units) => Some(units.into_settings()?),
@@ -1068,8 +1196,8 @@ mod tests {
     use super::*;
     use crate::app::settings::{AngleUnit, ForceUnit, LengthUnit};
 
-    /// A model with one section, two groups (the second made of it), three nodes and two
-    /// members, in the second group.
+    /// A model with one section, one material, two groups (the second made of both), three
+    /// nodes and two members, in the second group.
     fn sample_model() -> Model {
         let section = Section::new(
             SectionId::new(1),
@@ -1079,10 +1207,22 @@ mod tests {
                 .expect("the pipe dimensions fit"),
         )
         .expect("a pipe is a section");
+        let material = Material::new(MaterialId::new(1), "S235".to_owned())
+            .with_standard(Some("EN 10025-2".to_owned()))
+            .with_field(MaterialField::Young, 210e9)
+            .with_field(MaterialField::Poisson, 0.3)
+            .with_field(MaterialField::Shear, 81e9)
+            .with_field(MaterialField::Density, 7850.0)
+            .with_field(MaterialField::Expansion, 12e-6)
+            .with_field(MaterialField::Yield, 235e6)
+            .with_field(MaterialField::Tensile, 360e6)
+            .with_field(MaterialField::Conductivity, 50.0)
+            .with_field(MaterialField::SpecificHeat, 450.0);
         let groups = vec![
             Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR),
             Group::new(GroupId::new(2), "Walls".to_owned(), [10, 20, 30])
-                .with_section(Some(SectionId::new(1))),
+                .with_section(Some(SectionId::new(1)))
+                .with_material(Some(MaterialId::new(1))),
         ];
         let nodes = vec![
             Node::new(NodeId::new(1), DVec3::new(0.0, 0.0, 0.0)),
@@ -1105,8 +1245,15 @@ mod tests {
                 GroupId::new(2),
             ),
         ];
-        Model::from_document(vec![section], groups, nodes, beams, Some(GroupId::new(2)))
-            .expect("the sample document is consistent")
+        Model::from_document(
+            vec![section],
+            vec![material],
+            groups,
+            nodes,
+            beams,
+            Some(GroupId::new(2)),
+        )
+        .expect("the sample document is consistent")
     }
 
     /// Units that differ from the defaults, so a lost section is visible.
@@ -1152,9 +1299,9 @@ mod tests {
     fn a_model_round_trips_through_the_project_text() {
         let text = text_of(&document());
         // The reserved sections of the features that will consume the model are written
-        // out, so the file document says where they belong. Beam sections are typed now.
+        // out, so the file document says where they belong. Beam sections and materials are
+        // typed now.
         for header in [
-            "[materials]",
             "[supports]",
             "[loads]",
             "[load-combos]",
@@ -1169,6 +1316,14 @@ mod tests {
         assert!(
             text.contains("[[sections]]"),
             "the section is not written: {text}"
+        );
+        assert!(
+            text.contains("[[materials]]"),
+            "the material is not written: {text}"
+        );
+        assert!(
+            text.contains("material = 1"),
+            "the group's material is not written: {text}"
         );
 
         let loaded = parsed(&text).load().expect("it loads");
@@ -1261,6 +1416,88 @@ mod tests {
         );
         let loaded = parsed(&text).load().expect("an empty table is no section");
         assert_eq!(loaded.model.sections().count(), 0);
+    }
+
+    #[test]
+    fn an_old_empty_materials_table_still_opens() {
+        // The twin of the empty `[sections]` table: a reserved `[materials]` table with
+        // nothing in it reads as "no material".
+        let text = format!(
+            "version = {PROJECT_VERSION}\n[[groups]]\nid = 1\nname = \"Default\"\n[materials]\n"
+        );
+        let loaded = parsed(&text).load().expect("an empty table is no material");
+        assert_eq!(loaded.model.materials().count(), 0);
+    }
+
+    #[test]
+    fn a_material_round_trips_with_its_standard_and_its_group() {
+        let text = text_of(&document());
+        assert!(text.contains("standard = \"EN 10025-2\""), "{text}");
+        assert!(text.contains("yield = "), "{text}");
+        assert!(text.contains("tensile = "), "{text}");
+        assert!(text.contains("specific-heat = "), "{text}");
+
+        let loaded = parsed(&text).load().expect("it loads");
+        let material = loaded
+            .model
+            .material(MaterialId::new(1))
+            .expect("the material came back");
+        assert_eq!(material.name, "S235");
+        assert_eq!(material.standard.as_deref(), Some("EN 10025-2"));
+        assert_eq!(material.young, 210e9);
+        assert_eq!(material.poisson, 0.3);
+        assert_eq!(material.shear, 81e9);
+        assert_eq!(material.density, 7850.0);
+        assert_eq!(material.expansion, 12e-6);
+        assert_eq!(material.yield_strength, 235e6);
+        assert_eq!(material.tensile_strength, 360e6);
+        assert_eq!(material.conductivity, 50.0);
+        assert_eq!(material.specific_heat, 450.0);
+        // The group that names it came back naming it.
+        let walls = loaded
+            .model
+            .group(GroupId::new(2))
+            .expect("the group came back");
+        assert_eq!(walls.material, Some(MaterialId::new(1)));
+
+        // A record written before the tensile strength existed reads it as zero - the key is
+        // optional, like every other one of the record.
+        let older = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[materials]]\nid = 1\nname = \"Old\"\nyoung = 2.1e11\npoisson = 0.3\n\
+             shear = 8.1e10\ndensity = 7850.0\nspecific-heat = 450.0\n\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n"
+        );
+        let loaded = parsed(&older)
+            .load()
+            .expect("a record without tensile loads");
+        let old = loaded
+            .model
+            .material(MaterialId::new(1))
+            .expect("the material came back");
+        assert_eq!(old.tensile_strength, 0.0);
+        assert_eq!(old.yield_strength, 0.0);
+    }
+
+    #[test]
+    fn a_material_that_does_not_describe_a_usable_material_is_refused() {
+        // A zero Young modulus is no material a solver can use; a group naming a material the
+        // document does not hold is refused too.
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[materials]]\nid = 1\nname = \"Blank\"\n\n\
+             [[groups]]\nid = 1\nname = \"Default\"\n"
+        );
+        let error = parsed(&text)
+            .load()
+            .expect_err("a blank material is refused");
+        assert!(error.to_string().contains("material 1"), "{error}");
+        let text = format!(
+            "version = {PROJECT_VERSION}\n\
+             [[groups]]\nid = 1\nname = \"Default\"\nmaterial = 4\n"
+        );
+        let error = parsed(&text).load().expect_err("material 4 is missing");
+        assert!(error.to_string().contains("material 4"), "{error}");
     }
 
     #[test]
@@ -1468,6 +1705,7 @@ mod tests {
         .expect("a drawn square is a section");
         let model = Model::from_document(
             vec![section],
+            Vec::new(),
             vec![Group::new(
                 GroupId::new(1),
                 "Default".to_owned(),
@@ -1544,6 +1782,7 @@ mod tests {
         .expect("a drawn square is a section");
         let model = Model::from_document(
             vec![section],
+            Vec::new(),
             vec![Group::new(
                 GroupId::new(1),
                 "Default".to_owned(),
@@ -1634,6 +1873,7 @@ mod tests {
             .expect("the library copy is a section");
         let model = Model::from_document(
             vec![parametric, drawn, library],
+            Vec::new(),
             vec![Group::new(
                 GroupId::new(1),
                 "Default".to_owned(),

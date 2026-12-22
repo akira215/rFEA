@@ -17,7 +17,8 @@ src/app/mod.rs             AppShellPlugin: window (present mode + frame latency)
 src/app/settings.rs        user settings resources: GuiColors, ConsoleLayout, FontSettings,
                            NavigationStyle, GizmoSettings, MenuSettings, GridSettings (+ hex helpers),
                            PropertiesLayout / PropertiesTab = the properties panel: whether it is
-                           shown, which of its four sheets (`nodes`, `beams`, `groups`, `sections`)
+                           shown, which of its five sheets (`nodes`, `beams`, `groups`, `sections`,
+                           `materials`)
                            is the open tab, and
                            its width - one pane whose body is the node table, the beam table, the
                            group table or the section table,
@@ -63,7 +64,9 @@ src/app/persist.rs         persistent data (pointer) + user settings files: Sett
                            RecentProjects - the last seven `.rfea` files opened or saved, newest
                            first, stored as `recent` in `current.toml` (user state, never in the
                            project document); `sections_folder` = `user_settings/sections/`, the
-                           user section library of `io::section_file`
+                           user section library of `io::section_file`, `materials_file` =
+                           `user_settings/materials.toml`, the user material library of
+                           `io::material_file`
 src/app/input.rs           UiPointerCapture: the panels' hit test the camera honours - `over_ui`
                            (the pointer sits on a panel; the tile workspace publishes it for the
                            whole tiled area outside the 3D pane) and `menu_open` (a menu of the
@@ -117,7 +120,27 @@ src/command/mod.rs         CommandPlugin, CommandRequest, CommandLog, Effect, Co
                            `OpenDrawingDialog` message (mode, format, version) open the OS dialog
                            for the bare forms; `ProjectDialogMode` / `OpenProjectDialog` do the
                            same for `file open` and the save forms without a file; `SettingsDialogMode` /
-                           `OpenSettingsDialog` do the same for `settings load|save as`
+                           `OpenSettingsDialog` do the same for `settings load|save as`;
+                           **materials**: Effects `MaterialCustom`, `MaterialLoad { library, name }`
+                           (to the draft), `AddLibraryMaterial { library, name }` (the table's row
+                           click: one `AddMaterial` through `apply_model_edit`, the name made
+                           unique, dirty, then `open_existing` on the added record),
+                           `MaterialEdit(id)` (opens the record); **every one of them ends in
+                           `show_material_tab`** (sidebar tab `Materials`, `visible`, tile
+                           `Focus` on the tool sidedock) - which is what `MaterialView::opened`
+                           makes the pane react to; `MaterialName|MaterialStandard|MaterialSet` (the
+                           draft), `SaveMaterial { name }` (one
+                           `AddMaterial`/`UpdateMaterial` through `apply_model_edit`, the draft
+                           marked saved), `SaveUserMaterial`,
+                           `DeleteUserMaterial`, `ExportUserMaterial`,
+                           `OpenMaterialLibraryDialog(library)`, `MaterialUnsavedSave|Discard|Cancel`;
+                           the effect loop runs from a `VecDeque` so an answer pushes the held
+                           effect back; **the leave gate**: `leaves_material(next)` (`Effect::Sidebar`
+                           to another tab or hidden) and `MaterialEdit|Load|Custom|AddLibraryMaterial`
+                           are held in `MaterialView::hold` while `unsaved()` and the
+                           `MaterialUnsavedDialog` opens instead; `file new|open` close the view;
+                           `CommandTargets` reads `DefaultMaterials`/`UserMaterials`
+                           (`MaterialEntry`), `CommandPanels` the two material dialogs
 src/command/builtin.rs     CommandSpec table + pure handlers: every verb's behaviour (nodes, beams,
                            groups and the `section` verb - `section add parametric <shape> <name>
                            <dim>=<value>… [group <id>]` builds the profile, measures it and binds the
@@ -164,7 +187,14 @@ src/command/clean.rs       the geometry cleaner: merge_coincident, drop_duplicat
                            (MAX_PASSES / MAX_FIXES_PER_PASS make an endless loop impossible), plus
                            `fold` - a command's change and its fixes as one Batch - which
                            `apply_model_edit` runs after **every** model effect, so no history entry
-                           holds a geometry the cleaner has not finished with
+                           holds a geometry the cleaner has not finished with. **`material`**:
+                           `list|properties|edit|add <default|user> "<name>"|rename|delete|custom|
+                           load <default|user> "<name>"|library [default|user]|default [list]|user
+                           [list|save|delete|export]|save [<name>]|name|standard|set <field>
+                           <value>|unsaved save|discard|cancel` (`material_line` prints the eight
+                           characteristics in their engineering units) plus `model group material
+                           <id> <material|none>`; `group_line` prints `, material N (name)` / `, no
+                           material`
 src/command/parser.rs      tokenizer (parse_line) + shared color syntax (parse_color/format_color)
 src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), CommandContext,
                            SectionSnapshot (the section editor as a command sees it: open, name,
@@ -173,7 +203,9 @@ src/command/registry.rs    CommandRegistry, CommandSpec (with its Scope), Comman
                            `mesh_size` (metres, the density factor bound) and `density_armed`
                            (`section mesh density`)
                            and `centroid: Option<DVec2>` for `section center cog` - `PartialEq`, no
-                           `Eq`: it carries a float), docs/commands.md sync test
+                           `Eq`: it carries a float), `MaterialSnapshot { open, name, source,
+                           unsaved }` + `default_materials`/`user_materials` (`LibraryEntry { name,
+                           standard }`) for the `material` verb, docs/commands.md sync test
 src/command/history.rs     History: the undo/redo stacks of the model **and** the section draft
                            (HistoryEntry = the line a command printed + a RecordedChange - a
                            ModelEdit, or Draft { before, after } of the custom-section draft with
@@ -190,9 +222,13 @@ src/model/mod.rs           Model resource (sections, groups, nodes and beams by 
                            `set_current_group` = the pick, project state the history never records;
                            `from_document` is the one door a whole project document is built through
                            (the same rules `apply` enforces, counters = max id + 1, every group's
-                           section present) and `from_parts` the section-less form the model tests use
+                           section and material present) and `from_parts` the section-less form the
+                           model tests use; **materials** (`src/model/material.rs`): the materials
+                           map, `next_material_id`, `unique_material_name`, `groups_using_material`,
+                           `MaterialNameTaken`/`MaterialInUse`/`InvalidMaterial`/`GroupMaterialMissing`
 src/model/group.rs         GroupId and Group (id + unique user-defined name + colour as [u8; 3]
-                           + the optional section its members are made of),
+                           + the optional section and the optional material its members are made
+                           of),
                            DEFAULT_GROUP_NAME / DEFAULT_GROUP_COLOR (250/250/250) - the records that
                            paint the members and name their profile
 src/model/section/mod.rs   SectionId and Section (id, unique name, the parametric family it was
@@ -451,8 +487,18 @@ src/model/beam.rs          BeamId and Beam (id, the two NodeIds it spans, its gr
                            merge re-hangs), `is_on_segment` / ON_BEAM_TOLERANCE (the inside a node
                            created there cuts apart) and `crossing` / CROSSING_SINE (the point two
                            members meet at, interior to both, within that same tolerance)
-src/model/edit.rs          ModelEdit (node, beam, group and section Add/Remove/Update + the
-                           all-or-nothing Batch) and its exact inverse
+src/model/edit.rs          ModelEdit (node, beam, group, section and material Add/Remove/Update +
+                           the all-or-nothing Batch) and its exact inverse
+src/model/material.rs      MaterialId, Material (id, unique name, optional standard and the nine
+                           characteristics in SI: yield_strength, tensile_strength, young,
+                           poisson, shear, density, expansion, conductivity, specific_heat),
+                           MaterialField (the nine tokens; `ALL` = fy, fu, E, nu, G, rho, alpha,
+                           lambda, cp - the order of the tab and the library table; `material
+                           list` prints E first), their engineering unit - MPa (fy, fu), GPa, -,
+                           GPa, kg/m3, 1e-6/K, W/(m*K), J/(kg*K) - and `to_si`/`to_unit`, the one
+                           unit conversion), MaterialError and `Material::validated()` (finite;
+                           E, G, rho, cp > 0; fy, fu, kappa >= 0; -1 < nu < 0.5) - what a group's
+                           members are made of (`Group::material`)
 src/model/units.rs         length and angle boundary: metres/radians <-> project units, parsing,
                            zero-trimmed formatting, and SAME_ANGLE (the tolerance two angles are equal within),
                            plus SECTION_UNIT - the dimensions of a section profile are always
@@ -489,11 +535,28 @@ src/io/project.rs          the **project document** `file open|save` (`*.rfea`, 
                            reserved sections ([materials], [supports], [loads], [load-combos],
                            [joints], [results]) kept as opaque toml::Value tables and written back
                            verbatim, the lenient `sections` reader (an old empty `[sections]` table
-                           is "no section"), ProjectError, the atomic `read`/`write` over
+                           is "no section"), ProjectError, the atomic `read`/`write` over;
+                           **version 5** adds the typed `[[materials]]` array (SI, `material_of`
+                           validated like `material save`) and the optional `material` key of a
+                           group (`GroupRecord.material`), an old empty `[materials]` table
+                           reading as "no material" (`materials_of`) - `materials` is no longer a
+                           reserved section; the atomic `read`/`write` over
                            `persist::write_text`, the `Model::from_document` load door, and the
                            ProjectState resource (`path`, `reserved`, `dirty` and `pending` +
                            PendingProjectAction - what the "Unsaved changes" prompt holds back) +
                            ProjectPlugin
+src/io/material_file.rs    the **material libraries** (`material load|library|default|user`): one
+                           TOML format (`version = 1`, `[[materials]]` records with `name`,
+                           optional `standard` and the nine characteristics in the engineering
+                           units of `MaterialField`), `MaterialLibrary { Default, User }`,
+                           `LibraryEntry { name, standard }`, `MaterialEntry` (`of(&Material)` /
+                           `to_material(id)` through `MaterialField`, validated), `parse` (newer
+                           version, nameless/duplicate/unusable entry refused), `DefaultMaterials`
+                           (loaded from `res/materials/default.toml` - the shipped read-only steels
+                           S235..S460, A572 Gr 42..65 - never written) and `UserMaterials`
+                           (`user_settings/materials.toml`, `persist::materials_file`: refresh,
+                           read, `save` replacing or appending an entry, `delete`; not undo, never
+                           dirty) - `docs/materials.md`
 src/io/section_file.rs     the **user section library** (`section user`, `user_settings/sections/`):
                            SectionFile (version = 1, name, shape, definition, contours, optional
                            mesh + construction - the ProjectFile `[[sections]]` record minus its
@@ -508,7 +571,8 @@ src/io/section_file.rs     the **user section library** (`section user`, `user_s
 src/ui/mod.rs              UiPlugin: egui pass order, reset_pointer_capture, capture_modal_pointer
                            (first in the pass, so an overlay sees a modal in the same frame),
                            Modals (the one owner of "does the UI own the keyboard?" - every dialog,
-                           `SectionUserDialog` included, the context menu, the snap popup, the
+                           `SectionUserDialog`, `MaterialLibraryDialog` and `MaterialUnsavedDialog`
+                           included, the context menu, the snap popup, the
                            group picker, the group sheet's row menu, the section sheet's method
                            menu and the tool sidedock's method menus: `sidebar.menu_open()`),
                            escape_tool (Esc
@@ -658,7 +722,9 @@ src/ui/beam_table.rs       the `Beams` sheet of the properties panel: the same s
 src/ui/group_table.rs      the `Groups` sheet of the properties panel: id, an editable name
                            (`model group rename`), the colour swatch (`model group color`, one command
                            per pick), the **section combo** (`model group section`, with `- None -`
-                           for a group that has none), the read-only **member count**, delete, and a
+                           for a group that has none), the **material combo** (`model group
+                           material`, the same `- None -`), the read-only **member count**, delete,
+                           and a
                            `+` row that creates a group from a typed name and a picked colour
                            (`model group add` - the command appends a number to a taken name); the
                            **id cell picks** the current group (`model group current <id>`, the row
@@ -893,8 +959,9 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            mesh density off`
 src/ui/properties.rs       the properties panel: PropertiesPanel (the pane rect, the sheet body rect
                            the open tab hands down, the width a command asked for), the tab strip
-                           (`Nodes`, `Beams`, `Groups`, `Sections` - chrome tab colours, a click
-                           queues `properties tab …`) and properties_panel (draws the strip,
+                           (`Nodes`, `Beams`, `Groups`, `Sections`, `Materials` - chrome tab
+                           colours, a click queues `properties tab …`; the five fit the default 320
+                           pt pane) and properties_panel (draws the strip,
                            publishes the body, captures the pointer)
 src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pane, vector glyphs,
                            GeometryFrame/GeometryFrames (the four collapsible frames of the geometry
@@ -968,7 +1035,52 @@ src/ui/sidebar.rs          the tool pane body: icon-only tab strip + content pan
                            PaneModes (the
                            SystemParam that
                            keeps the pane inside Bevy's 16-parameter limit), clear_of (the band the
-                           console, the properties panel and the gizmo stay clear of)
+                           console, the properties panel and the gizmo stay clear of); the
+                           **`materials` pane** (`MaterialFrame::{Loading, Characteristics}`,
+                           `MaterialFrames`, `MaterialDrafts`): the five loading icons
+                           (`material library default|user`, `material custom`, `material save`,
+                           `material user save` - the two saves inert with no draft; glyphs
+                           `paint_load_default_icon`, `paint_library_icon`,
+                           `paint_new_material_icon`, `paint_save_icon`,
+                           `paint_save_library_icon`) and the characteristics fields (name and
+                           standard `TextEdit`s, nine `DragValue`s in `MaterialField::unit()`,
+                           one `material set|name|standard` line per edit); `PaneData::material`
+                           borrows the draft (`Option<&Material>`, no clone per frame);
+                           `reveal_loaded_material` compares `MaterialView::opened()` with
+                           `SidebarPanel::material_seen` and **opens the `Material
+                           Characteristics` frame** for a just-loaded material (once: the user
+                           may collapse it again until the next one)
+src/ui/material_view.rs    the material the `Materials` tab edits: `MaterialView` (Resource:
+                           `draft: Option<MaterialDraft { material, source: Option<MaterialId>,
+                           saved: Material }>` + `pending: Option<Effect>` + `opened: u64`) -
+                           `open_new` (`New Material`, blank), `open_existing` (a project record),
+                           `load` (a library entry) - the three bump `opened()`, the count the
+                           pane's `reveal_loaded_material` watches - `set_field|set_name|set_standard`,
+                           `mark_saved`, `unsaved()` (draft != saved),
+                           `hold`/`take_pending`/`drop_pending`, `drop_draft`, `close` (file
+                           new|open)
+src/ui/material_library_dialog.rs  the **Material library** dialog (`material library
+                           [default|user]`): a spreadsheet-like table of
+                           `DefaultMaterials::records()`/`UserMaterials::records()` - one column
+                           per characteristic (name, standard, the 9 fields with symbol+unit,
+                           fy then fu first, `MaterialField::ALL` order,
+                           `x` on the user library), a per-column **filter** `TextEdit` row
+                           (contains, case-insensitive: `visible_rows`), a **sortable header**
+                           (`toggled_sort`, `▲`/`▼`; numeric columns by value), hover band; a
+                           **row click queues `material add default|user "<name>"`** (the entry
+                           becomes a project record at once) and closes the dialog, `x` queues
+                           `material user delete "<name>"`; `open()` resets filters/sort/hover;
+                           width from `dialog_width(view_width)`
+src/ui/material_unsaved_dialog.rs  the **Unsaved material** prompt (the dispatcher holds a
+                           leaving effect back and opens it): `Save`/`Discard`/`Cancel` queue
+                           `material unsaved save|discard|cancel`
+src/ui/material_table.rs   the `Materials` sheet of the properties panel: six columns in this
+                           order - name, standard, fy (MPa), fu (MPa), rho (kg/m3, the Greek
+                           symbol) and E (GPa) - plus `x`; no id column; `short_symbol` (also
+                           used by the library dialog headers) prints `ρ` for the density; the
+                           row under the pointer lights (`set_hovered`, one pass of lag), a
+                           click queues `material edit <id>` (opens the `Materials` tab of the
+                           tool sidedock), `x` queues `material delete <id>`
 src/ui/modal_drag.rs       title-bar dragging shared by the modals (placement/follow, modal_area,
                            drag_handle_id, drag_title) + modal_frame (the shared dialog frame)
 src/ui/move_block.rs       the move block: two stages. The **origin pick** (`Select Origin`): the

@@ -35,15 +35,18 @@ use crate::app::settings::{
     clamp_sidebar_width, clamp_snap_radius,
 };
 use crate::i18n::Language;
+use crate::io::material_file::{MaterialLibrary, NO_DEFAULT_MATERIALS, NO_USER_MATERIALS};
 use crate::io::project::has_project_extension;
 use crate::io::section_file::NO_USER_SECTIONS;
 use crate::io::{CadFormat, DrawingVersion};
-use crate::model::units::{SECTION_UNIT, format_angle, format_length, parse_angle, parse_length};
+use crate::model::units::{
+    SECTION_UNIT, format_angle, format_length, format_number, parse_angle, parse_length,
+};
 use crate::model::{
     ArcHandle, Beam, BeamId, ContourClose, DEFAULT_DENSITY_DISTANCE, DEFAULT_GROUP_COLOR,
-    Dimensions, DraftArc, Group, GroupId, MESH_MIN_SIZE, Model, ModelEdit, Node, NodeId,
-    ON_BEAM_TOLERANCE, Section, SectionId, Shape, arc_by_center_angle, arc_by_center_end,
-    arc_through, circumcircle, rectangle_corners,
+    Dimensions, DraftArc, Group, GroupId, MESH_MIN_SIZE, Material, MaterialField, MaterialId,
+    Model, ModelEdit, Node, NodeId, ON_BEAM_TOLERANCE, Section, SectionId, Shape,
+    arc_by_center_angle, arc_by_center_end, arc_through, circumcircle, rectangle_corners,
 };
 use crate::shortcut::{ShortcutAction, ShortcutBindings, ShortcutChord};
 use crate::viewport::{Focus, ViewAxis, ViewProjection};
@@ -64,8 +67,8 @@ const SIDEBAR_USAGE: &str = "sidebar [show|hide|toggle | dock <left|right> | \
                              width <points>]";
 
 /// Usage line of the `properties` command.
-const PROPERTIES_USAGE: &str =
-    "properties [show|hide|toggle | tab <nodes|beams|groups|sections> | width <points>]";
+const PROPERTIES_USAGE: &str = "properties [show|hide|toggle | \
+                                tab <nodes|beams|groups|sections|materials> | width <points>]";
 
 /// Usage line of the `layout` command.
 const LAYOUT_USAGE: &str = "layout [reset]";
@@ -168,6 +171,7 @@ const MODEL_USAGE: &str = "model node [list | add <x> <y> <z> | \
                            delete <id> | tool [on|off|toggle]] | \
                            model group [list | add <name> [<#rrggbb>] | rename <id> <name> | \
                            color <id> <#rrggbb> | current [<id>] | section <id> <section|none> | \
+                           material <id> <material|none> | \
                            delete <id>] | \
                            model clean";
 
@@ -210,6 +214,26 @@ const SECTION_USAGE: &str = "section [list | properties <id> | dialog | variable
                              radius circle <id> [<radius>] | radius line <id> [<radius>] | \
                              radius off | arc line <id> middle <y> <z> | \
                              arc line <id> center <y> <z>]";
+
+/// Usage line of the `material` command.
+const MATERIAL_USAGE: &str = "material [list | properties <id> | edit <id> | \
+                              add <default|user> \"<name>\" | rename <id> <name> | \
+                              delete <id> | custom | load <default|user> \"<name>\" | \
+                              library [default|user] | default [list] | \
+                              user [list | save [\"<name>\"] | delete \"<name>\" | export <id>] | \
+                              save [\"<name>\"] | name \"<name>\" | standard \"<text>\" | \
+                              set <field> <value> | unsaved save|discard|cancel]";
+
+/// What the `material` verbs answer while the `Materials` tab edits nothing.
+const NO_MATERIAL_OPEN: &str =
+    "no material is being edited - type \"material custom\" or \"material load\" first";
+
+/// What an unreadable `material set` field argument should have been.
+const MATERIAL_FIELD_EXPECTED: &str = "a material characteristic (young, poisson, shear, density, expansion, yield, conductivity \
+     or specific-heat)";
+
+/// What an unreadable `material load`/`library` library argument should have been.
+const MATERIAL_LIBRARY_EXPECTED: &str = "`default` or `user`";
 
 /// What the section editor's local mesh edits answer while the draft holds no mesh - its contour
 /// is not closed, so there is nothing to mesh.
@@ -529,6 +553,14 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                       handles of an arc edge.",
             scope: Scope::View,
             run: sections,
+        },
+        CommandSpec {
+            name: "material",
+            usage: MATERIAL_USAGE,
+            summary: "Print, create, load, edit or delete the materials of the model, and read \
+                      or write the material libraries.",
+            scope: Scope::Model,
+            run: material,
         },
         CommandSpec {
             name: "settings",
@@ -3049,6 +3081,7 @@ fn model(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome
             "color" => recolor_group(context, &rest[1..]),
             "current" => current_group(context, &rest[1..]),
             "section" => group_section(context, &rest[1..]),
+            "material" => group_material(context, &rest[1..]),
             "delete" => delete_group(context, &rest[1..]),
             _ => Err(usage(MODEL_USAGE)),
         };
@@ -3581,6 +3614,532 @@ fn user_section_export(
     let section = existing_section(context, id)?;
     let line = format!("section user export {}", section.id);
     Ok(CommandOutcome::text(line).effect(Effect::ExportUserSection(section.id)))
+}
+
+/// `material [list | properties <id> | edit <id> | rename <id> <name> | delete <id> | custom |
+/// load default|user "<name>" | library [default|user] | default [list] | user […] | save |
+/// name | standard | set | unsaved]`: the materials of the model and the two libraries.
+///
+/// A material is what the members of a group are made of: the model keeps it beside the geometry
+/// (`src/model/material.rs`) and a group names the one its members are made of (`model group
+/// material`). The `Materials` tab of the tool sidedock edits one material at a time - a draft
+/// that `material custom`, `material load` or `material edit` open; `material set|name|standard`
+/// change it and `material save` stores it in the project.
+fn material(context: &CommandContext<'_>, args: &[String]) -> Result<CommandOutcome, CommandError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Ok(describe_materials(context));
+    };
+    let rest = &args[1..];
+    match subcommand {
+        "list" => {
+            no_more_args(rest, MATERIAL_USAGE)?;
+            Ok(describe_materials(context))
+        }
+        "properties" => {
+            let [id] = rest else {
+                return Err(usage(MATERIAL_USAGE));
+            };
+            Ok(CommandOutcome::text(material_line(existing_material(
+                context, id,
+            )?)))
+        }
+        "edit" => edit_material(context, rest),
+        "add" => add_material(context, rest),
+        "rename" => rename_material(context, rest),
+        "delete" => delete_material(context, rest),
+        "custom" => {
+            no_more_args(rest, MATERIAL_USAGE)?;
+            Ok(CommandOutcome::text("material custom").effect(Effect::MaterialCustom))
+        }
+        "load" => load_material(context, rest),
+        "library" => {
+            let library = match rest.first() {
+                None => MaterialLibrary::Default,
+                Some(token) => {
+                    MaterialLibrary::from_name(token).ok_or_else(|| CommandError::InvalidValue {
+                        value: token.clone(),
+                        expected: MATERIAL_LIBRARY_EXPECTED,
+                    })?
+                }
+            };
+            if rest.len() > 1 {
+                return Err(usage(MATERIAL_USAGE));
+            }
+            Ok(
+                CommandOutcome::text(format!("material library {}", library.name()))
+                    .effect(Effect::OpenMaterialLibraryDialog(library)),
+            )
+        }
+        "default" => material_default(context, rest),
+        "user" => material_user(context, rest),
+        "save" => save_material_command(context, rest),
+        "name" => name_material(context, rest),
+        "standard" => standard_material(context, rest),
+        "set" => set_material(context, rest),
+        "unsaved" => material_unsaved(context, rest),
+        _ => Err(usage(MATERIAL_USAGE)),
+    }
+}
+
+/// Prints every material of the model, in id order.
+fn describe_materials(context: &CommandContext<'_>) -> CommandOutcome {
+    let mut outcome = CommandOutcome::default();
+    for material in context.model.materials() {
+        outcome = outcome.line(material_line(material));
+    }
+    if context.model.materials().next().is_none() {
+        outcome = outcome.line("no materials in the model");
+    }
+    outcome
+}
+
+/// One material as the console prints it: id, name, the standard it refers to and its nine
+/// characteristics in the engineering units the `Materials` tab and the library files use.
+///
+/// The read-out groups them: the elastic constants, the mass, the expansion, the two strengths
+/// (yield then tensile) and the two thermal constants.
+fn material_line(material: &Material) -> String {
+    let standard = match &material.standard {
+        Some(standard) => format!(" ({standard})"),
+        None => String::new(),
+    };
+    let mut line = format!("material {} {}{}", material.id, material.name, standard);
+    let symbols = [
+        (MaterialField::Young, "E"),
+        (MaterialField::Poisson, "nu"),
+        (MaterialField::Shear, "G"),
+        (MaterialField::Density, "rho"),
+        (MaterialField::Expansion, "alpha"),
+        (MaterialField::Yield, "fy"),
+        (MaterialField::Tensile, "fu"),
+        (MaterialField::Conductivity, "lambda"),
+        (MaterialField::SpecificHeat, "cp"),
+    ];
+    for (field, symbol) in symbols {
+        let value = format_number(field.to_unit(material.value(field)));
+        // Poisson's ratio is dimensionless: it carries no unit symbol.
+        if field == MaterialField::Poisson {
+            line.push_str(&format!(", {symbol} {value}"));
+        } else {
+            line.push_str(&format!(", {symbol} {value} {}", field.unit()));
+        }
+    }
+    line
+}
+
+/// The material a command names, or the `invalid value` error that lists the ids.
+fn existing_material<'a>(
+    context: &'a CommandContext<'_>,
+    text: &str,
+) -> Result<&'a Material, CommandError> {
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "the id of an existing material",
+    };
+    let id = MaterialId::parse(text).ok_or_else(invalid)?;
+    context.model.material(id).ok_or_else(invalid)
+}
+
+/// A material name as typed, trimmed - or the `invalid value` error when it is unusable.
+///
+/// Like a section name it may hold spaces (`material rename 1 "A572 Gr 50"`), which is why the
+/// tab quotes it on the line it queues; the double quote itself cannot be part of a name.
+fn material_name(text: &str) -> Result<String, CommandError> {
+    let name = text.trim();
+    let invalid = || CommandError::InvalidValue {
+        value: text.to_owned(),
+        expected: "a material name (no double quote)",
+    };
+    if name.is_empty() || name.contains('"') {
+        return Err(invalid());
+    }
+    Ok(name.to_owned())
+}
+
+/// The name of the material being edited, or the error that says none is.
+fn open_material_name(context: &CommandContext<'_>) -> Result<String, CommandError> {
+    if !context.material.open {
+        return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+    }
+    context
+        .material
+        .name
+        .clone()
+        .ok_or(CommandError::Unavailable(NO_MATERIAL_OPEN))
+}
+
+/// `material edit <id>`: opens a material of the model in the `Materials` tab.
+fn edit_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let material = existing_material(context, id)?;
+    let line = format!("material {} opened: {}", material.id, material.name);
+    Ok(CommandOutcome::text(line).effect(Effect::MaterialEdit(material.id)))
+}
+
+/// `material rename <id> <name>`: renames a material, under the model's uniqueness rule.
+fn rename_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, name] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let before = existing_material(context, id)?.clone();
+    let wanted = material_name(name)?;
+    let unique = context.model.unique_material_name(&wanted, Some(before.id));
+    let after = before.with_name(unique);
+    if before == after {
+        return Ok(CommandOutcome::text(format!(
+            "material {} is already named {}",
+            before.id, before.name
+        )));
+    }
+    let line = format!("material {} renamed to {}", after.id, after.name);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateMaterial { before, after },
+        label: line,
+    }))
+}
+
+/// `material delete <id>`: deletes a material no group uses and the tab does not edit.
+fn delete_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let material = existing_material(context, id)?.clone();
+    if context.model.groups_using_material(material.id) > 0 {
+        return Err(CommandError::Unavailable(
+            "the material is still used by a group - pick another material for that group first",
+        ));
+    }
+    if context.material.source == Some(material.id) {
+        return Err(CommandError::Unavailable(
+            "the material is open in the Materials tab - leave it first",
+        ));
+    }
+    let line = format!("material {} deleted", material.id);
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::RemoveMaterial(material),
+        label: line,
+    }))
+}
+
+/// The `(library, name)` pair a `material load|add <default|user> "<name>"` line names.
+///
+/// Both the library token and the name are validated against the entries the command context
+/// carries, so an unknown library or a name the library does not hold fails with the `invalid
+/// value` error that says what was expected.
+fn library_entry(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<(MaterialLibrary, String), CommandError> {
+    let [library_token, name_token] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let library =
+        MaterialLibrary::from_name(library_token).ok_or_else(|| CommandError::InvalidValue {
+            value: library_token.clone(),
+            expected: MATERIAL_LIBRARY_EXPECTED,
+        })?;
+    let name = material_name(name_token)?;
+    let entries = match library {
+        MaterialLibrary::Default => &context.default_materials,
+        MaterialLibrary::User => &context.user_materials,
+    };
+    if !entries.iter().any(|entry| entry.name == name) {
+        return Err(CommandError::InvalidValue {
+            value: name,
+            expected: "the name of a material in the library",
+        });
+    }
+    Ok((library, name))
+}
+
+/// `material load default|user "<name>"`: loads a library entry into the `Materials` tab, as the
+/// draft `material save` then stores in the project.
+fn load_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let (library, name) = library_entry(context, args)?;
+    let line = format!("material load {} \"{name}\"", library.name());
+    Ok(CommandOutcome::text(line).effect(Effect::MaterialLoad { library, name }))
+}
+
+/// `material add <default|user> "<name>"`: adds a library entry to the project as a material of
+/// its own - one `AddMaterial` under a fresh id, the name made unique in the model.
+///
+/// The row click of the material library dialog queues this line, so a material loaded from a
+/// library is a project record at once and the groups can name it without a `material save`.
+fn add_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let (library, name) = library_entry(context, args)?;
+    let line = format!("material add {} \"{name}\"", library.name());
+    Ok(CommandOutcome::text(line).effect(Effect::AddLibraryMaterial { library, name }))
+}
+
+/// Prints the entries of one material library, or the line that says it holds none.
+fn describe_library(
+    entries: &[crate::io::material_file::LibraryEntry],
+    kind: &str,
+    empty: &str,
+) -> CommandOutcome {
+    if entries.is_empty() {
+        return CommandOutcome::text(empty);
+    }
+    let mut outcome = CommandOutcome::default();
+    for entry in entries {
+        let standard = match &entry.standard {
+            Some(standard) => format!(" ({standard})"),
+            None => String::new(),
+        };
+        outcome = outcome.line(format!("{kind} material: {}{standard}", entry.name));
+    }
+    outcome
+}
+
+/// `material default [list]`: prints the entries of the read-only default library.
+fn material_default(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    match args.first().map(String::as_str) {
+        None => Ok(describe_library(
+            &context.default_materials,
+            "default",
+            NO_DEFAULT_MATERIALS,
+        )),
+        Some("list") => {
+            no_more_args(&args[1..], MATERIAL_USAGE)?;
+            Ok(describe_library(
+                &context.default_materials,
+                "default",
+                NO_DEFAULT_MATERIALS,
+            ))
+        }
+        _ => Err(usage(MATERIAL_USAGE)),
+    }
+}
+
+/// `material user [list | save [<name>] | delete <name> | export <id>]`: the user's own library.
+fn material_user(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    match args.first().map(String::as_str) {
+        None => Ok(CommandOutcome::text("opened the Material library dialog")
+            .effect(Effect::OpenMaterialLibraryDialog(MaterialLibrary::User))),
+        Some("list") => {
+            no_more_args(&args[1..], MATERIAL_USAGE)?;
+            Ok(describe_library(
+                &context.user_materials,
+                "user",
+                NO_USER_MATERIALS,
+            ))
+        }
+        Some("save") => {
+            let name = match args.get(1) {
+                Some(text) => material_name(text)?,
+                None => open_material_name(context)?,
+            };
+            if args.len() > 2 {
+                return Err(usage(MATERIAL_USAGE));
+            }
+            if !context.material.open {
+                return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+            }
+            let line = format!("material user save \"{name}\"");
+            Ok(CommandOutcome::text(line).effect(Effect::SaveUserMaterial { name }))
+        }
+        Some("delete") => {
+            let [_, name] = args else {
+                return Err(usage(MATERIAL_USAGE));
+            };
+            let name = material_name(name)?;
+            if !context
+                .user_materials
+                .iter()
+                .any(|entry| entry.name == name)
+            {
+                return Err(CommandError::InvalidValue {
+                    value: name,
+                    expected: "the name of a material in the user library",
+                });
+            }
+            let line = format!("material user delete \"{name}\"");
+            Ok(CommandOutcome::text(line).effect(Effect::DeleteUserMaterial { name }))
+        }
+        Some("export") => {
+            let [_, id] = args else {
+                return Err(usage(MATERIAL_USAGE));
+            };
+            let material = existing_material(context, id)?;
+            let line = format!("material user export {}", material.id);
+            Ok(CommandOutcome::text(line).effect(Effect::ExportUserMaterial(material.id)))
+        }
+        _ => Err(usage(MATERIAL_USAGE)),
+    }
+}
+
+/// `material save ["<name>"]`: stores the material being edited in the project.
+fn save_material_command(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let name = match args.first() {
+        Some(text) => material_name(text)?,
+        None => open_material_name(context)?,
+    };
+    if args.len() > 1 {
+        return Err(usage(MATERIAL_USAGE));
+    }
+    if !context.material.open {
+        return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+    }
+    let line = format!("material save \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::SaveMaterial { name }))
+}
+
+/// `material name "<name>"`: renames the material being edited.
+fn name_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [text] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let name = material_name(text)?;
+    if !context.material.open {
+        return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+    }
+    let line = format!("material name \"{name}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::MaterialName(name)))
+}
+
+/// `material standard "<text>"`: gives the material being edited its standard (a blank text
+/// clears it).
+fn standard_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [text] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    if !context.material.open {
+        return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+    }
+    let trimmed = text.trim();
+    let standard = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    };
+    let line = format!("material standard \"{trimmed}\"");
+    Ok(CommandOutcome::text(line).effect(Effect::MaterialStandard(standard)))
+}
+
+/// `material set <field> <value>`: sets one characteristic of the material being edited, in the
+/// engineering unit of the field (`young` in GPa, `yield` in MPa, …).
+fn set_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [field_token, value_token] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    let field =
+        MaterialField::from_token(field_token).ok_or_else(|| CommandError::InvalidValue {
+            value: field_token.clone(),
+            expected: MATERIAL_FIELD_EXPECTED,
+        })?;
+    let typed: f64 = value_token
+        .parse()
+        .map_err(|_| CommandError::InvalidValue {
+            value: value_token.clone(),
+            expected: "a number",
+        })?;
+    let value = field.to_si(typed);
+    if !value.is_finite() {
+        return Err(CommandError::InvalidValue {
+            value: value_token.clone(),
+            expected: "a number",
+        });
+    }
+    if !context.material.open {
+        return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+    }
+    let line = format!("material set {} {}", field.token(), format_number(typed));
+    Ok(CommandOutcome::text(line).effect(Effect::MaterialSet { field, value }))
+}
+
+/// `material unsaved save|discard|cancel`: the answers to the "Unsaved material" prompt.
+fn material_unsaved(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [answer] = args else {
+        return Err(usage(MATERIAL_USAGE));
+    };
+    match answer.as_str() {
+        "cancel" => Ok(CommandOutcome::default().effect(Effect::MaterialUnsavedCancel)),
+        "discard" => {
+            if !context.material.open {
+                return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+            }
+            Ok(CommandOutcome::default().effect(Effect::MaterialUnsavedDiscard))
+        }
+        "save" => {
+            if !context.material.open {
+                return Err(CommandError::Unavailable(NO_MATERIAL_OPEN));
+            }
+            Ok(CommandOutcome::default().effect(Effect::MaterialUnsavedSave))
+        }
+        _ => Err(usage(MATERIAL_USAGE)),
+    }
+}
+
+/// `model group material <id> <material|none>`: makes a group's members of a material, or of
+/// none. One `UpdateGroup` - one undo entry - and a material several groups use is shared.
+fn group_material(
+    context: &CommandContext<'_>,
+    args: &[String],
+) -> Result<CommandOutcome, CommandError> {
+    let [id, target] = args else {
+        return Err(usage(MODEL_USAGE));
+    };
+    let before = existing_group(context, id)?.clone();
+    let material = if target.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(existing_material(context, target)?.id)
+    };
+    let after = before.with_material(material);
+    let line = material_binding_line(&after);
+    if before == after {
+        return Ok(CommandOutcome::text(line));
+    }
+    Ok(CommandOutcome::text(line.clone()).effect(Effect::Model {
+        edit: ModelEdit::UpdateGroup { before, after },
+        label: line,
+    }))
+}
+
+/// The line that binds a group to its material, as the console prints it.
+fn material_binding_line(group: &Group) -> String {
+    match group.material {
+        Some(material) => format!("group {} material {}", group.id, material),
+        None => format!("group {} material none", group.id),
+    }
 }
 
 /// `section edit <id>`: opens a section of the model in the editor, outline and mesh together.
@@ -6511,14 +7070,23 @@ fn group_line(context: &CommandContext<'_>, group: &Group) -> String {
             .unwrap_or_else(|| format!("section {id}")),
         None => "no section".to_owned(),
     };
+    let material = match group.material {
+        Some(id) => context
+            .model
+            .material(id)
+            .map(|material| format!("material {} ({})", id, material.name))
+            .unwrap_or_else(|| format!("material {id}")),
+        None => "no material".to_owned(),
+    };
     format!(
-        "group {} {} {}, {} {}, {}",
+        "group {} {} {}, {} {}, {}, {}",
         group.id,
         group.name,
         group_color_text(group.color),
         members,
         noun,
-        profile
+        profile,
+        material
     )
 }
 
@@ -6921,7 +7489,7 @@ mod tests {
         SECTION_POINT_SIZE_MAX, SECTION_POINT_SIZE_MIN,
     };
     use crate::app::settings::{SNAP_RADIUS_MAX, SNAP_RADIUS_MIN};
-    use crate::command::registry::{CommandRegistry, SectionSnapshot};
+    use crate::command::registry::{CommandRegistry, MaterialSnapshot, SectionSnapshot};
     use crate::io::section_file::LibraryEntry;
     use crate::model::Model;
     use crate::ui::section_view::SectionSelection;
@@ -6989,6 +7557,9 @@ mod tests {
             settings: SettingsPaths::default(),
             recent: Vec::new(),
             user_sections: Vec::new(),
+            material: MaterialSnapshot::default(),
+            default_materials: Vec::new(),
+            user_materials: Vec::new(),
             registry,
         }
     }
@@ -9882,11 +10453,11 @@ mod tests {
         // A fresh model holds the one default group and no member.
         assert_eq!(
             run("model", &["group"]).unwrap().lines,
-            ["group 1 Default #FAFAFA, 0 beams, no section"]
+            ["group 1 Default #FAFAFA, 0 beams, no section, no material"]
         );
         assert_eq!(
             run("model", &["group", "list"]).unwrap().lines,
-            ["group 1 Default #FAFAFA, 0 beams, no section"]
+            ["group 1 Default #FAFAFA, 0 beams, no section, no material"]
         );
         // A model with a member counts it, and a second group lists beside the first.
         let mut model = model_with_a_beam();
@@ -9902,8 +10473,8 @@ mod tests {
                 .unwrap()
                 .lines,
             [
-                "group 1 Default #FAFAFA, 1 beam, no section",
-                "group 2 Walls #102030, 0 beams, no section"
+                "group 1 Default #FAFAFA, 1 beam, no section, no material",
+                "group 2 Walls #102030, 0 beams, no section, no material"
             ]
         );
         // Reading the groups changes nothing.
@@ -10262,7 +10833,7 @@ mod tests {
         assert_eq!(
             run("model", &[]).unwrap().lines,
             [
-                "group 1 Default #FAFAFA, 0 beams, no section",
+                "group 1 Default #FAFAFA, 0 beams, no section, no material",
                 NO_NODES,
                 NO_BEAMS
             ]
@@ -14459,5 +15030,521 @@ mod tests {
             error.to_string().contains("no custom section is open"),
             "{error}"
         );
+    }
+
+    /// A steel-like material for the `material` command tests.
+    fn steel_material(id: u64, name: &str) -> Material {
+        Material::new(MaterialId::new(id), name.to_owned())
+            .with_standard(Some("EN 10025-2".to_owned()))
+            .with_field(MaterialField::Young, 210e9)
+            .with_field(MaterialField::Poisson, 0.3)
+            .with_field(MaterialField::Shear, 81e9)
+            .with_field(MaterialField::Density, 7850.0)
+            .with_field(MaterialField::Expansion, 12e-6)
+            .with_field(MaterialField::Yield, 235e6)
+            .with_field(MaterialField::Tensile, 360e6)
+            .with_field(MaterialField::Conductivity, 50.0)
+            .with_field(MaterialField::SpecificHeat, 450.0)
+    }
+
+    /// A model holding one material, `S235` under id 1.
+    fn model_with_a_material() -> Model {
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddMaterial(steel_material(1, "S235")))
+            .expect("the model takes the material");
+        model
+    }
+
+    /// The material snapshot of a tab that is editing `name`.
+    fn editing(name: &str) -> MaterialSnapshot {
+        MaterialSnapshot {
+            open: true,
+            name: Some(name.to_owned()),
+            source: None,
+            unsaved: false,
+        }
+    }
+
+    /// The entries of the default library the tests list.
+    fn library_entries() -> Vec<crate::io::material_file::LibraryEntry> {
+        vec![crate::io::material_file::LibraryEntry {
+            name: "S235".to_owned(),
+            standard: Some("EN 10025-2".to_owned()),
+        }]
+    }
+
+    /// Runs `name` against a snapshot whose `Materials` tab holds `material` and whose libraries
+    /// list `default_materials` and `user_materials`.
+    fn run_in_material(
+        name: &str,
+        args: &[&str],
+        material: MaterialSnapshot,
+        default_materials: Vec<crate::io::material_file::LibraryEntry>,
+        user_materials: Vec<crate::io::material_file::LibraryEntry>,
+        model: &Model,
+    ) -> Result<CommandOutcome, CommandError> {
+        let registry = CommandRegistry::default();
+        let context = CommandContext {
+            material,
+            default_materials,
+            user_materials,
+            ..context_of(&registry, model)
+        };
+        let spec = registry.find(name).expect("command is registered");
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        (spec.run)(&context, &args)
+    }
+
+    #[test]
+    fn material_lists_and_describes_the_materials_of_the_model() {
+        let empty = Model::default();
+        assert_eq!(
+            run_with_model("material", &[], &empty).unwrap().lines,
+            ["no materials in the model"]
+        );
+
+        let model = model_with_a_material();
+        let outcome = run_with_model("material", &["list"], &model).unwrap();
+        assert_eq!(
+            outcome.lines,
+            [
+                "material 1 S235 (EN 10025-2), E 210 GPa, nu 0.3, G 81 GPa, rho 7850 kg/m3, \
+              alpha 12 1e-6/K, fy 235 MPa, fu 360 MPa, lambda 50 W/(m.K), cp 450 J/(kg.K)"
+            ]
+        );
+        assert!(outcome.effects.is_empty());
+        assert_eq!(
+            run_with_model("material", &["properties", "1"], &model)
+                .unwrap()
+                .lines,
+            outcome.lines
+        );
+        let error = run_with_model("material", &["properties", "9"], &model).unwrap_err();
+        assert!(error.to_string().contains("existing material"), "{error}");
+        assert!(run_with_model("material", &["list", "extra"], &model).is_err());
+    }
+
+    #[test]
+    fn material_edit_rename_and_delete_reach_the_model_and_the_tab() {
+        let model = model_with_a_material();
+        // `material edit 1` opens the record in the `Materials` tab.
+        let outcome = run_with_model("material", &["edit", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["material 1 opened: S235"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::MaterialEdit(MaterialId::new(1))
+        );
+
+        // A rename is one `UpdateMaterial` under the model's uniqueness rule.
+        let outcome = run_with_model("material", &["rename", "1", "My Steel"], &model).unwrap();
+        assert_eq!(outcome.lines, ["material 1 renamed to My Steel"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateMaterial { before, after } = edit else {
+            panic!("a rename is one UpdateMaterial");
+        };
+        assert_eq!(before.name, "S235");
+        assert_eq!(after.name, "My Steel");
+        assert_eq!(
+            run_with_model("material", &["rename", "1", "S235"], &model)
+                .unwrap()
+                .lines,
+            ["material 1 is already named S235"]
+        );
+
+        // Deleting a material no group uses is one `RemoveMaterial` ...
+        let outcome = run_with_model("material", &["delete", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["material 1 deleted"]);
+        let (edit, _) = model_change(outcome);
+        assert!(matches!(edit, ModelEdit::RemoveMaterial(_)));
+        // ... a material a group uses is refused ...
+        let mut bound = model.clone();
+        let group = bound.group(GroupId::new(1)).unwrap().clone();
+        bound
+            .apply(&ModelEdit::UpdateGroup {
+                before: group.clone(),
+                after: group.with_material(Some(MaterialId::new(1))),
+            })
+            .unwrap();
+        let error = run_with_model("material", &["delete", "1"], &bound).unwrap_err();
+        assert!(
+            error.to_string().contains("still used by a group"),
+            "{error}"
+        );
+        // ... and so is the one the tab is editing.
+        let snapshot = MaterialSnapshot {
+            open: true,
+            name: Some("S235".to_owned()),
+            source: Some(MaterialId::new(1)),
+            unsaved: false,
+        };
+        let error = run_in_material(
+            "material",
+            &["delete", "1"],
+            snapshot,
+            Vec::new(),
+            Vec::new(),
+            &model,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("open in the Materials tab"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn material_custom_load_and_the_libraries_emit_their_effects() {
+        let model = model_with_a_material();
+        // `material custom` starts a blank draft.
+        let outcome = run_with_model("material", &["custom"], &model).unwrap();
+        assert_eq!(outcome.lines, ["material custom"]);
+        assert_eq!(only_effect(outcome), Effect::MaterialCustom);
+
+        // The library dialog opens on the default library, or on the user one.
+        let outcome = run_with_model("material", &["library"], &model).unwrap();
+        assert_eq!(outcome.lines, ["material library default"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::OpenMaterialLibraryDialog(MaterialLibrary::Default)
+        );
+        let outcome = run_with_model("material", &["library", "user"], &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::OpenMaterialLibraryDialog(MaterialLibrary::User)
+        );
+        assert!(run_with_model("material", &["library", "mine"], &model).is_err());
+
+        // `material default list` prints the read-only default library.
+        let default = library_entries();
+        let outcome = run_in_material(
+            "material",
+            &["default", "list"],
+            MaterialSnapshot::default(),
+            default.clone(),
+            Vec::new(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["default material: S235 (EN 10025-2)"]);
+        assert_eq!(
+            run_in_material(
+                "material",
+                &["default"],
+                MaterialSnapshot::default(),
+                default.clone(),
+                Vec::new(),
+                &model,
+            )
+            .unwrap()
+            .lines,
+            outcome.lines
+        );
+        assert_eq!(
+            run_in_material(
+                "material",
+                &["default"],
+                MaterialSnapshot::default(),
+                Vec::new(),
+                Vec::new(),
+                &model,
+            )
+            .unwrap()
+            .lines,
+            [NO_DEFAULT_MATERIALS]
+        );
+
+        // `material load default "S235"` loads the entry; an unknown name is refused.
+        let outcome = run_in_material(
+            "material",
+            &["load", "default", "S235"],
+            MaterialSnapshot::default(),
+            default.clone(),
+            Vec::new(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["material load default \"S235\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::MaterialLoad {
+                library: MaterialLibrary::Default,
+                name: "S235".to_owned(),
+            }
+        );
+        assert!(
+            run_in_material(
+                "material",
+                &["load", "default", "Missing"],
+                MaterialSnapshot::default(),
+                default,
+                Vec::new(),
+                &model,
+            )
+            .is_err()
+        );
+
+        // The user library: list, delete and the bare `user` dialog.
+        let user = library_entries();
+        assert_eq!(
+            run_in_material(
+                "material",
+                &["user", "list"],
+                MaterialSnapshot::default(),
+                Vec::new(),
+                Vec::new(),
+                &model,
+            )
+            .unwrap()
+            .lines,
+            [NO_USER_MATERIALS]
+        );
+        let outcome = run_in_material(
+            "material",
+            &["user", "delete", "S235"],
+            MaterialSnapshot::default(),
+            Vec::new(),
+            user.clone(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["material user delete \"S235\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::DeleteUserMaterial {
+                name: "S235".to_owned()
+            }
+        );
+        assert!(
+            run_in_material(
+                "material",
+                &["user", "delete", "Missing"],
+                MaterialSnapshot::default(),
+                Vec::new(),
+                user,
+                &model,
+            )
+            .is_err()
+        );
+        let outcome = run_with_model("material", &["user"], &model).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::OpenMaterialLibraryDialog(MaterialLibrary::User)
+        );
+    }
+
+    #[test]
+    fn material_add_takes_a_library_entry_into_the_project() {
+        let model = Model::default();
+        let default = library_entries();
+        // The row click of the material library dialog queues this line.
+        let outcome = run_in_material(
+            "material",
+            &["add", "default", "S235"],
+            MaterialSnapshot::default(),
+            default.clone(),
+            Vec::new(),
+            &model,
+        )
+        .unwrap();
+        assert_eq!(outcome.lines, ["material add default \"S235\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::AddLibraryMaterial {
+                library: MaterialLibrary::Default,
+                name: "S235".to_owned(),
+            }
+        );
+
+        // An unknown library, an unknown name and a missing name are refused.
+        assert!(
+            run_in_material(
+                "material",
+                &["add", "mine", "S235"],
+                MaterialSnapshot::default(),
+                default.clone(),
+                Vec::new(),
+                &model,
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_material(
+                "material",
+                &["add", "default", "Missing"],
+                MaterialSnapshot::default(),
+                default,
+                Vec::new(),
+                &model,
+            )
+            .is_err()
+        );
+        assert!(
+            run_in_material(
+                "material",
+                &["add", "default"],
+                MaterialSnapshot::default(),
+                Vec::new(),
+                Vec::new(),
+                &model,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn material_editing_needs_a_draft_and_reads_the_engineering_units() {
+        let model = model_with_a_material();
+        let run_editing = |args: &[&str]| {
+            run_in_material(
+                "material",
+                args,
+                editing("New Material"),
+                Vec::new(),
+                Vec::new(),
+                &model,
+            )
+        };
+
+        // Every editing verb needs a material in the `Materials` tab.
+        for args in [
+            &["set", "young", "210"][..],
+            &["name", "Bar"],
+            &["standard", "EN 10025-2"],
+            &["save"],
+            &["user", "save"],
+        ] {
+            let error = run_with_model("material", args, &model).unwrap_err();
+            assert!(
+                error.to_string().contains("no material is being edited"),
+                "{args:?}: {error}"
+            );
+        }
+
+        // The value is typed in the engineering unit of the field and taken in SI.
+        let outcome = run_editing(&["set", "young", "210"]).unwrap();
+        assert_eq!(outcome.lines, ["material set young 210"]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::MaterialSet {
+                field: MaterialField::Young,
+                value: 210e9,
+            }
+        );
+        for (field, typed, si) in [
+            (MaterialField::Poisson, "0.3", 0.3),
+            (MaterialField::Shear, "81", 81e9),
+            (MaterialField::Density, "7850", 7850.0),
+            (MaterialField::Expansion, "12", 12e-6),
+            (MaterialField::Yield, "235", 235e6),
+            (MaterialField::Tensile, "360", 360e6),
+            (MaterialField::Conductivity, "50", 50.0),
+            (MaterialField::SpecificHeat, "450", 450.0),
+        ] {
+            let outcome = run_editing(&["set", field.token(), typed]).unwrap();
+            assert_eq!(
+                only_effect(outcome),
+                Effect::MaterialSet { field, value: si },
+                "{field}"
+            );
+        }
+        // An unknown field and a value that is not a number are refused.
+        assert!(run_editing(&["set", "youngs", "210"]).is_err());
+        assert!(run_editing(&["set", "young", "steel"]).is_err());
+
+        // The name and the standard are view effects too.
+        let outcome = run_editing(&["name", "My Steel"]).unwrap();
+        assert_eq!(outcome.lines, ["material name \"My Steel\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::MaterialName("My Steel".to_owned())
+        );
+        let outcome = run_editing(&["standard", "EN 10025-2"]).unwrap();
+        assert_eq!(outcome.lines, ["material standard \"EN 10025-2\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::MaterialStandard(Some("EN 10025-2".to_owned()))
+        );
+        // A blank standard clears it.
+        let outcome = run_editing(&["standard", ""]).unwrap();
+        assert_eq!(outcome.lines, ["material standard \"\""]);
+        assert_eq!(only_effect(outcome), Effect::MaterialStandard(None));
+
+        // `material save` names the draft's name unless the line names one.
+        let outcome = run_editing(&["save"]).unwrap();
+        assert_eq!(outcome.lines, ["material save \"New Material\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveMaterial {
+                name: "New Material".to_owned()
+            }
+        );
+        let outcome = run_editing(&["save", "S235"]).unwrap();
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveMaterial {
+                name: "S235".to_owned()
+            }
+        );
+        let outcome = run_editing(&["user", "save"]).unwrap();
+        assert_eq!(outcome.lines, ["material user save \"New Material\""]);
+        assert_eq!(
+            only_effect(outcome),
+            Effect::SaveUserMaterial {
+                name: "New Material".to_owned()
+            }
+        );
+
+        // The three answers to the unsaved prompt.
+        for (answer, effect) in [
+            ("save", Effect::MaterialUnsavedSave),
+            ("discard", Effect::MaterialUnsavedDiscard),
+            ("cancel", Effect::MaterialUnsavedCancel),
+        ] {
+            let outcome = run_editing(&["unsaved", answer]).unwrap();
+            assert_eq!(only_effect(outcome), effect, "{answer}");
+        }
+        assert!(run_editing(&["unsaved", "later"]).is_err());
+    }
+
+    #[test]
+    fn model_group_material_binds_a_group_to_a_material() {
+        let model = model_with_a_material();
+        let outcome = run_with_model("model", &["group", "material", "1", "1"], &model).unwrap();
+        assert_eq!(outcome.lines, ["group 1 material 1"]);
+        let (edit, _) = model_change(outcome);
+        let ModelEdit::UpdateGroup { after, .. } = edit else {
+            panic!("a binding is one UpdateGroup");
+        };
+        assert_eq!(after.material, Some(MaterialId::new(1)));
+
+        // Binding the same material again changes nothing.
+        let mut bound = model.clone();
+        let group = bound.group(GroupId::new(1)).unwrap().clone();
+        bound
+            .apply(&ModelEdit::UpdateGroup {
+                before: group.clone(),
+                after: group.with_material(Some(MaterialId::new(1))),
+            })
+            .unwrap();
+        let outcome = run_with_model("model", &["group", "material", "1", "1"], &bound).unwrap();
+        assert_eq!(outcome.lines, ["group 1 material 1"]);
+        assert!(outcome.effects.is_empty());
+        assert_eq!(
+            run_with_model("model", &["group", "list"], &bound)
+                .unwrap()
+                .lines,
+            ["group 1 Default #FAFAFA, 0 beams, no section, material 1 (S235)"]
+        );
+
+        // `none` clears it, and an unknown id is refused.
+        assert_eq!(
+            run_with_model("model", &["group", "material", "1", "none"], &model)
+                .unwrap()
+                .lines,
+            ["group 1 material none"]
+        );
+        assert!(run_with_model("model", &["group", "material", "1", "9"], &model).is_err());
+        assert!(run_with_model("model", &["group", "material", "1"], &model).is_err());
     }
 }

@@ -22,6 +22,7 @@
 mod beam;
 mod edit;
 mod group;
+mod material;
 mod node;
 mod section;
 pub(crate) mod triangulate;
@@ -35,6 +36,7 @@ use bevy::prelude::*;
 pub(crate) use beam::{Beam, BeamId, ON_BEAM_TOLERANCE};
 pub(crate) use edit::ModelEdit;
 pub(crate) use group::{DEFAULT_GROUP_COLOR, DEFAULT_GROUP_NAME, Group, GroupId};
+pub(crate) use material::{Material, MaterialError, MaterialField, MaterialId};
 pub(crate) use node::{Node, NodeId};
 #[cfg(test)]
 pub(crate) use section::MESH_CHORD;
@@ -58,6 +60,8 @@ pub(crate) use section::{
 pub(crate) struct Model {
     /// Every section, ordered by id - the profiles the groups' members are made of.
     sections: BTreeMap<SectionId, Section>,
+    /// Every material, ordered by id - the physical law the groups' members are made of.
+    materials: BTreeMap<MaterialId, Material>,
     /// Every group, ordered by id - the command list, the group table and the derived
     /// scene therefore iterate in the same, stable order.
     groups: BTreeMap<GroupId, Group>,
@@ -76,6 +80,8 @@ pub(crate) struct Model {
     /// Id the next section created by the user gets. Ids are never reused, so this only
     /// ever grows.
     next_section_id: u64,
+    /// Id the next material created by the user gets, under the same rule.
+    next_material_id: u64,
     /// Id the next group created by the user gets. Ids are never reused, so this only
     /// ever grows.
     next_group_id: u64,
@@ -95,11 +101,13 @@ impl Default for Model {
         );
         Self {
             sections: BTreeMap::new(),
+            materials: BTreeMap::new(),
             groups: BTreeMap::from([(default_group.id, default_group)]),
             nodes: BTreeMap::new(),
             beams: BTreeMap::new(),
             current_group: GroupId::new(1),
             next_section_id: 1,
+            next_material_id: 1,
             next_group_id: 2,
             next_id: 1,
             next_beam_id: 1,
@@ -197,6 +205,52 @@ impl Model {
         let taken = |name: &str| {
             self.sections()
                 .any(|section| Some(section.id) != except && section.is_named(name))
+        };
+        if !taken(wanted) {
+            return wanted.to_owned();
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{wanted} {suffix}");
+            if !taken(&candidate) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    /// Every material, in id order.
+    pub(crate) fn materials(&self) -> impl Iterator<Item = &Material> {
+        self.materials.values()
+    }
+
+    /// The material `id`, or `None` when the model has no such material.
+    pub(crate) fn material(&self, id: MaterialId) -> Option<&Material> {
+        self.materials.get(&id)
+    }
+
+    /// The id the next material created by the user takes.
+    pub(crate) fn next_material_id(&self) -> MaterialId {
+        MaterialId::new(self.next_material_id)
+    }
+
+    /// How many groups are made of material `id`.
+    pub(crate) fn groups_using_material(&self, id: MaterialId) -> usize {
+        self.groups
+            .values()
+            .filter(|group| group.material == Some(id))
+            .count()
+    }
+
+    /// `wanted`, made unique among the materials of the model by appending a number.
+    ///
+    /// `S235` becomes `S235 2` while `S235` is taken, then `S235 3`, and so on; `except` is
+    /// the material an update is about, which does not clash with its own name. The loop ends
+    /// because a model holds a finite number of materials.
+    pub(crate) fn unique_material_name(&self, wanted: &str, except: Option<MaterialId>) -> String {
+        let taken = |name: &str| {
+            self.materials()
+                .any(|material| Some(material.id) != except && material.is_named(name))
         };
         if !taken(wanted) {
             return wanted.to_owned();
@@ -336,7 +390,7 @@ impl Model {
         beams: Vec<Beam>,
         current_group: Option<GroupId>,
     ) -> Result<Self, ModelError> {
-        Self::from_document(Vec::new(), groups, nodes, beams, current_group)
+        Self::from_document(Vec::new(), Vec::new(), groups, nodes, beams, current_group)
     }
 
     /// Builds a model from the records a project document holds.
@@ -358,6 +412,7 @@ impl Model {
     /// refused document changes nothing.
     pub(crate) fn from_document(
         sections: Vec<Section>,
+        materials: Vec<Material>,
         groups: Vec<Group>,
         nodes: Vec<Node>,
         beams: Vec<Beam>,
@@ -368,11 +423,13 @@ impl Model {
         }
         let mut model = Self {
             sections: BTreeMap::new(),
+            materials: BTreeMap::new(),
             groups: BTreeMap::new(),
             nodes: BTreeMap::new(),
             beams: BTreeMap::new(),
             current_group: GroupId::new(1),
             next_section_id: 1,
+            next_material_id: 1,
             next_group_id: 1,
             next_id: 1,
             next_beam_id: 1,
@@ -385,12 +442,24 @@ impl Model {
             model.next_section_id = model.next_section_id.max(section.id.get() + 1);
             model.sections.insert(section.id, section);
         }
+        for material in materials {
+            if model.materials.contains_key(&material.id) {
+                return Err(ModelError::MaterialAlreadyExists(material.id));
+            }
+            model.check_material_name(&material.name)?;
+            material
+                .validated()
+                .map_err(|error| ModelError::InvalidMaterial(material.id, error))?;
+            model.next_material_id = model.next_material_id.max(material.id.get() + 1);
+            model.materials.insert(material.id, material);
+        }
         for group in groups {
             if model.groups.contains_key(&group.id) {
                 return Err(ModelError::GroupAlreadyExists(group.id));
             }
             model.check_group_name(&group.name)?;
             model.check_group_section(&group)?;
+            model.check_group_material(&group)?;
             model.next_group_id = model.next_group_id.max(group.id.get() + 1);
             model.groups.insert(group.id, group);
         }
@@ -465,12 +534,50 @@ impl Model {
                 }
                 self.sections.insert(after.id, after.clone());
             }
+            ModelEdit::AddMaterial(material) => {
+                if self.materials.contains_key(&material.id) {
+                    return Err(ModelError::MaterialAlreadyExists(material.id));
+                }
+                self.check_material_name(&material.name)?;
+                material
+                    .validated()
+                    .map_err(|error| ModelError::InvalidMaterial(material.id, error))?;
+                // A replayed addition keeps the id it was created with, and the counter only
+                // moves forward: an undone addition leaves its number unused for good.
+                self.next_material_id = self.next_material_id.max(material.id.get() + 1);
+                self.materials.insert(material.id, material.clone());
+            }
+            ModelEdit::RemoveMaterial(material) => {
+                // A group is made of a material it names, so a material in use stays.
+                if self.groups_using_material(material.id) > 0 {
+                    return Err(ModelError::MaterialInUse(material.id));
+                }
+                if self.materials.remove(&material.id).is_none() {
+                    return Err(ModelError::MaterialNotFound(material.id));
+                }
+            }
+            ModelEdit::UpdateMaterial { before, after } => {
+                if before.id != after.id {
+                    return Err(ModelError::MaterialRenamed(before.id));
+                }
+                if !self.materials.contains_key(&before.id) {
+                    return Err(ModelError::MaterialNotFound(before.id));
+                }
+                if !after.is_named(&before.name) {
+                    self.check_material_name(&after.name)?;
+                }
+                after
+                    .validated()
+                    .map_err(|error| ModelError::InvalidMaterial(after.id, error))?;
+                self.materials.insert(after.id, after.clone());
+            }
             ModelEdit::AddGroup(group) => {
                 if self.groups.contains_key(&group.id) {
                     return Err(ModelError::GroupAlreadyExists(group.id));
                 }
                 self.check_group_name(&group.name)?;
                 self.check_group_section(group)?;
+                self.check_group_material(group)?;
                 // A replayed addition keeps the id it was created with, and the counter only
                 // moves forward: an undone addition leaves its number unused for good.
                 self.next_group_id = self.next_group_id.max(group.id.get() + 1);
@@ -506,6 +613,7 @@ impl Model {
                     self.check_group_name(&after.name)?;
                 }
                 self.check_group_section(after)?;
+                self.check_group_material(after)?;
                 self.groups.insert(after.id, after.clone());
             }
             ModelEdit::Add(node) => {
@@ -618,6 +726,16 @@ impl Model {
         }
     }
 
+    /// Refuses a group that names a material the model does not hold.
+    fn check_group_material(&self, group: &Group) -> Result<(), ModelError> {
+        match group.material {
+            Some(material) if !self.materials.contains_key(&material) => {
+                Err(ModelError::GroupMaterialMissing(group.id, material))
+            }
+            Some(_) | None => Ok(()),
+        }
+    }
+
     /// Refuses a section name another section already holds, and an empty one.
     fn check_section_name(&self, name: &str) -> Result<(), ModelError> {
         if name.trim().is_empty() {
@@ -625,6 +743,17 @@ impl Model {
         }
         if self.sections.values().any(|other| other.is_named(name)) {
             return Err(ModelError::SectionNameTaken(name.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Refuses a material name another material already holds, and an empty one.
+    fn check_material_name(&self, name: &str) -> Result<(), ModelError> {
+        if name.trim().is_empty() {
+            return Err(ModelError::EmptyMaterialName);
+        }
+        if self.materials.values().any(|other| other.is_named(name)) {
+            return Err(ModelError::MaterialNameTaken(name.to_owned()));
         }
         Ok(())
     }
@@ -705,6 +834,30 @@ pub(crate) enum ModelError {
     /// A group is still made of the section, so removing it would leave the group without one.
     #[error("section {0} is still used by a group - pick another section for that group first")]
     SectionInUse(SectionId),
+    /// The edit names a material the model does not hold.
+    #[error("material {0} does not exist")]
+    MaterialNotFound(MaterialId),
+    /// The edit adds a material under an id that is already taken.
+    #[error("material {0} already exists")]
+    MaterialAlreadyExists(MaterialId),
+    /// The edit would move a material to a different id.
+    #[error("the edit renames material {0}")]
+    MaterialRenamed(MaterialId),
+    /// A group names a material the model does not hold.
+    #[error("group {0} names material {1}, which does not exist")]
+    GroupMaterialMissing(GroupId, MaterialId),
+    /// Another material already holds that name.
+    #[error("\"{0}\" is already the name of a material")]
+    MaterialNameTaken(String),
+    /// A material was given no name.
+    #[error("a material needs a name")]
+    EmptyMaterialName,
+    /// A group is still made of the material, so removing it would leave the group without one.
+    #[error("material {0} is still used by a group - pick another material for that group first")]
+    MaterialInUse(MaterialId),
+    /// A material record does not describe a material a solver can use.
+    #[error("material {0}: {1}")]
+    InvalidMaterial(MaterialId, MaterialError),
     /// A document that holds no group cannot be a model.
     #[error("the model needs at least one group")]
     NoGroup,
@@ -1334,6 +1487,135 @@ mod tests {
         assert_eq!(
             Model::from_parts(groups, nodes, vec![beam(1, 2, 2)], None),
             Err(ModelError::DegenerateBeam(BeamId::new(1)))
+        );
+    }
+
+    /// A steel-like material for the tests.
+    fn material(id: u64, name: &str) -> Material {
+        Material::new(MaterialId::new(id), name.to_owned())
+            .with_field(MaterialField::Young, 210e9)
+            .with_field(MaterialField::Poisson, 0.3)
+            .with_field(MaterialField::Shear, 81e9)
+            .with_field(MaterialField::Density, 7850.0)
+            .with_field(MaterialField::SpecificHeat, 450.0)
+    }
+
+    #[test]
+    fn a_material_takes_the_next_id_and_is_unique_by_name() {
+        let mut model = Model::default();
+        assert_eq!(model.next_material_id(), MaterialId::new(1));
+        model
+            .apply(&ModelEdit::AddMaterial(material(1, "S235")))
+            .unwrap();
+        assert_eq!(model.next_material_id(), MaterialId::new(2));
+        assert_eq!(
+            model.material(MaterialId::new(1)).map(|m| m.name.as_str()),
+            Some("S235")
+        );
+        // The second under the same name is refused; `unique_material_name` is the way round.
+        assert_eq!(
+            model.apply(&ModelEdit::AddMaterial(material(2, "S235"))),
+            Err(ModelError::MaterialNameTaken("S235".to_owned()))
+        );
+        assert_eq!(model.unique_material_name("S235", None), "S235 2");
+        assert_eq!(
+            model.unique_material_name("S235", Some(MaterialId::new(1))),
+            "S235"
+        );
+    }
+
+    #[test]
+    fn a_material_record_must_describe_a_usable_material() {
+        let mut model = Model::default();
+        let blank = Material::new(MaterialId::new(1), "Blank".to_owned());
+        assert_eq!(
+            model.apply(&ModelEdit::AddMaterial(blank)),
+            Err(ModelError::InvalidMaterial(
+                MaterialId::new(1),
+                MaterialError::NotPositive(MaterialField::Young)
+            ))
+        );
+    }
+
+    #[test]
+    fn a_group_names_a_material_the_model_holds_and_a_material_in_use_stays() {
+        let mut model = Model::default();
+        model
+            .apply(&ModelEdit::AddMaterial(material(1, "S235")))
+            .unwrap();
+        let default_group = model.group(GroupId::new(1)).unwrap().clone();
+        // A group cannot name a material the model does not hold.
+        assert_eq!(
+            model.apply(&ModelEdit::UpdateGroup {
+                before: default_group.clone(),
+                after: default_group.with_material(Some(MaterialId::new(3))),
+            }),
+            Err(ModelError::GroupMaterialMissing(
+                GroupId::new(1),
+                MaterialId::new(3)
+            ))
+        );
+        // Bound, the group counts as a user of the material: it stays.
+        model
+            .apply(&ModelEdit::UpdateGroup {
+                before: default_group.clone(),
+                after: default_group.with_material(Some(MaterialId::new(1))),
+            })
+            .unwrap();
+        assert_eq!(model.groups_using_material(MaterialId::new(1)), 1);
+        assert_eq!(
+            model.apply(&ModelEdit::RemoveMaterial(material(1, "S235"))),
+            Err(ModelError::MaterialInUse(MaterialId::new(1)))
+        );
+        // Unbound, the material can go.
+        model
+            .apply(&ModelEdit::UpdateGroup {
+                before: model.group(GroupId::new(1)).unwrap().clone(),
+                after: default_group.clone(),
+            })
+            .unwrap();
+        model
+            .apply(&ModelEdit::RemoveMaterial(material(1, "S235")))
+            .unwrap();
+        assert!(model.material(MaterialId::new(1)).is_none());
+    }
+
+    #[test]
+    fn a_document_that_names_a_missing_material_is_refused() {
+        let group = Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR)
+            .with_material(Some(MaterialId::new(2)));
+        assert_eq!(
+            Model::from_document(
+                Vec::new(),
+                vec![material(1, "S235")],
+                vec![group],
+                Vec::new(),
+                Vec::new(),
+                None
+            ),
+            Err(ModelError::GroupMaterialMissing(
+                GroupId::new(1),
+                MaterialId::new(2)
+            ))
+        );
+        // With the material in the document the group comes back naming it.
+        let model = Model::from_document(
+            Vec::new(),
+            vec![material(1, "S235"), material(2, "S275")],
+            vec![
+                Group::new(GroupId::new(1), "Default".to_owned(), DEFAULT_GROUP_COLOR)
+                    .with_material(Some(MaterialId::new(2))),
+            ],
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("the document is consistent");
+        assert_eq!(
+            model
+                .group(GroupId::new(1))
+                .and_then(|group| group.material),
+            Some(MaterialId::new(2))
         );
     }
 }

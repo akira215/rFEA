@@ -137,9 +137,9 @@ fn user_dialog_body(
 #[derive(SystemParam)]
 pub(crate) struct DialogLook<'w> {
     /// The language the chrome is translated from.
-    language: Res<'w, Language>,
+    pub(crate) language: Res<'w, Language>,
     /// The chrome colours.
-    colors: Res<'w, GuiColors>,
+    pub(crate) colors: Res<'w, GuiColors>,
 }
 
 /// Draws the user section library dialog while it is open.

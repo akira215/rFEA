@@ -182,6 +182,7 @@ impl Translations {
             PropertiesTab::Beams => self.sidebar_frame_beams,
             PropertiesTab::Groups => self.properties_tab_groups,
             PropertiesTab::Sections => self.sidebar_tab_sections,
+            PropertiesTab::Materials => self.properties_tab_materials,
         }
     }
 

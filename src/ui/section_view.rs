@@ -12822,6 +12822,7 @@ mod tests {
             .expect("the draft is a section");
         let model = Model::from_document(
             vec![saved.clone()],
+            Vec::new(),
             vec![Group::new(
                 GroupId::new(1),
                 "Default".to_owned(),

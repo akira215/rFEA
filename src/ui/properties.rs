@@ -272,6 +272,25 @@ mod tests {
     }
 
     #[test]
+    fn the_strip_lists_the_materials_tab_inside_the_default_pane_width() {
+        // Five tabs at the default pane width: the last one must sit inside the pane, not be
+        // clipped away behind its right edge.
+        let ctx = egui::Context::default();
+        let pass = frame(&ctx, PropertiesLayout::default(), Vec::new());
+        let t = Language::English.translations();
+        let (_, centre, _) = pass
+            .captions
+            .iter()
+            .find(|(text, _, _)| text == t.properties_tab(PropertiesTab::Materials))
+            .expect("the `Materials` tab is painted");
+        assert!(
+            centre.x < pane().max.x - 4.0,
+            "the `Materials` tab is clipped: {centre:?} in {:?}",
+            pane()
+        );
+    }
+
+    #[test]
     fn the_strip_lists_both_sheets_and_leaves_the_body_below_it() {
         let ctx = egui::Context::default();
         let pass = frame(&ctx, PropertiesLayout::default(), Vec::new());

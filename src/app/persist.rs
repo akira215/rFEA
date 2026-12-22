@@ -110,6 +110,13 @@ const DEFAULTS_FILE: &str = "defaults.toml";
 /// `RFEA_CONFIG` with it.
 const SECTIONS_DIR: &str = "sections";
 
+/// File of the **user material library** (`material user`), inside the settings folder.
+///
+/// One file beside `current.toml` and `shortcuts.toml`, so it follows the settings folder -
+/// and `RFEA_CONFIG` with it. Its format is the one the shipped default library uses
+/// (`res/materials/default.toml`), which the user may edit by hand.
+const MATERIALS_FILE: &str = "materials.toml";
+
 /// Extension every file of the layout keeps, so a picker can filter on it.
 const SETTINGS_EXT: &str = "toml";
 
@@ -218,6 +225,11 @@ pub(crate) fn defaults_file(folder: &Path) -> PathBuf {
 /// The folder the user's saved sections live in (`user_settings/sections`), inside `folder`.
 pub(crate) fn sections_folder(folder: &Path) -> PathBuf {
     folder.join(SECTIONS_DIR)
+}
+
+/// The file of the user material library (`user_settings/materials.toml`), inside `folder`.
+pub(crate) fn materials_file(folder: &Path) -> PathBuf {
+    folder.join(MATERIALS_FILE)
 }
 
 /// The settings file a name typed in the console refers to.

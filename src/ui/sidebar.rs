@@ -18,6 +18,7 @@ use bevy_egui::{EguiContexts, egui};
 use super::app_bar::bar_height;
 use super::chrome;
 use super::gizmo::context_menu_style;
+use super::material_view::MaterialView;
 use super::section_view::SectionView;
 use super::status_bar::status_height;
 use super::tiles::PaneSlot;
@@ -40,8 +41,8 @@ use crate::command::{
     sidebar_tab_command,
 };
 use crate::i18n::{Language, Translations};
-use crate::model::units::format_grouped;
-use crate::model::{SectionReport, TessellationSummary};
+use crate::model::units::{format_grouped, format_number};
+use crate::model::{Material, MaterialField, SectionReport, TessellationSummary};
 
 /// Id of the root ui the bar is built in.
 const ROOT_UI_ID: &str = "rfea_sidebar_root";
@@ -348,6 +349,129 @@ impl Default for SectionFrames {
     }
 }
 
+/// The collapsible frames of the `materials` pane, in the order the pane stacks them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MaterialFrame {
+    /// Loading, creating and saving a material.
+    Loading = 0,
+    /// The name, the standard and the nine characteristics of the material being edited.
+    Characteristics = 1,
+}
+
+impl MaterialFrame {
+    /// Every frame, in the order the pane stacks them.
+    pub(crate) const ALL: [Self; 2] = [Self::Loading, Self::Characteristics];
+
+    /// The translated title of the frame.
+    fn label(self, t: &Translations) -> &'static str {
+        match self {
+            Self::Loading => t.material_frame_loading,
+            Self::Characteristics => t.material_frame_characteristics,
+        }
+    }
+}
+
+/// Which frames of the `materials` pane are open, in [`MaterialFrame::ALL`] order.
+///
+/// The same widget-owned transient as [`GeometryFrames`]: no command sets it, so it is not
+/// written to `current.toml` (`.clinerules/40-command-first.md`, *allowed direct writes*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MaterialFrames([bool; MaterialFrame::ALL.len()]);
+
+impl MaterialFrames {
+    /// Every frame open: the pane starts with the whole tab expanded.
+    fn all_open() -> Self {
+        Self([true; MaterialFrame::ALL.len()])
+    }
+
+    /// Whether `frame` is open.
+    pub(crate) fn is_open(self, frame: MaterialFrame) -> bool {
+        self.0[frame as usize]
+    }
+
+    /// Closes `frame` if it is open and opens it if it is closed.
+    pub(crate) fn toggle(&mut self, frame: MaterialFrame) {
+        let open = &mut self.0[frame as usize];
+        *open = !*open;
+    }
+
+    /// Opens `frame` - it is open from here on, whether it was open or closed.
+    pub(crate) fn open(&mut self, frame: MaterialFrame) {
+        self.0[frame as usize] = true;
+    }
+}
+
+impl Default for MaterialFrames {
+    fn default() -> Self {
+        Self::all_open()
+    }
+}
+
+/// Opens the frame a newly loaded material wants in view: `material custom`, `material load`,
+/// `material edit` and `material add` each give the tab a material and bump
+/// [`MaterialView::opened`], so a pane that last saw an older count knows a material just arrived
+/// and opens the `Material Characteristics` frame with its fields.
+///
+/// `seen` is the count the pane last acted on; it is taken here so one material opens the frame
+/// once - the user may still collapse it until the next material loads. Answers whether the
+/// frames changed (the caller asks for the redraw).
+fn reveal_loaded_material(frames: &mut MaterialFrames, seen: &mut u64, opened: u64) -> bool {
+    if *seen == opened {
+        return false;
+    }
+    *seen = opened;
+    frames.open(MaterialFrame::Characteristics);
+    true
+}
+
+/// The values the `Material Characteristics` fields are editing, kept across the frames of a
+/// gesture.
+///
+/// The same rule as [`NodeDrafts`]: egui writes into a `DragValue` only on the frames it is
+/// dragged and a `TextEdit` holds its buffer while it has the focus, so a value in flight lives
+/// outside the draft; at rest every entry is `None` and its control follows the material being
+/// edited again.
+#[derive(Debug, Default)]
+struct MaterialDrafts {
+    /// The name being typed, while the name field holds the focus.
+    name: Option<String>,
+    /// The standard being typed, while its field holds the focus.
+    standard: Option<String>,
+    /// The value of each characteristic in flight, in the engineering unit of the field, by
+    /// [`MaterialField::ALL`] index.
+    fields: [Option<f64>; MaterialField::ALL.len()],
+}
+
+impl MaterialDrafts {
+    /// Forgets every value in flight: the fields follow the material again.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The index `field` takes in [`Self::fields`].
+    fn index(field: MaterialField) -> usize {
+        MaterialField::ALL
+            .iter()
+            .position(|other| *other == field)
+            .unwrap_or(0)
+    }
+
+    /// The value `field` is showing, in flight while the field is being edited.
+    fn value(&self, field: MaterialField) -> Option<f64> {
+        self.fields[Self::index(field)]
+    }
+
+    /// Keeps `value` in flight for `field`.
+    fn set_value(&mut self, field: MaterialField, value: f64) {
+        self.fields[Self::index(field)] = Some(value);
+    }
+
+    /// Drops the value in flight for `field`.
+    fn clear_value(&mut self, field: MaterialField) {
+        self.fields[Self::index(field)] = None;
+    }
+}
+
 /// The icon-only controls of a frame of the `geometry` pane.
 ///
 /// Each control is a mode: whether a modelling tool is armed, which sheet the properties
@@ -533,6 +657,13 @@ pub(crate) struct SidebarPanel {
     beam_style: BeamDrafts,
     /// The `Tessellation` frame's `Size:` field, while it is being dragged or typed in.
     section_drafts: SectionMeshDrafts,
+    /// Frames of the `materials` pane, open or closed.
+    material_frames: MaterialFrames,
+    /// The [`MaterialView::opened`] count the frames above were last told about: a newer count
+    /// is a material just loaded into the tab, whose `Material Characteristics` frame opens.
+    material_seen: u64,
+    /// Values the `Material Characteristics` fields are editing, while they are editing them.
+    material_drafts: MaterialDrafts,
     /// Where the tile workspace put the pane this frame; [`PaneSlot::Unmanaged`]
     /// keeps the bar computing its own docked strip.
     pub(crate) pane: PaneSlot,
@@ -609,6 +740,8 @@ pub(crate) struct PaneModes<'w> {
     /// Where the tile workspace put the section editor; the section frames act only while it
     /// is the view in front (`PaneSlot::At`), never on the 3D view.
     section: Res<'w, SectionView>,
+    /// The material the `Materials` tab is editing: its draft and whether it is unsaved.
+    material: Res<'w, MaterialView>,
     /// The contextual-menu look the circle icon's method menu is drawn with.
     menu: Res<'w, MenuSettings>,
 }
@@ -640,6 +773,7 @@ pub(crate) fn sidebar_panel(
         // bar no longer draws.
         panel.node_style = NodeDrafts::default();
         panel.beam_style = BeamDrafts::default();
+        panel.material_drafts.clear();
         panel.menu_open = false;
         return;
     }
@@ -679,6 +813,17 @@ pub(crate) fn sidebar_panel(
 
     let side = layout.side;
     let active = layout.tab;
+    // A material just given to the tab - `material custom|load|edit|add`, a click on a row of
+    // the `Materials` sheet or of the library dialog - opens the `Material Characteristics`
+    // frame, so its fields are in view the moment there is a material to show.
+    let panel_state = &mut *panel;
+    if reveal_loaded_material(
+        &mut panel_state.material_frames,
+        &mut panel_state.material_seen,
+        modes.material.opened(),
+    ) {
+        redraw.write(RequestRedraw);
+    }
     // The panel id is per dock side: egui remembers the outer rect per id, and a
     // width from one edge is a nonsensical one for the other.
     let panel_id = egui::Id::new(("rfea_sidebar_panel", side.name()));
@@ -748,6 +893,8 @@ pub(crate) fn sidebar_panel(
     let beam_style = &mut panel.beam_style;
     let section_drafts = &mut panel.section_drafts;
     let section_frames = &mut panel.section_frames;
+    let material_frames = &mut panel.material_frames;
+    let material_drafts = &mut panel.material_drafts;
     // The section frames act on the section editor, so they are usable only while it is
     // the view in front: `publish_slots` hid its pane when the 3D view took the workspace.
     let section_active = matches!(modes.section.pane, PaneSlot::At(_));
@@ -821,6 +968,9 @@ pub(crate) fn sidebar_panel(
                                 node_style,
                                 beam_style,
                                 section_drafts,
+                                material: modes.material.draft(),
+                                material_frames,
+                                material_drafts,
                                 t,
                                 colors: chrome_colors,
                                 commands: &mut queued,
@@ -850,6 +1000,7 @@ pub(crate) fn sidebar_panel(
         match toggle {
             PaneToggle::Geometry(frame) => panel.frames.toggle(frame),
             PaneToggle::Section(frame) => panel.section_frames.toggle(frame),
+            PaneToggle::Material(frame) => panel.material_frames.toggle(frame),
         }
         redraw.write(RequestRedraw);
     }
@@ -986,6 +1137,13 @@ struct PaneData<'a> {
     /// What the `Tessellation` frame draws from: the mesh summary, the target edge length, the
     /// show flag and the mesh tool in hand.
     section_mesh: SectionMeshPanel,
+    /// The material the `Materials` tab is editing, `None` while none is - borrowed from the view
+    /// so drawing the pane allocates nothing.
+    material: Option<&'a Material>,
+    /// Which frames of the `materials` pane are open.
+    material_frames: &'a mut MaterialFrames,
+    /// Values the `Material Characteristics` fields are editing.
+    material_drafts: &'a mut MaterialDrafts,
     /// The contextual-menu look the circle icon's method menu is drawn with.
     menu: MenuSettings,
     /// Whether the node tool is armed.
@@ -1026,6 +1184,8 @@ enum PaneToggle {
     Geometry(GeometryFrame),
     /// A frame of the `sections` pane.
     Section(SectionFrame),
+    /// A frame of the `materials` pane.
+    Material(MaterialFrame),
 }
 
 /// Draws the content pane of the highlighted tab and reports the frame whose header
@@ -1059,6 +1219,7 @@ fn tab_content(
         .show(ui, |ui| match tab {
             SidebarTab::Geometry => geometry_frames(ui, pane).map(PaneToggle::Geometry),
             SidebarTab::Sections => sections_frame(ui, pane).map(PaneToggle::Section),
+            SidebarTab::Materials => materials_frame(ui, pane).map(PaneToggle::Material),
             _ => None,
         })
         .inner
@@ -1130,6 +1291,245 @@ fn sections_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<SectionF
         ui.add_space(FRAME_GAP);
     }
     toggled
+}
+
+/// Draws the `materials` pane: the `Material Loading` frame with its five icons and the
+/// `Material Characteristics` frame with the fields of the material being edited.
+fn materials_frame(ui: &mut egui::Ui, pane: &mut PaneData<'_>) -> Option<MaterialFrame> {
+    let mut toggled = None;
+    let frames = *pane.material_frames;
+    let colors = pane.colors;
+    ui.add_space(FRAMES_TOP_GAP);
+    for frame in MaterialFrame::ALL {
+        let open = frames.is_open(frame);
+        let title = frame.label(pane.t);
+        if chrome::collapsible(ui, colors, true, open, title, |body| match frame {
+            MaterialFrame::Loading => material_loading_group(body, pane),
+            MaterialFrame::Characteristics => material_characteristics_group(body, pane),
+        }) {
+            toggled = Some(frame);
+        }
+        ui.add_space(FRAME_GAP);
+    }
+    toggled
+}
+
+/// The command the `load from the default library` icon queues.
+const MATERIAL_LIBRARY_DEFAULT_COMMAND: &str = "material library default";
+
+/// The command the `load from the user library` icon queues.
+const MATERIAL_LIBRARY_USER_COMMAND: &str = "material library user";
+
+/// The command the `create custom material` icon queues.
+const MATERIAL_CUSTOM_COMMAND: &str = "material custom";
+
+/// The command the `save for the project` icon queues.
+const MATERIAL_SAVE_COMMAND: &str = "material save";
+
+/// The command the `save in the user library` icon queues.
+const MATERIAL_SAVE_USER_COMMAND: &str = "material user save";
+
+/// Draws the `Material Loading` frame: the five icon-only controls that load a material into the
+/// tab, start a custom one and save the one being edited.
+///
+/// The two library icons open the library dialog (`material library default|user`), the plus
+/// opens a blank custom material (`material custom`); the two save icons act on the material
+/// being edited (the floppy stores it in the project, the tray in the user library) and are
+/// inert while the tab edits nothing.
+fn material_loading_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let t = pane.t;
+    let colors = pane.colors;
+    let has_draft = pane.material.is_some();
+    let commands = &mut *pane.commands;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = FRAME_ICON_SPACING;
+        if material_frame_icon(ui, colors, t.material_load_default, paint_load_default_icon) {
+            commands.push(MATERIAL_LIBRARY_DEFAULT_COMMAND.to_owned());
+        }
+        if material_frame_icon(ui, colors, t.material_load_user, paint_library_icon) {
+            commands.push(MATERIAL_LIBRARY_USER_COMMAND.to_owned());
+        }
+        if material_frame_icon(ui, colors, t.material_new, paint_new_material_icon) {
+            commands.push(MATERIAL_CUSTOM_COMMAND.to_owned());
+        }
+        ui.add_enabled_ui(has_draft, |ui| {
+            if material_frame_icon(ui, colors, t.material_save_project, paint_save_icon) {
+                commands.push(MATERIAL_SAVE_COMMAND.to_owned());
+            }
+            if material_frame_icon(ui, colors, t.material_save_user, paint_save_library_icon) {
+                commands.push(MATERIAL_SAVE_USER_COMMAND.to_owned());
+            }
+        });
+    });
+}
+
+/// Draws the `Material Characteristics` frame: the name and the standard of the material being
+/// edited and its nine characteristics, every field editable.
+///
+/// An empty frame body while the tab edits nothing (no prose, no controls to pretend). Each
+/// characteristic is a `DragValue` in the engineering unit of the field, kept in flight across
+/// the gesture ([`MaterialDrafts`]) and committed as one `material set <field> <value>` line when
+/// the drag or the typed edit ends; the two text fields commit `material name "<name>"` and
+/// `material standard "<text>"` when they lose the focus. A value that did not change queues
+/// nothing.
+fn material_characteristics_group(ui: &mut egui::Ui, pane: &mut PaneData<'_>) {
+    let Some(material) = pane.material else {
+        return;
+    };
+    let t = pane.t;
+    let drafts = &mut *pane.material_drafts;
+    let commands = &mut *pane.commands;
+
+    // The name: a text field committed when it loses the focus, as one `material name` line.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.label(t.material_name);
+        let mut text = drafts.name.clone().unwrap_or_else(|| material.name.clone());
+        let response = material_text_field(ui, &mut text);
+        if response.has_focus() {
+            drafts.name = Some(text);
+        } else if response.lost_focus() {
+            let typed = text.trim().to_owned();
+            drafts.name = None;
+            if !typed.is_empty() && typed != material.name {
+                commands.push(material_name_command(&typed));
+            }
+        } else {
+            drafts.name = None;
+        }
+    });
+
+    // The standard: the same field, committed as one `material standard` line.
+    ui.add_space(FRAME_FIELD_GAP);
+    ui.horizontal(|ui| {
+        ui.label(t.material_standard);
+        let mut text = drafts
+            .standard
+            .clone()
+            .unwrap_or_else(|| material.standard.clone().unwrap_or_default());
+        let response = material_text_field(ui, &mut text);
+        if response.has_focus() {
+            drafts.standard = Some(text);
+        } else if response.lost_focus() {
+            let typed = text.trim().to_owned();
+            drafts.standard = None;
+            let current = material.standard.clone().unwrap_or_default();
+            if typed != current {
+                commands.push(material_standard_command(&typed));
+            }
+        } else {
+            drafts.standard = None;
+        }
+    });
+
+    // The nine characteristics, in the order of `MaterialField::ALL`.
+    for field in MaterialField::ALL {
+        ui.add_space(FRAME_FIELD_GAP);
+        ui.horizontal(|ui| {
+            ui.label(field_label(field, t));
+            let unit = value_unit(field);
+            let mut value = drafts
+                .value(field)
+                .unwrap_or_else(|| field.to_unit(material.value(field)));
+            let mut drag = egui::DragValue::new(&mut value)
+                .speed(drag_speed(field))
+                .max_decimals(2);
+            if !unit.is_empty() {
+                drag = drag.suffix(format!(" {unit}"));
+            }
+            let response = ui.add(drag);
+            if response.dragged() || response.has_focus() {
+                drafts.set_value(field, value);
+            } else if response.drag_stopped() || response.lost_focus() {
+                drafts.clear_value(field);
+                let current = field.to_unit(material.value(field));
+                if (value - current).abs() > 1e-9 {
+                    commands.push(material_set_command(field, value));
+                }
+            } else {
+                drafts.clear_value(field);
+            }
+        });
+    }
+}
+
+/// One single-line text field of the frame: the width the row leaves, small padding.
+fn material_text_field(ui: &mut egui::Ui, text: &mut String) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .desired_width(f32::INFINITY)
+            .margin(egui::Margin::symmetric(2, 0)),
+    )
+}
+
+/// The translated name of one characteristic.
+fn field_label(field: MaterialField, t: &Translations) -> &'static str {
+    match field {
+        MaterialField::Young => t.material_young,
+        MaterialField::Poisson => t.material_poisson,
+        MaterialField::Shear => t.material_shear,
+        MaterialField::Density => t.material_density,
+        MaterialField::Expansion => t.material_expansion,
+        MaterialField::Yield => t.material_yield,
+        MaterialField::Tensile => t.material_tensile,
+        MaterialField::Conductivity => t.material_conductivity,
+        MaterialField::SpecificHeat => t.material_specific_heat,
+    }
+}
+
+/// The unit symbol a characteristic is shown with; empty for the dimensionless one.
+fn value_unit(field: MaterialField) -> &'static str {
+    match field {
+        MaterialField::Poisson => "",
+        other => other.unit(),
+    }
+}
+
+/// How fast a `DragValue` of `field` moves per point of drag, in the unit of the field.
+fn drag_speed(field: MaterialField) -> f64 {
+    match field {
+        MaterialField::Young | MaterialField::Shear => 1.0,
+        MaterialField::Poisson => 0.01,
+        MaterialField::Density => 10.0,
+        MaterialField::Expansion => 0.1,
+        MaterialField::Yield | MaterialField::Tensile => 1.0,
+        MaterialField::Conductivity => 0.5,
+        MaterialField::SpecificHeat => 5.0,
+    }
+}
+
+/// The line the name field queues: `material name "<name>"`.
+fn material_name_command(name: &str) -> String {
+    format!("material name \"{}\"", name.replace('"', ""))
+}
+
+/// The line the standard field queues: `material standard "<text>"`.
+fn material_standard_command(standard: &str) -> String {
+    format!("material standard \"{}\"", standard.replace('"', ""))
+}
+
+/// The line a characteristic field queues: `material set <field> <value>`.
+fn material_set_command(field: MaterialField, value: f64) -> String {
+    let rounded = (value * 1e6).round() / 1e6;
+    format!("material set {} {}", field.token(), format_number(rounded))
+}
+
+/// Draws one icon-only control of the `Material Loading` frame and returns whether it was
+/// clicked.
+///
+/// Drawn like [`section_frame_icon`]: the top-level shade under the pointer, the glyph painted
+/// by `paint`, and the translated name as the hover text. A disabled control takes no click.
+fn material_frame_icon(
+    ui: &mut egui::Ui,
+    colors: GuiColors,
+    label: &'static str,
+    paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> bool {
+    let (response, enabled) = section_frame_icon(ui, false, colors, paint);
+    if !enabled {
+        return false;
+    }
+    response.on_hover_text(label).clicked()
 }
 
 /// Draws the `Section Properties` frame: the control that shows the section axes, the read-only
@@ -2946,6 +3346,31 @@ fn paint_library_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::C
     painter.line_segment([point(0.10, 0.94), point(0.90, 0.94)], stroke);
 }
 
+/// Paints the glyph of the `materials` pane's **load from the default library** control: a stack
+/// of three plates, the shipped library read-only.
+fn paint_load_default_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    for (y, inset) in [(0.74_f32, 0.06_f32), (0.50, 0.20), (0.26, 0.34)] {
+        painter.line_segment([point(inset, y), point(1.0 - inset, y)], stroke);
+    }
+}
+
+/// Paints the glyph of the `materials` pane's **create custom material** control: an outlined
+/// sheet with a plus in it.
+fn paint_new_material_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
+    let point = |x: f32, y: f32| glyph.lerp_inside(egui::vec2(x, y));
+    let stroke = egui::Stroke::new(FRAME_GLYPH_STROKE, color);
+    painter.rect_stroke(
+        glyph.shrink(glyph.width() * 0.08),
+        egui::CornerRadius::same(2),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment([point(0.50, 0.28), point(0.50, 0.72)], stroke);
+    painter.line_segment([point(0.28, 0.50), point(0.72, 0.50)], stroke);
+}
+
 /// Paints the glyph of the `sections` pane's **save** control: a floppy disk - the box with its
 /// top-right corner cut, the shutter filled on its top edge and the label outlined below.
 fn paint_save_icon(painter: &egui::Painter, glyph: egui::Rect, color: egui::Color32) {
@@ -3691,12 +4116,17 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
+        let mut material_frames = MaterialFrames::default();
+        let mut material_drafts = MaterialDrafts::default();
         let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(272.0);
             let mut pane = PaneData {
                 frames,
                 section_frames: &mut section_frames,
+                material_frames: &mut material_frames,
+                material_drafts: &mut material_drafts,
+                material: None,
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
@@ -3750,6 +4180,8 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
+        let mut material_frames = MaterialFrames::default();
+        let mut material_drafts = MaterialDrafts::default();
         let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
@@ -3757,6 +4189,9 @@ mod tests {
             let mut pane = PaneData {
                 frames: GeometryFrames::default(),
                 section_frames: &mut section_frames,
+                material_frames: &mut material_frames,
+                material_drafts: &mut material_drafts,
+                material: None,
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
@@ -3819,6 +4254,8 @@ mod tests {
         let mut node_style = NodeDrafts::default();
         let mut beam_style = BeamDrafts::default();
         let mut section_frames = SectionFrames::default();
+        let mut material_frames = MaterialFrames::default();
+        let mut material_drafts = MaterialDrafts::default();
         let mut section_drafts = SectionMeshDrafts::default();
         let mut output = ctx.run_ui(input, |ui| {
             ui.set_min_width(width);
@@ -3826,6 +4263,9 @@ mod tests {
             let mut pane = PaneData {
                 frames: GeometryFrames::default(),
                 section_frames: &mut section_frames,
+                material_frames: &mut material_frames,
+                material_drafts: &mut material_drafts,
+                material: None,
                 section_active: false,
                 section_tool: None,
                 section_has_objects: false,
@@ -4165,11 +4605,16 @@ mod tests {
             let node_style = &mut self.node_style;
             let commands = &mut self.commands;
             let mut section_frames = SectionFrames::default();
+            let mut material_frames = MaterialFrames::default();
+            let mut material_drafts = MaterialDrafts::default();
             let mut output = self.ctx.run_ui(input, |ui| {
                 ui.set_min_width(272.0);
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     section_frames: &mut section_frames,
+                    material_frames: &mut material_frames,
+                    material_drafts: &mut material_drafts,
+                    material: None,
                     section_active: false,
                     section_tool: None,
                     section_has_objects: false,
@@ -4325,12 +4770,14 @@ mod tests {
             );
         }
 
-        // Every other tab keeps its title alone, except `Sections`, whose pane is the `New
-        // Custom` button and the two frames of the editor.
-        for tab in SidebarTab::ALL
-            .into_iter()
-            .filter(|tab| !matches!(tab, SidebarTab::Geometry | SidebarTab::Sections))
-        {
+        // Every other tab keeps its title alone, except `Sections` and `Materials`, whose panes
+        // are the frames of the editor and of the material.
+        for tab in SidebarTab::ALL.into_iter().filter(|tab| {
+            !matches!(
+                tab,
+                SidebarTab::Geometry | SidebarTab::Sections | SidebarTab::Materials
+            )
+        }) {
             assert_eq!(
                 pane_captions(tab, GeometryFrames::default()),
                 [t.sidebar_tab(tab).to_owned()],
@@ -4359,6 +4806,18 @@ mod tests {
             ],
             "the `Sections` pane is its title, the `New Custom` button, the two save icons (glyphs, \
              no text) and its three frames"
+        );
+        // The `Materials` pane is its title and its two frames: the five loading icons are
+        // glyphs, not prose, and the characteristics frame is empty while no material is being
+        // edited.
+        assert_eq!(
+            pane_captions(SidebarTab::Materials, GeometryFrames::default()),
+            [
+                t.sidebar_tab(SidebarTab::Materials).to_owned(),
+                t.material_frame_loading.to_owned(),
+                t.material_frame_characteristics.to_owned()
+            ],
+            "the `Materials` pane is its title and its two frames"
         );
     }
 
@@ -4639,6 +5098,10 @@ mod tests {
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     section_frames,
+                    material: None,
+                    material_frames: &mut MaterialFrames::default(),
+                    material_drafts: &mut MaterialDrafts::default(),
+
                     section_active,
                     section_tool: None,
                     section_has_objects: false,
@@ -4892,6 +5355,8 @@ mod tests {
             let mut beam_style = BeamDrafts::default();
             let mut section_drafts = SectionMeshDrafts::default();
             let mut section_frames = SectionFrames::default();
+            let mut material_frames = MaterialFrames::default();
+            let mut material_drafts = MaterialDrafts::default();
             section_frames.toggle(SectionFrame::Geometry);
             section_frames.toggle(SectionFrame::Tessellation);
             let commands = &mut self.commands;
@@ -4904,6 +5369,9 @@ mod tests {
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     section_frames: &mut section_frames,
+                    material_frames: &mut material_frames,
+                    material_drafts: &mut material_drafts,
+                    material: None,
                     section_active: true,
                     section_tool: None,
                     section_has_objects: false,
@@ -5242,6 +5710,8 @@ mod tests {
             let mut beam_style = BeamDrafts::default();
             let mut section_drafts = SectionMeshDrafts::default();
             let mut section_frames = SectionFrames::default();
+            let mut material_frames = MaterialFrames::default();
+            let mut material_drafts = MaterialDrafts::default();
             section_frames.toggle(SectionFrame::Geometry);
             section_frames.toggle(SectionFrame::Properties);
             let commands = &mut self.commands;
@@ -5254,6 +5724,9 @@ mod tests {
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     section_frames: &mut section_frames,
+                    material_frames: &mut material_frames,
+                    material_drafts: &mut material_drafts,
+                    material: None,
                     section_active: true,
                     section_tool: None,
                     section_has_objects: false,
@@ -5740,6 +6213,8 @@ mod tests {
             let mut node_style = NodeDrafts::default();
             let mut beam_style = BeamDrafts::default();
             let mut section_frames = SectionFrames::default();
+            let mut material_frames = MaterialFrames::default();
+            let mut material_drafts = MaterialDrafts::default();
             let mut section_drafts = SectionMeshDrafts::default();
             let commands = &mut self.commands;
             let enabled = self.enabled;
@@ -5756,6 +6231,9 @@ mod tests {
                 let mut pane = PaneData {
                     frames: GeometryFrames::default(),
                     section_frames: &mut section_frames,
+                    material_frames: &mut material_frames,
+                    material_drafts: &mut material_drafts,
+                    material: None,
                     section_active: enabled,
                     section_tool: None,
                     section_has_objects: has_objects,
@@ -5906,6 +6384,7 @@ mod tests {
 
         // The last icon is the construction toggle: an action on the pick, not a tool in hand.
         row.commands.clear();
+
         row.click(1 + SectionTool::ALL.len());
         assert_eq!(row.commands, ["section construction toggle"]);
     }
@@ -6303,6 +6782,347 @@ mod tests {
                 "icon {index} queued {:?} on the 3D view",
                 row.commands
             );
+        }
+    }
+
+    #[test]
+    fn the_material_loading_icons_queue_their_lines() {
+        let mut sheet = MaterialSheet::new();
+        sheet.material = Some(pane_material());
+        for (index, line) in [
+            MATERIAL_LIBRARY_DEFAULT_COMMAND,
+            MATERIAL_LIBRARY_USER_COMMAND,
+            MATERIAL_CUSTOM_COMMAND,
+            MATERIAL_SAVE_COMMAND,
+            MATERIAL_SAVE_USER_COMMAND,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sheet.click(index);
+            assert_eq!(sheet.commands, [line], "icon {index}");
+        }
+
+        // With nothing being edited the two save icons are inert: the loading icons still open
+        // the library dialog and start a custom material.
+        sheet.material = None;
+        for index in [0, 1, 2] {
+            sheet.click(index);
+            assert_eq!(sheet.commands.len(), 1, "icon {index}");
+        }
+        for index in [3, 4] {
+            sheet.click(index);
+            assert!(
+                sheet.commands.is_empty(),
+                "save icon {index} queued {:?} with no material",
+                sheet.commands
+            );
+        }
+    }
+
+    #[test]
+    fn the_characteristics_frame_puts_the_strengths_first() {
+        let mut sheet = MaterialSheet::new();
+        sheet.material = Some(pane_material());
+        sheet.frame(Vec::new());
+        let t = Language::default().translations();
+        let y = |label: &str| {
+            sheet
+                .texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, rect)| rect.min.y)
+                .unwrap_or_else(|| panic!("`{label}` is not painted: {:?}", sheet.texts))
+        };
+        // Yield strength is the first field, the tensile strength the second, then the
+        // characteristics after them.
+        assert!(
+            y(t.material_yield) < y(t.material_tensile),
+            "yield strength is not above the tensile strength"
+        );
+        assert!(
+            y(t.material_tensile) < y(t.material_young),
+            "the tensile strength is not above Young's modulus"
+        );
+        assert!(
+            y(t.material_young) < y(t.material_poisson),
+            "the elastic constants are out of order"
+        );
+    }
+
+    #[test]
+    fn loading_a_material_opens_the_characteristics_frame_with_its_fields() {
+        let t = Language::default().translations();
+        let mut sheet = MaterialSheet::new();
+        let mut view = MaterialView::default();
+        // The count of the view a pane starts from: no material was ever given to the tab.
+        let mut seen = view.opened();
+        // The user collapsed the frame; with no material loaded the pane leaves it as it is.
+        sheet.frames.toggle(MaterialFrame::Characteristics);
+        assert!(!reveal_loaded_material(
+            &mut sheet.frames,
+            &mut seen,
+            view.opened()
+        ));
+        sheet.frame(Vec::new());
+        assert!(
+            !sheet.texts.iter().any(|(text, _)| text == t.material_yield),
+            "a collapsed frame paints no field: {:?}",
+            sheet.texts
+        );
+
+        // `material load` gives the tab a material: the frame opens with its fields in it.
+        view.load(&pane_material());
+        assert!(reveal_loaded_material(
+            &mut sheet.frames,
+            &mut seen,
+            view.opened()
+        ));
+        assert!(sheet.frames.is_open(MaterialFrame::Characteristics));
+        sheet.material = view.draft().cloned();
+        sheet.frame(Vec::new());
+        for label in [t.material_yield, t.material_tensile, t.material_young] {
+            assert!(
+                sheet.texts.iter().any(|(text, _)| text == label),
+                "`{label}` is not painted: {:?}",
+                sheet.texts
+            );
+        }
+        assert!(
+            sheet.texts.iter().any(|(text, _)| text == "235"),
+            "the loaded yield strength is not painted: {:?}",
+            sheet.texts
+        );
+
+        // One material opens the frame once: collapsing it again holds until the next material
+        // arrives - a click in the `Materials` sheet (`material edit`), a load, a custom one.
+        sheet.frames.toggle(MaterialFrame::Characteristics);
+        assert!(!reveal_loaded_material(
+            &mut sheet.frames,
+            &mut seen,
+            view.opened()
+        ));
+        assert!(!sheet.frames.is_open(MaterialFrame::Characteristics));
+        view.open_existing(&pane_material());
+        assert!(reveal_loaded_material(
+            &mut sheet.frames,
+            &mut seen,
+            view.opened()
+        ));
+        assert!(sheet.frames.is_open(MaterialFrame::Characteristics));
+        sheet.frames.toggle(MaterialFrame::Characteristics);
+        view.open_new();
+        assert!(reveal_loaded_material(
+            &mut sheet.frames,
+            &mut seen,
+            view.opened()
+        ));
+        assert!(sheet.frames.is_open(MaterialFrame::Characteristics));
+    }
+
+    #[test]
+    fn dragging_a_material_field_queues_one_material_set_line() {
+        let mut sheet = MaterialSheet::new();
+        sheet.material = Some(pane_material());
+        sheet.frame(Vec::new());
+        // The Young's modulus field shows `210` (GPa) beside its label.
+        let t = Language::default().translations();
+        assert!(
+            sheet.texts.iter().any(|(text, _)| text == t.material_young),
+            "the frame names the characteristic: {:?}",
+            sheet.texts
+        );
+        let centre = sheet.text_at("210").expect("the field paints its value");
+
+        // Hover, press, drag 10 points to the right: one GPa per point.
+        sheet.frame(vec![moved(centre)]);
+        sheet.frame(vec![button(centre, true)]);
+        sheet.frame(vec![moved(centre + egui::vec2(10.0, 0.0))]);
+        assert!(
+            sheet.commands.is_empty(),
+            "a drag must not commit while it is running: {:?}",
+            sheet.commands
+        );
+        sheet.frame(vec![button(centre + egui::vec2(10.0, 0.0), false)]);
+        assert_eq!(sheet.commands.len(), 1, "{:?}", sheet.commands);
+        let line = &sheet.commands[0];
+        let value: f64 = line
+            .strip_prefix("material set young ")
+            .unwrap_or_else(|| panic!("the field queues a `material set young` line, not {line}"))
+            .parse()
+            .expect("the line carries a number");
+        assert!(
+            value > 210.0,
+            "the field committed the value it was seeded with: {line}"
+        );
+        assert!(
+            (value - 220.0).abs() < 1.0,
+            "the drag queued {line}, not ~220 GPa"
+        );
+    }
+
+    #[test]
+    fn the_material_icons_paint_inside_their_box() {
+        let ctx = egui::Context::default();
+        let glyph = egui::Rect::from_min_size(egui::pos2(40.0, 40.0), egui::vec2(24.0, 24.0));
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(200.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let painter = ui.painter().clone();
+            paint_load_default_icon(&painter, glyph, egui::Color32::WHITE);
+            paint_new_material_icon(&painter, glyph, egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let bounds = glyph.expand(1.0);
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    for point in points {
+                        assert!(
+                            bounds.contains(*point),
+                            "a stroke point {point:?} is outside {bounds:?}"
+                        );
+                    }
+                }
+                egui::Shape::Rect(rect) => {
+                    assert!(
+                        bounds.contains(rect.rect.min) && bounds.contains(rect.rect.max),
+                        "a rect {:?} reaches outside {bounds:?}",
+                        rect.rect
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A steel-like material for the `materials` pane tests.
+    fn pane_material() -> Material {
+        Material::new(crate::model::MaterialId::new(1), "S235".to_owned())
+            .with_standard(Some("EN 10025-2".to_owned()))
+            .with_field(MaterialField::Young, 210e9)
+            .with_field(MaterialField::Poisson, 0.3)
+            .with_field(MaterialField::Shear, 81e9)
+            .with_field(MaterialField::Density, 7850.0)
+            .with_field(MaterialField::Expansion, 12e-6)
+            .with_field(MaterialField::Yield, 235e6)
+            .with_field(MaterialField::Tensile, 360e6)
+            .with_field(MaterialField::Conductivity, 50.0)
+            .with_field(MaterialField::SpecificHeat, 450.0)
+    }
+
+    /// The `materials` pane driven headlessly, pass after pass.
+    struct MaterialSheet {
+        ctx: egui::Context,
+        input: egui::RawInput,
+        frames: MaterialFrames,
+        drafts: MaterialDrafts,
+        material: Option<Material>,
+        commands: Vec<String>,
+        texts: Vec<(String, egui::Rect)>,
+        icons: Vec<egui::Rect>,
+    }
+
+    impl MaterialSheet {
+        fn new() -> Self {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(280.0, 700.0));
+            Self {
+                ctx: egui::Context::default(),
+                input: egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                frames: MaterialFrames::default(),
+                drafts: MaterialDrafts::default(),
+                material: None,
+                commands: Vec::new(),
+                texts: Vec::new(),
+                icons: Vec::new(),
+            }
+        }
+
+        /// One pass of the `materials` pane, with `events` feeding the pointer.
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.input.events = events;
+            self.commands.clear();
+            let t = Language::default().translations();
+            let frames = &mut self.frames;
+            let drafts = &mut self.drafts;
+            let commands = &mut self.commands;
+            let material = self.material.as_ref();
+            let mut section_frames = SectionFrames::default();
+            let mut node_style = NodeDrafts::default();
+            let mut beam_style = BeamDrafts::default();
+            let mut section_drafts = SectionMeshDrafts::default();
+            let mut output = self.ctx.run_ui(self.input.clone(), |ui| {
+                ui.set_min_width(272.0);
+                let mut pane = PaneData {
+                    frames: GeometryFrames::default(),
+                    section_frames: &mut section_frames,
+                    section_active: false,
+                    section_tool: None,
+                    section_has_objects: false,
+                    section_savable: false,
+                    section_modifier: None,
+                    section_construction: false,
+                    section_report: None,
+                    section_axes: false,
+                    section_mesh: SectionMeshPanel::default(),
+                    material,
+                    material_frames: frames,
+                    material_drafts: drafts,
+                    menu: MenuSettings::default(),
+                    tool: NodeTool::default(),
+                    beam_tool: BeamTool::default(),
+                    properties: PropertiesLayout::default(),
+                    nodes: NodeDisplay::default(),
+                    beams: BeamDisplay::default(),
+                    node_style: &mut node_style,
+                    beam_style: &mut beam_style,
+                    section_drafts: &mut section_drafts,
+                    t,
+                    colors: GuiColors::default(),
+                    commands,
+                    menu_open: false,
+                    section_pane: None,
+                };
+                let _ = materials_frame(ui, &mut pane);
+            });
+            output.textures_delta.clear();
+            self.icons = painted_icon_boxes(&output);
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+
+        /// Hovers, presses and releases the `index`-th icon-only control.
+        fn click(&mut self, index: usize) {
+            self.frame(Vec::new());
+            let centre = self.icons[index].center();
+            self.frame(vec![moved(centre)]);
+            self.frame(vec![button(centre, true)]);
+            self.frame(vec![button(centre, false)]);
+        }
+
+        /// The centre of the text painted starting with `prefix`, if any.
+        fn text_at(&self, prefix: &str) -> Option<egui::Pos2> {
+            self.texts
+                .iter()
+                .find(|(text, _)| text.starts_with(prefix))
+                .map(|(_, rect)| rect.center())
         }
     }
 }
