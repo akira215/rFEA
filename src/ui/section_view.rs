@@ -471,9 +471,12 @@ struct Modes {
 /// point on the canvas - the point tool, the line tool and the circle tool alike: a point can be
 /// placed on a drawn point, on a line's middle or at a point along a line (or a circle's
 /// circumference), exactly as two ends of an edge can, and the 3D point tool reads the same two
-/// locks (`viewport::node_tool::preview_node`). `snap ortho` runs its axis through a point the
-/// tool already holds, so only a tool with an origin reads it: `axis_lock` is true for the line
-/// tool (its first point) and for the circle's radius step (its centre).
+/// locks (`viewport::node_tool::preview_node`). `snap ortho` runs its axis through the point the
+/// step in hand measures from, so only a gesture that holds one reads it: `axis_lock` is true once
+/// the line's chain, a circle's or an arc's point pick holds a point - and for the modifiers whose
+/// step stands on a centre, a base, a first axis point, a corner or a curve's centre. The point
+/// tool has no point to run an axis through, and the rectangle's second corner is an opposite
+/// corner (an axis through the first would collapse it), so neither reads the lock.
 fn drawing_modes(snap: &SnapSettings, radius: f64, axis_lock: bool) -> Modes {
     Modes {
         node: snap.node,
@@ -683,7 +686,7 @@ struct LineTool {
     /// The point the polar and relative layouts measure from, for a tool that shares this
     /// picker without an edge of its own (the rectangle, the circle and the arc): the last point
     /// it placed. The line tool leaves it `None` and its first point is the origin; `ortho_origin`
-    /// still reads `first` alone, so a multi-point tool's origin never turns an ortho lock on.
+    /// reads it too, so the ortho axis runs through the point the next point is measured from.
     vector_origin: Option<DVec2>,
     /// The two fields, `Y` then `Z` - or `Dist`/`θ`, `ΔY`/`ΔZ` in the manual input modes.
     fields: [Axis; 2],
@@ -751,8 +754,8 @@ impl LineTool {
         }
     }
 
-    /// The point the polar and relative layouts measure from: the last point a multi-point tool
-    /// placed, or the line tool's own first point.
+    /// The point the polar and relative layouts measure from, and the one `snap ortho` runs its
+    /// axis through: the last point a multi-point tool placed, or the line tool's own first point.
     fn mode_origin(&self) -> Option<DVec2> {
         self.vector_origin.or(self.first)
     }
@@ -772,15 +775,17 @@ impl LineTool {
         }
     }
 
-    /// The first point of the edge in hand, while the ortho lock confines its far end.
+    /// The point the ortho lock runs its axis through: the point the step in hand measures from -
+    /// the line chain's last point, the point a circle or an arc picker placed before it, the
+    /// centre a radius or an end step reads, the rectangle's first corner - while the lock is on.
     ///
     /// An **object snap suspends the lock** rather than only its field: a captured end, middle or
     /// edge *is* the point, so the aim, the block and the placed point all read it - `snap ortho`
     /// says which line the pointer runs along when nothing is under it, it never hides an object the
     /// user pointed at.
     fn ortho_origin(&self) -> Option<DVec2> {
-        (self.ortho && self.first.is_some() && !self.captured())
-            .then_some(self.first)
+        (self.ortho && !self.captured())
+            .then(|| self.mode_origin())
             .flatten()
     }
 
@@ -1525,6 +1530,9 @@ struct FilletTool {
     second: Option<usize>,
     /// The one field of the size step.
     size: Axis,
+    /// The crosshair of the size step: the object snaps it reads, and the ortho axis through the
+    /// corner. The two line picks read no point, so the crosshair stands on the pointer there.
+    crosshair: Crosshair,
 }
 
 impl FilletTool {
@@ -1535,6 +1543,7 @@ impl FilletTool {
             first: None,
             second: None,
             size: Axis::Entering(None),
+            crosshair: Crosshair::default(),
         }
     }
 
@@ -1543,6 +1552,7 @@ impl FilletTool {
         self.first = None;
         self.second = None;
         self.size = Axis::Entering(None);
+        self.crosshair.clear();
     }
 
     /// The step the gesture is in.
@@ -1661,6 +1671,8 @@ struct RadiusEdit {
     target: RadiusTarget,
     /// The `Radius` field: what the user typed, or the live distance from the centre.
     field: Axis,
+    /// The crosshair: the object snaps it reads, and the ortho axis through the centre.
+    crosshair: Crosshair,
 }
 
 impl RadiusEdit {
@@ -1669,6 +1681,7 @@ impl RadiusEdit {
         Self {
             target,
             field: Axis::Entering(None),
+            crosshair: Crosshair::default(),
         }
     }
 
@@ -2005,17 +2018,19 @@ enum SectionFields {
 impl SectionFields {
     /// The fields `input` asks for over the aim geometry `aim`.
     ///
-    /// `Auto` follows the aim; `!`, `@` and `#` override its own presentation, whatever snapping
-    /// mode is on.
+    /// The **ortho lock owns the layout**: a move along one axis asks for one distance, so `Auto`,
+    /// `!`, `@` and `#` all read `Axis` while the lock is on and a typed value can only be a
+    /// distance along that axis - never a diagonal translation. Otherwise `Auto` follows the aim
+    /// and the manual modes override its presentation.
     fn of(input: InputMode, aim: SectionMoveMode) -> Self {
-        match input {
-            InputMode::Polar => Self::Plane,
-            InputMode::Relative => Self::Relative,
-            InputMode::Absolute => Self::Absolute,
-            InputMode::Auto => match aim {
-                SectionMoveMode::Free => Self::Plane,
-                SectionMoveMode::Snapped => Self::Relative,
-                SectionMoveMode::Axis => Self::Axis,
+        match aim {
+            SectionMoveMode::Axis => Self::Axis,
+            SectionMoveMode::Free | SectionMoveMode::Snapped => match input {
+                InputMode::Polar => Self::Plane,
+                InputMode::Relative => Self::Relative,
+                InputMode::Absolute => Self::Absolute,
+                InputMode::Auto if aim == SectionMoveMode::Snapped => Self::Relative,
+                InputMode::Auto => Self::Plane,
             },
         }
     }
@@ -2078,6 +2093,13 @@ struct SectionOrigin {
     middle: Option<DVec2>,
     /// The point of a drawn line or circle circumference `snap beam` captured this frame.
     curve: Option<CurveSnap>,
+    /// The point `snap ortho` runs its axis through, in millimetres, while the gesture holds one:
+    /// the symmetry's second axis point is the pick that does - the first point of a gesture has
+    /// no axis to run along.
+    axis_origin: Option<DVec2>,
+    /// The axis the ortho lock is on, kept from the last pointer sample: a pointer standing on the
+    /// origin proposes none, and the axis must not blink out.
+    direction: AxisDirection,
 }
 
 impl Default for SectionOrigin {
@@ -2088,11 +2110,18 @@ impl Default for SectionOrigin {
             node: None,
             middle: None,
             curve: None,
+            axis_origin: None,
+            direction: AxisDirection::PlusY,
         }
     }
 }
 
 impl SectionOrigin {
+    /// The three captures of this frame, as the rings are painted.
+    fn marks(&self) -> (Option<DVec2>, Option<DVec2>, Option<CurveSnap>) {
+        (self.node, self.middle, self.curve)
+    }
+
     /// Whether nothing is locked, so a snapping capture may take the pointer.
     fn is_free(&self) -> bool {
         self.fields
@@ -2126,8 +2155,13 @@ impl SectionOrigin {
         }
     }
 
-    /// Where the crosshair stands: the captured point, or the pointer through the locked fields
-    /// and `snap grid`.
+    /// Where the crosshair stands: the captured point, or the pointer through the inputs of the
+    /// step in hand - the axis `snap ortho` runs through the point the gesture holds, the locked
+    /// fields, and the 10 mm lattice `snap grid` rounds the free coordinates to.
+    ///
+    /// The ortho axis comes first, as on the line tool's crosshair: the pointer is projected onto
+    /// it and `snap grid` rounds the distance along it, so the grid never pulls the point off the
+    /// axis; a locked field then owns the coordinate it names, whatever the axis said.
     fn aim(&self, raw: DVec2, modes: Modes) -> DVec2 {
         if let Some(node) = self.node {
             return node;
@@ -2138,14 +2172,24 @@ impl SectionOrigin {
         if let Some(curve) = self.curve {
             return curve.point();
         }
-        let mut point = raw;
+        let axis_origin = self.axis_origin.filter(|_| modes.ortho);
+        let unit = direction_unit(self.direction);
+        let mut point = axis_origin.map_or(raw, |origin| {
+            let distance = (raw - origin).dot(unit).max(0.0);
+            let distance = if modes.grid {
+                grid_value(distance)
+            } else {
+                distance
+            };
+            origin + unit * distance
+        });
         if let Axis::Locked(value) = self.fields[0] {
             point.x = value;
         }
         if let Axis::Locked(value) = self.fields[1] {
             point.y = value;
         }
-        if modes.grid {
+        if modes.grid && axis_origin.is_none() {
             if !matches!(self.fields[0], Axis::Locked(_)) {
                 point.x = grid_value(point.x);
             }
@@ -2319,15 +2363,14 @@ impl SectionMove {
         SectionFields::of(self.vector_mode, self.mode)
     }
 
-    /// Chooses the manual vector mode (`!`, `@`, `#`); a change restarts the fields in the new
-    /// layout.
+    /// Chooses the manual vector mode (`!`, `@`, `#`); `seed` restarts the fields when the
+    /// layout really changes, so an entry typed for the same layout survives - the ortho lock
+    /// keeps its one distance field whatever the mode.
     fn set_vector_mode(&mut self, mode: InputMode) {
         if self.vector_mode == mode {
             return;
         }
         self.vector_mode = mode;
-        self.seeded = None;
-        self.fields = fresh();
         self.seed();
     }
 
@@ -2444,6 +2487,8 @@ pub(crate) struct RotateEdit {
     /// The `Angle` field, in degrees: positive counter-clockwise, from the reference ray (centre
     /// to the first picked point) to the ray through the crosshair.
     field: Axis,
+    /// The crosshair: the object snaps it reads, and the ortho axis through the centre.
+    crosshair: Crosshair,
 }
 
 impl RotateEdit {
@@ -2453,6 +2498,7 @@ impl RotateEdit {
             center: None,
             pick: SectionOrigin::default(),
             field: Axis::Entering(None),
+            crosshair: Crosshair::default(),
         }
     }
 }
@@ -2471,6 +2517,8 @@ pub(crate) struct ScaleEdit {
     /// The distance from the base to the furthest picked point, in millimetres: the radius the
     /// live factor reads `1` at.
     reference: f64,
+    /// The crosshair: the object snaps it reads, and the ortho axis through the base.
+    crosshair: Crosshair,
 }
 
 impl ScaleEdit {
@@ -2481,6 +2529,7 @@ impl ScaleEdit {
             pick: SectionOrigin::default(),
             field: Axis::Entering(None),
             reference: 0.0,
+            crosshair: Crosshair::default(),
         }
     }
 }
@@ -2514,6 +2563,9 @@ impl SymmetryEdit {
 pub(crate) struct OffsetEdit {
     /// The `Dist` field, in millimetres: negative on the inner side, positive on the outer one.
     field: Axis,
+    /// The crosshair: the object snaps it reads. The offset measures off the picked geometry, so
+    /// it holds no point an ortho axis could run through.
+    crosshair: Crosshair,
 }
 
 impl OffsetEdit {
@@ -2521,6 +2573,7 @@ impl OffsetEdit {
     fn new() -> Self {
         Self {
             field: Axis::Entering(None),
+            crosshair: Crosshair::default(),
         }
     }
 }
@@ -4212,6 +4265,48 @@ impl SectionView {
         self.modifier.is_some()
     }
 
+    /// Whether the gesture in hand holds a point `snap ortho` can run its axis through.
+    ///
+    /// The ortho lock is the Y or Z axis through the point the step in hand measures from, so
+    /// only a step that stands on one reads it: a creation tool's point once it stands (the
+    /// line's chain, a circle's or an arc's point pick), the centre a rotation or the base a
+    /// scale reads once taken, the symmetry's first axis point, the corner a fillet's size step
+    /// reads, the grabbed point of a move or a copy in flight, and the centre a radius edit
+    /// measures from. A gesture with no point in hand reads no axis: the point tool, the mesh
+    /// tools, the offset's distance, an erase, an origin pick - and the rectangle, whose second
+    /// corner is an opposite corner that an axis through the first would collapse to nothing.
+    fn axis_lock(&self) -> bool {
+        match self.tool_kind {
+            // The point tool places one point per click and holds none: no axis to run through.
+            Some(SectionTool::Point) => false,
+            Some(SectionTool::Line) => self.tool.mode_origin().is_some(),
+            Some(SectionTool::Rectangle) => false,
+            Some(SectionTool::Circle) => self.circle.pick.mode_origin().is_some(),
+            Some(SectionTool::Arc) => self.arc.pick.mode_origin().is_some(),
+            Some(SectionTool::Fillet) => self
+                .fillet
+                .corner()
+                .and_then(|(first, second)| self.draft.as_ref()?.shared_point(first, second))
+                .is_some(),
+            Some(SectionTool::Mesh) => false,
+            None => match self.modifier.as_ref() {
+                Some(ModifierEdit::Symmetry(symmetry)) => symmetry.first.is_some(),
+                Some(ModifierEdit::Rotate(rotate)) => rotate.center.is_some(),
+                Some(ModifierEdit::Scale(scale)) => scale.base.is_some(),
+                Some(ModifierEdit::Offset(_)) => false,
+                // A move or a copy in flight runs its axis through the point it grabbed.
+                None => {
+                    self.grab.is_some()
+                        || self.radius.as_ref().is_some_and(|edit| {
+                            self.draft
+                                .as_ref()
+                                .is_some_and(|draft| radius_anchor(draft, edit.target).is_some())
+                        })
+                }
+            },
+        }
+    }
+
     /// What `section close` would add to the drawn contour, or why there is none.
     pub(crate) fn closing_line(&self) -> Option<ContourClose> {
         self.draft.as_ref().map(SectionDraft::closing_line)
@@ -4893,96 +4988,6 @@ fn radius_target_at(
     best.map(|(_, target)| target)
 }
 
-/// The nearest **snap node** - a draft point or an arc handle - within `within` metres that the
-/// move does not carry: the points `moved` and the handles `own` (as `(line, handle)`) are
-/// skipped, a draft point winning a tie.
-fn nearest_node_excluding(
-    draft: &SectionDraft,
-    point: DVec2,
-    within: f64,
-    moved: &[usize],
-    own: &[(usize, ArcHandle)],
-) -> Option<DVec2> {
-    let mut best = draft
-        .points()
-        .iter()
-        .enumerate()
-        .filter(|(id, _)| !moved.contains(id))
-        .map(|(_, at)| (*at, at.distance(point)))
-        .filter(|(_, distance)| *distance <= within)
-        .min_by(|(_, left), (_, right)| left.total_cmp(right));
-    for spot in draft.arc_handles() {
-        if own.contains(&(spot.line, spot.handle)) {
-            continue;
-        }
-        let distance = spot.at.distance(point);
-        if distance > within {
-            continue;
-        }
-        if best.is_none_or(|(_, nearest)| distance < nearest) {
-            best = Some((spot.at, distance));
-        }
-    }
-    best.map(|(at, _)| at)
-}
-
-/// What a move in hand carries, so the gesture never captures its own geometry: the point ids it
-/// moves and the handles of the arc edges that travel with it.
-///
-/// A point or line move carries the picked points and both ends of every picked line; a **middle**
-/// handle move carries no point, but leaves the edge's two ends under the pointer; a **centre**
-/// handle move carries every point on the circle and every handle of the arcs on it.
-fn move_exclusions(
-    draft: &SectionDraft,
-    pivot: SectionPivot,
-    picked: &SectionSelection,
-) -> (Vec<usize>, Vec<(usize, ArcHandle)>) {
-    let mut handles: Vec<(usize, ArcHandle)> = Vec::new();
-    let points = match pivot {
-        SectionPivot::Point(_)
-        | SectionPivot::Line(_)
-        | SectionPivot::Circle(_)
-        | SectionPivot::Origin => {
-            let moved = picked.moved(draft);
-            for id in attached_lines(draft, &moved) {
-                if draft.lines()[id].arc.is_some() {
-                    handles.push((id, ArcHandle::Middle));
-                    handles.push((id, ArcHandle::Center));
-                }
-            }
-            moved
-        }
-        SectionPivot::ArcMiddle(line) => {
-            handles.push((line, ArcHandle::Middle));
-            draft
-                .lines()
-                .get(line)
-                .map(|edge| vec![edge.start, edge.end])
-                .unwrap_or_default()
-        }
-        SectionPivot::ArcCenter(line) => {
-            let (points, lines) = draft.arc_circle_geometry(line);
-            for id in lines {
-                handles.push((id, ArcHandle::Middle));
-                handles.push((id, ArcHandle::Center));
-            }
-            points
-        }
-    };
-    (points, handles)
-}
-
-/// The lines that hang from a moved point, so a move never captures geometry it carries.
-fn attached_lines(draft: &SectionDraft, moved: &[usize]) -> Vec<usize> {
-    draft
-        .lines()
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| moved.contains(&line.start) || moved.contains(&line.end))
-        .map(|(id, _)| id)
-        .collect()
-}
-
 /// The points, lines and circles a box or a lasso covers.
 ///
 /// The predicates are the 3D selection window's own (`point_in_rect`, `segment_meets_rect`,
@@ -5129,18 +5134,179 @@ fn pick_section_axis(offset: Vec2, view: &View2d) -> Option<AxisDirection> {
     )
 }
 
+/// Aims a bare crosshair at a point: `raw`, or - while `snap ortho` is on and the gesture holds a
+/// point - the pointer projected onto the Y or Z axis through that point.
+///
+/// The crosshair of a modifier gesture that reads no point of its own (`Crosshair`) stands on
+/// this axis when no object snap holds it. The axis is the one the pointer runs along on screen
+/// (`pick_section_axis`), `direction` keeps it from the last sample so a pointer standing on the
+/// origin never blinks it out, and the point never passes behind the origin - the side the
+/// pointer is on names the direction.
+fn aim_axis(
+    raw: DVec2,
+    origin: DVec2,
+    direction: &mut AxisDirection,
+    modes: Modes,
+    view: &View2d,
+    centre: egui::Pos2,
+    position: egui::Pos2,
+) -> DVec2 {
+    if !modes.ortho {
+        return raw;
+    }
+    let at = view.screen(origin, centre);
+    let offset = Vec2::new(position.x - at.x, position.y - at.y);
+    if let Some(picked) = pick_section_axis(offset, view) {
+        *direction = picked;
+    }
+    let unit = direction_unit(*direction);
+    origin + unit * (raw - origin).dot(unit).max(0.0)
+}
+
+/// The object snaps of a bare crosshair, and the axis `snap ortho` confines it to.
+///
+/// A modifier gesture that reads no point of its own - the rotate's `Angle`, the scale's
+/// `Factor`, the offset's `Dist`, the fillet's size and the radius edit - aims its crosshair
+/// through this, so the pointer **turns the crosshair onto a point of the draft exactly as it
+/// does for a creation tool**: an end wins over a middle and a middle over a point along a
+/// curve, and an **object snap wins over the ortho axis**, which only says where the pointer
+/// runs when nothing is under it. The axis runs through the point the gesture holds (the centre,
+/// the base, the corner, the curve's centre) and `direction` keeps it from the last pointer
+/// sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Crosshair {
+    /// The end of a drawn edge `snap node` captured this frame, in millimetres.
+    node: Option<DVec2>,
+    /// The middle of a drawn edge `snap middle` captured this frame, in millimetres.
+    middle: Option<DVec2>,
+    /// The point of a drawn line or circle circumference `snap beam` captured this frame.
+    curve: Option<CurveSnap>,
+    /// The axis `snap ortho` confines the crosshair to, kept from the last pointer sample.
+    direction: AxisDirection,
+}
+
+impl Default for Crosshair {
+    /// Nothing captured, and `+Y` in hand.
+    fn default() -> Self {
+        Self {
+            node: None,
+            middle: None,
+            curve: None,
+            direction: AxisDirection::PlusY,
+        }
+    }
+}
+
+impl Crosshair {
+    /// Reads the object snaps of this frame: the end, the middle or the point along a curve the
+    /// pointer is near, in the order a creation tool reads them (`LineTool::capture`).
+    fn capture(&mut self, draft: &SectionDraft, raw: DVec2, modes: Modes) {
+        self.clear();
+        let radius = modes.radius / MM_PER_M;
+        let point = raw / MM_PER_M;
+        if modes.node {
+            self.node = draft.nearest_node(point, radius).map(|end| end * MM_PER_M);
+        }
+        if modes.middle && self.node.is_none() {
+            self.middle = draft
+                .nearest_middle(point, radius)
+                .map(|middle| middle * MM_PER_M);
+        }
+        if modes.line && self.node.is_none() && self.middle.is_none() {
+            self.curve = draft.nearest_curve(point, radius).map(captured_curve);
+        }
+    }
+
+    /// Drops the captures of the last frame: the crosshair of a step that reads no point - the
+    /// fillet's two line picks - stands on the pointer itself.
+    fn clear(&mut self) {
+        self.node = None;
+        self.middle = None;
+        self.curve = None;
+    }
+
+    /// The point the capture gives, if this frame captured one: the end, then the middle, then
+    /// the point along the curve.
+    fn captured(&self) -> Option<DVec2> {
+        self.node
+            .or(self.middle)
+            .or_else(|| self.curve.map(|curve| curve.point()))
+    }
+
+    /// The three captures of this frame, as the rings are painted.
+    fn marks(&self) -> (Option<DVec2>, Option<DVec2>, Option<CurveSnap>) {
+        (self.node, self.middle, self.curve)
+    }
+
+    /// Where the crosshair stands: the captured point, else the pointer on the ortho axis
+    /// through `origin`, else the pointer itself.
+    fn aim(
+        &mut self,
+        raw: DVec2,
+        origin: Option<DVec2>,
+        modes: Modes,
+        view: &View2d,
+        centre: egui::Pos2,
+        position: egui::Pos2,
+    ) -> DVec2 {
+        if let Some(captured) = self.captured() {
+            return captured;
+        }
+        match origin {
+            Some(origin) => aim_axis(
+                raw,
+                origin,
+                &mut self.direction,
+                modes,
+                view,
+                centre,
+                position,
+            ),
+            None => raw,
+        }
+    }
+}
+
+/// The object snap under the pointer in a move, in millimetres: a node wins over a line's middle
+/// and a middle over a point along an edge (`snap beam`), exactly as on a creation tool's
+/// crosshair - so the landing point snaps wherever the move's origin pick did.
+///
+/// The draft is read **at the positions it holds**: the geometry the gesture carries is a snap
+/// target like any other, so the ghost lands on the old object and the move is what draws it at
+/// the offset. A capture on the grabbed point itself is the move still standing where it started
+/// and is dropped by [`aim_move`], so the gesture is never pinned there.
+fn move_capture(draft: &SectionDraft, pointer: DVec2, modes: Modes) -> Option<DVec2> {
+    let reach = modes.radius / MM_PER_M;
+    let point = pointer / MM_PER_M;
+    if modes.node
+        && let Some(at) = draft.nearest_node(point, reach)
+    {
+        return Some(at * MM_PER_M);
+    }
+    if modes.middle
+        && let Some(middle) = draft.nearest_middle(point, reach)
+    {
+        return Some(middle * MM_PER_M);
+    }
+    if modes.line
+        && let Some(curve) = draft.nearest_curve(point, reach)
+    {
+        return Some(curve.point() * MM_PER_M);
+    }
+    None
+}
+
 /// Where the grabbed object would land, and which geometry that came from.
 ///
-/// The precedence is the editing tools' one: the **object snapping** first - a node wins over a
-/// line's middle, because a node is a handle that is really there - then the **ortho lock**, which is
-/// only the axis the pointer runs along when nothing is under it, then the free plane, which here
-/// **is** the section plane: nothing is held at a height and there is no `X` to move along. The axis
-/// is picked every frame while `snap ortho` is on, so a capture that ends leaves the move on the axis
-/// the pointer is on.
-/// `moved` is the set of points that travels with the gesture and `own` the handles it carries:
-/// none of them, nor the lines that hang from the moved points, may be captured, because they
-/// leave from under the pointer.
-#[allow(clippy::too_many_arguments)]
+/// The object snapping wins over the ortho lock, as it does on every other crosshair: a node, a
+/// middle or a point along an edge under the pointer is the point the grabbed one lands on (the
+/// **old** position of the draft's geometry, its own included). A capture that lands on the
+/// grabbed point itself would only freeze the move where it started, so it is left out and the
+/// pointer aims instead. Without a capture the **ortho lock** confines the move to the Y/Z axis
+/// through the grabbed point - the axis the pointer runs along on screen, picked every frame -
+/// with its distance on the 10 mm lattice when `snap grid` is on. Without either the free plane
+/// aims it, which here **is** the section plane: nothing is held at a height and there is no `X`
+/// to move along.
 fn aim_move(
     movement: &mut SectionMove,
     screen: egui::Pos2,
@@ -5149,54 +5315,24 @@ fn aim_move(
     centre: egui::Pos2,
     draft: &SectionDraft,
     modes: Modes,
-    moved: &[usize],
-    own: &[(usize, ArcHandle)],
 ) {
-    // The ortho axis follows the pointer all through the move, captured or not: it is what the
-    // gesture falls back on the moment the pointer leaves the object it was on.
+    let captured =
+        move_capture(draft, pointer, modes).filter(|at| (*at - movement.origin).length() > 1e-9);
+    if let Some(at) = captured {
+        movement.target = at;
+        movement.capture = Some(at);
+        movement.mode = SectionMoveMode::Snapped;
+        return;
+    }
     if modes.ortho {
         let origin = view.screen(movement.origin, centre);
         let offset = Vec2::new(screen.x - origin.x, screen.y - origin.y);
         movement.axis = pick_section_axis(offset, view).unwrap_or(movement.axis);
-    }
-    if modes.node
-        && let Some(at) = nearest_node_excluding(
-            draft,
-            pointer / MM_PER_M,
-            modes.radius / MM_PER_M,
-            moved,
-            own,
-        )
-    {
-        movement.target = at * MM_PER_M;
-        movement.capture = Some(movement.target);
-        movement.mode = SectionMoveMode::Snapped;
-        return;
-    }
-    if modes.middle {
-        let attached = attached_lines(draft, moved);
-        let reach = modes.radius / MM_PER_M;
-        let point = pointer / MM_PER_M;
-        let middle = draft
-            .lines()
-            .iter()
-            .enumerate()
-            .filter(|(id, _)| !attached.contains(id))
-            .map(|(_, line)| draft.line_middle(*line))
-            .map(|middle| (middle, middle.distance(point)))
-            .filter(|(_, distance)| *distance <= reach)
-            .min_by(|(_, left), (_, right)| left.total_cmp(right))
-            .map(|(middle, _)| middle);
-        if let Some(middle) = middle {
-            movement.target = middle * MM_PER_M;
-            movement.capture = Some(movement.target);
-            movement.mode = SectionMoveMode::Snapped;
-            return;
-        }
-    }
-    if modes.ortho {
         let unit = direction_unit(movement.axis);
         let along = (pointer - movement.origin).dot(unit);
+        // `snap grid` puts the distance along the axis on the 10 mm lattice, as it rounds the
+        // crosshair of the creating tools - the point never leaves the axis.
+        let along = if modes.grid { grid_value(along) } else { along };
         movement.target = movement.origin + unit * along;
         movement.capture = None;
         movement.mode = SectionMoveMode::Axis;
@@ -5330,6 +5466,10 @@ pub(crate) fn section_view(
     let over = pointer.is_some_and(|pos| rect.contains(pos));
     let on_gizmo = pointer.is_some_and(|pos| gizmo_area.is_some_and(|area| area.contains(pos)));
     let owns_keyboard = scene.egui_wants.wants_any_keyboard_input();
+    // Whether the gesture in hand holds a point `snap ortho` can run its axis through - read
+    // before the fields are borrowed apart, and held for the frame so the aim, the block and the
+    // placed point all agree on the lock.
+    let axis_lock = section.axis_lock();
 
     let SectionView {
         draft,
@@ -5421,12 +5561,8 @@ pub(crate) fn section_view(
     // The point the crosshair stands on: the pointer's, through the snapping locks and the field
     // locks. The pointer is read in the pane and never on the gizmo, which owns its own square.
     // The locks are `drawing_modes`' - every tool that places a point snaps to drawn points, to
-    // lines and to their middles; only the tools that hold an origin read `snap ortho`: the line
-    // tool (its first point), the circle's radius step (its centre) and the arc's last step (the
-    // centre of a start-centre arc).
-    let axis_lock = line_mode
-        || (circle_mode && circle.radius_step().is_some())
-        || (arc_mode && arc.pick.first.is_some());
+    // lines and to their middles; `snap ortho` runs its axis through the point the step in hand
+    // measures from (`SectionView::axis_lock`).
     let modes = drawing_modes(
         &scene.snap,
         (scene.snap.node_radius() as f64) / f64::from(view.zoom()),
@@ -5453,23 +5589,61 @@ pub(crate) fn section_view(
         && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
     {
         // The modifier gestures: a point they ask for is picked through the snaps and the locked
-        // fields (the origin pick's own machinery) and the `Angle` and `Factor` fields read the
-        // pointer itself - nothing snaps.
+        // fields (the origin pick's own machinery). The `Angle`, `Factor` and `Dist` fields read
+        // the crosshair instead, which reads the same object snaps and, with nothing under the
+        // pointer, the axis `snap ortho` runs through the centre, the base or the geometry.
         let raw = view.section(position, centre);
         *cursor = match edit {
-            ModifierEdit::Rotate(rotate) if rotate.center.is_none() => {
-                rotate.pick.capture(draft, raw, modes);
-                Some(rotate.pick.aim(raw, modes))
-            }
-            ModifierEdit::Scale(scale) if scale.base.is_none() => {
-                scale.pick.capture(draft, raw, modes);
-                Some(scale.pick.aim(raw, modes))
-            }
+            ModifierEdit::Rotate(rotate) => match rotate.center {
+                None => {
+                    rotate.pick.capture(draft, raw, modes);
+                    Some(rotate.pick.aim(raw, modes))
+                }
+                Some(center) => {
+                    rotate.crosshair.capture(draft, raw, modes);
+                    Some(
+                        rotate
+                            .crosshair
+                            .aim(raw, Some(center), modes, view, centre, position),
+                    )
+                }
+            },
+            ModifierEdit::Scale(scale) => match scale.base {
+                None => {
+                    scale.pick.capture(draft, raw, modes);
+                    Some(scale.pick.aim(raw, modes))
+                }
+                Some(base) => {
+                    scale.crosshair.capture(draft, raw, modes);
+                    Some(
+                        scale
+                            .crosshair
+                            .aim(raw, Some(base), modes, view, centre, position),
+                    )
+                }
+            },
             ModifierEdit::Symmetry(symmetry) => {
+                // The second axis point runs the ortho axis through the first, so the mirror
+                // axis is the horizontal or the vertical one.
+                symmetry.pick.axis_origin = symmetry.first;
+                if let Some(first) = symmetry.first.filter(|_| modes.ortho) {
+                    let at = view.screen(first, centre);
+                    let offset = Vec2::new(position.x - at.x, position.y - at.y);
+                    if let Some(direction) = pick_section_axis(offset, view) {
+                        symmetry.pick.direction = direction;
+                    }
+                }
                 symmetry.pick.capture(draft, raw, modes);
                 Some(symmetry.pick.aim(raw, modes))
             }
-            ModifierEdit::Rotate(_) | ModifierEdit::Scale(_) | ModifierEdit::Offset(_) => Some(raw),
+            ModifierEdit::Offset(offset) => {
+                offset.crosshair.capture(draft, raw, modes);
+                Some(
+                    offset
+                        .crosshair
+                        .aim(raw, None, modes, view, centre, position),
+                )
+            }
         };
     } else if selecting_for.is_some()
         && let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open)
@@ -5483,18 +5657,40 @@ pub(crate) fn section_view(
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
             *cursor = Some(view.section(position, centre));
         }
-    } else if radius_mode {
-        // The radius edit reads the pointer itself: the crosshair stands on it, and the `Radius`
-        // field is the distance from the curve's centre to it - nothing snaps.
+    } else if let Some(edit) = radius_edit.as_mut() {
+        // The radius edit reads the crosshair (the `Radius` field is the distance from the curve's
+        // centre to it): the object snaps under the pointer turn it, and with nothing under it
+        // `snap ortho` confines it to the axis through that centre.
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
-            *cursor = Some(view.section(position, centre));
+            let raw = view.section(position, centre);
+            edit.crosshair.capture(draft, raw, modes);
+            let origin = radius_anchor(draft, edit.target).map(|anchor| anchor * MM_PER_M);
+            *cursor = Some(
+                edit.crosshair
+                    .aim(raw, origin, modes, view, centre, position),
+            );
         }
     } else if fillet_mode {
-        // The fillet in hand reads the pointer itself: the crosshair stands on it in every step -
-        // the two line picks are made under it and the size step reads the distance from the
-        // corner to it - and nothing snaps.
+        // The fillet in hand: the two line picks are made under the pointer itself, and the size
+        // step reads the distance from the corner to the crosshair - which reads the object
+        // snaps, and with nothing under the pointer the ortho axis through the corner.
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
-            *cursor = Some(view.section(position, centre));
+            let raw = view.section(position, centre);
+            if fillet.stage() == FilletStage::Size {
+                fillet.crosshair.capture(draft, raw, modes);
+            } else {
+                fillet.crosshair.clear();
+            }
+            let corner = fillet
+                .corner()
+                .and_then(|(first, second)| draft.shared_point(first, second))
+                .and_then(|point| draft.points().get(point))
+                .map(|point| *point * MM_PER_M);
+            *cursor = Some(
+                fillet
+                    .crosshair
+                    .aim(raw, corner, modes, view, centre, position),
+            );
         }
     } else if mesh_mode {
         // The mesh tools stand in the section plane: `snap grid` rounds the point, and the refine
@@ -5559,9 +5755,11 @@ pub(crate) fn section_view(
         gesture.set_vector_mode(*scene.input);
         if let Some(position) = pointer.filter(|_| over && !on_gizmo && !menu_was_open) {
             // The ortho axis is the pointer's answer, read on the screen before the keys - so this
-            // frame's label and this frame's `Enter` agree, exactly like the 3D crosshair.
-            if let Some(first) = gesture.first.filter(|_| modes.ortho) {
-                let origin = view.screen(first, centre);
+            // frame's label and this frame's `Enter` agree, exactly like the 3D crosshair. It runs
+            // through the point the point in hand is measured from: the chain's last point, the
+            // last point a circle or an arc placed, the centre an end step reads.
+            if let Some(anchor) = gesture.mode_origin().filter(|_| modes.ortho) {
+                let origin = view.screen(anchor, centre);
                 let offset = Vec2::new(position.x - origin.x, position.y - origin.y);
                 if let Some(direction) = pick_section_axis(offset, view) {
                     gesture.direction = direction;
@@ -5589,11 +5787,9 @@ pub(crate) fn section_view(
         && !mesh_mode
         && let Some(live) = *cursor
         && !owns_keyboard
-        && ((over && !on_gizmo && !menu_was_open)
-            || tool.is_busy()
-            || circle.is_busy()
-            || arc.is_busy()
-            || rectangle.is_busy())
+        && over
+        && !on_gizmo
+        && !menu_was_open
     {
         let mut validate = false;
         let mut requested_mode = None;
@@ -5711,7 +5907,9 @@ pub(crate) fn section_view(
     if fillet_mode
         && !owns_keyboard
         && let Some(live) = *cursor
-        && (over || fillet.is_busy())
+        && over
+        && !on_gizmo
+        && !menu_was_open
     {
         fillet.prune(draft);
         let here = pointer.filter(|_| over && !on_gizmo && !menu_was_open);
@@ -5797,6 +5995,9 @@ pub(crate) fn section_view(
     }
     if let Some(edit) = radius_edit.as_mut()
         && !owns_keyboard
+        && over
+        && !on_gizmo
+        && !menu_was_open
         && let Some(live) = *cursor
         && let Some(center) = radius_anchor(draft, edit.target)
     {
@@ -5807,7 +6008,7 @@ pub(crate) fn section_view(
                 validate |= edit.apply(stroke);
             }
         }
-        if over && response.clicked() && !on_gizmo && !menu_was_open {
+        if response.clicked() {
             validate = true;
         }
         if validate {
@@ -5828,6 +6029,9 @@ pub(crate) fn section_view(
     let mut placed_density = None;
     if let Some(edit) = density_edit.as_mut()
         && !owns_keyboard
+        && over
+        && !on_gizmo
+        && !menu_was_open
     {
         let mut validate = false;
         for key in frame_keys.iter() {
@@ -5835,7 +6039,7 @@ pub(crate) fn section_view(
                 validate |= edit.apply(stroke);
             }
         }
-        if over && response.clicked() && !on_gizmo && !menu_was_open {
+        if response.clicked() {
             validate |= edit.apply(Stroke::Place);
         }
         if validate {
@@ -6144,15 +6348,17 @@ pub(crate) fn section_view(
                 // it, and a change while the move is in hand restarts the fields in the new
                 // layout.
                 running.set_vector_mode(*scene.input);
-                let (moved, own) = move_exclusions(draft, running.pivot, picked);
                 if let Some(at) = here {
                     let raw = view.section(at, centre);
-                    aim_move(running, at, raw, view, centre, draft, modes, &moved, &own);
+                    aim_move(running, at, raw, view, centre, draft, modes);
                 }
                 running.seed();
                 let live = MoveLive::of(running);
                 let mut apply = false;
-                if !owns_keyboard {
+                // A pointer away from the canvas is a **pause**, the 3D move block's own rule:
+                // the move keeps the point and the fields it shows and takes nothing - a key or a
+                // click aimed at another pane never lands it.
+                if !owns_keyboard && here.is_some() {
                     for key in frame_keys.iter() {
                         match *key {
                             // `!`, `@` and `#` choose how the vector is read, whatever geometry
@@ -6173,8 +6379,9 @@ pub(crate) fn section_view(
                 // is not the click that ends it (`fresh` is consumed on the frame the grab
                 // appears), so one click starts the move, the pointer then carries it with the
                 // button up (or still held), and the next click lands it. `Enter` and the last `,`
-                // land it too, `Esc` cancels it.
-                if move_lands(pressed, running.fresh) {
+                // land it too, `Esc` cancels it. Only a click **on the canvas** lands it: the
+                // click that goes to another pane leaves the move in hand, untouched.
+                if move_lands(pressed, running.fresh) && here.is_some() {
                     apply = true;
                 }
                 running.fresh = false;
@@ -6247,6 +6454,11 @@ pub(crate) fn section_view(
                                 };
                                 redraw.write(RequestRedraw);
                             }
+                        } else if released {
+                            // The press was let go away from the canvas: nothing was drawn and
+                            // nothing is picked - the press is dropped.
+                            *band = None;
+                            redraw.write(RequestRedraw);
                         }
                     }
                     SectionBand::Rectangle { current, .. } => {
@@ -6256,8 +6468,10 @@ pub(crate) fn section_view(
                             *current = at;
                             redraw.write(RequestRedraw);
                         }
-                        // The validating click ends the box where the pointer stands.
-                        if pressed {
+                        // The validating click ends the box where the pointer stands. Only a
+                        // click on the canvas validates it: a click on another pane leaves the
+                        // box armed for the pointer's return.
+                        if pressed && here.is_some() {
                             if let Some(line) =
                                 band_command(draft, view, centre, running, picked, shift)
                             {
@@ -6277,8 +6491,11 @@ pub(crate) fn section_view(
                             redraw.write(RequestRedraw);
                         }
                         if released {
-                            if let Some(line) =
-                                band_command(draft, view, centre, running, picked, shift)
+                            // A lasso let go away from the canvas is dropped, like the press it
+                            // came from: a release on another pane selects nothing.
+                            if here.is_some()
+                                && let Some(line) =
+                                    band_command(draft, view, centre, running, picked, shift)
                             {
                                 requests.write(CommandRequest::new(line));
                             }
@@ -6554,6 +6771,14 @@ pub(crate) fn section_view(
             );
             let live = MoveLive::of(running);
             let at = view.screen(running.origin + live.offset, centre);
+            // The crosshair stands where the grabbed point would land, so a move aims the way
+            // every other gesture does - and the point the object snap captured wears the
+            // capture ring: the move lands on it, or - under `snap ortho` - at its distance
+            // along the axis.
+            paint_crosshair(&painter, at, *scene.cursor);
+            if let Some(captured) = running.capture {
+                paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
+            }
             paint_move_fields(&ctx, rect, running, &live, at, *scene.cursor, *scene.colors);
         }
         if let Some(edit) = modifier.as_ref() {
@@ -6695,12 +6920,38 @@ pub(crate) fn section_view(
         }
         if let Some(origin) = origin {
             // The origin pick's captures wear the same rings as a creation tool's.
-            for captured in [origin.node, origin.middle].into_iter().flatten() {
-                paint_capture(&painter, view.screen(captured, centre), *scene.cursor);
-            }
-            if let Some(curve) = origin.curve {
-                paint_capture(&painter, view.screen(curve.point(), centre), *scene.cursor);
-            }
+            paint_captures(&painter, view, centre, origin.marks(), *scene.cursor);
+        }
+        // The modifier gestures' captures wear them too: the point pick's - the rotate's centre,
+        // the scale's base, the symmetry's axis point - or the bare crosshair's of a value step.
+        if let Some(edit) = modifier.as_ref() {
+            let marks = match edit {
+                ModifierEdit::Rotate(rotate) if rotate.center.is_some() => rotate.crosshair.marks(),
+                ModifierEdit::Rotate(rotate) => rotate.pick.marks(),
+                ModifierEdit::Scale(scale) if scale.base.is_some() => scale.crosshair.marks(),
+                ModifierEdit::Scale(scale) => scale.pick.marks(),
+                ModifierEdit::Symmetry(symmetry) => symmetry.pick.marks(),
+                ModifierEdit::Offset(offset) => offset.crosshair.marks(),
+            };
+            paint_captures(&painter, view, centre, marks, *scene.cursor);
+        }
+        if fillet_mode {
+            paint_captures(
+                &painter,
+                view,
+                centre,
+                fillet.crosshair.marks(),
+                *scene.cursor,
+            );
+        }
+        if let Some(edit) = radius_edit.as_ref() {
+            paint_captures(
+                &painter,
+                view,
+                centre,
+                edit.crosshair.marks(),
+                *scene.cursor,
+            );
         }
         if let Some(live) = *cursor {
             let at = view.screen(live, centre);
@@ -7052,6 +7303,26 @@ fn section_gizmo(
 /// Rings a point a snapping lock captured, in the crosshair colour.
 fn paint_capture(painter: &egui::Painter, at: egui::Pos2, display: CursorDisplay) {
     painter.circle_stroke(at, CAPTURE_RING, egui::Stroke::new(1.4, display.color()));
+}
+
+/// Rings every point the snapping locks captured this frame - the end, the middle and the point
+/// along a curve - so the user sees why the crosshair jumped: the 2D answer to the ring and the
+/// triangle of the 3D overlay, painted for a creation tool's point block, a modifier's point pick
+/// and its bare crosshair alike.
+fn paint_captures(
+    painter: &egui::Painter,
+    view: &View2d,
+    centre: egui::Pos2,
+    marks: (Option<DVec2>, Option<DVec2>, Option<CurveSnap>),
+    display: CursorDisplay,
+) {
+    let (node, middle, curve) = marks;
+    for captured in [node, middle].into_iter().flatten() {
+        paint_capture(painter, view.screen(captured, centre), display);
+    }
+    if let Some(curve) = curve {
+        paint_capture(painter, view.screen(curve.point(), centre), display);
+    }
 }
 
 /// Marks the tangent point `snap tangent` captured: a circle with a line touching it at 45
@@ -9125,6 +9396,424 @@ mod tests {
             tool.point(DVec2::new(0.0, 0.0)),
             Some(DVec2::new(-25.0, 0.0))
         );
+    }
+
+    #[test]
+    fn the_diameter_second_end_stays_on_the_axis_through_the_first_end() {
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        let mut tool = CircleTool::new(CircleMethod::Diameter);
+        // Before the first end stands there is no axis: the first end is the pointer's point.
+        assert_eq!(
+            tool.pick.aim(DVec2::new(30.0, 40.0), ortho),
+            DVec2::new(30.0, 40.0)
+        );
+        assert_eq!(tool.place(DVec2::new(30.0, 40.0)), None);
+        // The second end runs the axis through the first one, and the block turns into one
+        // distance field along it.
+        tool.pick.hand(ortho);
+        tool.pick.direction = AxisDirection::PlusZ;
+        assert_eq!(tool.pick.fields_mode(), LineFields::Ortho);
+        assert_eq!(
+            tool.pick.aim(DVec2::new(90.0, 75.0), ortho),
+            DVec2::new(30.0, 75.0)
+        );
+        assert_eq!(
+            tool.place(DVec2::new(30.0, 75.0)),
+            Some("section circle diameter 30 40 30 75".to_owned())
+        );
+        assert!(!tool.is_busy());
+    }
+
+    #[test]
+    fn the_three_point_circle_reads_the_ortho_axis_from_the_point_before() {
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        let mut tool = CircleTool::new(CircleMethod::ThreePoints);
+        assert_eq!(tool.place(DVec2::ZERO), None);
+        // The second point runs the axis through the first...
+        tool.pick.hand(ortho);
+        tool.pick.direction = AxisDirection::PlusY;
+        assert_eq!(
+            tool.pick.aim(DVec2::new(70.0, 12.0), ortho),
+            DVec2::new(70.0, 0.0)
+        );
+        assert_eq!(tool.place(DVec2::new(70.0, 0.0)), None);
+        // ... and the third through the second.
+        assert_eq!(tool.pick.vector_origin, Some(DVec2::new(70.0, 0.0)));
+        tool.pick.direction = AxisDirection::PlusZ;
+        assert_eq!(
+            tool.pick.aim(DVec2::new(75.0, 40.0), ortho),
+            DVec2::new(70.0, 40.0)
+        );
+        assert_eq!(
+            tool.place(DVec2::new(70.0, 40.0)),
+            Some("section circle 3points 0 0 70 0 70 40".to_owned())
+        );
+        assert!(!tool.is_busy());
+    }
+
+    #[test]
+    fn the_three_point_arc_and_the_centre_pick_read_the_ortho_lock() {
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        // A three-point arc: the middle point runs the axis through the start, the end through
+        // the point before it.
+        let mut arc = ArcTool::new(ArcMethod::ThreePoints);
+        assert_eq!(arc.place(DVec2::ZERO), None);
+        arc.pick.hand(ortho);
+        arc.pick.direction = AxisDirection::PlusY;
+        assert_eq!(
+            arc.pick.aim(DVec2::new(80.0, 9.0), ortho),
+            DVec2::new(80.0, 0.0)
+        );
+        assert_eq!(arc.place(DVec2::new(80.0, 0.0)), None);
+        assert_eq!(arc.pick.vector_origin, Some(DVec2::new(80.0, 0.0)));
+        arc.pick.direction = AxisDirection::MinusZ;
+        assert_eq!(
+            arc.pick.aim(DVec2::new(85.0, -40.0), ortho),
+            DVec2::new(80.0, -40.0)
+        );
+        assert_eq!(
+            arc.place(DVec2::new(80.0, -40.0)),
+            Some("section arc 3points 0 0 80 0 80 -40".to_owned())
+        );
+        // Start, centre, end: the centre pick runs the axis through the start, so the centre
+        // lands straight under it - and the end pick keeps the axis through the centre.
+        let mut arc = ArcTool::new(ArcMethod::StartCenterEnd);
+        assert_eq!(arc.place(DVec2::new(0.0, 50.0)), None);
+        arc.pick.hand(ortho);
+        arc.pick.direction = AxisDirection::MinusZ;
+        assert_eq!(
+            arc.pick.aim(DVec2::new(12.0, 20.0), ortho),
+            DVec2::new(0.0, 20.0)
+        );
+        assert_eq!(arc.place(DVec2::new(0.0, 20.0)), None);
+        assert_eq!(arc.pick.first, Some(DVec2::new(0.0, 20.0)));
+        // The end pick is read on the axis through the centre too: a pick off the axis is pulled
+        // back onto the centre (no arc), while the opposite ray makes the half turn.
+        assert_eq!(arc.place(DVec2::new(60.0, 20.0)), None);
+        assert_eq!(
+            arc.place(DVec2::new(0.0, -20.0)),
+            Some("section arc start center end 0 50 0 20 0 -20".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_second_symmetry_point_stays_on_the_axis_through_the_first() {
+        let draft = line_draft();
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        // The symmetry's second axis point runs the ortho axis through the first, so the mirror
+        // axis is the horizontal or the vertical one.
+        let mut pick = SectionOrigin {
+            axis_origin: Some(DVec2::new(20.0, 30.0)),
+            direction: AxisDirection::PlusZ,
+            ..SectionOrigin::default()
+        };
+        assert_eq!(
+            pick.aim(DVec2::new(70.0, 55.0), ortho),
+            DVec2::new(20.0, 55.0)
+        );
+        // `snap grid` rounds the distance along the axis - the point stays on it - while the free
+        // plane rounds both coordinates.
+        let grid = Modes {
+            ortho: true,
+            grid: true,
+            ..modes()
+        };
+        assert_eq!(
+            pick.aim(DVec2::new(70.0, 55.0), grid),
+            DVec2::new(20.0, 60.0)
+        );
+        let free_grid = Modes {
+            grid: true,
+            ..modes()
+        };
+        assert_eq!(
+            pick.aim(DVec2::new(70.0, 55.0), free_grid),
+            DVec2::new(70.0, 60.0)
+        );
+        // A typed field still owns its coordinate...
+        pick.fields[0] = Axis::Locked(5.0);
+        assert_eq!(
+            pick.aim(DVec2::new(70.0, 55.0), ortho),
+            DVec2::new(5.0, 55.0)
+        );
+        // ... and an object snap under the pointer wins over the axis.
+        let snapped = Modes {
+            node: true,
+            ortho: true,
+            radius: 8.0,
+            ..modes()
+        };
+        let mut pick = SectionOrigin {
+            axis_origin: Some(DVec2::new(20.0, 30.0)),
+            direction: AxisDirection::PlusZ,
+            ..SectionOrigin::default()
+        };
+        pick.capture(&draft, DVec2::new(99.0, 1.0), snapped);
+        assert_eq!(pick.node, Some(DVec2::new(100.0, 0.0)));
+        assert_eq!(
+            pick.aim(DVec2::new(99.0, 1.0), snapped),
+            DVec2::new(100.0, 0.0)
+        );
+        // The first point of a gesture has no axis to run along.
+        assert_eq!(
+            SectionOrigin::default().aim(DVec2::new(70.0, 55.0), ortho),
+            DVec2::new(70.0, 55.0)
+        );
+    }
+
+    #[test]
+    fn the_rotate_angle_and_the_scale_factor_crosshair_stay_on_their_axis() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        let origin = DVec2::new(10.0, 20.0);
+        let mut direction = AxisDirection::PlusY;
+        // A pointer to the right of the origin picks `+Y`: the crosshair stays on that axis, at
+        // the pointer's distance along it.
+        let raw = DVec2::new(60.0, 50.0);
+        let position = view.screen(raw, centre);
+        assert_eq!(
+            aim_axis(raw, origin, &mut direction, ortho, &view, centre, position),
+            DVec2::new(60.0, 20.0)
+        );
+        assert_eq!(direction, AxisDirection::PlusY);
+        // Above the origin the axis turns to `+Z`, and the `Angle` field reads the right angle
+        // that turns the reference ray onto it.
+        let raw = DVec2::new(30.0, 80.0);
+        let position = view.screen(raw, centre);
+        let on_axis = aim_axis(raw, origin, &mut direction, ortho, &view, centre, position);
+        assert_eq!(on_axis, DVec2::new(10.0, 80.0));
+        assert_eq!(direction, AxisDirection::PlusZ);
+        assert_eq!(rotate_angle(origin, Some(DVec2::X), on_axis), 90.0);
+        // Without the lock the crosshair is the pointer, and the axis it kept is left alone.
+        assert_eq!(
+            aim_axis(
+                DVec2::new(44.0, 55.0),
+                origin,
+                &mut direction,
+                modes(),
+                &view,
+                centre,
+                position
+            ),
+            DVec2::new(44.0, 55.0)
+        );
+        assert_eq!(direction, AxisDirection::PlusZ);
+    }
+
+    #[test]
+    fn the_fillet_size_and_the_radius_edit_read_their_axis_through_the_corner() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let ortho = Modes {
+            ortho: true,
+            ..modes()
+        };
+        // A fillet's size step stands on the corner its two lines share.
+        let mut draft = SectionDraft::new("L".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1));
+        let corner = draft.shared_point(0, 1).expect("the lines meet");
+        let corner = draft.points()[corner] * MM_PER_M;
+        assert_eq!(corner, DVec2::new(100.0, 0.0));
+        let mut direction = AxisDirection::PlusZ;
+        let raw = DVec2::new(110.0, 60.0);
+        let position = view.screen(raw, centre);
+        let on_axis = aim_axis(raw, corner, &mut direction, ortho, &view, centre, position);
+        assert_eq!(on_axis, DVec2::new(100.0, 60.0));
+        assert_eq!(
+            direction,
+            AxisDirection::PlusZ,
+            "the pointer is above the corner"
+        );
+        // A radius edit measures from the centre of the circle it changes.
+        let mut draft = SectionDraft::new("C".to_owned());
+        draft.push_circle(DVec2::new(0.03, 0.04), 0.02);
+        let anchor = radius_anchor(&draft, RadiusTarget::Circle(0)).expect("the circle is there");
+        assert_eq!(anchor * MM_PER_M, DVec2::new(30.0, 40.0));
+    }
+
+    #[test]
+    fn an_object_snap_turns_a_modifier_crosshair_like_a_creation_tool() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        let draft = line_draft();
+        let modes = Modes {
+            node: true,
+            middle: true,
+            line: true,
+            radius: 8.0,
+            ..modes()
+        };
+        let ortho = Modes {
+            ortho: true,
+            ..modes
+        };
+        let origin = DVec2::new(50.0, 0.0);
+        let mut crosshair = Crosshair::default();
+
+        // Near the line's far end the crosshair stands on the end, exactly as a creation tool's.
+        let raw = DVec2::new(101.0, 1.0);
+        let position = view.screen(raw, centre);
+        crosshair.capture(&draft, raw, modes);
+        assert_eq!(crosshair.captured(), Some(DVec2::new(100.0, 0.0)));
+        assert_eq!(
+            crosshair.aim(raw, Some(origin), modes, &view, centre, position),
+            DVec2::new(100.0, 0.0)
+        );
+
+        // A capture wins over the ortho axis as well...
+        crosshair.capture(&draft, raw, ortho);
+        assert_eq!(
+            crosshair.aim(raw, Some(origin), ortho, &view, centre, position),
+            DVec2::new(100.0, 0.0)
+        );
+
+        // ... and with nothing under the pointer the axis aims it: the pointer projected onto
+        // the axis through the point the gesture holds.
+        let raw = DVec2::new(120.0, 40.0);
+        let position = view.screen(raw, centre);
+        crosshair.capture(&draft, raw, ortho);
+        assert_eq!(crosshair.captured(), None);
+        assert_eq!(
+            crosshair.aim(raw, Some(origin), ortho, &view, centre, position),
+            DVec2::new(120.0, 0.0)
+        );
+        assert_eq!(crosshair.direction, AxisDirection::PlusY);
+
+        // A middle answers when no end is in reach, and the point along the edge when neither is.
+        let raw = DVec2::new(50.0, 2.0);
+        crosshair.capture(&draft, raw, modes);
+        assert_eq!(crosshair.captured(), Some(DVec2::new(50.0, 0.0)));
+        let raw = DVec2::new(30.0, 1.0);
+        crosshair.capture(
+            &draft,
+            raw,
+            Modes {
+                middle: false,
+                ..modes
+            },
+        );
+        assert!(crosshair.curve.is_some(), "the beam lock holds the edge");
+        let snapped = crosshair.captured().expect("the edge is captured");
+        assert!(
+            (snapped - DVec2::new(30.0, 0.0)).length() < 1e-6,
+            "{snapped:?}"
+        );
+
+        // With no capture, no axis and no point in hand the crosshair is the pointer itself.
+        let mut bare = Crosshair::default();
+        bare.clear();
+        let position = view.screen(raw, centre);
+        assert_eq!(bare.aim(raw, None, modes, &view, centre, position), raw);
+    }
+
+    #[test]
+    fn the_axis_lock_is_armed_only_for_a_gesture_that_holds_a_point() {
+        let mut view = SectionView::default();
+        view.open("S".to_owned());
+        view.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        view.push_line(DVec2::new(0.1, 0.0), DVec2::new(0.1, 0.1));
+        view.push_circle(DVec2::new(0.05, 0.05), 0.01);
+
+        // Nothing in hand is the selection mode: no axis.
+        assert!(!view.axis_lock());
+
+        // The point tool holds no point, whatever its picker was left with.
+        view.set_tool(Some(SectionTool::Point));
+        view.tool.vector_origin = Some(DVec2::ZERO);
+        assert!(!view.axis_lock());
+
+        // The line's chain holds its point once its first point stands.
+        view.set_tool(Some(SectionTool::Line));
+        assert!(!view.axis_lock());
+        view.tool.first = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+
+        // The rectangle holds its first corner, but its second is the opposite one: an axis
+        // through the first would collapse it, so the lock stays off.
+        view.set_tool(Some(SectionTool::Rectangle));
+        view.rectangle.first = Some(DVec2::ZERO);
+        view.rectangle.pick.vector_origin = Some(DVec2::ZERO);
+        assert!(!view.axis_lock());
+
+        // The circle's picks run the axis through the point they placed, the radius step through
+        // its centre.
+        view.set_tool(Some(SectionTool::Circle));
+        assert!(!view.axis_lock());
+        view.circle.pick.vector_origin = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+        view.circle.pick.vector_origin = None;
+        view.circle.points = vec![DVec2::ZERO];
+        view.circle.pick.first = Some(DVec2::ZERO);
+        assert!(view.axis_lock(), "the radius step stands on the centre");
+
+        // The arc's point picks read it the same way.
+        view.set_tool(Some(SectionTool::Arc));
+        assert!(!view.axis_lock());
+        view.arc.pick.vector_origin = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+
+        // The fillet only once its two lines make a corner - the point the size step reads.
+        view.set_tool(Some(SectionTool::Fillet));
+        view.fillet.first = Some(0);
+        assert!(!view.axis_lock());
+        view.fillet.second = Some(1);
+        assert!(view.axis_lock());
+
+        // The modifiers: the symmetry's first axis point, the rotate's centre and the scale's
+        // base once taken - never an origin pick or the offset's distance.
+        view.set_tool(None);
+        view.set_selection(BTreeSet::from([0]), BTreeSet::new(), BTreeSet::new());
+        view.arm_modifier(SectionModifier::Symmetry);
+        assert!(!view.axis_lock());
+        let Some(ModifierEdit::Symmetry(symmetry)) = view.modifier.as_mut() else {
+            panic!("the symmetry gesture is in hand");
+        };
+        symmetry.first = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+        view.arm_modifier(SectionModifier::Rotate);
+        assert!(!view.axis_lock());
+        let Some(ModifierEdit::Rotate(rotate)) = view.modifier.as_mut() else {
+            panic!("the rotate gesture is in hand");
+        };
+        rotate.center = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+        view.arm_modifier(SectionModifier::Scale);
+        assert!(!view.axis_lock());
+        let Some(ModifierEdit::Scale(scale)) = view.modifier.as_mut() else {
+            panic!("the scale gesture is in hand");
+        };
+        scale.base = Some(DVec2::ZERO);
+        assert!(view.axis_lock());
+        view.arm_modifier(SectionModifier::Offset);
+        assert!(!view.axis_lock(), "the offset measures off the geometry");
+        view.arm_modifier(SectionModifier::Move);
+        assert!(!view.axis_lock(), "an origin pick has no point yet");
+
+        // A move in flight holds the point it grabbed, so the ortho lock follows it.
+        view.grab = Some(SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO));
+        assert!(view.axis_lock(), "a move in flight holds its grabbed point");
+
+        // The radius edit runs its axis through the centre of the curve it changes.
+        view.arm_radius(RadiusTarget::Circle(0))
+            .expect("the circle is on the draft");
+        assert!(view.axis_lock());
     }
 
     #[test]
@@ -11284,8 +11973,6 @@ mod tests {
             centre,
             &draft,
             modes(),
-            &[0],
-            &[],
         );
         let live = MoveLive::of(&movement);
         let delta = movement
@@ -11688,14 +12375,13 @@ mod tests {
     }
 
     #[test]
-    fn a_handle_move_snaps_to_another_node_and_never_to_its_own_geometry() {
+    fn a_handle_move_snaps_the_old_geometry_its_own_included() {
         let view = View2d::default();
         let centre = egui::pos2(200.0, 200.0);
         let draft = fillet_draft();
         let edge = draft.lines()[3];
         let arc = edge.arc.expect("an arc edge");
         let middle = draft.line_middle(edge);
-        let picked = SectionSelection::default();
         let modes = Modes {
             node: true,
             middle: false,
@@ -11706,9 +12392,8 @@ mod tests {
             radius: 5.0,
         };
 
-        // The middle handle snaps to the circle's centre handle like a draft point.
+        // The middle handle snaps to the circle's centre handle like a draft point...
         let pivot = SectionPivot::ArcMiddle(3);
-        let (moved, own) = move_exclusions(&draft, pivot, &picked);
         let mut movement = SectionMove::grab(pivot, middle * MM_PER_M);
         let near_centre = (arc.center + DVec2::new(0.0002, 0.0)) * MM_PER_M;
         aim_move(
@@ -11719,16 +12404,15 @@ mod tests {
             centre,
             &draft,
             modes,
-            &moved,
-            &own,
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!((movement.target - arc.center * MM_PER_M).length() < 1e-9);
 
-        // It never snaps to its own handle or to the arc's two ends.
-        for own_geometry in [middle, draft.points()[edge.start], draft.points()[edge.end]] {
+        // ... and to the arc's own ends at the positions they still hold: the ghost snaps the old
+        // geometry, and the move is what draws it at the offset.
+        for end in [draft.points()[edge.start], draft.points()[edge.end]] {
             let mut movement = SectionMove::grab(pivot, middle * MM_PER_M);
-            let pointer = (own_geometry + DVec2::new(0.0002, 0.0)) * MM_PER_M;
+            let pointer = (end + DVec2::new(0.0002, 0.0)) * MM_PER_M;
             aim_move(
                 &mut movement,
                 view.screen(pointer, centre),
@@ -11737,23 +12421,34 @@ mod tests {
                 centre,
                 &draft,
                 modes,
-                &moved,
-                &own,
             );
-            assert_eq!(
-                movement.mode,
-                SectionMoveMode::Free,
-                "{own_geometry:?} is the gesture's own geometry"
-            );
+            assert_eq!(movement.mode, SectionMoveMode::Snapped, "{end:?}");
+            assert!((movement.target - end * MM_PER_M).length() < 1e-9);
         }
 
-        // The centre handle carries its whole circle: neither the arc it translates nor a point on
-        // that circle is a snap target.
+        // A capture on the grabbed point itself is dropped: it would only freeze the move where
+        // it started.
+        let mut movement = SectionMove::grab(pivot, middle * MM_PER_M);
+        let pointer = middle * MM_PER_M;
+        aim_move(
+            &mut movement,
+            view.screen(pointer, centre),
+            pointer,
+            &view,
+            centre,
+            &draft,
+            modes,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Free);
+        assert_eq!(movement.capture, None);
+        assert_eq!(movement.target, pointer);
+
+        // The centre handle carries its whole circle: the arc's middle and its ends are snap
+        // targets too, at their old positions, while the grabbed centre is not.
         let pivot = SectionPivot::ArcCenter(3);
-        let (moved, own) = move_exclusions(&draft, pivot, &picked);
-        for own_geometry in [middle, draft.points()[edge.start], arc.center] {
+        for target in [middle, draft.points()[edge.start], draft.points()[edge.end]] {
             let mut movement = SectionMove::grab(pivot, arc.center * MM_PER_M);
-            let pointer = own_geometry * MM_PER_M;
+            let pointer = target * MM_PER_M;
             aim_move(
                 &mut movement,
                 view.screen(pointer, centre),
@@ -11762,15 +12457,22 @@ mod tests {
                 centre,
                 &draft,
                 modes,
-                &moved,
-                &own,
             );
-            assert_eq!(
-                movement.mode,
-                SectionMoveMode::Free,
-                "{own_geometry:?} travels with the circle"
-            );
+            assert_eq!(movement.mode, SectionMoveMode::Snapped, "{target:?}");
+            assert!((movement.target - target * MM_PER_M).length() < 1e-9);
         }
+        let mut movement = SectionMove::grab(pivot, arc.center * MM_PER_M);
+        let pointer = arc.center * MM_PER_M;
+        aim_move(
+            &mut movement,
+            view.screen(pointer, centre),
+            pointer,
+            &view,
+            centre,
+            &draft,
+            modes,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Free);
 
         // The queued line names the handle's landing point in millimetres.
         assert_eq!(
@@ -11856,7 +12558,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_reads_the_snaps_before_the_ortho_lock() {
+    fn an_object_snap_wins_over_the_ortho_lock_in_a_move() {
         let view = View2d::default();
         let centre = egui::pos2(200.0, 200.0);
         let draft = line_draft();
@@ -11867,7 +12569,8 @@ mod tests {
             ..modes()
         };
         let mut movement = SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO);
-        // A millimetre off the line's far end, with the ortho lock on: the end wins.
+        // A millimetre off the line's far end with the ortho lock on: the node wins over the
+        // lock, so the move lands on the node itself and asks for its `ΔY`/`ΔZ`.
         let near = DVec2::new(101.0, 1.0);
         aim_move(
             &mut movement,
@@ -11877,14 +12580,36 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
+        assert_eq!(movement.capture, Some(DVec2::new(100.0, 0.0)));
         assert!((movement.target - DVec2::new(100.0, 0.0)).length() < 1e-9);
 
-        // Off the capture radius the lock answers again, on the axis through the grabbed point.
-        let away = DVec2::new(50.0, 40.0);
+        // A node off the axis is the target all the same: the snap owns the move, the lock only
+        // aims the pointer when nothing is under it.
+        let mut off = SectionDraft::new("O".to_owned());
+        off.push_line(DVec2::ZERO, DVec2::new(0.1, 0.03));
+        let at = DVec2::new(101.0, 31.0);
+        aim_move(
+            &mut movement,
+            view.screen(at, centre),
+            at,
+            &view,
+            centre,
+            &off,
+            modes,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Snapped);
+        assert_eq!(movement.capture, Some(DVec2::new(100.0, 30.0)));
+        assert_eq!(movement.target, DVec2::new(100.0, 30.0));
+
+        // With nothing under the pointer the axis answers, `snap grid` putting the distance along
+        // it on the 10 mm lattice.
+        let grid = Modes {
+            grid: true,
+            ..modes
+        };
+        let away = DVec2::new(54.0, 40.0);
         aim_move(
             &mut movement,
             view.screen(away, centre),
@@ -11892,12 +12617,104 @@ mod tests {
             &view,
             centre,
             &draft,
-            modes,
-            &[0],
-            &[],
+            grid,
         );
         assert_eq!(movement.mode, SectionMoveMode::Axis);
         assert_eq!(movement.capture, None);
+        assert_eq!(movement.axis, AxisDirection::PlusY);
+        assert_eq!(movement.target, DVec2::new(50.0, 0.0));
+    }
+
+    #[test]
+    fn a_move_snaps_a_point_along_an_edge_its_own_included() {
+        let view = View2d::default();
+        let centre = egui::pos2(200.0, 200.0);
+        // Two lines: the one that travels (`0`) and one beside it (`1`).
+        let mut draft = SectionDraft::new("D".to_owned());
+        draft.push_line(DVec2::ZERO, DVec2::new(0.1, 0.0));
+        draft.push_line(DVec2::new(0.0, 0.05), DVec2::new(0.1, 0.05));
+        let modes = Modes {
+            line: true,
+            radius: 8.0,
+            ..modes()
+        };
+        // `snap beam` on a move: the edge beside it is captured, at the point along it nearest
+        // the pointer - the same snap the move's origin pick reads.
+        let mut movement = SectionMove::grab(SectionPivot::Line(0), DVec2::new(0.0, 0.1));
+        let near = DVec2::new(48.0, 52.0);
+        aim_move(
+            &mut movement,
+            view.screen(near, centre),
+            near,
+            &view,
+            centre,
+            &draft,
+            modes,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Snapped);
+        let captured = movement.capture.expect("the edge is captured");
+        assert!(
+            (captured - DVec2::new(48.0, 50.0)).length() < 1e-6,
+            "{captured:?}"
+        );
+        assert!((movement.target - DVec2::new(48.0, 50.0)).length() < 1e-6);
+
+        // The edge the move carries is a snap target like any other, at the position it still
+        // holds: the ghost lands on the old edge and the move draws it at the offset.
+        let own = DVec2::new(48.0, 1.0);
+        aim_move(
+            &mut movement,
+            view.screen(own, centre),
+            own,
+            &view,
+            centre,
+            &draft,
+            modes,
+        );
+        assert_eq!(movement.mode, SectionMoveMode::Snapped);
+        let captured = movement.capture.expect("the carried edge is captured");
+        assert!(
+            (captured - DVec2::new(48.0, 0.0)).length() < 1e-6,
+            "{captured:?}"
+        );
+    }
+
+    #[test]
+    fn the_ortho_move_takes_only_a_distance_along_its_axis() {
+        let mut movement = SectionMove::grab(SectionPivot::Point(0), DVec2::ZERO);
+        movement.mode = SectionMoveMode::Axis;
+        movement.axis = AxisDirection::PlusZ;
+        // Whatever input mode the session is in, the block is the one axis distance: `!`, `@` and
+        // `#` cannot make the ortho move a diagonal one.
+        for input in [
+            InputMode::Auto,
+            InputMode::Polar,
+            InputMode::Relative,
+            InputMode::Absolute,
+        ] {
+            movement.set_vector_mode(input);
+            assert_eq!(
+                movement.fields_mode(),
+                SectionFields::Axis,
+                "{input:?} keeps the axis distance"
+            );
+        }
+        // A typed distance lands on the axis, never at the pointer's diagonal offset.
+        let live = MoveLive::of(&movement);
+        for character in "25".chars() {
+            assert!(!movement.apply(Stroke::Type(character), &live));
+        }
+        assert!(movement.apply(Stroke::Place, &live), "`Enter` applies");
+        let delta = movement.delta(&live).expect("a number");
+        assert!((delta - DVec2::new(0.0, 25.0)).length() < 1e-9);
+        // The pointer's own offset is projected onto the axis too.
+        movement.target = DVec2::new(30.0, 40.0);
+        let live = MoveLive::of(&movement);
+        assert!((live.along - 40.0).abs() < 1e-9);
+        assert!(
+            (movement.delta(&live).expect("a number") - DVec2::new(0.0, 25.0)).length() < 1e-9,
+            "a typed distance owns the field"
+        );
     }
 
     #[test]
@@ -12008,12 +12825,11 @@ mod tests {
     }
 
     #[test]
-    fn the_section_vector_modes_override_the_aim_layout() {
-        for aim in [
-            SectionMoveMode::Free,
-            SectionMoveMode::Snapped,
-            SectionMoveMode::Axis,
-        ] {
+    fn the_ortho_axis_owns_the_move_block_whatever_the_input_mode() {
+        // `!`, `@` and `#` override the aim geometry's layout - except under the ortho lock,
+        // which is a move along one axis and asks for its one distance whatever the session's
+        // mode: no manual mode can turn it into a diagonal translation.
+        for aim in [SectionMoveMode::Free, SectionMoveMode::Snapped] {
             assert_eq!(
                 SectionFields::of(InputMode::Polar, aim),
                 SectionFields::Plane
@@ -12027,6 +12843,18 @@ mod tests {
                 SectionFields::Absolute
             );
         }
+        for input in [
+            InputMode::Auto,
+            InputMode::Polar,
+            InputMode::Relative,
+            InputMode::Absolute,
+        ] {
+            assert_eq!(
+                SectionFields::of(input, SectionMoveMode::Axis),
+                SectionFields::Axis,
+                "{input:?} must not take the ortho move off its axis"
+            );
+        }
         assert_eq!(
             SectionFields::of(InputMode::Auto, SectionMoveMode::Free),
             SectionFields::Plane
@@ -12034,10 +12862,6 @@ mod tests {
         assert_eq!(
             SectionFields::of(InputMode::Auto, SectionMoveMode::Snapped),
             SectionFields::Relative
-        );
-        assert_eq!(
-            SectionFields::of(InputMode::Auto, SectionMoveMode::Axis),
-            SectionFields::Axis
         );
     }
 
@@ -12056,12 +12880,15 @@ mod tests {
         let delta = movement.delta(&live).expect("a number");
         assert!((delta - offset).length() < 1e-9);
 
-        // `@` relative over the ortho aim: the two deltas straight.
+        // `@` relative over the ortho aim changes nothing: the lock keeps its one distance field,
+        // so the move stays a translation along the axis.
         movement.mode = SectionMoveMode::Axis;
+        movement.axis = AxisDirection::PlusY;
         movement.set_vector_mode(InputMode::Relative);
-        assert_eq!(movement.fields_mode(), SectionFields::Relative);
+        assert_eq!(movement.fields_mode(), SectionFields::Axis);
+        let live = MoveLive::of(&movement);
         let delta = movement.delta(&live).expect("a number");
-        assert!((delta - offset).length() < 1e-9);
+        assert!((delta - DVec2::new(offset.x, 0.0)).length() < 1e-9);
 
         // `#` absolute: live fields show the origin moved by the offset.
         movement.mode = SectionMoveMode::Free;
@@ -12122,8 +12949,6 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!(
@@ -12148,8 +12973,6 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
         assert!(
@@ -12169,14 +12992,12 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Free);
         assert_eq!(movement.target, DVec2::new(20.0, -20.0));
 
-        // With the ortho lock on an object still wins: the capture answers while the mode is only
-        // the line the pointer runs along...
+        // With the ortho lock on the node under the pointer wins over the lock: the move lands on
+        // the node itself, as on every other crosshair.
         modes.grid = false;
         modes.ortho = true;
         aim_move(
@@ -12187,14 +13008,13 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Snapped);
-        assert!(movement.capture.is_some());
+        assert_eq!(movement.capture, Some(DVec2::new(100.0, 0.0)));
+        assert!((movement.target - DVec2::new(100.0, 0.0)).length() < 1e-9);
 
-        // ... and out of reach the axis answers, on the line through the grabbed point.
-        let away = DVec2::new(50.0, -40.0);
+        // The axis is the pointer's, on the line through the grabbed point.
+        let away = DVec2::new(10.0, -40.0);
         aim_move(
             &mut movement,
             view.screen(away, centre),
@@ -12203,11 +13023,11 @@ mod tests {
             centre,
             &draft,
             modes,
-            &[0],
-            &[],
         );
         assert_eq!(movement.mode, SectionMoveMode::Axis);
         assert_eq!(movement.capture, None);
+        assert_eq!(movement.axis, AxisDirection::MinusZ);
+        assert!((movement.target - DVec2::new(0.0, -40.0)).length() < 1e-9);
     }
 
     #[test]
@@ -14189,10 +15009,6 @@ mod tests {
         // circle with the copied centre.
         view.set_selection(BTreeSet::new(), BTreeSet::new(), BTreeSet::from([0]));
         assert_eq!(view.moved_points(), vec![0]);
-        let picked = view.selection().clone();
-        let (points, handles) = move_exclusions(&draft, SectionPivot::Circle(0), &picked);
-        assert_eq!(points, vec![0]);
-        assert!(handles.is_empty());
         let distance = draft
             .offset_distance(&view.moved_points(), &[], DVec2::new(0.03, 0.0))
             .expect("the circle to measure against");

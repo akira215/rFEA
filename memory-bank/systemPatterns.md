@@ -915,7 +915,8 @@ src/ui/section_view.rs     the custom-section editor: SectionView (visible, the 
                            captures and field locks, validated into `SectionMove::grab_origin`; the
                            move's `InputMode` (the session's `InputMode` resource, stamped on every
                            running move) picks `SectionFields` (polar `Dist`/`θ`, relative `ΔY`/`ΔZ`,
-                           absolute `Y`/`Z` of the origin); the `!`/`@`/`#` keys are read from
+                           absolute `Y`/`Z` of the origin - the ortho axis aim keeps its one
+                           `Dist`); the `!`/`@`/`#` keys are read from
                            `KeyboardInput` into a `FrameKey` buffer and queue `input polar|relative|
                            absolute`, so the choice outlives the gesture; `fill` is the
                            material the closed loops enclose (`SectionDraft::closed_material`,
@@ -2349,11 +2350,24 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   `section tool point` - never "node": that word is the 3D view's) places one point per click
   (`section point`) with a ghost marker at `NodeDisplay::ghost_opacity()`; its locks are
   `drawing_modes(snap, radius, axis_lock)`: `snap node`, `snap middle`, `snap beam` and `snap grid`
-  for **every** tool that places a point (point, line, circle - the 3D point tool's own set),
-  `snap ortho` only where the tool holds an origin (`axis_lock`: the line's first point, the
-  circle's radius-step centre). The **fillet tool** (`SectionTool::Fillet`, `section tool fillet
-  fillet|chamfer`, `FilletTool { method: FilletMethod, first, second, size: Axis }`) is a three-step
-  gesture: the crosshair stands on the raw pointer (no snapping) and the block is one row; steps
+  for **every** tool that places a point (point, line, circle - the 3D point tool's own set), and
+  `snap ortho` (`SectionView::axis_lock`) wherever the gesture **holds a point** - the axis runs
+  through the point the step measures from. `LineTool::ortho_origin` reads `mode_origin()`
+  (`vector_origin.or(first)`), so the line chain, the circle diameter/3-point picks, the arc
+  3-point/centre picks, the circle radius step and the arc end/angle step all lock;
+  `SectionOrigin { axis_origin, direction }` locks the symmetry's 2nd axis point. The bare
+  crosshair of rotate (centre), scale (base), the offset (no origin), the fillet size (corner)
+  and the radius edit (curve centre) is a `Crosshair { node, middle, curve, direction }`:
+  `Crosshair::capture` reads the same object snaps a creation tool's block does, `Crosshair::aim`
+  stands on the captured point (the node, then the middle, then the point along the edge) and,
+  with nothing under the pointer, on `aim_axis` - the object snap wins over the ortho axis as
+  everywhere else. `paint_captures` rings every capture (modifier picks, bare crosshairs, a
+  move's `SectionMove::capture`). No point in hand = no lock: the point tool, the mesh tools, the
+  offset's distance, an erase, an origin pick, and the rectangle's 2nd corner (`axis_lock` false -
+  an axis through the first corner would collapse it). The **fillet tool** (`SectionTool::Fillet`,
+  `section tool fillet fillet|chamfer`,
+  `FilletTool { method: FilletMethod, first, second, size: Axis, direction }`) is a three-step
+  gesture: the crosshair stands on the raw pointer and the block is one row; steps
   `FirstLine`/`SecondLine` show a `prompt_row` (`Select 1st line` / `Select 2nd line`) and a click
   picks the line under the crosshair through `pick_line` (arc-aware, 8 pt); a second line with no
   `shared_point` raises `SectionWarning::NoIntersection` on the status bar (`SectionView::warning`,
@@ -2392,12 +2406,23 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   **typed field > object snap > ortho mode > free plane**: `LineTool::capture` stops only at a
   locked field (`is_free`), never at the ortho lock, and `ortho_origin` answers `None` while
   `LineTool::captured` (an end, a middle or an edge held), so the aim, the block and the placed
-  point are the captured object; `aim_move` tests the captures before `modes.ortho`. A **click**
+  point are the captured object; `SectionOrigin::aim` reads the same order (captures, then the
+  ortho axis - `snap grid` rounds the distance along it - then the locked fields). A **click**
   on a **picked** object starts a `SectionMove` - the press grabs it, the pointer carries it with
   the button up, and the next **press** lands it (`move_lands(pressed, fresh)`: a release never
   does; `Enter`/last `,` too) - the 3D move block's gesture:
-  `aim_move` reads the snaps in the 3D order (`snap ortho` owns the point, then a point, then a
-  line's middle, then the free plane rounded by `snap grid`), excluding the moved geometry; the
+  `aim_move` reads the object snap first (`move_capture`: node over middle over a point along an
+  edge - `snap beam` - with **no exclusion**: the draft is snapped at the positions it holds, the
+  geometry the move carries included, and a capture on the grabbed point itself is dropped so the
+  gesture never pins at its origin), and the snap **wins over the ortho lock** as everywhere else;
+  with nothing under the pointer `snap ortho` confines the move to the Y/Z axis through the
+  grabbed point (`SectionView::axis_lock` is true while `grab` is in flight, `snap grid` rounds
+  the distance) and the free plane (`snap grid`) otherwise; the move paints its crosshair at the
+  landing point (`paint_crosshair`) and the capture ring; `SectionFields::of` gives the ortho aim
+  the **one axis `Dist` whatever the input mode**; a **pointer away from the canvas is a pause**
+  for every section gesture (the 3D rule): keys and clicks need `over && !on_gizmo &&
+  !menu_was_open` (`here.is_some()`), a press or a lasso released away is dropped, and nothing
+  validates off the canvas; the
   block asks `Dist`/`θ` (free), `ΔY`/`ΔZ` (captured) or one axis `Dist` (ortho), the geometry is
   previewed at the ghost transparency (`paint_move_ghost` draws `SectionDraft::move_plan`, the
   very plan the move applies - an arc end moved refits its arc through the old midpoint). A press
@@ -2428,7 +2453,9 @@ embedded in the binary as `COMMAND_REFERENCE` (compared with the registry by a t
   open. During the
   move `!`/`@`/`#` queue `input polar|relative|absolute` - the session's `InputMode`, stamped on
   the running move (`SectionFields`: polar `Dist`/`θ`, relative `ΔY`/`ΔZ`, absolute `Y`/`Z` of
-  the origin), overriding the aim geometry's layout - and the same keys queue the mode while a
+  the origin), overriding the aim geometry's layout - except under `snap ortho`, whose axis aim
+  keeps the one `Dist` (the keys still set the session's mode, and `set_vector_mode` only
+  restarts the fields when the layout really changes) - and the same keys queue the mode while a
   creation tool is armed, where it reads the **next point of every point picker** (`LineFields`:
   `Dist`/`θ`, `ΔY`/`ΔZ` or `Y`/`Z` from the point just placed - the line's far end, the
   rectangle's second corner, the later points of a circle or an arc, the centre and end picks of

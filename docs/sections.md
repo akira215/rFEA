@@ -84,9 +84,10 @@ under, a name the project already has.
   coordinate are one action. It reads the same locks as the line tool's ends - `snap node`,
   `snap middle` (the middle of a drawn line), `snap beam` (a point along a drawn line or a circle's
   circumference, `From start` for a typed distance) and `snap grid`, the 3D point tool's own set;
-  `snap ortho` runs its axis through the line's first point (or the circle's centre), so it
-  applies to the edge tools, not to a lone point - and every point starts a fresh block, so the two
-  fields of each are read (or locked) for that point alone. A point placed where the draft already
+  `snap ortho` runs its axis through the point the step in hand holds - the line's first point, the
+  point a circle or an arc placed before - so it applies to the edge tools, not to a lone point -
+  and every point starts a fresh block, so the two fields of each are read (or locked) for that
+  point alone. A point placed where the draft already
   holds one reuses it, which is what makes the command idempotent; the point is ringed as open
   until two lines meet it - and a point placed **on a line or a fillet arc** splits that edge in
   two with the new point in the middle (see *Points are first-class* below).
@@ -97,9 +98,10 @@ under, a name the project already has.
   it as one `section rectangle <y1> <z1> <y2> <z2>` line (millimetres, normalised to the low
   corner then the high one): the four straight edges and their four corner points are one edit
   and one undo entry, and the draft's intersections are resolved afterwards like every outline
-  edit. `snap ortho` is not applied to the second corner - a rectangle needs both its dimensions
-  free - and a corner on the first corner's `Y` or `Z` makes no rectangle, so the first corner
-  stays in hand. `Esc` queues `section tool rectangle off` and drops the corner in hand.
+  edit. `snap ortho` is not applied to the second corner - the rectangle's edges lie on the axes
+  already, and an axis through the first corner would collapse it to nothing - and a corner on the
+  first corner's `Y` or `Z` makes no rectangle, so the first corner stays in hand. `Esc` queues
+  `section tool rectangle off` and drops the corner in hand.
 - **The circle tool** (`section tool circle <method>`) draws a circle in one of three ways, picked
   from the context menu of the circle icon in the `Geometry` frame:
   - **`Center + Radius`** (`section tool circle center`): the **centre** is entered first, by the
@@ -109,9 +111,12 @@ under, a name the project already has.
     `snap middle`, `snap beam` along a line or a circle, `snap ortho` about the centre, `snap
     grid`) - and the circle is centred on the centre and **crosses the second selected point**.
   - **`Diameter`** (`section tool circle diameter`): two points, as for any other point; they are
-    the two ends of a diameter.
+    the two ends of a diameter, and `snap ortho` confines the second end to an axis through the
+    first.
   - **`3 points`** (`section tool circle 3points`): three points, as for any other point; the
-    circle passes through all three.
+    circle passes through all three, and `snap ortho` runs its axis through the point just placed,
+    so the second point is measured from the first and the third from the second (three points on
+    one axis make no circle, and the click is refused).
   While a circle is being drawn a **ghost circle** follows the crosshair live (the centre and its
   distance, the first diameter end and its mirror, or the circle through two points and the
   crosshair - none while the three points are on one line), and the points already picked are
@@ -134,14 +139,16 @@ under, a name the project already has.
   two ends marked):
   - **`3 points`** (`section tool arc 3points`, the default): the **start**, a point the arc runs
     **through** and the **end**, each entered by the same mechanisms as any other point (`Y`/`Z`
-    block, `snap node`, `snap middle`, `snap beam`, `snap grid`). The middle point is construction
-    input only: the edge has its two ends as points of the draft, never the middle one.
+    block, `snap node`, `snap middle`, `snap beam`, `snap grid`); `snap ortho` runs its axis
+    through the point just placed - the start for the middle point, the middle point for the end.
+    The middle point is construction input only: the edge has its two ends as points of the
+    draft, never the middle one.
   - **`Start, center, end`** (`section tool arc start-center-end`): the **start**, the **centre**
     of the circle and an **end** pick. The radius is the distance from the start to the centre;
     the end pick is **projected onto the circle along its ray** from the centre, and the arc
     sweeps **counter-clockwise** from the start ray to that end ray - the ghost shows the sweep
-    while the pointer moves. The last step reads the snapping locks with the ortho axis running
-    through the centre.
+    while the pointer moves. The centre pick reads the snapping locks with the ortho axis running
+    through the start, and the last step with the ortho axis running through the centre.
   - **`Start, center, angle`** (`section tool arc start-center-angle`): the **start**, the
     **centre** and the swept angle. The block turns into the single **`Angle`** field, in
     **degrees**: live as the counter-clockwise sweep from the start ray to the crosshair ray
@@ -240,7 +247,20 @@ under, a name the project already has.
     translate the arc. The block automatically reads `Dist` and `θ` on the free plane, `ΔY` and `ΔZ` when a `snap node` /
     `snap middle` capture gives the target, and one `Dist` along the `snap ortho` axis. The free
     plane is the only plane the editor has, so a move never asks for a height, and `snap grid`
-    rounds the pointer onto the 10 mm lattice. The moved geometry is previewed as a ghost at the
+    rounds the pointer onto the 10 mm lattice. **Under `snap ortho` the move is confined to that
+    axis**: the grabbed point travels along the Y or Z axis through where it started, the axis the
+    pointer runs along on screen; an object snap under the pointer (`snap node`, `snap middle`,
+    `snap beam`) still **wins over the lock** - its ring is drawn on the point and the move lands
+    on it, exactly as on every other crosshair; with nothing under the pointer `!`/`@`/`#` keep
+    the one distance field (they still set the session's mode, for the moves to come), and
+    `snap grid` rounds the distance along the axis. The crosshair stands where the grabbed point
+    would land, and the move reads the object snaps its origin pick does - a node, a middle, a
+    point along an edge - **at the positions the draft still holds**: the geometry the move
+    carries is a snap target like any other, so the ghost lands on the old object and the move is
+    what draws it at the offset (a capture on the grabbed point itself is dropped, or the move
+    would stay where it started). A **pointer away from the canvas pauses the move**: the
+    crosshair keeps its point and keys or clicks that go to another pane take nothing - `Esc`
+    still cancels it. The moved geometry is previewed as a ghost at the
     `Nodes ▸ Ghost` transparency, the status bar reads `Moving` while the move is in hand, and the
     original geometry stays drawn under the ghost.
   - **The handles of an arc edge** are drawn on every arc edge - a fillet or a segment of a cut
@@ -339,10 +359,20 @@ under, a name the project already has.
   edges; a loop of two arcs (or an arc and a chord) is a closed contour, a loop of two straight
   lines is not.
 - **The locks** are the 3D snapping modes, with the same meaning:
-  - `snap ortho` confines the far end to one axis through the line's first point - the axis the
-    pointer runs along on screen (`+Y`, `-Y`, `+Z`, `-Z`) - and the block turns into **one
-    distance field** labelled with that direction; an object snap under the pointer wins over it (see
-    the precedence below).
+  - `snap ortho` confines the point in hand to one axis through the point the step measures from -
+    the line's first point (the chain's last), the point a circle or an arc picker placed before,
+    the centre a radius or an end step reads, a symmetry's first axis point, the corner a fillet's
+    size reads and the centre a radius edit measures from - the axis the pointer runs along on
+    screen (`+Y`, `-Y`, `+Z`, `-Z`). A point block turns into **one distance field** labelled with
+    that direction; the modifier gestures' `Angle`, `Factor` and `Dist` fields, the fillet's size
+    and the radius edit read their crosshair through the same object snaps a creation tool's block
+    does - the crosshair turns onto the node, the middle or the point along the edge, with its
+    capture ring - and with nothing under the pointer `snap ortho` keeps it on the axis through
+    the point the gesture holds; on a move the object snap wins over that axis like everywhere
+    else. A step that holds no point reads no axis: the point tool, the rectangle's second corner
+    (an opposite corner an axis through the first would collapse), the mesh tools, the offset's
+    distance and an origin pick. An object snap under the pointer wins over it (see the precedence
+    below).
   - `snap middle` captures the middle of a line already drawn, and `snap beam` captures a point
     **along** a line - or **along the circumference of a circle**; the block then reads **`From
     start`**, the distance from the line's start - and, for a circle, the arc length from its `+Y`
